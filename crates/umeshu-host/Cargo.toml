@@ -1,0 +1,17 @@
+[package]
+name = "umeshu-host"
+description = "Host-side session supervisor, compositor and input for the Android app"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+umeshu-protocol = { path = "../umeshu-protocol" }
+umeshu-profile = { path = "../umeshu-profile" }

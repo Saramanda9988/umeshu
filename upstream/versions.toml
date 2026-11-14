@@ -1,0 +1,41 @@
+# 上游组件版本清单。
+#
+# 上游源码不进入本仓库：构建脚本按这里的版本拉取，再按顺序应用 upstream/<名称>/patches/ 下的补丁。
+# 补丁目录在出现第一个补丁时创建。升级某个上游时，同时改这里的版本并重新验证它的补丁。
+# version 为空表示尚未选定，在 Phase 0 结束时确定（见 docs/design.md 第 11 节）。
+
+[wine]
+url = "https://gitlab.winehq.org/wine/wine.git"
+version = "wine-11.0"
+license = "LGPL-2.1-or-later"
+role = "Windows 用户态、新式 WoW64、ARM64EC；以 Bionic 构建"
+
+[fex]
+url = "https://github.com/FEX-Emu/FEX.git"
+version = ""
+license = "MIT"
+role = "x86 / x64 转译：libwow64fex.dll、libarm64ecfex.dll"
+
+[dxvk]
+url = "https://github.com/doitsujin/dxvk.git"
+version = ""
+license = "Zlib"
+role = "D3D9 / D3D11 → Vulkan"
+
+[cnc-ddraw]
+url = "https://github.com/FunkyFr3sh/cnc-ddraw.git"
+version = ""
+license = "MIT"
+role = "DirectDraw，使用 GDI 渲染器，补丁加入主表面脏区追踪"
+
+[mesa]
+url = "https://gitlab.freedesktop.org/mesa/mesa.git"
+version = ""
+license = "MIT"
+role = "Turnip（Adreno 7xx Vulkan 驱动），是否采用见 docs/design.md 4.3"
+
+[gstreamer]
+url = "https://gitlab.freedesktop.org/gstreamer/gstreamer.git"
+version = ""
+license = "LGPL-2.1-or-later"
+role = "winegstreamer 的视频解码，使用 Android 构建"
