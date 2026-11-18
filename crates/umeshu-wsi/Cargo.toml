@@ -14,3 +14,4 @@ workspace = true
 
 [dependencies]
 umeshu-protocol = { path = "../umeshu-protocol" }
+libc.workspace = true

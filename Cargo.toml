@@ -8,6 +8,11 @@ edition = "2024"
 license-file = "LICENSE"
 publish = false
 
+[workspace.dependencies]
+# 只用于原始系统调用与 POSIX 接口（futex、memfd、mmap、sendmsg/SCM_RIGHTS、kill），
+# 纯 FFI 声明，没有运行时、不安装信号处理器、不分配内存。
+libc = { version = "0.2", default-features = false }
+
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 missing_docs = "warn"

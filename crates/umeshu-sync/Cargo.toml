@@ -11,3 +11,6 @@ crate-type = ["rlib", "staticlib"]
 
 [lints]
 workspace = true
+
+[dependencies]
+libc.workspace = true

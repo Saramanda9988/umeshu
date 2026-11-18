@@ -136,6 +136,13 @@ pub enum ProtocolError {
         /// 实际收到的字节数。
         found: usize,
     },
+    /// 编码目标缓冲区不足以容纳包头与负载。
+    BufferTooSmall {
+        /// 需要的字节数。
+        needed: usize,
+        /// 实际可用的字节数。
+        available: usize,
+    },
 }
 
 /// 握手客户端角色编码。
@@ -522,6 +529,95 @@ unsafe impl WirePod for LifecycleCmdPayload {}
 // SAFETY: 同上，24 字节无间隙。
 unsafe impl WirePod for PerfReportPayload {}
 
+/// 与某个 [`MessageKind`] 一一对应的消息负载。
+pub trait Payload: WirePod {
+    /// 该负载对应的消息类型。
+    const KIND: MessageKind;
+}
+
+impl Payload for HandshakePayload {
+    const KIND: MessageKind = MessageKind::Handshake;
+}
+impl Payload for HandshakeAckPayload {
+    const KIND: MessageKind = MessageKind::HandshakeAck;
+}
+impl Payload for BufferRegisterPayload {
+    const KIND: MessageKind = MessageKind::BufferRegister;
+}
+impl Payload for FramePresentPayload {
+    const KIND: MessageKind = MessageKind::FramePresent;
+}
+impl Payload for WindowGeometryPayload {
+    const KIND: MessageKind = MessageKind::WindowGeometry;
+}
+impl Payload for InputEventPayload {
+    const KIND: MessageKind = MessageKind::InputEvent;
+}
+impl Payload for InputActivityPayload {
+    const KIND: MessageKind = MessageKind::InputActivity;
+}
+impl Payload for LifecycleCmdPayload {
+    const KIND: MessageKind = MessageKind::LifecycleCmd;
+}
+impl Payload for PerfReportPayload {
+    const KIND: MessageKind = MessageKind::PerfReport;
+}
+
+/// 单条消息（包头 + 最大负载）的最大字节数，收发缓冲区按此分配即可。
+pub const MAX_MESSAGE_SIZE: usize = PacketHeader::SIZE + core::mem::size_of::<FramePresentPayload>();
+
+/// 把包头与负载编码进 `out`，返回写入的字节数。不分配内存。
+///
+/// `attached_fds` 只写进包头，fd 本身由传输层经 `SCM_RIGHTS` 随同一条消息发送。
+pub fn encode_message<P: Payload>(
+    payload: &P,
+    attached_fds: u16,
+    out: &mut [u8],
+) -> Result<usize, ProtocolError> {
+    let body = payload.as_wire_bytes();
+    let needed = PacketHeader::SIZE + body.len();
+    if out.len() < needed {
+        return Err(ProtocolError::BufferTooSmall {
+            needed,
+            available: out.len(),
+        });
+    }
+    // 负载大小是编译期常量且远小于 u32::MAX。
+    let header = PacketHeader::new(P::KIND, body.len() as u32, attached_fds);
+    out[..PacketHeader::SIZE].copy_from_slice(header.as_wire_bytes());
+    out[PacketHeader::SIZE..needed].copy_from_slice(body);
+    Ok(needed)
+}
+
+/// 解析并校验位于 `bytes` 开头的包头，返回包头与消息类型。
+pub fn decode_header(bytes: &[u8]) -> Result<(PacketHeader, MessageKind), ProtocolError> {
+    let Some(raw) = bytes.get(..PacketHeader::SIZE) else {
+        return Err(ProtocolError::PayloadSizeMismatch {
+            expected: PacketHeader::SIZE,
+            found: bytes.len(),
+        });
+    };
+    let header = PacketHeader::from_wire_bytes(raw)?;
+    let kind = header.validate()?;
+    Ok((header, kind))
+}
+
+/// 从完整消息（包头 + 负载）中取出指定类型的负载，校验类型与长度。
+pub fn decode_payload<P: Payload>(message: &[u8]) -> Result<P, ProtocolError> {
+    let (header, kind) = decode_header(message)?;
+    if kind != P::KIND {
+        return Err(ProtocolError::UnknownKind(header.kind));
+    }
+    let end = PacketHeader::SIZE + header.payload_len as usize;
+    let Some(body) = message.get(PacketHeader::SIZE..end) else {
+        return Err(ProtocolError::PayloadSizeMismatch {
+            expected: end,
+            found: message.len(),
+        });
+    };
+    P::from_wire_bytes(body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -595,5 +691,30 @@ mod tests {
         };
         let bytes = evt.as_wire_bytes();
         assert_eq!(InputEventPayload::from_wire_bytes(bytes), Ok(evt));
+    }
+
+    #[test]
+    fn encode_decode_message_roundtrip() {
+        let mut buf = [0u8; MAX_MESSAGE_SIZE];
+        let cmd = LifecycleCmdPayload {
+            command: LifecycleCommand::PrepareBackground as u32,
+            epoch: 7,
+        };
+        let len = encode_message(&cmd, 0, &mut buf).expect("buffer is large enough");
+        assert_eq!(len, PacketHeader::SIZE + 8);
+        let (header, kind) = decode_header(&buf[..len]).expect("valid header");
+        assert_eq!(kind, MessageKind::LifecycleCmd);
+        assert_eq!(header.payload_len, 8);
+        assert_eq!(decode_payload::<LifecycleCmdPayload>(&buf[..len]), Ok(cmd));
+        assert!(decode_payload::<InputActivityPayload>(&buf[..len]).is_err());
+
+        let mut small = [0u8; 8];
+        assert_eq!(
+            encode_message(&cmd, 0, &mut small),
+            Err(ProtocolError::BufferTooSmall {
+                needed: 24,
+                available: 8
+            })
+        );
     }
 }
