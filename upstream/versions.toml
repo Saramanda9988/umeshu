@@ -12,25 +12,25 @@ role = "Windows 用户态、新式 WoW64、ARM64EC；以 Bionic 构建"
 
 [fex]
 url = "https://github.com/FEX-Emu/FEX.git"
-version = ""
+version = "FEX-2611.1"
 license = "MIT"
 role = "x86 / x64 转译：libwow64fex.dll、libarm64ecfex.dll"
 
 [dxvk]
 url = "https://github.com/doitsujin/dxvk.git"
-version = ""
+version = "v3.1.1"
 license = "Zlib"
 role = "D3D9 / D3D11 → Vulkan"
 
 [cnc-ddraw]
 url = "https://github.com/FunkyFr3sh/cnc-ddraw.git"
-version = ""
+version = "v7.1.0.0"
 license = "MIT"
 role = "DirectDraw，使用 GDI 渲染器，补丁加入主表面脏区追踪"
 
 [mesa]
 url = "https://gitlab.freedesktop.org/mesa/mesa.git"
-version = ""
+version = "mesa-26.3.0"
 license = "MIT"
 role = "Turnip（Adreno 7xx Vulkan 驱动），是否采用见 docs/design.md 4.3"
 
