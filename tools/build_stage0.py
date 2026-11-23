@@ -241,7 +241,7 @@ export PATH="$mingw:$PATH"
 CC="$ndk_bin/aarch64-linux-android33-clang" CXX="$ndk_bin/aarch64-linux-android33-clang++" \
     LD="$ndk_bin/ld.lld" STRIP="$ndk_bin/llvm-strip" READELF="$ndk_bin/llvm-readelf" \
     "$src/configure" --build="$(sh "$src/tools/config.guess")" --host=aarch64-linux-android \
-    --with-wine-tools="$work/host" --with-mingw=llvm-mingw \
+    --with-wine-tools="$work/host" --with-mingw=clang \
     --enable-archs=i386,x86_64,aarch64,arm64ec --disable-tests --without-x --without-freetype \
     --prefix="$work/install"
 make -j"${JOBS:-2}" loader/wine server/wineserver

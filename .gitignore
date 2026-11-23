@@ -1,2 +1,78 @@
+# Build & upstream checkouts
 /target
 /upstream/src
+
+# Rust
+**/*.rs.bk
+*.pdb
+
+# Android / Gradle / NDK / Kotlin
+.gradle/
+.cxx/
+.kotlin/
+local.properties
+*.apk
+*.aab
+*.aar
+*.ap_
+*.dex
+*.keystore
+*.jks
+captures/
+
+# C / C++ / Native / CMake
+*.o
+*.obj
+*.lo
+*.la
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+*.out
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+compile_commands.json
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# OS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+Thumbs.db
+Desktop.ini
+
+# Editors & IDEs
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+!.vscode/tasks.json
+!.vscode/launch.json
+*.swp
+*.swo
+*~
+
+# Logs, temporary files & local secrets
+*.log
+*.tmp
+*.bak
+.env
+.env.*
+!.env.example
+.claude/settings.local.json
