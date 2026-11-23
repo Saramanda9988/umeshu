@@ -8,7 +8,8 @@
 - MUST 运行在游戏进程内的代码（`umeshu-sync`、`umeshu-wsi`、Wine 驱动）不安装信号处理器、不引入带运行时的依赖；`umeshu-sync` 不分配内存。
 - MUST 跨进程消息只在 `umeshu-protocol` 中定义，不兼容的改动递增 `PROTOCOL_VERSION`。
 - SHOULD 新增依赖前说明理由；与 Android 无关的逻辑（如 `umeshu-profile`）保持可在桌面上测试。
-- 目标硬件只有骁龙 8 Gen 2 / 8 Gen 3 的小米 / Redmi 机型，不为其他机型加兼容代码。
+
+平台目标为 Android、Linux 和 macOS。Android 面向高通骁龙与 Adreno GPU 的 ARM64 设备，按系统与驱动能力选择后端，首批跨品牌验证骁龙 8 Gen 2 和 8 Gen 3。桌面适配按宿主架构分别验证。
 
 ## 自检
 

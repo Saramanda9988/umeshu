@@ -2,37 +2,42 @@
 #
 # 上游源码不进入本仓库：构建脚本按这里的版本拉取，再按顺序应用 upstream/<名称>/patches/ 下的补丁。
 # 补丁目录在出现第一个补丁时创建。升级某个上游时，同时改这里的版本并重新验证它的补丁。
-# version 为空表示尚未选定，在该组件接入前确定。
+# version 为发布标签，rev 为该标签对应的提交号。待选组件在接入时固定两者。
 
 [wine]
 url = "https://gitlab.winehq.org/wine/wine.git"
 version = "wine-11.0"
+rev = "db11d0fe6a169c457e23d007e20404643d067aa8"
 license = "LGPL-2.1-or-later"
-role = "Windows 用户态、新式 WoW64、ARM64EC；以 Bionic 构建"
+role = "Windows 用户态与 WoW64；ARM64 宿主可使用 ARM64EC，Android Unix 侧面向 Bionic"
 
 [fex]
 url = "https://github.com/FEX-Emu/FEX.git"
 version = "FEX-2611.1"
+rev = "4f9c1f1e36443d22d7655477e34f51b95b685bf1"
 license = "MIT"
 role = "x86 / x64 转译：libwow64fex.dll、libarm64ecfex.dll"
 
 [dxvk]
 url = "https://github.com/doitsujin/dxvk.git"
 version = "v3.1.1"
+rev = "b1a1c99ab52b687cf950d62c88bc2fa316b41663"
 license = "Zlib"
 role = "D3D9 / D3D11 → Vulkan"
 
 [cnc-ddraw]
 url = "https://github.com/FunkyFr3sh/cnc-ddraw.git"
 version = "v7.1.0.0"
+rev = "541b5de218ec3fbd6ea91e606ebfadc07c1786b0"
 license = "MIT"
 role = "DirectDraw，首版验证 GDI 渲染器"
 
 [mesa]
 url = "https://gitlab.freedesktop.org/mesa/mesa.git"
 version = "mesa-26.3.0"
+rev = "0a6fa60abb737d26ac8a316a4aad7c9ddf64f9e4"
 license = "MIT"
-role = "Turnip（Adreno 7xx Vulkan 驱动），与系统驱动进行真机对照"
+role = "Android 骁龙设备的候选 Adreno Vulkan 驱动，按 GPU 及驱动能力验证"
 
 [gstreamer]
 url = "https://gitlab.freedesktop.org/gstreamer/gstreamer.git"

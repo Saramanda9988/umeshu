@@ -1,8 +1,8 @@
 # Umeshu
 
-Umeshu 面向搭载骁龙 8 Gen 2 或 8 Gen 3 的小米与 Redmi 手机，目标是在 Android 上选择游戏目录后，全屏游玩 32 位 Windows 视觉小说与 64 位轻量 Unity 游戏。
+Umeshu 的目标是在 Android、Linux 和 macOS 上，从游戏目录启动带汉化补丁的 32 位 Windows 视觉小说和 64 位轻量 Unity 游戏。Android 面向采用高通骁龙与 Adreno GPU 的 ARM64 设备，首批测试使用骁龙 8 Gen 2 与 8 Gen 3，覆盖多个品牌。
 
-执行层采用 Bionic Wine 与 FEX。32 位 x86 游戏使用 WoW64，64 位 x86-64 游戏使用 ARM64EC。显示层计划让游戏进程向一个 SurfaceView 对应的窗口绘制，由 Android 合成画面。项目处于桌面组件开发阶段，Android 游戏运行与功耗仍待真机验证。[运行时设计](docs/design.md) · [实施与验收](docs/stage.md)
+三端共享游戏识别、启动配置和兼容性样本。Android 原型采用面向 Bionic 构建的 Wine、FEX 和单个 SurfaceView。Linux 先用 x86-64 Wine 建立桌面对照，macOS 先在 Apple Silicon 上验证可用的 Wine 构建。项目目前有 Rust 组件与单元测试，三端的游戏运行仍待验收。[运行时设计](docs/design.md) · [实施与验收](docs/stage.md)
 
 ## 仓库结构
 

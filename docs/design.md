@@ -1,21 +1,38 @@
 # Umeshu 运行时设计
 
-Umeshu 让玩家在 Android 上选择游戏目录，以全屏方式游玩 Windows 原版视觉小说和轻量 Unity 游戏。首批目标是带汉化 DLL 的 32 位视觉小说，以及使用 D3D11 的 64 位 Unity 游戏。硬件范围为搭载骁龙 8 Gen 2 或 8 Gen 3 的小米与 Redmi 手机。LunaBox 负责游戏库和元数据，Umeshu 负责执行游戏和呈现画面。
+Umeshu 面向 Android、Linux 和 macOS，目标是从游戏目录启动带汉化 DLL 的 32 位视觉小说和使用 D3D11 的 64 位轻量 Unity 游戏。LunaBox 负责游戏库和元数据，Umeshu 管理启动配置、会话和存档。
 
-**首版采用原生 ARM64 Wine、两个 FEX 翻译模块和一个游戏 SurfaceView。** 复用 CPU 翻译是原有设计；本次调整将 Android 窗口交给绘图进程使用，让系统负责缓冲队列与最终合成。这样可以省去宿主应用逐帧接收图像的工作。整机功耗、帧耗时与输入延迟仍需真机测量。[Android SurfaceView 架构](https://source.android.com/docs/core/graphics/arch-sv-glsv)
+## 各平台的执行环境
 
-## 执行环境
+| 首批验证环境 | 执行 Windows 程序 | 窗口与图形 |
+| --- | --- | --- |
+| Android，ARM64 骁龙与 Adreno | Wine 的 Unix 侧面向 Bionic；两种位数分别接入 FEX | 单个 SurfaceView；GDI 使用窗口缓冲，D3D 使用 DXVK，按 Vulkan 特性与格式选择驱动 |
+| Linux，x86-64 | 使用发行版 Wine 与 WoW64，x86 指令由处理器执行 | 复用 Wine 的 Wayland 或 X11 驱动，先验证 GDI，再验证 DXVK 与系统 Vulkan |
+| Linux，AArch64，后续验证 | 评估原生 Wine 与 FEX 的 WoW64、ARM64EC 模块；Unix 库采用目标发行版的 ABI | 沿用 Linux 窗口驱动，按设备验证 Vulkan |
+| macOS，Apple Silicon | 在支持 Rosetta 的系统上先验证面向 x86-64 macOS 的 Wine 构建；32 位 PE 另需该构建支持 WoW64 | 从 Wine 的 macOS 窗口驱动与 CoreAudio 起步；Unity 的 D3D11 后端单独选型，DXVK 与 MoltenVK 的特性匹配列入试验 |
+
+Rosetta 翻译 Intel Mac 程序，Windows PE 的装载和 Win32 API 仍由 Wine 提供。Apple 公布自 macOS 28 起，仅为部分依赖 Intel 框架的旧游戏保留 Rosetta 功能，因此该方案用于限定系统版本的验证。面向后续系统的 Wine 与翻译器组合作为独立研究项。MoltenVK 将一部分 Vulkan 接口映射到 Metal，验证时需核对所选 DXVK 版本的必要特性。[Apple 的 Rosetta 支持范围](https://support.apple.com/en-us/102527) · [MoltenVK 项目说明](https://github.com/KhronosGroup/MoltenVK)
+
+**共享范围。** 游戏识别和汉化规则描述主程序、PE 位数、DLL 加载顺序、编码及字体。宿主再结合 CPU、Wine 构建和设备能力选择执行与图形后端。FEX 内存序选项仅用于启用 FEX 的会话，Turnip 选项属于 Android 驱动选择。每个平台独立管理 Wine prefix 和本机依赖，共用游戏样本及存读档验收方法。桌面首版使用 Wine 自身的游戏窗口；Android 的 Surface、Binder 与生命周期由 Android 宿主负责。
+
+## Android 原生构建与设备范围
+
+Bionic 提供 Android 的 C 库和动态链接器。为了把 Wine 作为 APK 的原生组件运行，先以固定版本 Wine 的 Android 支持为起点，用 NDK 构建并验证 ARM64 Unix 加载器、wineserver、驱动及其宿主侧依赖。遇到缺失接口或装载差异时，先查可复用的 Android 补丁，再将实际需要的修改按组件保存。FEX 的 Windows DLL 与 DXVK 的 PE DLL 分别使用 Windows 目标工具链。Linux 和 macOS 各自使用本机的系统库及装载器。另一种 Android 方案是附带 glibc 用户空间运行 Wine，它需要另行解决系统库、图形与输入互通；当前优先验证 NDK 构建。[Android Bionic 说明](https://android.googlesource.com/platform/bionic/+/refs/heads/main/README.md) · [FEX 构建说明](https://wiki.fex-emu.com/index.php/Development:ARM64EC)
+
+Android 以 ARM64 骁龙设备为目标，首批在多个品牌上采样 8 Gen 2 和 8 Gen 3。记录 SoC、GPU、系统 API 级别、内核页大小、Vulkan 驱动与实际支持的特性。品牌和型号用于标识测试记录，后端依据实际能力选择。其他骁龙代际按同一套样本逐项验证，再列入兼容清单。
+
+## Android 上的两种游戏位数
 
 | 游戏程序 | Wine 与 FEX 的分工 | 首批兼容性检查 |
 | --- | --- | --- |
 | 32 位 x86 PE | 新式 WoW64 衔接 64 位 Wine。FEX 的 `libwow64fex.dll` 执行 x86 游戏代码及 i386 PE 模块 | 汉化启动器拉起游戏子进程，加载同位数代理 DLL，显示译文并读写存档 |
 | 64 位 x86-64 PE | ARM64EC 是允许 ARM 原生模块与 x64 模块互调的 ABI。FEX 的 `libarm64ecfex.dll` 执行 x64 代码，编译为 ARM64EC 的 Wine 模块执行 ARM 指令 | Unity 加载原生插件，完成场景切换并播放音频；涉及函数入口的补丁逐款测试 |
 
-Wine 的 Unix 侧面向 Android Bionic。上述组合可省去 x86 Linux 根文件系统。FEX 提供两种 PE 模块的构建方法，Android 打包仍需验证 Wine 版本、交叉工具链、依赖和装载位置。64 位 DXVK 可试编 ARM64EC 版本，以同版本 x64 DLL 作对照；32 位 D3D 游戏使用与进程兼容的 i386 DLL。Proton 的组件集成可供参照，首版以仓库固定的上游版本构建。[FEX 构建与 ABI 说明](https://wiki.fex-emu.com/index.php/Development:ARM64EC) · [上游版本清单](../upstream/versions.toml)
+在 Wine 中使用 FEX 的 PE 模块可省去 x86 Linux 根文件系统。FEX 提供两种 PE 模块的构建方法，Android 打包仍需验证 Wine 版本、交叉工具链、依赖和装载位置。64 位 DXVK 可试编 ARM64EC 版本，以同版本 x64 DLL 作对照；32 位 D3D 游戏使用与进程兼容的 i386 DLL。Proton 的组件集成可供参照，首版以仓库固定的上游版本构建。[FEX 构建与 ABI 说明](https://wiki.fex-emu.com/index.php/Development:ARM64EC) · [上游版本清单](../upstream/versions.toml)
 
-Android 应用持有 View、输入焦点和会话状态。每个会话有独立的原生游戏进程与 wineserver，Wine 负责 Windows 子进程。游戏进程与 ART 隔离；在目标系统检查 32 位地址空间、实际页大小、APK 原生可执行文件的启动方式以及 HyperOS 前后台管理。游戏导入使用 SAF 和应用私有目录，每款游戏单独管理 prefix 与存档。
+Android 应用持有 View、输入焦点和会话状态。每个会话有独立的原生游戏进程与 wineserver，Wine 负责 Windows 子进程。游戏进程与 ART 隔离；在目标系统检查 32 位地址空间、实际页大小、APK 原生可执行文件的启动方式以及各厂商系统的前后台管理。游戏导入使用 SAF 和应用私有目录，每款游戏单独管理 prefix 与存档。
 
-## 一个游戏视图如何显示画面
+## Android 游戏视图
 
 ```mermaid
 flowchart LR
@@ -50,4 +67,4 @@ Kotlin 外壳负责 SurfaceView、系统回调、SAF 与输入。Rust 宿主负�
 
 `umeshu-profile` 根据 PE 位数、引擎文件和汉化特征生成配置。保留编码、字体替代、启动参数及代理 DLL 加载顺序。后续支持按游戏和补丁版本覆盖引擎通用规则，优先处理实际样本中的冲突。音频首版要求语音、音乐与音频焦点恢复正确；评估现有后端，按需接入 AAudio。视频按样本区分 DirectShow、Media Foundation 和游戏自带解码器，先验证 Wine 可复用的媒体实现，再判断是否需要 FFmpeg 或 MediaCodec。
 
-Umeshu 采用 AGPL-3.0。上游组件按各自许可分发，修改以补丁存放于 `upstream/<名称>/patches/`。首期范围限于上述 Android 设备、视觉小说和轻量 Unity 游戏。实施顺序与验收方法见[阶段计划](stage.md)。
+Umeshu 采用 AGPL-3.0。上游组件按各自许可分发，修改以补丁存放于 `upstream/<名称>/patches/`。三端优先验证视觉小说和轻量 Unity 游戏。实施顺序与验收方法见[阶段计划](stage.md)。
