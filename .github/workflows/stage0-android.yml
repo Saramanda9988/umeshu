@@ -1,0 +1,369 @@
+name: Stage 0 Android (arm64-v8a)
+
+on:
+  push:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/umeshu-protocol/**"
+      - "crates/umeshu-profile/**"
+      - "crates/umeshu-host/**"
+      - "android/**"
+      - "tests/stage0-pe/**"
+      - "tools/build_stage0.py"
+      - "tools/upstream.py"
+      - "upstream/versions.toml"
+      - ".github/workflows/stage0-android.yml"
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/umeshu-protocol/**"
+      - "crates/umeshu-profile/**"
+      - "crates/umeshu-host/**"
+      - "android/**"
+      - "tests/stage0-pe/**"
+      - "tools/build_stage0.py"
+      - "tools/upstream.py"
+      - "upstream/versions.toml"
+      - ".github/workflows/stage0-android.yml"
+  workflow_dispatch:
+    inputs:
+      build_fex:
+        description: "Build FEX PE translators (libwow64fex.dll, libarm64ecfex.dll)"
+        type: boolean
+        default: true
+      build_wine:
+        description: "Build Android Bionic Wine arm64-v8a runtime (long build)"
+        type: boolean
+        default: false
+      llvm_mingw_tag:
+        description: "Optional mstorsjo/llvm-mingw release tag (leave empty for latest)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stage0-android-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ANDROID_COMPILE_SDK: "35"
+  ANDROID_BUILD_TOOLS: "34.0.0"
+  ANDROID_NDK_VERSION: "27.2.12479018"
+  ANDROID_CMAKE_VERSION: "3.22.1"
+
+jobs:
+  pe-probes:
+    name: Build Stage 0 PE probes (x86 & x64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MinGW-w64 cross compilers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-i686 gcc-mingw-w64-x86-64 make
+
+      - name: Build and verify x86/x64 console PE probes
+        run: |
+          python3 tools/build_stage0.py pe-probes --out-dir target/stage0-pe
+          ls -la target/stage0-pe
+
+      - name: Upload PE probes
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage0-pe-probes
+          path: |
+            target/stage0-pe/stage0_probe_x86.exe
+            target/stage0-pe/stage0_probe_x64.exe
+          if-no-files-found: error
+
+  rust-host-arm64:
+    name: Build umeshu-host (arm64-v8a)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust aarch64-linux-android target
+        run: |
+          rustup update stable
+          rustup default stable
+          rustup target add aarch64-linux-android
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/aarch64-linux-android/
+          key: ${{ runner.os }}-cargo-arm64-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-arm64-
+
+      - name: Install Android NDK ${{ env.ANDROID_NDK_VERSION }}
+        run: |
+          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          (yes || true) | "${SDKMANAGER}" --licenses >/dev/null || true
+          "${SDKMANAGER}" "ndk;${ANDROID_NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}" >> "${GITHUB_ENV}"
+
+      - name: Cross-compile libumeshu_host.so for arm64-v8a
+        run: |
+          python3 tools/build_stage0.py rust-android
+          SO="android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_host.so"
+          readelf -h "${SO}" | grep -E "Class:|Machine:"
+          readelf -h "${SO}" | grep -q "AArch64"
+
+      - name: Upload libumeshu_host.so (arm64-v8a)
+        uses: actions/upload-artifact@v4
+        with:
+          name: umeshu-host-arm64-v8a
+          path: android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_host.so
+          if-no-files-found: error
+
+  fex-pe-arm64:
+    name: Build FEX PE DLLs (WoW64 & ARM64EC)
+    runs-on: ubuntu-24.04
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_fex }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build xz-utils curl jq
+
+      - name: Resolve llvm-mingw release
+        id: mingw
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ inputs.llvm_mingw_tag }}"
+          if [ -n "${TAG}" ]; then
+            API="https://api.github.com/repos/mstorsjo/llvm-mingw/releases/tags/${TAG}"
+          else
+            API="https://api.github.com/repos/mstorsjo/llvm-mingw/releases/latest"
+          fi
+          RELEASE_JSON="$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" "${API}")"
+          RESOLVED_TAG="$(printf '%s' "${RELEASE_JSON}" | jq -r '.tag_name')"
+          URL="$(printf '%s' "${RELEASE_JSON}" | jq -r '[.assets[] | select(.name | test("ucrt-ubuntu-.*-x86_64\\.tar\\.xz$"))][0].browser_download_url')"
+          test -n "${RESOLVED_TAG}" && test "${URL}" != "null"
+          echo "tag=${RESOLVED_TAG}" >> "${GITHUB_OUTPUT}"
+          echo "url=${URL}" >> "${GITHUB_OUTPUT}"
+
+      - name: Cache llvm-mingw
+        id: mingw-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/llvm-mingw
+          key: llvm-mingw-${{ steps.mingw.outputs.tag }}-x86_64
+
+      - name: Download llvm-mingw
+        if: steps.mingw-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p /tmp/llvm-mingw
+          curl -fsSL "${{ steps.mingw.outputs.url }}" | tar -xJf - --strip-components=1 -C /tmp/llvm-mingw
+
+      - name: Fetch pinned FEX source and build WoW64 + ARM64EC DLLs
+        env:
+          LLVM_MINGW: /tmp/llvm-mingw
+        run: |
+          export JOBS="$(nproc)"
+          python3 tools/upstream.py fetch --component fex
+          python3 tools/upstream.py verify-pins
+          python3 tools/build_stage0.py wine-fex-plan
+          sh target/stage0-build/scripts/build_fex_pe.sh
+          mkdir -p target/stage0-artifacts/fex
+          cp target/stage0-build/fex.*/wow64fex/Bin/libwow64fex.dll target/stage0-artifacts/fex/
+          cp target/stage0-build/fex.*/arm64ecfex/Bin/libarm64ecfex.dll target/stage0-artifacts/fex/
+          ls -lh target/stage0-artifacts/fex/
+
+      - name: Upload FEX PE DLLs
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage0-fex-pe-arm64
+          path: |
+            target/stage0-artifacts/fex/libwow64fex.dll
+            target/stage0-artifacts/fex/libarm64ecfex.dll
+          if-no-files-found: error
+
+  wine-android-arm64:
+    name: Build Android Bionic Wine (arm64-v8a)
+    runs-on: ubuntu-24.04
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_wine }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Wine host build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            autoconf bison flex gcc g++ make pkg-config xz-utils curl jq
+
+      - name: Install Android NDK ${{ env.ANDROID_NDK_VERSION }}
+        run: |
+          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          (yes || true) | "${SDKMANAGER}" --licenses >/dev/null || true
+          "${SDKMANAGER}" "ndk;${ANDROID_NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}" >> "${GITHUB_ENV}"
+
+      - name: Resolve llvm-mingw release
+        id: mingw
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ inputs.llvm_mingw_tag }}"
+          if [ -n "${TAG}" ]; then
+            API="https://api.github.com/repos/mstorsjo/llvm-mingw/releases/tags/${TAG}"
+          else
+            API="https://api.github.com/repos/mstorsjo/llvm-mingw/releases/latest"
+          fi
+          RELEASE_JSON="$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" "${API}")"
+          RESOLVED_TAG="$(printf '%s' "${RELEASE_JSON}" | jq -r '.tag_name')"
+          URL="$(printf '%s' "${RELEASE_JSON}" | jq -r '[.assets[] | select(.name | test("ucrt-ubuntu-.*-x86_64\\.tar\\.xz$"))][0].browser_download_url')"
+          test -n "${RESOLVED_TAG}" && test "${URL}" != "null"
+          echo "tag=${RESOLVED_TAG}" >> "${GITHUB_OUTPUT}"
+          echo "url=${URL}" >> "${GITHUB_OUTPUT}"
+
+      - name: Cache llvm-mingw
+        id: mingw-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/llvm-mingw
+          key: llvm-mingw-${{ steps.mingw.outputs.tag }}-x86_64
+
+      - name: Download llvm-mingw
+        if: steps.mingw-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p /tmp/llvm-mingw
+          curl -fsSL "${{ steps.mingw.outputs.url }}" | tar -xJf - --strip-components=1 -C /tmp/llvm-mingw
+
+      - name: Fetch pinned Wine source and build arm64-v8a Bionic binaries
+        env:
+          LLVM_MINGW: /tmp/llvm-mingw
+        run: |
+          export JOBS="$(nproc)"
+          python3 tools/upstream.py fetch --component wine
+          python3 tools/upstream.py verify-pins
+          python3 tools/build_stage0.py wine-fex-plan
+          sh target/stage0-build/scripts/build_wine_android.sh
+          WINE_WORK="$(ls -d target/stage0-build/wine.* | head -n 1)"
+          make -C "${WINE_WORK}/android" install
+          mkdir -p target/stage0-artifacts/wine/jniLibs/arm64-v8a
+          cp "${WINE_WORK}/android/loader/wine" target/stage0-artifacts/wine/jniLibs/arm64-v8a/libwine_unix.so
+          cp "${WINE_WORK}/android/server/wineserver" target/stage0-artifacts/wine/jniLibs/arm64-v8a/libwineserver.so
+          tar -C "${WINE_WORK}/install" -czf target/stage0-artifacts/wine/wine-android-arm64-v8a.tar.gz .
+          ls -lh target/stage0-artifacts/wine/ target/stage0-artifacts/wine/jniLibs/arm64-v8a/
+
+      - name: Upload Wine Android arm64-v8a artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage0-wine-android-arm64
+          path: |
+            target/stage0-artifacts/wine/jniLibs/arm64-v8a/libwine_unix.so
+            target/stage0-artifacts/wine/jniLibs/arm64-v8a/libwineserver.so
+            target/stage0-artifacts/wine/wine-android-arm64-v8a.tar.gz
+          if-no-files-found: error
+
+  stage0-app-arm64:
+    name: Build Stage 0 AAR & APK (arm64-v8a)
+    runs-on: ubuntu-24.04
+    needs: [pe-probes, rust-host-arm64, fex-pe-arm64, wine-android-arm64]
+    if: ${{ !failure() && !cancelled() && needs.pe-probes.result == 'success' && needs.rust-host-arm64.result == 'success' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android SDK components (arm64-v8a)
+        run: |
+          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          (yes || true) | "${SDKMANAGER}" --licenses >/dev/null || true
+          "${SDKMANAGER}" \
+            "platforms;android-${ANDROID_COMPILE_SDK}" \
+            "build-tools;${ANDROID_BUILD_TOOLS}" \
+            "ndk;${ANDROID_NDK_VERSION}" \
+            "cmake;${ANDROID_CMAKE_VERSION}"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}" >> "${GITHUB_ENV}"
+
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Download PE probes
+        uses: actions/download-artifact@v4
+        with:
+          name: stage0-pe-probes
+          path: target/stage0-pe
+
+      - name: Download libumeshu_host.so (arm64-v8a)
+        uses: actions/download-artifact@v4
+        with:
+          name: umeshu-host-arm64-v8a
+          path: android/umeshu/src/main/jniLibs/arm64-v8a
+
+      - name: Stage Wine arm64-v8a binaries into APK jniLibs (when built)
+        if: ${{ needs.wine-android-arm64.result == 'success' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: stage0-wine-android-arm64
+          path: target/stage0-wine-download
+
+      - name: Copy staged Wine binaries for APK packaging
+        if: ${{ needs.wine-android-arm64.result == 'success' }}
+        run: |
+          mkdir -p android/stage0-app/src/main/jniLibs/arm64-v8a
+          cp target/stage0-wine-download/jniLibs/arm64-v8a/libwine_unix.so android/stage0-app/src/main/jniLibs/arm64-v8a/
+          cp target/stage0-wine-download/jniLibs/arm64-v8a/libwineserver.so android/stage0-app/src/main/jniLibs/arm64-v8a/
+
+      - name: Build :umeshu AAR and :stage0-app APK (arm64-v8a only)
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon :umeshu:assembleDebug :stage0-app:assembleDebug :stage0-app:assembleRelease
+
+      - name: Verify APK contains arm64-v8a native libs and Stage 0 PE assets
+        run: |
+          APK="android/stage0-app/build/outputs/apk/debug/stage0-app-debug.apk"
+          unzip -l "${APK}" > target/apk-contents.txt
+          cat target/apk-contents.txt
+          # Ensure only arm64-v8a native ABI is packaged
+          if grep -E "lib/(armeabi-v7a|x86|x86_64)/" target/apk-contents.txt; then
+            echo "Unexpected non-arm64-v8a ABI found in APK" >&2
+            exit 1
+          fi
+          for entry in \
+            "lib/arm64-v8a/libumeshu_host.so" \
+            "lib/arm64-v8a/libumeshu_android_jni.so" \
+            "lib/arm64-v8a/libumeshu_stage0_renderer.so" \
+            "lib/arm64-v8a/libumeshu_stage0_exec_probe.so" \
+            "assets/stage0/stage0_probe_x86.exe" \
+            "assets/stage0/stage0_probe_x64.exe"; do
+            grep -q "${entry}" target/apk-contents.txt || { echo "Missing ${entry} in APK" >&2; exit 1; }
+          done
+
+      - name: Upload :umeshu AAR (arm64-v8a)
+        uses: actions/upload-artifact@v4
+        with:
+          name: umeshu-aar-arm64-v8a
+          path: android/umeshu/build/outputs/aar/umeshu-debug.aar
+          if-no-files-found: error
+
+      - name: Upload Stage 0 App APKs (arm64-v8a)
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage0-app-arm64-v8a
+          path: |
+            android/stage0-app/build/outputs/apk/debug/stage0-app-debug.apk
+            android/stage0-app/build/outputs/apk/release/stage0-app-release-unsigned.apk
+            target/apk-contents.txt
+          if-no-files-found: error
