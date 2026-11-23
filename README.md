@@ -16,17 +16,23 @@ Umeshu 的目标是在 Android、Linux 和 macOS 上，从游戏目录启动带�
 | `upstream/` | 上游版本与补丁 |
 | `docs/` | 设计、阶段目标与验收方法 |
 
-计划中的 `android/` 放置 Kotlin AAR 与测试应用，`tools/` 放置上游构建和打包脚本。现有 Wine 驱动的适配维护在 `upstream/wine/patches/`，目录随首份补丁创建。
+计划中的 `android/` 放置 Kotlin AAR 与测试应用。`tools/` 目前提供开发验证入口，后续加入上游构建和打包脚本。Wine 驱动的适配维护在 `upstream/wine/patches/`，目录随首份补丁创建。
 
-## 桌面检查
+## 开发验证
 
-在仓库根目录运行 `cargo build` 构建三个默认组件。全工作区检查包含两个实验包。
+在 macOS 或 Linux 上运行宿主检查，需要 Python 3、Rust、Clippy 与系统 C 编译器。检查涵盖工作区编译、静态检查、Rust 测试，以及使用公开 C 头文件生成握手消息并交给 Rust 解码的测试。
 
 ```sh
-cargo check --workspace
-cargo clippy --workspace
-cargo test --workspace
+python3 tools/verify.py host
 ```
+
+开发机另有支持 x86 和 x64 的桌面 Wine 与 wineserver 时，可在临时 prefix 中验证这两种程序的执行环境。
+
+```sh
+python3 tools/verify.py wine
+```
+
+每次运行都会打印本次 `result.json` 的位置，报告目录保存各条命令的标准输出和错误输出。通过返回 0，断言失败、命令错误或超时返回 1，缺少所需命令返回 2。GitHub Actions 的 Linux 与 macOS 作业使用同一宿主检查入口。Android 窗口、游戏和功耗按[阶段计划](docs/stage.md)独立验收。
 
 ## 许可
 

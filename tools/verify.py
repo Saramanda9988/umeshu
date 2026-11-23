@@ -1,0 +1,123 @@
+"""Run host checks or a desktop Wine baseline. Reports live under target/harness."""
+import argparse
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class MissingTool(Exception):
+    pass
+
+
+class Run:
+    def __init__(self, suite):
+        output = ROOT / "target" / "harness"
+        output.mkdir(parents=True, exist_ok=True)
+        self.directory = Path(tempfile.mkdtemp(prefix=suite + "-", dir=output))
+        self.report = {
+            "suite": suite, "host": platform.platform(), "arch": platform.machine(),
+            "checks": [],
+        }
+
+    def command(self, name, args, *, env=None, expected=None, timeout=300):
+        print(name, flush=True)
+        stdout = self.directory / (name + ".stdout")
+        stderr = self.directory / (name + ".stderr")
+        entry = {"name": name, "command": args, "stdout": stdout.name, "stderr": stderr.name}
+        self.report["checks"].append(entry)
+        with stdout.open("wb") as out, stderr.open("wb") as err:
+            proc = subprocess.run(args, cwd=ROOT, env=env, stdout=out, stderr=err, timeout=timeout)
+        entry["exit_code"] = proc.returncode
+        if proc.returncode:
+            raise RuntimeError(f"{name} exited with {proc.returncode}. See {stderr} and {stdout}")
+        if expected is not None:
+            entry["expected_stdout"] = expected
+            actual = stdout.read_bytes().strip()
+            if actual != expected.encode("ascii"):
+                raise RuntimeError(f"{name} output differs from {expected!r}. See {stdout}")
+
+
+def require(*names):
+    missing = [name for name in names if shutil.which(name) is None]
+    if missing:
+        raise MissingTool("Missing executables: " + ", ".join(missing))
+
+
+def host(run):
+    require("cargo", "rustc", "cc", "mktemp")
+    run.command("rust-version", ["rustc", "-Vv"])
+    run.command("check", ["cargo", "check", "--workspace", "--locked"])
+    run.command("clippy", ["cargo", "clippy", "--workspace", "--all-targets", "--locked"])
+    run.command("test", ["cargo", "test", "--workspace", "--locked"])
+
+
+def check_pe(path, machine):
+    with path.open("rb") as image:
+        if image.read(2) != b"MZ":
+            raise RuntimeError(f"Missing DOS header in {path.name}")
+        image.seek(0x3C)
+        offset = int.from_bytes(image.read(4), "little")
+        image.seek(offset)
+        if image.read(6) != b"PE\0\0" + struct.pack("<H", machine):
+            raise RuntimeError(f"Expected PE machine {machine:#06x} in {path}")
+
+
+def wine(run):
+    require("wine", "wineserver")
+    run.command("wine-version", ["wine", "--version"])
+    with tempfile.TemporaryDirectory(prefix="umeshu-wine-") as scratch:
+        env = dict(os.environ, WINEPREFIX=str(Path(scratch) / "prefix"),
+                   WINEDLLOVERRIDES="mscoree,mshtml=", WINEDEBUG="-all")
+        env.pop("WINEARCH", None)
+        try:
+            run.command("prefix", ["wine", "wineboot", "-i"], env=env)
+            guests = [("pe64", "system32", "AMD64", 0x8664), ("pe32", "syswow64", "x86", 0x014C)]
+            for label, folder, arch, machine in guests:
+                image = Path(env["WINEPREFIX"]) / "drive_c" / "windows" / folder / "cmd.exe"
+                check_pe(image, machine)
+                run.report.setdefault("pe_machines", {})[label] = hex(machine)
+                cmd = rf"C:\windows\{folder}\cmd.exe"
+                run.command(label, ["wine", cmd, "/d", "/c", "echo Umeshu-%PROCESSOR_ARCHITECTURE%"],
+                            env=env, expected="Umeshu-" + arch, timeout=60)
+        finally:
+            if Path(env["WINEPREFIX"]).exists():
+                run.command("stop-private-server", ["wineserver", "-k"], env=env, timeout=30)
+                run.command("wait-private-server", ["wineserver", "-w"], env=env, timeout=30)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("suite", choices=("host", "wine"))
+    suite = parser.parse_args().suite
+    run = Run(suite)
+    try:
+        require("git")
+        run.command("revision", ["git", "rev-parse", "HEAD"])
+        run.command("working-tree", ["git", "status", "--short"])
+        {"host": host, "wine": wine}[suite](run)
+        status, code = "passed", 0
+    except MissingTool as exc:
+        status, code = "blocked", 2
+        run.report["reason"] = str(exc)
+    except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+        status, code = "failed", 1
+        run.report["reason"] = str(exc)
+    run.report["status"] = status
+    report = run.directory / "result.json"
+    report.write_text(json.dumps(run.report, indent=2) + "\n", encoding="utf-8")
+    print(f"{status}: {report}")
+    if "reason" in run.report:
+        print(run.report["reason"], file=sys.stderr)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

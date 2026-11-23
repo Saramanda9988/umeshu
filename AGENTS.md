@@ -11,10 +11,8 @@
 
 平台目标为 Android、Linux 和 macOS。Android 面向高通骁龙与 Adreno GPU 的 ARM64 设备，按系统与驱动能力选择后端，首批跨品牌验证骁龙 8 Gen 2 和 8 Gen 3。桌面适配按宿主架构分别验证。
 
-## 自检
+## 开发验证
 
-```sh
-cargo check --workspace
-cargo clippy --workspace
-cargo test --workspace
-```
+修改 Rust 组件或协议头文件后运行 `python3 tools/verify.py host`。检查 Wine 执行环境时另行运行 `python3 tools/verify.py wine`。两者均在 `target/harness/` 生成独立报告。
+
+修复行为差异时，先记录最小输入与预期的可观察结果，再用相同输入比较修改前后的构建。报告应注明通过的场景、测试环境、证据文件，以及仍待设备或人工确认的项目。平台验收方法见[阶段计划](docs/stage.md)。
