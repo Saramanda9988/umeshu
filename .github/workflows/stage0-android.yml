@@ -1,32 +1,6 @@
 name: Stage 0 Android (arm64-v8a)
 
 on:
-  push:
-    paths:
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "crates/umeshu-protocol/**"
-      - "crates/umeshu-profile/**"
-      - "crates/umeshu-host/**"
-      - "android/**"
-      - "tests/stage0-pe/**"
-      - "tools/build_stage0.py"
-      - "tools/upstream.py"
-      - "upstream/versions.toml"
-      - ".github/workflows/stage0-android.yml"
-  pull_request:
-    paths:
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "crates/umeshu-protocol/**"
-      - "crates/umeshu-profile/**"
-      - "crates/umeshu-host/**"
-      - "android/**"
-      - "tests/stage0-pe/**"
-      - "tools/build_stage0.py"
-      - "tools/upstream.py"
-      - "upstream/versions.toml"
-      - ".github/workflows/stage0-android.yml"
   workflow_dispatch:
     inputs:
       build_fex:
@@ -130,7 +104,7 @@ jobs:
   fex-pe-arm64:
     name: Build FEX PE DLLs (WoW64 & ARM64EC)
     runs-on: ubuntu-24.04
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_fex }}
+    if: ${{ inputs.build_fex }}
     steps:
       - uses: actions/checkout@v4
 
@@ -196,15 +170,20 @@ jobs:
   wine-android-arm64:
     name: Build Android Bionic Wine (arm64-v8a)
     runs-on: ubuntu-24.04
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_wine }}
+    if: ${{ inputs.build_wine }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Free disk space on runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift
+          df -h
 
       - name: Install Wine host build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            autoconf bison flex gcc g++ make pkg-config xz-utils curl jq
+            autoconf bison flex gcc g++ make pkg-config xz-utils curl jq ccache
 
       - name: Install Android NDK ${{ env.ANDROID_NDK_VERSION }}
         run: |
@@ -244,22 +223,51 @@ jobs:
           mkdir -p /tmp/llvm-mingw
           curl -fsSL "${{ steps.mingw.outputs.url }}" | tar -xJf - --strip-components=1 -C /tmp/llvm-mingw
 
+      - name: Restore Wine ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/wine-ccache
+          key: wine-ccache-${{ env.ANDROID_NDK_VERSION }}-${{ steps.mingw.outputs.tag }}-${{ hashFiles('upstream/versions.toml') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            wine-ccache-${{ env.ANDROID_NDK_VERSION }}-${{ steps.mingw.outputs.tag }}-${{ hashFiles('upstream/versions.toml') }}-
+            wine-ccache-${{ env.ANDROID_NDK_VERSION }}-${{ steps.mingw.outputs.tag }}-
+
       - name: Fetch pinned Wine source and build arm64-v8a Bionic binaries
         env:
           LLVM_MINGW: /tmp/llvm-mingw
+          CCACHE_DIR: /tmp/wine-ccache
+          CCACHE_MAXSIZE: 4G
         run: |
+          mkdir -p "${CCACHE_DIR}"
+          ccache --zero-stats
           export JOBS="$(nproc)"
           python3 tools/upstream.py fetch --component wine
           python3 tools/upstream.py verify-pins
           python3 tools/build_stage0.py wine-fex-plan
           sh target/stage0-build/scripts/build_wine_android.sh
           WINE_WORK="$(ls -d target/stage0-build/wine.* | head -n 1)"
-          make -C "${WINE_WORK}/android" install
+          export PATH="/tmp/llvm-mingw/bin:${PATH}"
+          make -s -C "${WINE_WORK}/android" install
           mkdir -p target/stage0-artifacts/wine/jniLibs/arm64-v8a
           cp "${WINE_WORK}/android/loader/wine" target/stage0-artifacts/wine/jniLibs/arm64-v8a/libwine_unix.so
           cp "${WINE_WORK}/android/server/wineserver" target/stage0-artifacts/wine/jniLibs/arm64-v8a/libwineserver.so
           tar -C "${WINE_WORK}/install" -czf target/stage0-artifacts/wine/wine-android-arm64-v8a.tar.gz .
           ls -lh target/stage0-artifacts/wine/ target/stage0-artifacts/wine/jniLibs/arm64-v8a/
+
+      - name: Report Wine ccache and disk usage
+        if: always()
+        env:
+          CCACHE_DIR: /tmp/wine-ccache
+        run: |
+          ccache -s || true
+          df -h
+
+      - name: Save Wine ccache
+        if: ${{ !cancelled() && steps.mingw.outcome == 'success' }}
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/wine-ccache
+          key: wine-ccache-${{ env.ANDROID_NDK_VERSION }}-${{ steps.mingw.outputs.tag }}-${{ hashFiles('upstream/versions.toml') }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Upload Wine Android arm64-v8a artifacts
         uses: actions/upload-artifact@v4

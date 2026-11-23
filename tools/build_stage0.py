@@ -237,15 +237,33 @@ cd "$work/host"
 make -j"${JOBS:-2}" __tooldeps__
 
 cd "$work/android"
-export PATH="$mingw:$PATH"
-CC="$ndk_bin/aarch64-linux-android33-clang" CXX="$ndk_bin/aarch64-linux-android33-clang++" \
+if [ "${USE_CCACHE:-1}" != "0" ] && command -v ccache >/dev/null 2>&1; then
+    ccache_bin="$work/ccache-bin"
+    mkdir -p "$ccache_bin"
+    ccache_exe=$(command -v ccache)
+    ln -sf "$ccache_exe" "$ccache_bin/clang"
+    ln -sf "$ccache_exe" "$ccache_bin/aarch64-linux-android33-clang"
+    ln -sf "$ccache_exe" "$ccache_bin/aarch64-linux-android33-clang++"
+    export PATH="$ccache_bin:$mingw:$ndk_bin:$PATH"
+    export CCACHE_BASEDIR="$work"
+    export CCACHE_NOHASHDIR=1
+    export CCACHE_COMPILERCHECK=content
+    cc="aarch64-linux-android33-clang"
+    cxx="aarch64-linux-android33-clang++"
+else
+    export PATH="$mingw:$PATH"
+    cc="$ndk_bin/aarch64-linux-android33-clang"
+    cxx="$ndk_bin/aarch64-linux-android33-clang++"
+fi
+CC="$cc" CXX="$cxx" \
+    CFLAGS="${WINE_CFLAGS:--O2}" CXXFLAGS="${WINE_CXXFLAGS:--O2}" CROSSCFLAGS="${WINE_CROSSCFLAGS:--O2}" \
     LD="$ndk_bin/ld.lld" STRIP="$ndk_bin/llvm-strip" READELF="$ndk_bin/llvm-readelf" \
     "$src/configure" --build="$(sh "$src/tools/config.guess")" --host=aarch64-linux-android \
     --with-wine-tools="$work/host" --with-mingw=clang \
-    --enable-archs=i386,x86_64,aarch64,arm64ec --disable-tests --without-x --without-freetype \
+    --enable-archs="${WINE_ARCHS:-i386,aarch64,arm64ec}" --disable-tests --without-x --without-freetype \
     --prefix="$work/install"
-make -j"${JOBS:-2}" loader/wine server/wineserver
-make -j"${JOBS:-2}" all
+make -s -j"${JOBS:-2}" loader/wine server/wineserver
+make -s -j"${JOBS:-2}" all
 '''
 
 FEX_COMMANDS = r'''
