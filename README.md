@@ -1,49 +1,33 @@
 # Umeshu
 
-在 Android 上直接运行 Windows 视觉小说与轻量 Unity 游戏的运行时。
+Umeshu 面向搭载骁龙 8 Gen 2 或 8 Gen 3 的小米与 Redmi 手机，目标是在 Android 上选择游戏目录后，全屏游玩 32 位 Windows 视觉小说与 64 位轻量 Unity 游戏。
 
-执行底座复用上游（Wine、FEX-Emu、DXVK），设备层与宿主层自研（显示、呈现、音频、同步、忙等调控、生命周期），目标是“选文件夹 → 开始 → 玩”的体验和较低的功耗。
-
-当前只支持搭载骁龙 8 Gen 2 / 8 Gen 3 的小米 / Redmi 机型（HyperOS）。完整设计见 [docs/design.md](docs/design.md)。
-
-> 项目处于起步阶段，还不能运行任何游戏。
+执行层采用 Bionic Wine 与 FEX。32 位 x86 游戏使用 WoW64，64 位 x86-64 游戏使用 ARM64EC。显示层计划让游戏进程向一个 SurfaceView 对应的窗口绘制，由 Android 合成画面。项目处于桌面组件开发阶段，Android 游戏运行与功耗仍待真机验证。[运行时设计](docs/design.md) · [实施与验收](docs/stage.md)
 
 ## 仓库结构
 
-| 路径 | 内容 | 语言 |
-| :--- | :--- | :--- |
-| `crates/umeshu-protocol` | 游戏进程与 App 进程之间的消息定义 | Rust |
-| `crates/umeshu-sync` | 用户态 ntsync，链接进 wineserver 与 ntdll | Rust（C ABI） |
-| `crates/umeshu-wsi` | Vulkan layer：AHardwareBuffer 交换链、相同帧去重、限速 | Rust |
-| `crates/umeshu-host` | App 进程内的会话监管、合成器、输入，经 JNI 暴露 | Rust |
-| `crates/umeshu-profile` | 游戏指纹识别与零配置启动参数 | Rust |
-| `upstream/` | 上游组件版本清单与补丁 | — |
-| `docs/` | 设计文档 | — |
+| 位置 | 职责 |
+| --- | --- |
+| `crates/umeshu-host` | 宿主会话、视口与触控坐标 |
+| `crates/umeshu-profile` | 游戏指纹、PE 位数与启动配置 |
+| `crates/umeshu-protocol` | 游戏与宿主之间的消息定义及匹配的 C 头文件 |
+| `crates/umeshu-wsi` | 实验用 Vulkan 层，研究共享缓冲呈现 |
+| `crates/umeshu-sync` | 实验用 Wine 用户态同步 |
+| `upstream/` | 上游版本与补丁 |
+| `docs/` | 设计、阶段目标与验收方法 |
 
-后续阶段会加入：
+计划中的 `android/` 放置 Kotlin AAR 与测试应用，`tools/` 放置上游构建和打包脚本。现有 Wine 驱动的适配维护在 `upstream/wine/patches/`，目录随首份补丁创建。
 
-| 路径 | 内容 | 语言 |
-| :--- | :--- | :--- |
-| `wine/` | Wine 侧代码：Android 显示驱动、AAudio 音频驱动（构建时放入 Wine 源码树） | C |
-| `android/` | Kotlin 外壳：以 AAR 形式提供运行时 API，以及用于测试的示例 App | Kotlin |
-| `tools/` | 构建与打包脚本 | Shell / Python |
+## 桌面检查
 
-## 语言选择
-
-- **C**：Wine 内部的驱动与补丁，跟随 Wine 的代码与构建体系。
-- **C++**：FEX、DXVK 等上游的补丁。
-- **Rust**：自研的独立原生组件，无论运行在游戏进程还是 App 进程中。没有 GC 与运行时，不安装信号处理器，能以 C ABI 嵌入 Wine 与 Vulkan 加载器。
-- **Kotlin**：Android 组件（Activity、前台服务、权限、SAF），保持精简。
-
-## 构建
+在仓库根目录运行 `cargo build` 构建三个默认组件。全工作区检查包含两个实验包。
 
 ```sh
 cargo check --workspace
+cargo clippy --workspace
 cargo test --workspace
 ```
 
-Android 交叉编译（`aarch64-linux-android`，需要 NDK）与上游组件的构建脚本在 Phase 1 加入。
+## 许可
 
-## 协议
-
-[AGPL-3.0](LICENSE)。上游组件各自的协议见 [upstream/versions.toml](upstream/versions.toml)。
+Umeshu 使用 [AGPL-3.0](LICENSE)。组件版本与许可见[上游清单](upstream/versions.toml)。

@@ -1,4 +1,4 @@
-//! 游戏指纹识别与零配置启动参数（见设计文档第 6 节）。
+//! 游戏指纹识别与零配置启动参数。
 //!
 //! 输入是游戏目录，输出是一份启动配置：主程序、32/64 位、代码页、DLL Override、
 //! 启动参数、字体替换、FEX 选项等。规则尽量以数据形式维护，便于按游戏积累。
@@ -79,7 +79,7 @@ pub enum GraphicsPath {
     GdiDirtySurface,
     /// 预装 `cnc-ddraw`（GDI 渲染器 + 脏区补丁）。
     CncDdraw,
-    /// 启用 DXVK（D3D9 / D3D11 → Vulkan → `umeshu-wsi`）。
+    /// 启用 DXVK，通过 Wine 显示驱动创建 Vulkan 表面。
     DxvkVulkan,
 }
 
@@ -303,8 +303,8 @@ pub fn build_profile_from_entries(entries: &[ScannedEntry]) -> Result<LaunchProf
         dll_overrides,
         extra_args,
         fex_tso_enabled: true,
-        busy_wait_throttle: !matches!(engine, EngineKind::UnityIl2Cpp | EngineKind::UnityMono),
-        prefer_turnip_driver: true,
+        busy_wait_throttle: false,
+        prefer_turnip_driver: false,
     })
 }
 
@@ -447,7 +447,8 @@ mod tests {
         assert_eq!(profile.engine, EngineKind::Kirikiri);
         assert_eq!(profile.locale, TextLocale::SimplifiedChineseGbk);
         assert_eq!(profile.graphics, GraphicsPath::CncDdraw);
-        assert!(profile.busy_wait_throttle);
+        assert!(!profile.busy_wait_throttle);
+        assert!(!profile.prefer_turnip_driver);
         assert_eq!(
             profile.format_winedlloverrides(),
             "version=native,builtin;ddraw=native,builtin"

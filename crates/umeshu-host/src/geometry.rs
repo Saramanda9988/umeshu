@@ -1,7 +1,6 @@
 //! 视图坐标与游戏画面坐标之间的等比缩放（letterbox）映射。
 //!
-//! 合成器用它计算 `ASurfaceTransaction_setGeometry` 的目标矩形，输入用它把触点
-//! 逆映射回游戏客户区坐标；两边共用同一份计算，保证“看到的位置就是点到的位置”。
+//! 显示端用目标矩形布局游戏画面，输入端用同一变换将触点映射回游戏客户区。
 
 /// 像素尺寸。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

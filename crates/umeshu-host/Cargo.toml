@@ -1,6 +1,6 @@
 [package]
 name = "umeshu-host"
-description = "Host-side session supervisor, compositor and input for the Android app"
+description = "Host-side session management, viewport geometry and input for the Android app"
 version.workspace = true
 edition.workspace = true
 license-file.workspace = true

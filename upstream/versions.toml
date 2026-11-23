@@ -2,7 +2,7 @@
 #
 # 上游源码不进入本仓库：构建脚本按这里的版本拉取，再按顺序应用 upstream/<名称>/patches/ 下的补丁。
 # 补丁目录在出现第一个补丁时创建。升级某个上游时，同时改这里的版本并重新验证它的补丁。
-# version 为空表示尚未选定，在 Phase 0 结束时确定（见 docs/design.md 第 11 节）。
+# version 为空表示尚未选定，在该组件接入前确定。
 
 [wine]
 url = "https://gitlab.winehq.org/wine/wine.git"
@@ -26,13 +26,13 @@ role = "D3D9 / D3D11 → Vulkan"
 url = "https://github.com/FunkyFr3sh/cnc-ddraw.git"
 version = "v7.1.0.0"
 license = "MIT"
-role = "DirectDraw，使用 GDI 渲染器，补丁加入主表面脏区追踪"
+role = "DirectDraw，首版验证 GDI 渲染器"
 
 [mesa]
 url = "https://gitlab.freedesktop.org/mesa/mesa.git"
 version = "mesa-26.3.0"
 license = "MIT"
-role = "Turnip（Adreno 7xx Vulkan 驱动），是否采用见 docs/design.md 4.3"
+role = "Turnip（Adreno 7xx Vulkan 驱动），与系统驱动进行真机对照"
 
 [gstreamer]
 url = "https://gitlab.freedesktop.org/gstreamer/gstreamer.git"
