@@ -1,4 +1,6 @@
-//! Android 宿主的原生组件。视口几何同时用于 SurfaceView 布局与输入坐标换算。
-//! 会话监管与 Kotlin 接口按阶段计划接入。
+//! Android 宿主的原生组件，负责 Surface 会话、视口与触控映射及控制通信。
 
+pub mod ffi;
 pub mod geometry;
+pub mod session;
+pub mod transport;

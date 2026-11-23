@@ -16,9 +16,8 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 
 use umeshu_protocol::{
-    ClientRole, HandshakeAckPayload, HandshakePayload, LifecycleCmdPayload, MAX_MESSAGE_SIZE,
-    MessageKind, PacketHeader, Payload, ProtocolError, decode_header, decode_payload,
-    encode_message,
+    ClientRole, HandshakeAckPayload, HandshakePayload, MAX_MESSAGE_SIZE, MessageKind, PacketHeader,
+    Payload, ProtocolError, decode_header, decode_payload, encode_message,
 };
 
 /// 单条消息允许附带的最大 fd 数（AHB + fence）。
@@ -102,15 +101,10 @@ impl From<ProtocolError> for TransportError {
     }
 }
 
-/// 从原始值解析握手角色（协议 crate 只提供了编码方向）。
+/// 按协议定义解析握手角色。
 #[must_use]
 pub const fn client_role_from_raw(raw: u32) -> Option<ClientRole> {
-    match raw {
-        1 => Some(ClientRole::WineAndroidDrv),
-        2 => Some(ClientRole::VulkanWsi),
-        3 => Some(ClientRole::WineAAudioDrv),
-        _ => None,
-    }
+    ClientRole::from_raw(raw)
 }
 
 /// 一条完整收到的消息：原始字节 + 随附 fd。
@@ -144,6 +138,8 @@ impl ReceivedMessage {
 pub struct Connection {
     stream: UnixStream,
     pending_fds: VecDeque<OwnedFd>,
+    buf: [u8; MAX_MESSAGE_SIZE],
+    filled: usize,
 }
 
 impl Connection {
@@ -153,7 +149,14 @@ impl Connection {
         Ok(Self {
             stream,
             pending_fds: VecDeque::new(),
+            buf: [0; MAX_MESSAGE_SIZE],
+            filled: 0,
         })
+    }
+
+    /// 设置单次读取的超时；超时后可再次调用 `recv` 接着读取同一条消息。
+    pub fn set_read_timeout(&self, timeout: Option<std::time::Duration>) -> io::Result<()> {
+        self.stream.set_read_timeout(timeout)
     }
 
     /// 底层 socket，用于注册到事件循环（poll / `ALooper`）。
@@ -184,9 +187,8 @@ impl Connection {
 
     /// 阻塞读取下一条完整消息。
     pub fn recv(&mut self) -> Result<ReceivedMessage, TransportError> {
-        let mut buf = [0u8; MAX_MESSAGE_SIZE];
-        self.read_exact(&mut buf[..PacketHeader::SIZE], true)?;
-        let (header, kind) = decode_header(&buf[..PacketHeader::SIZE])?;
+        self.read_until(PacketHeader::SIZE)?;
+        let (header, kind) = decode_header(&self.buf[..PacketHeader::SIZE])?;
         let total = PacketHeader::SIZE.saturating_add(header.payload_len as usize);
         if total > MAX_MESSAGE_SIZE {
             return Err(TransportError::PayloadTooLarge(header.payload_len));
@@ -195,7 +197,8 @@ impl Connection {
         if declared > MAX_ATTACHED_FDS {
             return Err(TransportError::TooManyFds(declared));
         }
-        self.read_exact(&mut buf[PacketHeader::SIZE..total], false)?;
+        self.read_until(total)?;
+        self.filled = 0;
         // 只按消息边界读取，fd 不会属于后续消息；数量对不上即协议违规。
         if self.pending_fds.len() != declared {
             let received = self.pending_fds.len();
@@ -206,27 +209,26 @@ impl Connection {
             header,
             kind,
             fds: self.pending_fds.drain(..).collect(),
-            buf,
+            buf: self.buf,
             len: total,
         })
     }
 
-    fn read_exact(&mut self, out: &mut [u8], at_boundary: bool) -> Result<(), TransportError> {
-        let mut filled = 0;
-        while filled < out.len() {
+    fn read_until(&mut self, end: usize) -> Result<(), TransportError> {
+        while self.filled < end {
             let n = recv_with_fds(
                 self.stream.as_fd(),
-                &mut out[filled..],
+                &mut self.buf[self.filled..end],
                 &mut self.pending_fds,
             )?;
             if n == 0 {
-                return Err(if at_boundary && filled == 0 {
+                return Err(if self.filled == 0 {
                     TransportError::PeerClosed
                 } else {
                     TransportError::Io(io::ErrorKind::UnexpectedEof.into())
                 });
             }
-            filled += n;
+            self.filled += n;
         }
         Ok(())
     }
@@ -253,8 +255,8 @@ pub fn accept_handshake(
         return Err(TransportError::UnexpectedMessage(msg.kind));
     }
     let hello: HandshakePayload = msg.payload()?;
-    let role =
-        client_role_from_raw(hello.client_role).ok_or(TransportError::UnknownRole(hello.client_role))?;
+    let role = client_role_from_raw(hello.client_role)
+        .ok_or(TransportError::UnknownRole(hello.client_role))?;
     conn.send(ack, &[])?;
     Ok(PeerInfo {
         pid: hello.pid,
@@ -272,7 +274,7 @@ pub struct HostListener {
 impl HostListener {
     /// 在 `path` 上监听；若残留上次会话的 socket 文件则先删除。
     ///
-    /// 路径经环境变量 `UMESHU_HOST_SOCKET` 传给游戏进程（见 [`crate::supervisor`]）。
+    /// 路径经环境变量 `UMESHU_HOST_SOCKET` 传给游戏进程。
     pub fn bind(path: &Path) -> io::Result<Self> {
         if let Ok(meta) = std::fs::symlink_metadata(path)
             && meta.file_type().is_socket()
@@ -292,7 +294,12 @@ impl HostListener {
         &self.path
     }
 
-    /// 阻塞接受一个连接。
+    /// 切换监听模式；非阻塞时若尚无连接，`accept` 返回 `WouldBlock`。
+    pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        self.listener.set_nonblocking(nonblocking)
+    }
+
+    /// 接受一个连接。
     pub fn accept(&self) -> io::Result<Connection> {
         let (stream, _) = self.listener.accept()?;
         Connection::new(stream)
@@ -302,13 +309,6 @@ impl HostListener {
 impl Drop for HostListener {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
-    }
-}
-
-/// 让控制通道可以把生命周期指令发给游戏侧（见 [`crate::supervisor::LifecycleSink`]）。
-impl crate::supervisor::LifecycleSink for Connection {
-    fn send_lifecycle(&mut self, cmd: &LifecycleCmdPayload) -> Result<(), TransportError> {
-        self.send(cmd, &[])
     }
 }
 
@@ -351,7 +351,7 @@ fn send_with_fds(sock: BorrowedFd<'_>, bytes: &[u8], fds: &[BorrowedFd<'_>]) -> 
     msg.msg_iovlen = 1;
 
     if !fds.is_empty() {
-        let data_len = (mem::size_of::<RawFd>() * fds.len()) as libc::c_uint;
+        let data_len = mem::size_of_val(fds) as libc::c_uint;
         // SAFETY: CMSG_SPACE / CMSG_LEN 只做算术。
         let (space, len) = unsafe { (libc::CMSG_SPACE(data_len), libc::CMSG_LEN(data_len)) };
         if space as usize > SEND_CMSG_CAPACITY {
@@ -424,7 +424,8 @@ fn recv_with_fds(
         let mut cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
         while !cmsg.is_null() {
             if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
-                let data_len = ((*cmsg).cmsg_len as usize).saturating_sub(libc::CMSG_LEN(0) as usize);
+                let data_len =
+                    ((*cmsg).cmsg_len as usize).saturating_sub(libc::CMSG_LEN(0) as usize);
                 let data = libc::CMSG_DATA(cmsg).cast::<RawFd>();
                 for i in 0..data_len / mem::size_of::<RawFd>() {
                     fds_out.push_back(OwnedFd::from_raw_fd(data.add(i).read_unaligned()));
@@ -470,7 +471,7 @@ mod tests {
     use std::fs::File;
     use std::io::{Read, Write};
     use umeshu_protocol::{
-        BufferRegisterPayload, LifecycleCommand, PROTOCOL_VERSION, WirePod,
+        BufferRegisterPayload, LifecycleCmdPayload, LifecycleCommand, PROTOCOL_VERSION, WirePod,
     };
 
     fn pair() -> (Connection, Connection) {
@@ -575,8 +576,45 @@ mod tests {
         (&game.stream).write_all(&raw).expect("write");
         assert!(matches!(
             host.recv(),
-            Err(TransportError::Protocol(ProtocolError::VersionMismatch { .. }))
+            Err(TransportError::Protocol(
+                ProtocolError::VersionMismatch { .. }
+            ))
         ));
+    }
+
+    #[test]
+    fn timed_read_resumes_partial_header_and_payload_with_fd() {
+        let (mut host, game) = pair();
+        host.set_read_timeout(Some(std::time::Duration::from_millis(20)))
+            .unwrap();
+        let (_, writer) = pipe();
+        let payload = BufferRegisterPayload {
+            window_id: 1,
+            slot_index: 0,
+            generation: 1,
+            width: 4,
+            height: 4,
+            stride_pixels: 4,
+            ahb_format: 1,
+        };
+        let mut buf = [0; MAX_MESSAGE_SIZE];
+        let n = encode_message(&payload, 1, &mut buf).unwrap();
+        assert_eq!(
+            send_with_fds(game.socket(), &buf[..4], &[writer.as_fd()]).unwrap(),
+            4
+        );
+        for part in [
+            &buf[4..PacketHeader::SIZE + 1],
+            &buf[PacketHeader::SIZE + 1..n],
+        ] {
+            assert!(
+                matches!(host.recv(), Err(TransportError::Io(e)) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut))
+            );
+            (&game.stream).write_all(part).unwrap();
+        }
+        let received = host.recv().unwrap();
+        assert_eq!(received.payload(), Ok(payload));
+        assert_eq!(received.fds.len(), 1);
     }
 
     #[test]

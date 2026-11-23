@@ -8,7 +8,7 @@
 pub const PROTOCOL_MAGIC: u32 = 0x4853_4D55;
 
 /// 协议版本。两侧握手时比较，不一致即拒绝连接；任何不兼容的消息改动都要递增。
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// 单帧携带的最大脏矩形数量；超过该数量时自动合并为外接包围盒。
 pub const MAX_DIRTY_RECTS: usize = 16;
@@ -38,6 +38,14 @@ pub enum MessageKind {
     LifecycleCmd = 8,
     /// 游戏进程上报帧耗时与忙等统计，供宿主喂给 ADPF。
     PerfReport = 9,
+    /// 宿主向绘图进程交付新一代 Surface（携带代号、尺寸、生产者与交付方式）。
+    SurfaceDelivered = 10,
+    /// 宿主通知绘图进程立即停止指定代号的提交并释放窗口与交换链资源。
+    SurfaceRelease = 11,
+    /// 绘图进程回报指定代号 Surface 的附着、释放、呈帧或失败状态。
+    SurfaceAck = 12,
+    /// 宿主请求切换当前 Surface 的生产者（GDI CPU 缓冲与 Vulkan 交换链之间切换）。
+    ProducerSwitch = 13,
 }
 
 impl MessageKind {
@@ -54,6 +62,10 @@ impl MessageKind {
             7 => Some(Self::InputActivity),
             8 => Some(Self::LifecycleCmd),
             9 => Some(Self::PerfReport),
+            10 => Some(Self::SurfaceDelivered),
+            11 => Some(Self::SurfaceRelease),
+            12 => Some(Self::SurfaceAck),
+            13 => Some(Self::ProducerSwitch),
             _ => None,
         }
     }
@@ -149,6 +161,25 @@ pub enum ClientRole {
     VulkanWsi = 2,
     /// Wine `wineaaudio.drv` 音频驱动。
     WineAAudioDrv = 3,
+    /// 阶段 0 独立跨进程显示原型（GDI CPU 缓冲与 Vulkan 交换链测试生产者）。
+    Stage0Renderer = 4,
+    /// 阶段 0 独立 `execve` 执行探测进程。
+    Stage0ExecProbe = 5,
+}
+
+impl ClientRole {
+    /// 从原始 `u32` 解析客户端角色。
+    #[must_use]
+    pub const fn from_raw(raw: u32) -> Option<Self> {
+        match raw {
+            1 => Some(Self::WineAndroidDrv),
+            2 => Some(Self::VulkanWsi),
+            3 => Some(Self::WineAAudioDrv),
+            4 => Some(Self::Stage0Renderer),
+            5 => Some(Self::Stage0ExecProbe),
+            _ => None,
+        }
+    }
 }
 
 /// 握手特性位：启用忙等调控。
@@ -184,11 +215,110 @@ pub struct HandshakeAckPayload {
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SurfaceBackend {
-    /// Wine `wineandroid.drv` 的 GDI / DirectDraw 窗口表面。
+    /// Wine `wineandroid.drv` 的 GDI / DirectDraw 窗口表面（CPU 缓冲接口）。
     GdiWindowSurface = 1,
-    /// `umeshu-wsi` 拦截的 DXVK / Vulkan 交换链。
+    /// `umeshu-wsi` 或阶段 0 原型的 Vulkan 交换链。
     VulkanSwapchain = 2,
 }
+
+impl SurfaceBackend {
+    /// 从原始 `u32` 解析后端类型。
+    #[must_use]
+    pub const fn from_raw(raw: u32) -> Option<Self> {
+        match raw {
+            1 => Some(Self::GdiWindowSurface),
+            2 => Some(Self::VulkanSwapchain),
+            _ => None,
+        }
+    }
+}
+
+/// Surface 跨进程交付方式（用于记录 Android 14+ Binder `AParcel`、Android 13 AIDL 与共享缓冲回退）。
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SurfaceDeliveryMode {
+    /// API 34+ 原生 Binder `AParcel`（`ANativeWindow_writeToParcel` / `ANativeWindow_readFromParcel`）。
+    BinderAParcel = 1,
+    /// Android 13+ AIDL 传递 `Surface` 并在绘图进程调用 `ANativeWindow_fromSurface`。
+    BinderJavaSurface = 2,
+    /// 窗口直接交付失败时，退回经 Unix socket 传递共享 `AHardwareBuffer` 的实验路径。
+    SharedAhbFallback = 3,
+}
+
+impl SurfaceDeliveryMode {
+    /// 从原始 `u32` 解析交付方式。
+    #[must_use]
+    pub const fn from_raw(raw: u32) -> Option<Self> {
+        match raw {
+            1 => Some(Self::BinderAParcel),
+            2 => Some(Self::BinderJavaSurface),
+            3 => Some(Self::SharedAhbFallback),
+            _ => None,
+        }
+    }
+}
+
+/// 宿主请求释放当前 Surface 的原因。
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SurfaceReleaseReason {
+    /// `SurfaceHolder.Callback.surfaceDestroyed` 触发销毁。
+    Destroyed = 1,
+    /// 旋转、配置变化或强制重建触发新代替换。
+    Recreated = 2,
+    /// 需要在 GDI CPU 缓冲与 Vulkan 交换链生产者之间切换。
+    ProducerSwitch = 3,
+    /// 应用切入后台，要求停止提交并释放生产者占用。
+    Background = 4,
+    /// 会话有序退出。
+    Shutdown = 5,
+}
+
+impl SurfaceReleaseReason {
+    /// 从原始 `u32` 解析释放原因。
+    #[must_use]
+    pub const fn from_raw(raw: u32) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Destroyed),
+            2 => Some(Self::Recreated),
+            3 => Some(Self::ProducerSwitch),
+            4 => Some(Self::Background),
+            5 => Some(Self::Shutdown),
+            _ => None,
+        }
+    }
+}
+
+/// 绘图进程对指定代号 Surface 的确认状态。
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SurfaceAckState {
+    /// 绘图进程已成功获取该代号窗口并建立目标生产者。
+    Attached = 1,
+    /// 绘图进程已停止提交并释放该代号关联的交换链与 `ANativeWindow` 引用。
+    Released = 2,
+    /// 该代号附着或呈现失败，具体错误码见 `status_code`。
+    Failed = 3,
+    /// 绘图进程已成功提交一帧，上报帧号、绘图进程号及当前高亮色块。
+    FramePresented = 4,
+}
+
+impl SurfaceAckState {
+    /// 从原始 `u32` 解析确认状态。
+    #[must_use]
+    pub const fn from_raw(raw: u32) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Attached),
+            2 => Some(Self::Released),
+            3 => Some(Self::Failed),
+            4 => Some(Self::FramePresented),
+            _ => None,
+        }
+    }
+}
+
+/// Surface 交付与切换附加标志：Vulkan 生产者优先加载用户提供的 Turnip 驱动库。
+pub const SURFACE_FLAG_USE_TURNIP: u32 = 1 << 0;
 
 /// 像素坐标下的无符号脏矩形。
 #[repr(C)]
@@ -468,6 +598,76 @@ pub struct PerfReportPayload {
     pub deduplicated_frames: u32,
 }
 
+/// 宿主向绘图进程交付新一代 Surface 的控制负载（宿主进程 → 绘图/游戏进程）。
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SurfaceDeliveredPayload {
+    /// 目标窗口标识（阶段 0 原型固定为 `1`，后续对应 Win32 `HWND`）。
+    pub window_id: u64,
+    /// 单调递增的 Surface 代号（每次创建/重建递增，用于过滤旧代事件）。
+    pub surface_generation: u32,
+    /// Surface 物理宽度（像素）。
+    pub width: u32,
+    /// Surface 物理高度（像素）。
+    pub height: u32,
+    /// 目标生产者类型（[`SurfaceBackend`] 底层值）。
+    pub producer: u32,
+    /// 本次窗口交付采用的路径（[`SurfaceDeliveryMode`] 底层值）。
+    pub delivery_mode: u32,
+    /// 附加位标志（如 [`SURFACE_FLAG_USE_TURNIP`]）。
+    pub flags: u32,
+}
+
+/// 宿主通知绘图进程停止提交并释放指定代号 Surface 的控制负载（宿主进程 → 绘图/游戏进程）。
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SurfaceReleasePayload {
+    /// 目标窗口标识。
+    pub window_id: u64,
+    /// 需要停止提交并释放的 Surface 代号。
+    pub surface_generation: u32,
+    /// 释放原因（[`SurfaceReleaseReason`] 底层值）。
+    pub reason: u32,
+}
+
+/// 绘图进程回报 Surface 生命周期与呈帧状态的负载（绘图/游戏进程 → 宿主进程）。
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SurfaceAckPayload {
+    /// 目标窗口标识。
+    pub window_id: u64,
+    /// 当前代号内单调递增的已提交帧号（非呈帧确认时为 `0`）。
+    pub frame_number: u64,
+    /// 该确认对应的 Surface 代号。
+    pub surface_generation: u32,
+    /// 确认状态（[`SurfaceAckState`] 底层值）。
+    pub state: u32,
+    /// 实际生效的生产者类型（[`SurfaceBackend`] 底层值）。
+    pub producer: u32,
+    /// 绘图进程真实 PID（用于验收跨进程呈现，必须不同于宿主 PID）。
+    pub renderer_pid: u32,
+    /// 阶段 0 色块原型当前高亮色块编号（`0..15`，无选中时为 `-1`）。
+    pub active_tile: i32,
+    /// 状态码：`0` 表示成功，负值表示错误码或 `VkResult`。
+    pub status_code: i32,
+}
+
+/// 宿主请求在指定代号上切换生产者的控制负载（宿主进程 → 绘图/游戏进程）。
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProducerSwitchPayload {
+    /// 目标窗口标识。
+    pub window_id: u64,
+    /// 目标 Surface 代号。
+    pub surface_generation: u32,
+    /// 切换后的生产者类型（[`SurfaceBackend`] 底层值）。
+    pub target_producer: u32,
+    /// 附加位标志（如 [`SURFACE_FLAG_USE_TURNIP`]）。
+    pub flags: u32,
+    /// 保留对齐字段（必须置 `0`）。
+    pub reserved: u32,
+}
+
 /// 零隐式填充、可按原始字节安全传输的协议结构体标记 trait。
 ///
 /// # Safety
@@ -522,6 +722,14 @@ unsafe impl WirePod for InputActivityPayload {}
 unsafe impl WirePod for LifecycleCmdPayload {}
 // SAFETY: 同上，24 字节无间隙。
 unsafe impl WirePod for PerfReportPayload {}
+// SAFETY: 同上，32 字节无间隙。
+unsafe impl WirePod for SurfaceDeliveredPayload {}
+// SAFETY: 同上，16 字节无间隙。
+unsafe impl WirePod for SurfaceReleasePayload {}
+// SAFETY: 同上，40 字节无间隙。
+unsafe impl WirePod for SurfaceAckPayload {}
+// SAFETY: 同上，24 字节无间隙。
+unsafe impl WirePod for ProducerSwitchPayload {}
 
 /// 与某个 [`MessageKind`] 一一对应的消息负载。
 pub trait Payload: WirePod {
@@ -555,6 +763,18 @@ impl Payload for LifecycleCmdPayload {
 }
 impl Payload for PerfReportPayload {
     const KIND: MessageKind = MessageKind::PerfReport;
+}
+impl Payload for SurfaceDeliveredPayload {
+    const KIND: MessageKind = MessageKind::SurfaceDelivered;
+}
+impl Payload for SurfaceReleasePayload {
+    const KIND: MessageKind = MessageKind::SurfaceRelease;
+}
+impl Payload for SurfaceAckPayload {
+    const KIND: MessageKind = MessageKind::SurfaceAck;
+}
+impl Payload for ProducerSwitchPayload {
+    const KIND: MessageKind = MessageKind::ProducerSwitch;
 }
 
 /// 单条消息（包头 + 最大负载）的最大字节数，收发缓冲区按此分配即可。
@@ -673,6 +893,24 @@ mod tests {
         assert_eq!(core::mem::size_of::<InputActivityPayload>(), 8);
         assert_eq!(core::mem::size_of::<LifecycleCmdPayload>(), 8);
         assert_eq!(core::mem::size_of::<PerfReportPayload>(), 24);
+        assert_eq!(core::mem::size_of::<SurfaceDeliveredPayload>(), 32);
+        assert_eq!(core::mem::size_of::<SurfaceReleasePayload>(), 16);
+        assert_eq!(core::mem::size_of::<SurfaceAckPayload>(), 40);
+        assert_eq!(core::mem::size_of::<ProducerSwitchPayload>(), 24);
+
+        let ack = SurfaceAckPayload {
+            window_id: 1,
+            frame_number: 42,
+            surface_generation: 3,
+            state: SurfaceAckState::FramePresented as u32,
+            producer: SurfaceBackend::VulkanSwapchain as u32,
+            renderer_pid: 9999,
+            active_tile: 7,
+            status_code: 0,
+        };
+        let mut msg = [0u8; MAX_MESSAGE_SIZE];
+        let n = encode_message(&ack, 0, &mut msg).expect("encode surface ack");
+        assert_eq!(decode_payload::<SurfaceAckPayload>(&msg[..n]), Ok(ack));
 
         let evt = InputEventPayload {
             window_id: 0x1234,

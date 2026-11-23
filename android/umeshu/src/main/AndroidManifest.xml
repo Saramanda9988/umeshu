@@ -1,0 +1,6 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <service android:name="io.umeshu.runtime.Stage0RendererService"
+            android:process=":stage0_renderer" android:exported="false" />
+    </application>
+</manifest>

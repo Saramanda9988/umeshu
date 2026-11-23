@@ -16,32 +16,61 @@ extern "C" {
 #endif
 
 #define UMESHU_PROTOCOL_MAGIC        0x48534D55u /* "UMSH" */
-#define UMESHU_PROTOCOL_VERSION      1u
+#define UMESHU_PROTOCOL_VERSION      2u
 #define UMESHU_MAX_DIRTY_RECTS       16u
 #define UMESHU_MAX_SWAPCHAIN_SLOTS   8u
 
 enum umeshu_message_kind {
-    UMESHU_MSG_HANDSHAKE        = 1,
-    UMESHU_MSG_HANDSHAKE_ACK    = 2,
-    UMESHU_MSG_BUFFER_REGISTER  = 3,
-    UMESHU_MSG_FRAME_PRESENT    = 4,
-    UMESHU_MSG_WINDOW_GEOMETRY  = 5,
-    UMESHU_MSG_INPUT_EVENT      = 6,
-    UMESHU_MSG_INPUT_ACTIVITY   = 7,
-    UMESHU_MSG_LIFECYCLE_CMD    = 8,
-    UMESHU_MSG_PERF_REPORT      = 9,
+    UMESHU_MSG_HANDSHAKE         = 1,
+    UMESHU_MSG_HANDSHAKE_ACK     = 2,
+    UMESHU_MSG_BUFFER_REGISTER   = 3,
+    UMESHU_MSG_FRAME_PRESENT     = 4,
+    UMESHU_MSG_WINDOW_GEOMETRY   = 5,
+    UMESHU_MSG_INPUT_EVENT       = 6,
+    UMESHU_MSG_INPUT_ACTIVITY    = 7,
+    UMESHU_MSG_LIFECYCLE_CMD     = 8,
+    UMESHU_MSG_PERF_REPORT       = 9,
+    UMESHU_MSG_SURFACE_DELIVERED = 10,
+    UMESHU_MSG_SURFACE_RELEASE   = 11,
+    UMESHU_MSG_SURFACE_ACK       = 12,
+    UMESHU_MSG_PRODUCER_SWITCH   = 13,
 };
 
 enum umeshu_client_role {
-    UMESHU_ROLE_WINEANDROID_DRV = 1,
-    UMESHU_ROLE_VULKAN_WSI      = 2,
-    UMESHU_ROLE_WINEAAUDIO_DRV  = 3,
+    UMESHU_ROLE_WINEANDROID_DRV  = 1,
+    UMESHU_ROLE_VULKAN_WSI       = 2,
+    UMESHU_ROLE_WINEAAUDIO_DRV   = 3,
+    UMESHU_ROLE_STAGE0_RENDERER  = 4,
+    UMESHU_ROLE_STAGE0_EXEC_PROBE = 5,
 };
 
 enum umeshu_surface_backend {
     UMESHU_BACKEND_GDI_SURFACE      = 1,
     UMESHU_BACKEND_VULKAN_SWAPCHAIN = 2,
 };
+
+enum umeshu_surface_delivery_mode {
+    UMESHU_DELIVERY_BINDER_APARCEL      = 1,
+    UMESHU_DELIVERY_BINDER_JAVA_SURFACE = 2,
+    UMESHU_DELIVERY_SHARED_AHB_FALLBACK = 3,
+};
+
+enum umeshu_surface_release_reason {
+    UMESHU_RELEASE_DESTROYED       = 1,
+    UMESHU_RELEASE_RECREATED       = 2,
+    UMESHU_RELEASE_PRODUCER_SWITCH = 3,
+    UMESHU_RELEASE_BACKGROUND      = 4,
+    UMESHU_RELEASE_SHUTDOWN        = 5,
+};
+
+enum umeshu_surface_ack_state {
+    UMESHU_SURFACE_ACK_ATTACHED        = 1,
+    UMESHU_SURFACE_ACK_RELEASED        = 2,
+    UMESHU_SURFACE_ACK_FAILED          = 3,
+    UMESHU_SURFACE_ACK_FRAME_PRESENTED = 4,
+};
+
+#define UMESHU_SURFACE_FLAG_USE_TURNIP (1u << 0)
 
 enum umeshu_window_state {
     UMESHU_WINDOW_VISIBLE_PRIMARY = 1,
@@ -157,6 +186,41 @@ struct umeshu_perf_report_payload {
     uint64_t target_duration_ns;
     uint32_t throttled_spins;
     uint32_t deduplicated_frames;
+};
+
+struct umeshu_surface_delivered_payload {
+    uint64_t window_id;
+    uint32_t surface_generation;
+    uint32_t width;
+    uint32_t height;
+    uint32_t producer;
+    uint32_t delivery_mode;
+    uint32_t flags;
+};
+
+struct umeshu_surface_release_payload {
+    uint64_t window_id;
+    uint32_t surface_generation;
+    uint32_t reason;
+};
+
+struct umeshu_surface_ack_payload {
+    uint64_t window_id;
+    uint64_t frame_number;
+    uint32_t surface_generation;
+    uint32_t state;
+    uint32_t producer;
+    uint32_t renderer_pid;
+    int32_t  active_tile;
+    int32_t  status_code;
+};
+
+struct umeshu_producer_switch_payload {
+    uint64_t window_id;
+    uint32_t surface_generation;
+    uint32_t target_producer;
+    uint32_t flags;
+    uint32_t reserved;
 };
 
 #ifdef __cplusplus

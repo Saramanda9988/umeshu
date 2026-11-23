@@ -1,0 +1,50 @@
+package io.umeshu.runtime
+
+object UmeshuProtocol {
+    const val PROTOCOL_VERSION = 2
+    const val BACKEND_GDI_SURFACE = 1
+    const val BACKEND_VULKAN_SWAPCHAIN = 2
+    const val DELIVERY_BINDER_APARCEL = 1
+    const val DELIVERY_BINDER_JAVA_SURFACE = 2
+    const val DELIVERY_SHARED_AHB_FALLBACK = 3
+    const val RELEASE_DESTROYED = 1
+    const val RELEASE_RECREATED = 2
+    const val RELEASE_PRODUCER_SWITCH = 3
+    const val RELEASE_BACKGROUND = 4
+    const val RELEASE_SHUTDOWN = 5
+    const val ACK_ATTACHED = 1
+    const val ACK_RELEASED = 2
+    const val ACK_FAILED = 3
+    const val ACK_FRAME_PRESENTED = 4
+    const val SURFACE_FLAG_USE_TURNIP = 1
+    const val INPUT_POINTER_MOVE = 1
+    const val INPUT_MOUSE_DOWN = 2
+    const val INPUT_MOUSE_UP = 3
+    const val LIFECYCLE_RESUME_FOREGROUND = 1
+    const val LIFECYCLE_PREPARE_BACKGROUND = 2
+    const val LIFECYCLE_REQUEST_SHUTDOWN = 3
+}
+
+enum class SurfaceBackend(val id: Int) {
+    CPU(UmeshuProtocol.BACKEND_GDI_SURFACE), VULKAN(UmeshuProtocol.BACKEND_VULKAN_SWAPCHAIN)
+}
+enum class SurfaceDeliveryMode(val id: Int) {
+    BinderAParcel(UmeshuProtocol.DELIVERY_BINDER_APARCEL),
+    BinderJavaSurface(UmeshuProtocol.DELIVERY_BINDER_JAVA_SURFACE),
+    SharedAhbFallback(UmeshuProtocol.DELIVERY_SHARED_AHB_FALLBACK)
+}
+
+data class SurfaceAck(val generation: Int, val state: Int, val producer: Int, val rendererPid: Int,
+                      val frameNumber: Long, val activeTile: Int, val statusCode: Int)
+
+data class Stage0SurfaceSnapshot(
+    val generation: Int = 0,
+    val backend: SurfaceBackend = SurfaceBackend.CPU,
+    val useTurnip: Boolean = false,
+    val rendererPid: Int? = null,
+    val deliveryMode: SurfaceDeliveryMode? = null,
+    val deliveryReason: String? = null,
+    val frame: Long = 0,
+    val expectedTile: Int? = null,
+    val ackedTile: Int? = null
+)

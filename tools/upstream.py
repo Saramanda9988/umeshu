@@ -1,0 +1,164 @@
+"""Inspect pinned upstream checkouts and prepare clean or patched sources."""
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import tomllib
+
+ROOT = Path(__file__).resolve().parents[1]
+UPSTREAM = ROOT / "upstream"
+
+
+def load_versions():
+    with (UPSTREAM / "versions.toml").open("rb") as manifest:
+        return tomllib.load(manifest)
+
+
+def git(repo, *args, check=True):
+    # A status query must not rewrite the upstream index to refresh its timestamps.
+    result = subprocess.run(["git", "--no-optional-locks", "-C", repo, *args],
+                            capture_output=True, text=True, errors="replace")
+    if check and result.returncode:
+        raise RuntimeError(f"{repo.name}: git {args[0]}: {result.stderr.strip()}")
+    return result
+
+
+def patches(name):
+    return sorted((UPSTREAM / name / "patches").glob("*.patch"))
+
+
+def inspect(name, component):
+    repo = UPSTREAM / "src" / name
+    rev = component.get("rev")
+    row = dict(name=name, version=component.get("version"), rev=rev, state="missing",
+               head=None, matches_pin=None, dirty=None, patches=len(patches(name)))
+    if not repo.exists() and not repo.is_symlink():
+        return row
+    # Without this guard git would silently inspect the enclosing Umeshu checkout.
+    if repo.is_symlink() or not (repo / ".git").exists():
+        row.update(state="invalid", error="expected a Git checkout at this path")
+        return row
+    try:
+        top = Path(git(repo, "rev-parse", "--show-toplevel").stdout.strip())
+        if top.resolve() != repo.resolve():
+            raise RuntimeError(f"unexpected checkout root {top}")
+        head = git(repo, "rev-parse", "--verify", "HEAD^{commit}").stdout.strip()
+        status = git(repo, "status", "--porcelain=v1", "--untracked-files=normal",
+                     "--ignore-submodules=none").stdout
+        row.update(state="checkout", head=head, matches_pin=head == rev, dirty=bool(status))
+    except RuntimeError as exc:
+        row.update(state="invalid", error=str(exc))
+    return row
+
+
+def table(rows):
+    def cell(value):
+        if value is None or value == "":
+            return "-"
+        return ("yes" if value else "no") if isinstance(value, bool) else str(value)
+
+    keys = ("name", "version", "rev", "state", "matches_pin", "dirty", "patches")
+    lines = [keys] + [[cell(row[key]) for key in keys] for row in rows]
+    widths = [max(map(len, column)) for column in zip(*lines)]
+    for line in lines:
+        print("  ".join(value.ljust(width) for value, width in zip(line, widths)).rstrip())
+    for row in rows:
+        if "error" in row:
+            print(f"{row['name']}: {row['error']}")
+
+
+def checkout(repo, remote, rev):
+    if git(repo, "cat-file", "-e", rev + "^{commit}", check=False).returncode:
+        git(repo, "fetch", "--no-tags", "--depth=1", remote, rev)
+    git(repo, "checkout", "--no-overwrite-ignore", "--detach", rev)
+    if git(repo, "rev-parse", "HEAD").stdout.strip() != rev:
+        raise RuntimeError(f"{repo.name}: checkout did not resolve to pinned commit {rev}")
+
+
+def prepare_tree(destination, remote, rev, series=()):
+    # Publish only a complete checkout. A broken patch never leaves half a series behind.
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.is_symlink():
+        raise RuntimeError(f"refusing to publish a checkout through {destination}")
+    with tempfile.TemporaryDirectory(prefix=".fetch-", dir=destination.parent) as scratch:
+        repo = Path(scratch) / destination.name
+        repo.mkdir()
+        git(repo, "init", "--quiet")
+        git(repo, "remote", "add", "origin", str(remote))
+        checkout(repo, "origin", rev)
+        for patch in series:
+            git(repo, "apply", "--index", "--check", patch)
+            git(repo, "apply", "--index", patch)
+        if destination.exists():
+            # A retry may reuse exactly the published patch series, including its index.
+            if (series and (destination / ".git").is_dir()
+                    and git(destination, "rev-parse", "HEAD").stdout.strip() == rev
+                    and git(destination, "write-tree").stdout == git(repo, "write-tree").stdout
+                    and git(destination, "diff", "--quiet", check=False).returncode == 0
+                    and not git(destination, "ls-files", "--others", "--exclude-standard").stdout):
+                return
+            raise RuntimeError(f"existing checkout differs; move {destination} aside before rebuilding")
+        repo.rename(destination)
+
+
+def fetch(name, component, apply_patches):
+    rev = component.get("rev")
+    if not rev or len(rev) != 40 or any(c not in "0123456789abcdef" for c in rev):
+        raise RuntimeError(f"{name}: expected a pinned full commit ID")
+    repo = UPSTREAM / "src" / name
+    row = inspect(name, component)
+    if row["state"] == "missing":
+        prepare_tree(repo, component["url"], rev)
+    elif row["state"] != "checkout" or row["dirty"]:
+        raise RuntimeError(f"{name}: refusing to change dirty or invalid checkout {repo}")
+    elif not row["matches_pin"]:
+        checkout(repo, component["url"], rev)
+    row = inspect(name, component)
+    if not row["matches_pin"] or row["dirty"]:
+        raise RuntimeError(f"{name}: expected a clean checkout of {rev}")
+    print(f"{name}: {repo} @ {rev}")
+    series = patches(name) if apply_patches else []
+    if series:
+        destination = ROOT / "target" / "upstream-patched" / name
+        prepare_tree(destination, repo, rev, series)
+        print(f"{name}: applied {len(series)} patch(es) in {destination}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    status = commands.add_parser("status", help="list components, pins and checkout state")
+    status.add_argument("--json", action="store_true")
+    commands.add_parser("verify-pins", help="check existing checkouts; absent checkouts are optional")
+    get = commands.add_parser("fetch", help="fetch pinned components (never reset local edits)")
+    get.add_argument("--component", metavar="NAME", help="fetch only this component")
+    get.add_argument("--apply-patches", action="store_true",
+                     help="apply sorted patches in target/upstream-patched/NAME, not upstream/src")
+    args = parser.parse_args()
+    try:
+        versions = load_versions()
+        if args.command == "fetch":
+            if args.component and args.component not in versions:
+                parser.error(f"unknown component: {args.component}")
+            for name in [args.component] if args.component else versions:
+                if not args.component and not versions[name].get("rev"):
+                    print(f"{name}: skipped (not pinned)")
+                    continue
+                fetch(name, versions[name], args.apply_patches)
+            return 0
+        rows = [inspect(name, item) for name, item in versions.items()]
+        if args.command == "status" and args.json:
+            print(json.dumps(rows, indent=2))
+        else:
+            table(rows)
+        if args.command == "verify-pins":
+            return int(any(row["state"] != "missing" and (not row["matches_pin"] or row["dirty"])
+                           for row in rows))
+        return 0
+    except (OSError, RuntimeError, tomllib.TOMLDecodeError) as exc:
+        parser.exit(1, f"{parser.prog}: {exc}\n")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
