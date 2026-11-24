@@ -37,11 +37,11 @@ enum umeshu_message_kind {
 };
 
 enum umeshu_client_role {
-    UMESHU_ROLE_WINEANDROID_DRV  = 1,
-    UMESHU_ROLE_VULKAN_WSI       = 2,
-    UMESHU_ROLE_WINEAAUDIO_DRV   = 3,
-    UMESHU_ROLE_STAGE0_RENDERER  = 4,
-    UMESHU_ROLE_STAGE0_EXEC_PROBE = 5,
+    UMESHU_ROLE_WINEANDROID_DRV   = 1,
+    UMESHU_ROLE_VULKAN_WSI        = 2,
+    UMESHU_ROLE_WINEAAUDIO_DRV    = 3,
+    UMESHU_ROLE_EXTERNAL_RENDERER = 4,
+    UMESHU_ROLE_EXEC_PROBE        = 5,
 };
 
 enum umeshu_surface_backend {

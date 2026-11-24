@@ -1,5 +1,5 @@
-#ifndef UMESHU_STAGE0_BINDER_HPP
-#define UMESHU_STAGE0_BINDER_HPP
+#ifndef UMESHU_BINDER_HPP
+#define UMESHU_BINDER_HPP
 
 #include <android/api-level.h>
 #include <android/binder_ibinder.h>

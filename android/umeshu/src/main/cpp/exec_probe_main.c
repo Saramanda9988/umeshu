@@ -1,4 +1,4 @@
-#include "stage0_socket.h"
+#include "umeshu_socket.h"
 #include <dlfcn.h>
 #include <stdio.h>
 
@@ -31,8 +31,8 @@ int main(int argc, char **argv) {
            "DLOPEN_LIBC=%d\nDLOPEN_VULKAN=%d\n", (long)getpid(), (long)getppid(),
            (unsigned long)getuid(), page, arch, libc, can_load("libvulkan.so"));
     if (argc == 3) {
-        int fd = stage0_connect(argv[2]);
-        int rc = fd < 0 ? fd : stage0_handshake(fd, UMESHU_ROLE_STAGE0_EXEC_PROBE);
+        int fd = umeshu_sock_connect(argv[2]);
+        int rc = fd < 0 ? fd : umeshu_sock_handshake(fd, UMESHU_ROLE_EXEC_PROBE);
         if (fd >= 0) close(fd);
         printf("HANDSHAKE_OK=%d\n", rc == 0);
         if (rc < 0) { fprintf(stderr, "handshake: %s\n", strerror(-rc)); return 1; }

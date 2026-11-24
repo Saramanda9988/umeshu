@@ -13,10 +13,12 @@ Umeshu 的目标是在 Android、Linux 和 macOS 上，从游戏目录启动带�
 | `crates/umeshu-protocol` | 游戏与宿主之间的消息定义及匹配的 C 头文件 |
 | `crates/umeshu-wsi` | 实验用 Vulkan 层，研究共享缓冲呈现 |
 | `crates/umeshu-sync` | 实验用 Wine 用户态同步 |
-| `upstream/` | 上游版本与补丁 |
+| `apps/mobile/` | Android 应用 `:mobile`（`io.umeshu.mobile`），用于运行执行探针和导出设备报告 |
+| `android/umeshu/` | Android 运行时库 `:umeshu`，提供 Kotlin AAR、JNI 桥接和原生执行探针 |
+| `tests/pe-probe/` | x86 与 x64 Windows 控制台探针源码 |
+| `tools/` | 宿主验证、Android 构建与上游源码管理脚本 |
+| `upstream/` | 上游版本与补丁，Wine 的 Android 适配位于 `upstream/wine/patches/` |
 | `docs/` | 设计、阶段目标与验收方法 |
-
-计划中的 `android/` 放置 Kotlin AAR 与测试应用。`tools/` 目前提供开发验证入口，后续加入上游构建和打包脚本。Wine 驱动的适配维护在 `upstream/wine/patches/`，目录随首份补丁创建。
 
 ## 开发验证
 
@@ -33,6 +35,16 @@ python3 tools/verify.py wine
 ```
 
 每次运行都会打印本次 `result.json` 的位置，报告目录保存各条命令的标准输出和错误输出。通过返回 0，断言失败、命令错误或超时返回 1，缺少所需命令返回 2。GitHub Actions 的 Linux 与 macOS 作业使用同一宿主检查入口。Android 窗口、游戏和功耗按[阶段计划](docs/stage.md)独立验收。
+
+## Android 构建
+
+从仓库根目录构建两种 PE 探针、ARM64 宿主库和调试版 APK。工具链版本、安装命令和报告导出方法见 [Android 构建与真机验证](android/README.md)。
+
+```sh
+python3 tools/build_android.py pe-probes --out-dir target/pe-probe
+python3 tools/build_android.py rust-android
+(cd android && ./gradlew :umeshu:assembleDebug :mobile:assembleDebug)
+```
 
 ## 许可
 

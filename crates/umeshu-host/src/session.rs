@@ -1,4 +1,4 @@
-//! 阶段 0 主窗口的 Surface 生命周期、输入映射与控制消息。
+//! 主窗口的 Surface 生命周期、输入映射与控制消息。
 
 use crate::geometry::{Letterbox, Rect, Size};
 use crate::transport::PeerInfo;
@@ -9,12 +9,12 @@ use umeshu_protocol::{
     SurfaceReleaseReason,
 };
 
-/// 阶段 0 测试画面的色块列数。
-pub const STAGE0_GRID_COLS: u32 = 4;
-/// 阶段 0 测试画面的色块行数。
-pub const STAGE0_GRID_ROWS: u32 = 4;
-/// 阶段 0 主窗口的协议标识。
-pub const STAGE0_PRIMARY_WINDOW_ID: u64 = 1;
+/// 诊断网格列数。
+pub const DIAGNOSTIC_GRID_COLS: u32 = 4;
+/// 诊断网格行数。
+pub const DIAGNOSTIC_GRID_ROWS: u32 = 4;
+/// 主窗口的协议标识。
+pub const PRIMARY_WINDOW_ID: u64 = 1;
 
 /// 宿主记录的当前 Surface 生命周期状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,8 +143,8 @@ impl HostSession {
             let pixel = (pixel.max(0) as u32).min(extent - 1);
             (u64::from(pixel) * u64::from(count) / u64::from(extent)) as u32
         };
-        (index(content_y, content.height, STAGE0_GRID_ROWS) * STAGE0_GRID_COLS
-            + index(content_x, content.width, STAGE0_GRID_COLS)) as i32
+        (index(content_y, content.height, DIAGNOSTIC_GRID_ROWS) * DIAGNOSTIC_GRID_COLS
+            + index(content_x, content.width, DIAGNOSTIC_GRID_COLS)) as i32
     }
 
     /// 为新窗口分配代号并生成交付消息。代号耗尽时必须创建新会话。
@@ -168,7 +168,7 @@ impl HostSession {
             delivery_mode,
         };
         SurfaceDeliveredPayload {
-            window_id: STAGE0_PRIMARY_WINDOW_ID,
+            window_id: PRIMARY_WINDOW_ID,
             surface_generation: self.current_generation,
             width: view_size.width,
             height: view_size.height,
@@ -196,7 +196,7 @@ impl HostSession {
             reason,
         };
         Some(SurfaceReleasePayload {
-            window_id: STAGE0_PRIMARY_WINDOW_ID,
+            window_id: PRIMARY_WINDOW_ID,
             surface_generation: self.current_generation,
             reason: reason as u32,
         })
@@ -218,7 +218,7 @@ impl HostSession {
         (
             release,
             ProducerSwitchPayload {
-                window_id: STAGE0_PRIMARY_WINDOW_ID,
+                window_id: PRIMARY_WINDOW_ID,
                 surface_generation: self.current_generation,
                 target_producer: target as u32,
                 flags: self.surface_flags(),
@@ -239,7 +239,7 @@ impl HostSession {
         let invalid = AckDisposition::InvalidState(ack.state);
         if ack.surface_generation != generation
             || self.state == SurfaceLifecycleState::Detached
-            || ack.window_id != STAGE0_PRIMARY_WINDOW_ID
+            || ack.window_id != PRIMARY_WINDOW_ID
         {
             return invalid;
         }
@@ -297,7 +297,7 @@ impl HostSession {
     ) -> Option<InputEventPayload> {
         let (x, y, _) = self.map_touch(view_x, view_y)?;
         Some(InputEventPayload {
-            window_id: STAGE0_PRIMARY_WINDOW_ID,
+            window_id: PRIMARY_WINDOW_ID,
             x,
             y,
             code,
@@ -571,7 +571,7 @@ mod tests {
         let mut session = HostSession::new(LANDSCAPE);
         let hello = HandshakePayload {
             pid: 42,
-            client_role: ClientRole::Stage0Renderer as u32,
+            client_role: ClientRole::ExternalRenderer as u32,
         };
         renderer.send(&hello, &[]).unwrap();
         let reply = HandshakeAckPayload {
@@ -585,7 +585,7 @@ mod tests {
             session.peer(),
             Some(PeerInfo {
                 pid: 42,
-                role: ClientRole::Stage0Renderer
+                role: ClientRole::ExternalRenderer
             })
         );
         assert_eq!(renderer.recv().unwrap().payload(), Ok(reply));

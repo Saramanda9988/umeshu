@@ -1,4 +1,4 @@
-"""Check the Stage 0 toolchain, build probes and Android libraries, or collect device evidence."""
+"""Check the Android toolchain, build probes and libraries, or collect device reports."""
 import argparse
 from datetime import datetime, timezone
 import json
@@ -20,8 +20,8 @@ HARNESS = TARGET / "harness"
 ANDROID_TARGET = "aarch64-linux-android"
 NDK_CC = "aarch64-linux-android33-clang"
 PROBES = {"x86": ("i686", 0x014c), "x64": ("x86_64", 0x8664)}
-ASSETS = ROOT / "android/stage0-app/src/main/assets/stage0"
-REPORTS = "/sdcard/Android/data/io.umeshu.stage0/files/stage0-reports"
+ASSETS = ROOT / "apps/mobile/src/main/assets/probes"
+REPORTS = "/sdcard/Android/data/io.umeshu.mobile/files/reports"
 
 
 def sdk_path():
@@ -142,7 +142,7 @@ def check_env(args):
     for row in checks:
         state = "ok" if row["available"] else "missing"
         print(f"{row['name']:32}  {state:7}  {row['detail']}")
-    report = HARNESS / "stage0-env.json"
+    report = HARNESS / "android-env.json"
     report.parent.mkdir(parents=True, exist_ok=True)
     ready = all(row["available"] for row in checks)
     report.write_text(json.dumps(dict(host=platform.platform(), ready=ready, checks=checks), indent=2) + "\n")
@@ -162,7 +162,7 @@ def stage_file(source, destination):
 
 
 def pe_probes(args):
-    destination = args.out_dir or (ASSETS if ASSETS.is_dir() else TARGET / "stage0-pe")
+    destination = args.out_dir or (ASSETS if ASSETS.is_dir() else TARGET / "pe-probe")
     env = os.environ.copy()
     for arch, (cpu, _) in PROBES.items():
         key = "CC_" + arch.upper()
@@ -170,11 +170,11 @@ def pe_probes(args):
         if not compiler:
             raise RuntimeError(f"Missing {arch} PE compiler. Set {key} or install {cpu}-w64-mingw32-clang/gcc")
         env[key] = compiler
-    with tempfile.TemporaryDirectory(prefix="stage0-pe-") as scratch:
-        subprocess.run(["make", "-C", ROOT / "tests/stage0-pe", f"OUT_DIR={scratch}"], env=env, check=True)
+    with tempfile.TemporaryDirectory(prefix="pe-probe-") as scratch:
+        subprocess.run(["make", "-C", ROOT / "tests/pe-probe", f"OUT_DIR={scratch}"], env=env, check=True)
         images = []
         for arch, (_, machine) in PROBES.items():
-            image = Path(scratch) / f"stage0_probe_{arch}.exe"
+            image = Path(scratch) / f"pe_probe_{arch}.exe"
             check_pe(image, machine)
             images.append(image)
         for image in images:
@@ -204,7 +204,7 @@ checkout="$root/upstream/src/$component"
 : "${LLVM_MINGW:?Set LLVM_MINGW to the llvm-mingw installation directory}"
 mingw=$(CDPATH= cd -- "$LLVM_MINGW/bin" && pwd -P)
 export LC_ALL=C
-work=$(mktemp -d "$root/target/stage0-build/$component.XXXXXX")
+work=$(mktemp -d "$root/target/android-build/$component.XXXXXX")
 printf 'Build directory: %s\n' "$work"
 src="$work/src"
 git init -q "$src"
@@ -296,7 +296,7 @@ def wine_fex_plan(args):
 
     with (ROOT / "upstream" / "versions.toml").open("rb") as source:
         versions = tomllib.load(source)
-    directory = ROOT / "target" / "stage0-build" / "scripts"
+    directory = ROOT / "target" / "android-build" / "scripts"
     for component, filename, commands in (
         ("wine", "build_wine_android.sh", WINE_COMMANDS),
         ("fex", "build_fex_pe.sh", FEX_COMMANDS),
@@ -317,49 +317,29 @@ def wine_fex_plan(args):
     return 0
 
 
-def summarize_report(report, directory):
-    host, renderer = report.get("hostPid"), report.get("rendererPid")
-    relation = "unreported" if not host or not renderer else ("same" if host == renderer else "distinct")
-    print(f"  host PID {host or 'unreported'}, renderer PID {renderer or 'unreported'} ({relation})")
+def summarize_report(report):
+    device = report.get("device") or {}
+    print(f"  Device: {device.get('manufacturer', 'unreported')} {device.get('model', 'unreported')}, "
+          f"API {device.get('apiLevel', 'unreported')}")
     execution = report.get("execution") or {}
-    for arch in PROBES:
-        probe = execution.get(arch) or {}
-        print(f"  PE {arch}: {probe.get('outcome', 'unreported')}")
-
-    # Each report includes capture history across producer switches and surface generations.
-    captures = {capture['producer']: capture for capture in report.get('screenshots', [])}
-    for name in ("CPU", "VULKAN"):
-        capture = captures.get(name)
-        status = "unreported"
-        if capture:
-            path = Path(capture.get("path", "")).name
-            if capture.get("error"):
-                image = capture["error"]
-            elif path and (directory / path).is_file():
-                image = path
-            else:
-                image = "screenshot missing"
-            status = (f"generation {capture.get('generation')}, frame {capture.get('lastObservedFrame')}, "
-                      f"renderer PID {capture.get('rendererPid')}, {image}")
-        if name == report.get("producer"):
-            status += f" (active, frame {report.get('latestFrame')}, delivery {report.get('deliveryMode') or 'unreported'})"
-        print(f"  {name} producer: {status}")
+    for name in ("native", *PROBES):
+        probe = execution.get(name) or {}
+        print(f"  {name}: {probe.get('outcome', 'unreported')}")
 
 
-def collect_evidence(args):
+def collect_device(args):
     adb = adb_path()
     if not adb:
         raise RuntimeError("Missing adb. Install SDK platform-tools or add adb to PATH")
     command = [adb] + (["-s", args.serial] if args.serial else [])
-    directory = HARNESS / datetime.now(timezone.utc).strftime("stage0-%Y%m%dT%H%M%S.%fZ")
+    directory = HARNESS / datetime.now(timezone.utc).strftime("android-%Y%m%dT%H%M%S.%fZ")
     directory.mkdir(parents=True)
-    print(f"Collecting evidence in {directory}", flush=True)
+    print(f"Collecting device reports in {directory}", flush=True)
     subprocess.run([*command, "pull", REPORTS + "/.", directory], check=True)
     reports = sorted(directory.rglob("*.json"))
-    screenshots = [p for p in directory.rglob("*") if p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")]
-    print(f"{len(reports)} JSON report(s), {len(screenshots)} screenshot(s)")
+    print(f"{len(reports)} JSON report(s)")
     if not reports:
-        raise RuntimeError(f"No Stage 0 JSON reports in {directory}")
+        raise RuntimeError(f"No device JSON reports in {directory}")
     malformed = False
     for path in reports:
         print(path.relative_to(directory))
@@ -367,7 +347,7 @@ def collect_evidence(args):
             report = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(report, dict):
                 raise ValueError("expected a JSON object")
-            summarize_report(report, path.parent)
+            summarize_report(report)
         except (ValueError, OSError, TypeError, KeyError, AttributeError) as exc:
             print(f"  Cannot read report: {exc}", file=sys.stderr)
             malformed = True
@@ -377,17 +357,17 @@ def collect_evidence(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(required=True)
-    env = commands.add_parser("check-env", help="report Stage 0 prerequisites")
+    env = commands.add_parser("check-env", help="report Android build prerequisites")
     env.add_argument("--strict", action="store_true", help="exit 2 if a prerequisite is missing")
     env.set_defaults(run=check_env)
     probes = commands.add_parser("pe-probes", help="build and validate both console executables")
-    probes.add_argument("--out-dir", type=Path, help="destination (default: existing app assets/stage0 or target/stage0-pe)")
+    probes.add_argument("--out-dir", type=Path, help="destination (default: existing app assets/probes or target/pe-probe)")
     probes.set_defaults(run=pe_probes)
     commands.add_parser("rust-android", help="build and stage the Android host library").set_defaults(run=rust_android)
     commands.add_parser("wine-fex-plan", help="write pinned out-of-tree build scripts").set_defaults(run=wine_fex_plan)
-    evidence = commands.add_parser("collect-evidence", help="pull device reports and screenshots via adb")
+    evidence = commands.add_parser("collect-device", aliases=["collect-evidence"], help="pull device reports via adb")
     evidence.add_argument("--serial", help="adb device serial")
-    evidence.set_defaults(run=collect_evidence)
+    evidence.set_defaults(run=collect_device)
     args = parser.parse_args()
     try:
         return args.run(args)

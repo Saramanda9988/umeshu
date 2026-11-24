@@ -1,6 +1,6 @@
 #include "host_vulkan_probe.hpp"
-#include "stage0_binder.hpp"
-#include "stage0_socket.h"
+#include "umeshu_binder.hpp"
+#include "umeshu_socket.h"
 #ifdef UMESHU_HAS_RUST_HOST
 #include "umeshu_host.h"
 #endif
@@ -15,7 +15,7 @@ struct Peer {
     explicit Peer(int socket) : fd(socket) {}
     ~Peer() { close(fd); }
     int fd;
-    stage0_reader reader{};
+    umeshu_sock_reader reader{};
     std::mutex receive_lock;
 };
 
@@ -57,7 +57,7 @@ int transmit(jlong handle, uint16_t kind, const P &payload, uint32_t delivered =
     std::lock_guard lock(s->mutex);
     if (!s->peer || s->closed) return -ENOTCONN;
     if (delivered && delivered < s->generation) return -ESTALE;
-    int rc = stage0_send(s->peer->fd, kind, &payload, sizeof(payload));
+    int rc = umeshu_sock_send(s->peer->fd, kind, &payload, sizeof(payload));
     if (!rc && delivered) s->generation = delivered;
     return rc;
 }
@@ -78,7 +78,7 @@ extern "C" JNIEXPORT jlong JNICALL HOST(nativeCreateHostSession)(JNIEnv *env, jo
     const char *name = env->GetStringUTFChars(path, nullptr);
     if (!name) return 0;
     sockaddr_un addr{};
-    int rc = stage0_address(name, &addr);
+    int rc = umeshu_sock_address(name, &addr);
     env->ReleaseStringUTFChars(path, name);
     if (rc < 0) return 0;
     auto s = std::make_shared<Session>();
@@ -125,29 +125,31 @@ extern "C" JNIEXPORT jint JNICALL HOST(nativeAcceptRenderer)(JNIEnv *, jobject, 
     auto s = lookup(handle);
     if (!s) return -EBADF;
     if (w <= 0 || h <= 0 || mhz < 0) return -EINVAL;
-    int64_t deadline = stage0_deadline(timeout);
-    int rc = stage0_wait(s->listener, POLLIN, deadline);
+    int64_t deadline = umeshu_sock_deadline(timeout);
+    int rc = umeshu_sock_wait(s->listener, POLLIN, deadline);
     if (rc <= 0) return rc ? rc : -ETIMEDOUT;
     int fd = accept4(s->listener, nullptr, nullptr, SOCK_CLOEXEC);
     if (fd < 0) return -errno;
     auto peer = std::make_shared<Peer>(fd);
-    rc = stage0_receive(fd, &peer->reader, deadline);
+    rc = umeshu_sock_receive(fd, &peer->reader, deadline);
     if (rc <= 0) return rc ? rc : -ETIMEDOUT;
     if (peer->reader.header.kind != UMESHU_MSG_HANDSHAKE) return -EPROTO;
     umeshu_handshake_payload hello;
     memcpy(&hello, peer->reader.payload, sizeof(hello));
-    if (!hello.pid || hello.pid > INT_MAX || (hello.client_role != UMESHU_ROLE_STAGE0_RENDERER &&
-            hello.client_role != UMESHU_ROLE_STAGE0_EXEC_PROBE)) return -EPROTO;
+    bool is_renderer = hello.client_role == UMESHU_ROLE_WINEANDROID_DRV ||
+                       hello.client_role == UMESHU_ROLE_EXTERNAL_RENDERER;
+    if (!hello.pid || hello.pid > INT_MAX || (!is_renderer &&
+            hello.client_role != UMESHU_ROLE_EXEC_PROBE)) return -EPROTO;
     umeshu_handshake_ack_payload ack{uint32_t(w), uint32_t(h), uint32_t(mhz), 0};
     std::lock_guard lock(s->mutex);
     if (s->closed) return -ECANCELED;
-    rc = stage0_send(fd, UMESHU_MSG_HANDSHAKE_ACK, &ack, sizeof(ack));
+    rc = umeshu_sock_send(fd, UMESHU_MSG_HANDSHAKE_ACK, &ack, sizeof(ack));
     if (rc) return rc;
-    if (hello.client_role == UMESHU_ROLE_STAGE0_RENDERER) {
+    if (is_renderer) {
         if (s->peer) shutdown(s->peer->fd, SHUT_RDWR);
         umeshu_window_geometry_payload content{1, 0, 0, uint32_t(s->width), uint32_t(s->height),
                                                UMESHU_WINDOW_VISIBLE_PRIMARY, 0};
-        rc = stage0_send(fd, UMESHU_MSG_WINDOW_GEOMETRY, &content, sizeof(content));
+        rc = umeshu_sock_send(fd, UMESHU_MSG_WINDOW_GEOMETRY, &content, sizeof(content));
         if (rc) return rc;
         s->peer = peer;
         s->generation = 0;
@@ -221,7 +223,7 @@ extern "C" JNIEXPORT jint JNICALL HOST(nativePollSurfaceAck)(JNIEnv *env, jobjec
     { std::lock_guard lock(s->mutex); peer = s->peer; }
     if (!peer) return -ENOTCONN;
     std::lock_guard read_lock(peer->receive_lock);
-    int rc = stage0_receive(peer->fd, &peer->reader, stage0_deadline(timeout));
+    int rc = umeshu_sock_receive(peer->fd, &peer->reader, umeshu_sock_deadline(timeout));
     if (rc <= 0) return rc;
     if (peer->reader.header.kind != UMESHU_MSG_SURFACE_ACK) return -EPROTO;
     umeshu_surface_ack_payload ack;

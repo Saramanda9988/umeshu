@@ -11,7 +11,7 @@ import java.io.RandomAccessFile
 import java.util.concurrent.TimeUnit
 
 /** Run on a worker thread. Each invocation owns its socket, output files and Wine prefix. */
-class Stage0ExecRunner(private val context: Context) {
+class RuntimeProbeRunner(private val context: Context) {
     enum class ExecOutcome { PASSED, NOT_STAGED, LAUNCH_FAILURE, MODULE_ARCH_MISMATCH, TRANSLATION_ERROR, CHILD_PROCESS_FAILURE, OUTPUT_MISMATCH }
 
     private data class Command(val stdout: String = "", val stderr: String = "", val exit: Int? = null, val error: String? = null) {
@@ -21,7 +21,7 @@ class Stage0ExecRunner(private val context: Context) {
     }
 
     private val staged = StagedRuntime(context)
-    private val stageDir = File(context.filesDir, "stage0")
+    private val stageDir = File(context.filesDir, "runtime-probes")
     private val runDir = File(stageDir, "run-${System.nanoTime()}")
 
     fun run(): JSONObject {
@@ -64,7 +64,7 @@ class Stage0ExecRunner(private val context: Context) {
     }
 
     private fun nativeProbe(): JSONObject {
-        val exe = File(staged.nativeDir, "libumeshu_stage0_exec_probe.so")
+        val exe = File(staged.nativeDir, "libumeshu_exec_probe.so")
         if (!exe.isFile) return outcome(ExecOutcome.NOT_STAGED, "Missing $exe")
         val socket = File(context.cacheDir, "e${System.nanoTime().toString(16)}").path
         val handle = UmeshuHostBridge.nativeCreateHostSession(socket, 1, 1)
@@ -90,11 +90,11 @@ class Stage0ExecRunner(private val context: Context) {
     }
 
     private fun peProbe(arch: String): JSONObject {
-        val name = "stage0_probe_$arch.exe"
-        val exe = File(stageDir, name)
+        val name = "pe_probe_$arch.exe"
+        val exe = File(runDir, name)
         try {
-            context.assets.open("stage0/$name").use { input -> exe.outputStream().use { input.copyTo(it) } }
-        } catch (e: FileNotFoundException) { return outcome(ExecOutcome.NOT_STAGED, "Missing asset stage0/$name") }
+            context.assets.open("probes/$name").use { input -> exe.outputStream().use { input.copyTo(it) } }
+        } catch (e: FileNotFoundException) { return outcome(ExecOutcome.NOT_STAGED, "Missing asset probes/$name") }
         catch (e: IOException) { return outcome(ExecOutcome.LAUNCH_FAILURE, e.toString()) }
         val machine = peMachine(exe)
         val expected = if (arch == "x86") 0x014c else 0x8664

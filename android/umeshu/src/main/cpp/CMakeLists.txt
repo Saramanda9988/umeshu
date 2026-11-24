@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(umeshu_stage0 LANGUAGES C CXX)
+project(umeshu_android LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -22,15 +22,11 @@ if(EXISTS "${host_prebuilt}")
     target_link_libraries(umeshu_android_jni PRIVATE umeshu_host)
 endif()
 
-add_library(umeshu_stage0_renderer SHARED renderer_service_jni.cpp cpu_producer.c
-            vk_producer.c umeshu_stage0_tiles.c)
-target_link_libraries(umeshu_stage0_renderer PRIVATE android binder_ndk log dl m)
-
-add_executable(umeshu_stage0_exec_probe exec_probe_main.c)
-set_target_properties(umeshu_stage0_exec_probe PROPERTIES PREFIX "lib" SUFFIX ".so")
+add_executable(umeshu_exec_probe exec_probe_main.c)
+set_target_properties(umeshu_exec_probe PROPERTIES PREFIX "lib" SUFFIX ".so")
 if(CMAKE_LIBRARY_OUTPUT_DIRECTORY)
-    set_target_properties(umeshu_stage0_exec_probe PROPERTIES
+    set_target_properties(umeshu_exec_probe PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}")
 endif()
-target_link_libraries(umeshu_stage0_exec_probe PRIVATE dl log)
-add_dependencies(umeshu_android_jni umeshu_stage0_exec_probe)
+target_link_libraries(umeshu_exec_probe PRIVATE dl log)
+add_dependencies(umeshu_android_jni umeshu_exec_probe)

@@ -15,4 +15,5 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "umeshu-android"
-include(":umeshu", ":stage0-app")
+include(":umeshu", ":mobile")
+project(":mobile").projectDir = file("../apps/mobile")

@@ -28,23 +28,31 @@ object UmeshuProtocol {
 enum class SurfaceBackend(val id: Int) {
     CPU(UmeshuProtocol.BACKEND_GDI_SURFACE), VULKAN(UmeshuProtocol.BACKEND_VULKAN_SWAPCHAIN)
 }
+
 enum class SurfaceDeliveryMode(val id: Int) {
     BinderAParcel(UmeshuProtocol.DELIVERY_BINDER_APARCEL),
     BinderJavaSurface(UmeshuProtocol.DELIVERY_BINDER_JAVA_SURFACE),
     SharedAhbFallback(UmeshuProtocol.DELIVERY_SHARED_AHB_FALLBACK)
 }
 
-data class SurfaceAck(val generation: Int, val state: Int, val producer: Int, val rendererPid: Int,
-                      val frameNumber: Long, val activeTile: Int, val statusCode: Int)
+data class SurfaceAck(
+    val generation: Int,
+    val state: Int,
+    val producer: Int,
+    val rendererPid: Int,
+    val frameNumber: Long,
+    val statusCode: Int
+)
 
-data class Stage0SurfaceSnapshot(
+data class SurfaceSnapshot(
     val generation: Int = 0,
+    val width: Int = 0,
+    val height: Int = 0,
     val backend: SurfaceBackend = SurfaceBackend.CPU,
     val useTurnip: Boolean = false,
     val rendererPid: Int? = null,
     val deliveryMode: SurfaceDeliveryMode? = null,
     val deliveryReason: String? = null,
     val frame: Long = 0,
-    val expectedTile: Int? = null,
-    val ackedTile: Int? = null
+    val surfaceReady: Boolean = false
 )

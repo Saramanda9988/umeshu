@@ -41,7 +41,7 @@ static void win_error(const char *operation)
 static int check_child(void)
 {
     char path[32768];
-    char command[] = "stage0_probe --child";
+    char command[] = "pe_probe --child";
     SECURITY_ATTRIBUTES inherit = {sizeof(inherit), NULL, TRUE};
     HANDLE reader = NULL, writer = NULL, input = INVALID_HANDLE_VALUE;
     STARTUPINFOA startup = {0};
@@ -135,7 +135,7 @@ int main(int argc, char **argv)
         return 0;
     }
     if (argc != 1) {
-        fputs("Usage: stage0_probe [--child]\n", stderr);
+        fputs("Usage: pe_probe [--child]\n", stderr);
         return 1;
     }
     setvbuf(stdout, NULL, _IONBF, 0);

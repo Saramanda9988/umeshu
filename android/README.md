@@ -1,32 +1,34 @@
-# Android 阶段 0 验证
+# Android 构建与真机验证
 
-`:umeshu` 提供 Kotlin AAR，`:stage0-app` 在独立的 `:stage0_renderer` 进程测试 CPU 和 Vulkan 对同一个 SurfaceView 的呈现。设备需要 Android 13 以上、`arm64-v8a`。首批验收覆盖骁龙 8 Gen 2、8 Gen 3 和至少两个品牌。
+`android/umeshu/` 中的 `:umeshu` 模块提供 Kotlin AAR、JNI 桥接和原生执行探针。`apps/mobile/` 中的 `:mobile` 应用（`io.umeshu.mobile`）采集设备信息并运行 native、x86 和 x64 探针。设备需要 Android 13 或更高版本并支持 `arm64-v8a`。首批验收覆盖骁龙 8 Gen 2、8 Gen 3 和至少两个品牌。
 
 ## 构建与安装
 
-准备 JDK 17、Android SDK Platform 35、Build Tools 34.0.0、Platform Tools、NDK 27.2.12479018、CMake 3.22.1。通过 `ANDROID_HOME` 或 `android/local.properties` 的 `sdk.dir` 指定 SDK。构建 PE 样本还需要两种目标的 MinGW-w64 或 llvm-mingw。从仓库根目录运行以下命令。
+准备 Python 3.11 或更高版本、JDK 17、Android SDK Platform 35、Build Tools 34.0.0、Platform Tools、NDK 27.2.12479018 和 CMake 3.22.1。设置 `ANDROID_HOME` 指向 SDK。Rust 需要 `aarch64-linux-android` 目标，`tests/pe-probe/` 中的探针需要支持 i686 与 x86_64 的 MinGW-w64 或 llvm-mingw。从仓库根目录运行以下命令。
 
 ```sh
-make -C tests/stage0-pe
-cd android
-./gradlew :umeshu:assembleDebug :stage0-app:assembleDebug
-adb install -r stage0-app/build/outputs/apk/debug/stage0-app-debug.apk
-adb shell am start -n io.umeshu.stage0/.Stage0Activity
+python3 tools/build_android.py check-env
+python3 tools/build_android.py pe-probes --out-dir target/pe-probe
+python3 tools/build_android.py rust-android
+(cd android && ./gradlew :umeshu:assembleDebug :mobile:assembleDebug :mobile:assembleRelease)
+adb install -r apps/mobile/build/outputs/apk/debug/mobile-debug.apk
+adb shell am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p io.umeshu.mobile
 ```
 
-Gradle 将 `target/stage0-pe/stage0_probe_{x86,x64}.exe` 放入 APK 的 `assets/stage0/`。如需使用 Rust 宿主几何库，可在构建 APK 前从仓库根目录执行 `python3 tools/build_stage0.py rust-android`。APK 安装时提取 JNI 库及可执行的 `libumeshu_stage0_exec_probe.so`。
+Gradle 将 `target/pe-probe/` 中的 `pe_probe_x86.exe` 和 `pe_probe_x64.exe` 打入 APK 的 `assets/probes/`。APK 的 `lib/arm64-v8a/` 包含 `libumeshu_host.so`、`libumeshu_android_jni.so` 和可执行的 `libumeshu_exec_probe.so`。未签名的发布包位于 `apps/mobile/build/outputs/apk/release/mobile-release-unsigned.apk`。
 
-## 准备执行环境
+## 准备 Wine 与 FEX
 
-把适配 Bionic 的 ARM64 Wine 加载器、wineserver 以及 `aarch64-unix/*.so` 原生 Unix 库分别以 `libwine_unix.so`、`libwineserver.so` 和 `libwine_<name>.so`（含 `libwine_ntdll.so`）放到 `stage0-app/src/main/jniLibs/arm64-v8a/` 后重新构建和安装。也会检查应用私有 `files/wine/bin/` 下的 `wine`、`wineserver`，其执行受设备策略约束。将匹配的 Wine PE/数据模块按原目录结构放在 `files/wine/`，并提供 `libwow64fex.dll` 和 `libarm64ecfex.dll`。如需比较 Turnip，可打包 `libvulkan_freedreno.so` 或把驱动及其依赖放入 `files/turnip/`。报告记录可发现的文件、驱动探测结果和实际执行输出。
+运行 x86 和 x64 探针需要面向 Bionic 构建的 ARM64 Wine 和对应的 FEX 翻译模块。GitHub Actions 的 `Android (arm64-v8a)` 工作流可选构建这两个组件。启用 `build_wine` 时，工作流将 Wine 加载器、wineserver 和全部 `aarch64-unix/*.so` 复制到 `apps/mobile/src/main/jniLibs/arm64-v8a/` 后再构建 APK。加载器名为 `libwine_unix.so`，服务端名为 `libwineserver.so`，其余库在原文件名前加 `libwine_`（例如 `libwine_ntdll.so`）。
+
+将匹配的 Wine PE 和数据模块按安装目录结构放在应用私有的 `files/wine/` 下。将 `libwow64fex.dll` 和 `libarm64ecfex.dll` 放入 `files/fex/`，分别用于运行 x86 和 x64 程序。
 
 ## 真机验证与导出
 
-1. 对照 HUD 中的宿主与绘图 PID，在不同色块点击，核对预期与确认的编号。API 34 及以上优先交付原生 AParcel，API 33 使用 Java Surface。交付记录包含所用方式与回退原因。
-2. 在 CPU、Vulkan 下分别点 **Capture & Export Report**。测试 **Recreate Surface**、横竖屏旋转、切后台再返回。检查旧代 `release` 的 `acknowledged`、下一代首帧和 PNG。比较 Turnip 时选择 Vulkan 并打开 **Turnip**。
-3. 点 **Run Exec Probe**，等待 native、x86、x64 三项结果后再次导出。缺少 Wine、FEX 或 PE 资产时，对应项显示 `NOT_STAGED`。每次运行使用独立 prefix，完整 stdout/stderr 位于报告列出的应用私有 `runDir`。
-4. 拉取报告及截图。每份 JSON 包含本次会话的交付、生命周期、触点、生产者切换、执行结果和历次截图路径。
+在应用中运行执行探针并导出报告。JSON 的 `device` 对象包含设备型号、Android API 级别和 GPU 信息。`execution` 对象记录 `native`、`x86` 和 `x64` 各自的 `outcome`。缺少 Wine、FEX 或 PE 资产时，对应探针报告 `NOT_STAGED`。
+
+从仓库根目录拉取 `/sdcard/Android/data/io.umeshu.mobile/files/reports/` 中的 JSON。命令将报告保存到 `target/harness/` 下带时间戳的目录，并打印每份报告的设备信息和探针结果。连接多台设备时可用 `--serial` 选择设备。
 
 ```sh
-adb pull /sdcard/Android/data/io.umeshu.stage0/files/stage0-reports/ ./stage0-reports/
+python3 tools/build_android.py collect-device
 ```

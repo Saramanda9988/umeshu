@@ -1,339 +1,223 @@
 package io.umeshu.runtime
 
-import android.content.ComponentName
 import android.content.Context
-import android.content.Intent
-import android.content.ServiceConnection
 import android.os.Build
-import android.os.Handler
-import android.os.IBinder
-import android.os.Looper
 import android.os.RemoteException
-import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import io.umeshu.runtime.UmeshuHostBridge as Host
 import io.umeshu.runtime.UmeshuProtocol as P
-import org.json.JSONObject
-import java.io.File
-import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
+/** Main-thread viewport. The session owner supplies a connected handle and destroys it after detach. */
 class UmeshuSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
-    var onSnapshot: (Stage0SurfaceSnapshot) -> Unit = {}
-    var onEvidence: (String, JSONObject) -> Unit = { _, _ -> }
-    var snapshot = Stage0SurfaceSnapshot()
-        private set(value) { field = value; onSnapshot(value) }
+    var onSnapshot: (SurfaceSnapshot) -> Unit = {}
+    var snapshot = SurfaceSnapshot()
+        private set(value) {
+            field = value
+            onSnapshot(value)
+        }
 
-    private val main = Handler(Looper.getMainLooper())
-    private val reader = Executors.newSingleThreadScheduledExecutor()
-    private var polling: java.util.concurrent.ScheduledFuture<*>? = null
-    // Serializes socket reads and handle destruction. The UI takes exclusive read ownership during release.
-    private val readLock = Any()
-    private var handle = 0L
-    private var service: ISurfaceDelivery? = null
-    private var bound = false
-    private var connected = false
+    private var session = 0L
+    private var delivery: ISurfaceDelivery? = null
     private var foreground = false
     private var closed = false
-    private var attached = false
-    private var surfaceReady = false
     private var epoch = 0
-    private val pendingTouches = ArrayDeque<JSONObject>()
     private val flags get() = if (snapshot.useTurnip) P.SURFACE_FLAG_USE_TURNIP else 0
-    private val connection = object : ServiceConnection {
-        override fun onServiceConnected(name: ComponentName, binder: IBinder) {
-            if (closed) return
-            service = ISurfaceDelivery.Stub.asInterface(binder)
-            connect()
-        }
-        override fun onServiceDisconnected(name: ComponentName) {
-            event("rendererDisconnected")
-            service = null
-            discardSession()
-        }
-        override fun onBindingDied(name: ComponentName) {
-            onServiceDisconnected(name)
-            if (bound) context.unbindService(this)
-            bound = false
-            if (!closed) bindRenderer()
-        }
-    }
+    private val viewport = IntArray(4)
+    private val pointer = IntArray(3)
+    private val ack = LongArray(8)
+    private val poll = Runnable { pollFrames() }
 
     init { holder.addCallback(this) }
 
-    override fun onAttachedToWindow() {
-        super.onAttachedToWindow()
-        bindRenderer()
+    fun attachSession(handle: Long, surfaceDelivery: ISurfaceDelivery? = null, rendererPid: Int? = null) {
+        check(!closed) { "Viewport is closed" }
+        require(handle != 0L) { "Expected a connected host session" }
+        detachSession()
+        session = handle
+        delivery = surfaceDelivery
+        snapshot = snapshot.copy(rendererPid = rendererPid, deliveryReason = null)
+        sendLifecycle(if (foreground) P.LIFECYCLE_RESUME_FOREGROUND else P.LIFECYCLE_PREPARE_BACKGROUND)
+        deliverSurface()
     }
 
-    private fun bindRenderer() {
-        if (!bound && !closed) {
-            bound = context.bindService(Intent(context, Stage0RendererService::class.java), connection, Context.BIND_AUTO_CREATE)
-            if (!bound) event("bindFailed")
-        }
+    fun detachSession() {
+        if (session == 0L) return
+        releaseSurface(P.RELEASE_SHUTDOWN)
+        session = 0L
+        delivery = null
+        snapshot = snapshot.copy(rendererPid = null, frame = 0)
     }
 
-    private fun connect() {
-        val remote = service ?: return
-        if (connected || closed) return
-        val socket = File(context.cacheDir, "s${System.nanoTime().toString(16)}").path
-        synchronized(readLock) { handle = Host.nativeCreateHostSession(socket, CONTENT_W, CONTENT_H) }
-        if (handle == 0L) { event("socketCreateFailed"); return }
-        try {
-            val pid = remote.rendererPid
-            val turnip = StagedRuntime(context).turnip?.path
-            val displayMode = display?.mode
-            val w = displayMode?.physicalWidth ?: width.coerceAtLeast(1)
-            val h = displayMode?.physicalHeight ?: height.coerceAtLeast(1)
-            val refresh = ((display?.refreshRate ?: 60f) * 1000).toInt()
-            val started = remote.startSession(socket, turnip)
-            val result = if (started) Host.nativeAcceptRenderer(handle, w, h, refresh, 1500) else -1
-            if (!started || result != pid || pid == android.os.Process.myPid()) {
-                event("handshakeFailed", "socketPidOrError" to result, "binderPid" to pid, "started" to started)
-                stopSession()
-                return
-            }
-            snapshot = snapshot.copy(rendererPid = pid)
-            synchronized(readLock) { connected = true }
-            event("connected", "rendererPid" to pid)
-            lifecycle(if (foreground) P.LIFECYCLE_RESUME_FOREGROUND else P.LIFECYCLE_PREPARE_BACKGROUND)
-            attachSurface()
-        } catch (e: RemoteException) {
-            event("connectionError", "error" to e.toString())
-            stopSession()
-        }
+    override fun surfaceCreated(holder: SurfaceHolder) {
+        snapshot = snapshot.copy(surfaceReady = true)
     }
 
-    override fun surfaceCreated(holder: SurfaceHolder) = replaceSurface()
-    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = replaceSurface()
-    private fun replaceSurface() {
-        if (closed) return
-        release(P.RELEASE_RECREATED)
-        surfaceReady = true
-        nextGeneration()
-        attachSurface()
-    }
-
-    private fun nextGeneration() {
-        snapshot = snapshot.copy(generation = generations.incrementAndGet(), deliveryMode = null, deliveryReason = null,
-            frame = 0, expectedTile = null, ackedTile = null)
-        event("generation", "width" to holder.surfaceFrame.width(), "height" to holder.surfaceFrame.height())
-    }
-
-    private fun attachSurface() {
-        val remote = service ?: return
-        val surface = holder.surface
-        if (!connected || !foreground || !surfaceReady || attached || !surface.isValid) return
-        val w = holder.surfaceFrame.width()
-        val h = holder.surfaceFrame.height()
-        if (w <= 0 || h <= 0 || !Host.nativeSetViewSize(handle, width, height, IntArray(4))) return
-        val generation = snapshot.generation
-        val producer = snapshot.backend.id
-        var mode = SurfaceDeliveryMode.BinderJavaSurface
-        var reason = "API ${Build.VERSION.SDK_INT} uses Java Surface delivery"
-        try {
-            if (Build.VERSION.SDK_INT >= 34) {
-                try {
-                    val endpoint = remote.nativeWindowBinder
-                    if (endpoint == null) reason = "Native Binder endpoint unavailable" else {
-                        val rc = Host.nativeDeliverWindowViaAParcel(endpoint, surface, generation, w, h, producer, flags)
-                        if (rc == 0) { mode = SurfaceDeliveryMode.BinderAParcel; reason = "AParcel accepted" }
-                        else reason = "AParcel returned $rc"
-                    }
-                } catch (e: RemoteException) { reason = "Native endpoint: $e" }
-            }
-            if (mode == SurfaceDeliveryMode.BinderJavaSurface) {
-                val rc = remote.deliverJavaSurface(surface, generation, w, h, producer, flags)
-                if (rc != 0) {
-                    snapshot = snapshot.copy(deliveryReason = "$reason; Java Surface returned $rc")
-                    event("deliveryFailed", "reason" to snapshot.deliveryReason)
-                    return
-                }
-            }
-            attached = true
-            snapshot = snapshot.copy(deliveryMode = mode, deliveryReason = reason)
-            val rc = Host.nativeSendSurfaceDelivered(handle, generation, w, h, producer, mode.id, flags)
-            event("delivery", "mode" to mode.name, "reason" to reason, "status" to rc)
-            if (rc != 0) release(P.RELEASE_RECREATED)
-        } catch (e: RemoteException) {
-            event("deliveryFailed", "reason" to reason, "error" to e.toString())
-            stopSession()
-        }
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        releaseSurface(P.RELEASE_RECREATED)
+        snapshot = snapshot.copy(width = width, height = height, surfaceReady = holder.surface.isValid)
+        deliverSurface()
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
-        surfaceReady = false
-        release(P.RELEASE_DESTROYED)
+        releaseSurface(P.RELEASE_DESTROYED)
+        snapshot = snapshot.copy(surfaceReady = false, width = 0, height = 0)
     }
 
-    private fun release(reason: Int) {
-        if (!attached) return
-        attached = false
-        while (pendingTouches.isNotEmpty()) finishTouch(null, "released")
-        val gen = snapshot.generation
-        var released: SurfaceAck? = null
-        var binderStatus: Int?
-        val sendStatus: Int
-        synchronized(readLock) {
-            sendStatus = Host.nativeSendSurfaceRelease(handle, gen, reason)
-            binderStatus = try { service?.releaseSurface(gen, reason) } catch (_: RemoteException) { null }
-            val deadline = SystemClock.elapsedRealtime() + 500
-            while (sendStatus == 0) {
-                val remaining = (deadline - SystemClock.elapsedRealtime()).toInt()
-                if (remaining <= 0) break
-                val ack = readAck(remaining) ?: break
-                if (ack.generation == gen && ack.state == P.ACK_RELEASED && ack.rendererPid == snapshot.rendererPid) {
-                    released = ack
-                    break
+    fun setBackend(backend: SurfaceBackend) = configure(backend, snapshot.useTurnip)
+    fun setUseTurnip(useTurnip: Boolean) = configure(snapshot.backend, useTurnip)
+
+    private fun configure(backend: SurfaceBackend, useTurnip: Boolean) {
+        if (closed || (snapshot.backend == backend && snapshot.useTurnip == useTurnip)) return
+        val replaceQueue = snapshot.deliveryMode != null && snapshot.backend != backend
+        releaseSurface(P.RELEASE_PRODUCER_SWITCH)
+        snapshot = snapshot.copy(backend = backend, useTurnip = useTurnip)
+        if (session != 0L) Host.nativeSendProducerSwitch(session, snapshot.generation, backend.id, flags)
+        if (replaceQueue && visibility == VISIBLE) {
+            // A CPU window can retain its BufferQueue connection after unlock. Give the new
+            // producer a fresh queue and deliver it from the replacement holder callback.
+            snapshot = snapshot.copy(surfaceReady = false)
+            visibility = INVISIBLE
+            postOnAnimation { postOnAnimation { if (!closed && visibility == INVISIBLE) visibility = VISIBLE } }
+        } else {
+            deliverSurface()
+        }
+    }
+
+    fun onForeground() {
+        if (closed || foreground) return
+        foreground = true
+        sendLifecycle(P.LIFECYCLE_RESUME_FOREGROUND)
+        deliverSurface()
+    }
+
+    fun onBackground() {
+        if (!foreground) return
+        foreground = false
+        sendLifecycle(P.LIFECYCLE_PREPARE_BACKGROUND)
+        releaseSurface(P.RELEASE_BACKGROUND)
+    }
+
+    private fun sendLifecycle(command: Int) {
+        if (session != 0L) Host.nativeSendLifecycleCmd(session, command, ++epoch)
+    }
+
+    private fun deliverSurface() {
+        val surface = holder.surface
+        val w = snapshot.width
+        val h = snapshot.height
+        if (session == 0L || !foreground || !snapshot.surfaceReady || !surface.isValid ||
+            w <= 0 || h <= 0 || snapshot.deliveryMode != null) return
+        if (!Host.nativeSetViewSize(session, width, height, viewport)) return
+        val remote = delivery ?: return
+        val generation = generations.incrementAndGet()
+        val producer = snapshot.backend.id
+        snapshot = snapshot.copy(generation = generation, frame = 0, deliveryReason = null)
+        var mode = SurfaceDeliveryMode.BinderJavaSurface
+        var reason = "API ${Build.VERSION.SDK_INT} uses Java Surface delivery"
+        if (Build.VERSION.SDK_INT >= 34) {
+            try {
+                val status = remote.nativeWindowBinder?.let {
+                    Host.nativeDeliverWindowViaAParcel(it, surface, generation, w, h, producer, flags)
                 }
+                when (status) {
+                    0 -> { mode = SurfaceDeliveryMode.BinderAParcel; reason = "AParcel accepted" }
+                    null -> reason = "Native Binder endpoint unavailable"
+                    else -> reason = "AParcel returned $status"
+                }
+            } catch (e: RemoteException) { reason = "Native Binder endpoint failed ($e)" }
+        }
+        if (mode == SurfaceDeliveryMode.BinderJavaSurface) {
+            try {
+                val status = remote.deliverJavaSurface(surface, generation, w, h, producer, flags)
+                if (status != 0) {
+                    snapshot = snapshot.copy(deliveryReason = "$reason. Java Surface returned $status")
+                    return
+                }
+            } catch (e: RemoteException) {
+                snapshot = snapshot.copy(deliveryReason = "$reason. Java Surface failed ($e)")
+                return
             }
         }
-        event("release", "reason" to reason, "socketStatus" to sendStatus, "binderStatus" to binderStatus,
-            "acknowledged" to (released != null), "lastFrame" to released?.frameNumber, "ackStatus" to released?.statusCode)
-        if (binderStatus != 0 || released?.statusCode != 0) stopSession()
-    }
-
-    fun switchProducer(target: SurfaceBackend, useTurnip: Boolean) {
-        if (closed || (target == snapshot.backend && useTurnip == snapshot.useTurnip)) return
-        val previous = snapshot.backend
-        val oldGeneration = snapshot.generation
-        release(P.RELEASE_PRODUCER_SWITCH)
-        snapshot = snapshot.copy(backend = target, useTurnip = useTurnip)
-        val rc = if (connected) Host.nativeSendProducerSwitch(handle, oldGeneration, target.id, flags) else null
-        event("producerSwitch", "from" to previous.name, "to" to target.name, "status" to rc)
-        if (surfaceReady) {
-            // Some CPU window implementations retain their BufferQueue API connection after unlock.
-            // Give the next producer a fresh queue and attach only from its SurfaceHolder callbacks.
-            surfaceReady = false
-            forceRecreateSurface()
+        val status = Host.nativeSendSurfaceDelivered(session, generation, w, h, producer, mode.id, flags)
+        snapshot = snapshot.copy(deliveryMode = mode, deliveryReason = reason)
+        if (status == 0) postOnAnimation(poll) else {
+            releaseSurface(P.RELEASE_RECREATED)
+            snapshot = snapshot.copy(deliveryReason = "Surface notification returned $status")
         }
-        if (!connected) connect()
     }
 
-    fun forceRecreateSurface() {
-        if (closed) return
-        visibility = INVISIBLE
-        // Let SurfaceView process the hidden traversal before requesting its replacement.
-        postOnAnimation { postOnAnimation { if (!closed) visibility = VISIBLE } }
+    private fun releaseSurface(reason: Int) {
+        if (snapshot.deliveryMode == null) return
+        removeCallbacks(poll)
+        val generation = snapshot.generation
+        Host.nativeSendSurfaceRelease(session, generation, reason)
+        val error = try {
+            delivery?.releaseSurface(generation, reason)?.takeIf { it != 0 }?.let { "Surface release returned $it" }
+        } catch (e: RemoteException) { "Surface release failed ($e)" }
+        snapshot = snapshot.copy(deliveryMode = null, deliveryReason = error, frame = 0)
+        if (error != null) {
+            // The previous producer may still own the queue. Require the owner to reconnect.
+            delivery = null
+            session = 0L
+            snapshot = snapshot.copy(rendererPid = null)
+        }
+    }
+
+    private fun pollFrames() {
+        if (snapshot.deliveryMode == null) return
+        var frame = snapshot.frame
+        for (i in 0 until 32) {
+            val result = Host.nativePollSurfaceAck(session, 0, ack)
+            if (result == 0) break
+            if (result < 0) {
+                detachSession()
+                snapshot = snapshot.copy(deliveryReason = "Surface acknowledgement returned $result")
+                return
+            }
+            if (result != 1) continue // JNI consumed a stale acknowledgement.
+            val current = SurfaceAck(ack[2].toInt(), ack[3].toInt(), ack[4].toInt(), ack[5].toInt(), ack[1], ack[7].toInt())
+            if (current.generation != snapshot.generation || current.producer != snapshot.backend.id ||
+                (snapshot.rendererPid != null && current.rendererPid != snapshot.rendererPid)) continue
+            if (current.state == P.ACK_FAILED || current.statusCode != 0) {
+                releaseSurface(P.RELEASE_RECREATED)
+                snapshot = snapshot.copy(deliveryReason = "Renderer failed (${current.statusCode})")
+                return
+            }
+            if (current.state == P.ACK_FRAME_PRESENTED) frame = maxOf(frame, current.frameNumber)
+        }
+        if (frame != snapshot.frame) snapshot = snapshot.copy(frame = frame)
+        if (snapshot.deliveryMode != null) postOnAnimation(poll)
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (!attached || !foreground) return false
+        if (session == 0L || !foreground || !snapshot.surfaceReady ||
+            (delivery != null && snapshot.deliveryMode == null)) return false
         val kind = when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> P.INPUT_MOUSE_DOWN
             MotionEvent.ACTION_MOVE -> P.INPUT_POINTER_MOVE
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> P.INPUT_MOUSE_UP
             else -> return true
         }
-        val mapped = IntArray(3)
-        if (Host.nativeMapTouch(handle, event.x, event.y, mapped)) {
-            val rc = Host.nativeSendInputEvent(handle, kind, mapped[0], mapped[1], if (kind == P.INPUT_POINTER_MOVE) 0 else 1,
-                if (kind == P.INPUT_MOUSE_DOWN) 1 else 0)
-            // The renderer presents once on attach, then on down or a tile change, in socket order.
-            if (kind == P.INPUT_MOUSE_DOWN || snapshot.expectedTile != mapped[2]) {
-                val after = maxOf(1L, snapshot.frame, pendingTouches.lastOrNull()?.getLong("expectedFrame") ?: 0L)
-                val touch = JSONObject().put("generation", snapshot.generation).put("kind", kind).put("viewX", event.x.toDouble())
-                    .put("viewY", event.y.toDouble()).put("contentX", mapped[0]).put("contentY", mapped[1])
-                    .put("expectedTile", mapped[2]).put("expectedFrame", after + 1).put("sendStatus", rc)
-                if (rc == 0) pendingTouches.addLast(touch) else onEvidence("touch", touch.put("result", "sendFailed"))
-            }
-            snapshot = snapshot.copy(expectedTile = mapped[2])
+        if (Host.nativeMapTouch(session, event.x, event.y, pointer)) {
+            Host.nativeSendInputEvent(session, kind, pointer[0], pointer[1],
+                if (kind == P.INPUT_POINTER_MOVE) 0 else 1, if (kind == P.INPUT_MOUSE_DOWN) 1 else 0)
         }
         if (event.actionMasked == MotionEvent.ACTION_UP) performClick()
         return true
     }
+
     override fun performClick(): Boolean { super.performClick(); return true }
 
-    private fun finishTouch(ack: SurfaceAck?, result: String) {
-        val touch = pendingTouches.removeFirstOrNull() ?: return
-        touch.put("result", result).put("ackedTile", ack?.activeTile ?: JSONObject.NULL)
-            .put("ackFrame", ack?.frameNumber ?: JSONObject.NULL)
-        onEvidence("touch", touch)
-    }
-
-    private fun readAck(timeout: Int): SurfaceAck? {
-        val a = LongArray(8)
-        if (Host.nativePollSurfaceAck(handle, timeout, a) <= 0) return null
-        return SurfaceAck(a[2].toInt(), a[3].toInt(), a[4].toInt(), a[5].toInt(), a[1], a[6].toInt(), a[7].toInt())
-    }
-
-    private fun poll() {
-        synchronized(readLock) {
-            if (!connected) return
-            val session = handle
-            repeat(32) {
-                val ack = readAck(0) ?: return
-                main.post { if (connected && handle == session && attached && ack.generation == snapshot.generation &&
-                    ack.rendererPid == snapshot.rendererPid && ack.producer == snapshot.backend.id) applyAck(ack) }
-            }
-        }
-    }
-
-    private fun applyAck(ack: SurfaceAck) {
-        if (ack.state == P.ACK_FRAME_PRESENTED && ack.frameNumber >= snapshot.frame) {
-            snapshot = snapshot.copy(frame = ack.frameNumber, ackedTile = ack.activeTile)
-            pendingTouches.firstOrNull()?.let {
-                if (ack.frameNumber >= it.getLong("expectedFrame")) {
-                    finishTouch(ack, if (ack.activeTile == it.getInt("expectedTile")) "matched" else "mismatch")
-                }
-            }
-        } else event("surfaceAck", "state" to ack.state, "frame" to ack.frameNumber, "status" to ack.statusCode)
-    }
-
-    fun onHostResume() {
-        if (closed) return
-        foreground = true
-        if (polling == null) polling = reader.scheduleWithFixedDelay(::poll, 0, 12, TimeUnit.MILLISECONDS)
-        if (connected) { lifecycle(P.LIFECYCLE_RESUME_FOREGROUND); attachSurface() } else connect()
-    }
-    fun onHostPause() {
-        foreground = false
-        polling?.cancel(false)
-        polling = null
-        if (connected) lifecycle(P.LIFECYCLE_PREPARE_BACKGROUND)
-        if (attached) { release(P.RELEASE_BACKGROUND); nextGeneration() }
-    }
-    private fun lifecycle(command: Int) {
-        val rc = Host.nativeSendLifecycleCmd(handle, command, ++epoch)
-        event("lifecycle", "command" to command, "epoch" to epoch, "status" to rc)
-    }
     fun close() {
         if (closed) return
         closed = true
+        detachSession()
         holder.removeCallback(this)
-        release(P.RELEASE_SHUTDOWN)
-        if (connected) lifecycle(P.LIFECYCLE_REQUEST_SHUTDOWN)
-        stopSession()
-        reader.shutdownNow()
-        if (bound) { context.unbindService(connection); bound = false }
-        service = null
+        snapshot = snapshot.copy(surfaceReady = false, width = 0, height = 0)
     }
-    private fun stopSession() {
-        try { service?.shutdown() } catch (e: RemoteException) { event("shutdownError", "error" to e.toString()) }
-        discardSession()
-    }
-    private fun discardSession() {
-        synchronized(readLock) {
-            connected = false
-            if (handle != 0L) Host.nativeDestroyHostSession(handle)
-            handle = 0
-        }
-        attached = false
-        while (pendingTouches.isNotEmpty()) finishTouch(null, "disconnected")
-        snapshot = snapshot.copy(rendererPid = null, deliveryMode = null)
-    }
-    private fun event(name: String, vararg fields: Pair<String, Any?>) {
-        val data = JSONObject().put("generation", snapshot.generation).put("producer", snapshot.backend.name)
-            .put("useTurnip", snapshot.useTurnip)
-        fields.forEach { (key, value) -> data.put(key, value ?: JSONObject.NULL) }
-        onEvidence(name, data)
-    }
-    companion object {
-        private val generations = AtomicInteger()
-        private const val CONTENT_W = 1280
-        private const val CONTENT_H = 720
-    }
+
+    private companion object { val generations = AtomicInteger() }
 }

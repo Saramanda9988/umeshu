@@ -1,4 +1,4 @@
-name: Stage 0 Android (arm64-v8a)
+name: Android (arm64-v8a)
 
 on:
   workflow_dispatch:
@@ -20,7 +20,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: stage0-android-${{ github.ref }}
+  group: android-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -31,7 +31,7 @@ env:
 
 jobs:
   pe-probes:
-    name: Build Stage 0 PE probes (x86 & x64)
+    name: Build PE probes (x86 & x64)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -43,16 +43,16 @@ jobs:
 
       - name: Build and verify x86/x64 console PE probes
         run: |
-          python3 tools/build_stage0.py pe-probes --out-dir target/stage0-pe
-          ls -la target/stage0-pe
+          python3 tools/build_android.py pe-probes --out-dir target/pe-probe
+          ls -la target/pe-probe
 
       - name: Upload PE probes
         uses: actions/upload-artifact@v4
         with:
-          name: stage0-pe-probes
+          name: umeshu-pe-probes
           path: |
-            target/stage0-pe/stage0_probe_x86.exe
-            target/stage0-pe/stage0_probe_x64.exe
+            target/pe-probe/pe_probe_x86.exe
+            target/pe-probe/pe_probe_x64.exe
           if-no-files-found: error
 
   rust-host-arm64:
@@ -89,7 +89,7 @@ jobs:
 
       - name: Cross-compile libumeshu_host.so for arm64-v8a
         run: |
-          python3 tools/build_stage0.py rust-android
+          python3 tools/build_android.py rust-android
           SO="android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_host.so"
           readelf -h "${SO}" | grep -E "Class:|Machine:"
           readelf -h "${SO}" | grep -q "AArch64"
@@ -151,20 +151,20 @@ jobs:
           export JOBS="$(nproc)"
           python3 tools/upstream.py fetch --component fex
           python3 tools/upstream.py verify-pins
-          python3 tools/build_stage0.py wine-fex-plan
-          sh target/stage0-build/scripts/build_fex_pe.sh
-          mkdir -p target/stage0-artifacts/fex
-          cp target/stage0-build/fex.*/wow64fex/Bin/libwow64fex.dll target/stage0-artifacts/fex/
-          cp target/stage0-build/fex.*/arm64ecfex/Bin/libarm64ecfex.dll target/stage0-artifacts/fex/
-          ls -lh target/stage0-artifacts/fex/
+          python3 tools/build_android.py wine-fex-plan
+          sh target/android-build/scripts/build_fex_pe.sh
+          mkdir -p target/android-artifacts/fex
+          cp target/android-build/fex.*/wow64fex/Bin/libwow64fex.dll target/android-artifacts/fex/
+          cp target/android-build/fex.*/arm64ecfex/Bin/libarm64ecfex.dll target/android-artifacts/fex/
+          ls -lh target/android-artifacts/fex/
 
       - name: Upload FEX PE DLLs
         uses: actions/upload-artifact@v4
         with:
-          name: stage0-fex-pe-arm64
+          name: umeshu-fex-pe-arm64
           path: |
-            target/stage0-artifacts/fex/libwow64fex.dll
-            target/stage0-artifacts/fex/libarm64ecfex.dll
+            target/android-artifacts/fex/libwow64fex.dll
+            target/android-artifacts/fex/libarm64ecfex.dll
           if-no-files-found: error
 
   wine-android-arm64:
@@ -243,21 +243,21 @@ jobs:
           export JOBS="$(nproc)"
           python3 tools/upstream.py fetch --component wine
           python3 tools/upstream.py verify-pins
-          python3 tools/build_stage0.py wine-fex-plan
-          sh target/stage0-build/scripts/build_wine_android.sh
-          WINE_WORK="$(ls -d target/stage0-build/wine.* | head -n 1)"
+          python3 tools/build_android.py wine-fex-plan
+          sh target/android-build/scripts/build_wine_android.sh
+          WINE_WORK="$(ls -d target/android-build/wine.* | head -n 1)"
           export PATH="/tmp/llvm-mingw/bin:${PATH}"
           make -s -C "${WINE_WORK}/android" install
-          mkdir -p target/stage0-artifacts/wine/jniLibs/arm64-v8a
-          cp "${WINE_WORK}/android/loader/wine" target/stage0-artifacts/wine/jniLibs/arm64-v8a/libwine_unix.so
-          cp "${WINE_WORK}/android/server/wineserver" target/stage0-artifacts/wine/jniLibs/arm64-v8a/libwineserver.so
+          mkdir -p target/android-artifacts/wine/jniLibs/arm64-v8a
+          cp "${WINE_WORK}/android/loader/wine" target/android-artifacts/wine/jniLibs/arm64-v8a/libwine_unix.so
+          cp "${WINE_WORK}/android/server/wineserver" target/android-artifacts/wine/jniLibs/arm64-v8a/libwineserver.so
           for so in "${WINE_WORK}/install/lib/wine/aarch64-unix/"*.so; do
             [ -f "${so}" ] || continue
-            cp "${so}" "target/stage0-artifacts/wine/jniLibs/arm64-v8a/libwine_$(basename "${so}")"
+            cp "${so}" "target/android-artifacts/wine/jniLibs/arm64-v8a/libwine_$(basename "${so}")"
           done
-          test -f target/stage0-artifacts/wine/jniLibs/arm64-v8a/libwine_ntdll.so
-          tar -C "${WINE_WORK}/install" -czf target/stage0-artifacts/wine/wine-android-arm64-v8a.tar.gz .
-          ls -lh target/stage0-artifacts/wine/ target/stage0-artifacts/wine/jniLibs/arm64-v8a/
+          test -f target/android-artifacts/wine/jniLibs/arm64-v8a/libwine_ntdll.so
+          tar -C "${WINE_WORK}/install" -czf target/android-artifacts/wine/wine-android-arm64-v8a.tar.gz .
+          ls -lh target/android-artifacts/wine/ target/android-artifacts/wine/jniLibs/arm64-v8a/
 
       - name: Report Wine ccache and disk usage
         if: always()
@@ -277,14 +277,14 @@ jobs:
       - name: Upload Wine Android arm64-v8a artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: stage0-wine-android-arm64
+          name: umeshu-wine-android-arm64
           path: |
-            target/stage0-artifacts/wine/jniLibs/arm64-v8a/*.so
-            target/stage0-artifacts/wine/wine-android-arm64-v8a.tar.gz
+            target/android-artifacts/wine/jniLibs/arm64-v8a/*.so
+            target/android-artifacts/wine/wine-android-arm64-v8a.tar.gz
           if-no-files-found: error
 
-  stage0-app-arm64:
-    name: Build Stage 0 AAR & APK (arm64-v8a)
+  mobile-app-arm64:
+    name: Build Android AAR & mobile APK (arm64-v8a)
     runs-on: ubuntu-24.04
     needs: [pe-probes, rust-host-arm64, fex-pe-arm64, wine-android-arm64]
     if: ${{ !failure() && !cancelled() && needs.pe-probes.result == 'success' && needs.rust-host-arm64.result == 'success' }}
@@ -314,8 +314,8 @@ jobs:
       - name: Download PE probes
         uses: actions/download-artifact@v4
         with:
-          name: stage0-pe-probes
-          path: target/stage0-pe
+          name: umeshu-pe-probes
+          path: target/pe-probe
 
       - name: Download libumeshu_host.so (arm64-v8a)
         uses: actions/download-artifact@v4
@@ -327,26 +327,26 @@ jobs:
         if: ${{ needs.wine-android-arm64.result == 'success' }}
         uses: actions/download-artifact@v4
         with:
-          name: stage0-wine-android-arm64
-          path: target/stage0-wine-download
+          name: umeshu-wine-android-arm64
+          path: target/wine-download
 
       - name: Copy staged Wine binaries for APK packaging
         if: ${{ needs.wine-android-arm64.result == 'success' }}
         run: |
-          mkdir -p android/stage0-app/src/main/jniLibs/arm64-v8a
-          cp target/stage0-wine-download/jniLibs/arm64-v8a/*.so android/stage0-app/src/main/jniLibs/arm64-v8a/
-          test -f android/stage0-app/src/main/jniLibs/arm64-v8a/libwine_ntdll.so
+          mkdir -p apps/mobile/src/main/jniLibs/arm64-v8a
+          cp target/wine-download/jniLibs/arm64-v8a/*.so apps/mobile/src/main/jniLibs/arm64-v8a/
+          test -f apps/mobile/src/main/jniLibs/arm64-v8a/libwine_ntdll.so
 
-      - name: Build :umeshu AAR and :stage0-app APK (arm64-v8a only)
+      - name: Build :umeshu AAR and :mobile APK (arm64-v8a only)
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew --no-daemon :umeshu:assembleDebug :stage0-app:assembleDebug :stage0-app:assembleRelease
+          ./gradlew --no-daemon :umeshu:assembleDebug :mobile:assembleDebug :mobile:assembleRelease
 
-      - name: Verify APK contains arm64-v8a native libs and Stage 0 PE assets
+      - name: Verify APK contains arm64-v8a native libs and PE probe assets
         run: |
-          APK="android/stage0-app/build/outputs/apk/debug/stage0-app-debug.apk"
-          unzip -l "${APK}" > target/apk-contents.txt
+          APK="apps/mobile/build/outputs/apk/debug/mobile-debug.apk"
+          unzip -Z1 "${APK}" > target/apk-contents.txt
           cat target/apk-contents.txt
           # Ensure only arm64-v8a native ABI is packaged
           if grep -E "lib/(armeabi-v7a|x86|x86_64)/" target/apk-contents.txt; then
@@ -356,18 +356,17 @@ jobs:
           for entry in \
             "lib/arm64-v8a/libumeshu_host.so" \
             "lib/arm64-v8a/libumeshu_android_jni.so" \
-            "lib/arm64-v8a/libumeshu_stage0_renderer.so" \
-            "lib/arm64-v8a/libumeshu_stage0_exec_probe.so" \
-            "assets/stage0/stage0_probe_x86.exe" \
-            "assets/stage0/stage0_probe_x64.exe"; do
-            grep -q "${entry}" target/apk-contents.txt || { echo "Missing ${entry} in APK" >&2; exit 1; }
+            "lib/arm64-v8a/libumeshu_exec_probe.so" \
+            "assets/probes/pe_probe_x86.exe" \
+            "assets/probes/pe_probe_x64.exe"; do
+            grep -Fxq "${entry}" target/apk-contents.txt || { echo "Missing ${entry} in APK" >&2; exit 1; }
           done
           if [ "${{ needs.wine-android-arm64.result }}" = "success" ]; then
             for entry in \
               "lib/arm64-v8a/libwine_unix.so" \
               "lib/arm64-v8a/libwineserver.so" \
               "lib/arm64-v8a/libwine_ntdll.so"; do
-              grep -q "${entry}" target/apk-contents.txt || { echo "Missing ${entry} in APK" >&2; exit 1; }
+              grep -Fxq "${entry}" target/apk-contents.txt || { echo "Missing ${entry} in APK" >&2; exit 1; }
             done
           fi
 
@@ -378,12 +377,12 @@ jobs:
           path: android/umeshu/build/outputs/aar/umeshu-debug.aar
           if-no-files-found: error
 
-      - name: Upload Stage 0 App APKs (arm64-v8a)
+      - name: Upload mobile APKs (arm64-v8a)
         uses: actions/upload-artifact@v4
         with:
-          name: stage0-app-arm64-v8a
+          name: umeshu-mobile-arm64-v8a
           path: |
-            android/stage0-app/build/outputs/apk/debug/stage0-app-debug.apk
-            android/stage0-app/build/outputs/apk/release/stage0-app-release-unsigned.apk
+            apps/mobile/build/outputs/apk/debug/mobile-debug.apk
+            apps/mobile/build/outputs/apk/release/mobile-release-unsigned.apk
             target/apk-contents.txt
           if-no-files-found: error

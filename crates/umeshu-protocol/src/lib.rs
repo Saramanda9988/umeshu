@@ -161,10 +161,10 @@ pub enum ClientRole {
     VulkanWsi = 2,
     /// Wine `wineaaudio.drv` 音频驱动。
     WineAAudioDrv = 3,
-    /// 阶段 0 独立跨进程显示原型（GDI CPU 缓冲与 Vulkan 交换链测试生产者）。
-    Stage0Renderer = 4,
-    /// 阶段 0 独立 `execve` 执行探测进程。
-    Stage0ExecProbe = 5,
+    /// 独立跨进程渲染器（GDI CPU 缓冲或 Vulkan 交换链生产者）。
+    ExternalRenderer = 4,
+    /// 独立 `execve` 运行时探测进程。
+    ExecProbe = 5,
 }
 
 impl ClientRole {
@@ -175,8 +175,8 @@ impl ClientRole {
             1 => Some(Self::WineAndroidDrv),
             2 => Some(Self::VulkanWsi),
             3 => Some(Self::WineAAudioDrv),
-            4 => Some(Self::Stage0Renderer),
-            5 => Some(Self::Stage0ExecProbe),
+            4 => Some(Self::ExternalRenderer),
+            5 => Some(Self::ExecProbe),
             _ => None,
         }
     }
