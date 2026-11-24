@@ -3,8 +3,8 @@ From: Umeshu Contributors <umeshu@local>
 Date: Tue, 24 Nov 2026 00:00:00 +0800
 Subject: [PATCH] wineandroid.drv: fix Wine 11.0 Android Bionic build
 
-Fix four build issues in wineandroid.drv when cross-compiling Wine 11.0
-for aarch64-linux-android with Android NDK Clang:
+Fix five build issues in wineandroid.drv when cross-compiling Wine 11.0
+for aarch64-linux-android with Android NDK Clang and llvm-mingw Clang:
 
 1. Remove the stale `BOOL fullscreen` parameter from the
    `ANDROID_WindowPosChanged` prototype in `android.h` so it matches
@@ -14,15 +14,19 @@ for aarch64-linux-android with Android NDK Clang:
    longer has a definition (would fail linking under `-Wl,-z,defs`).
 3. Remove the unused `update_gl_drawable()` helper in `opengl.c` which
    calls win32u's internal static `set_window_opengl_drawable()`.
-4. Drop `EXTRA_TARGETS = wine-debug.apk` from `Makefile.in`; Umeshu
+4. Cast `android_start_device` through `UINT_PTR` when assigning to
+   `UINT64 start_device_callback` in `dllmain.c` (fixes `-Wint-conversion`
+   under Clang when building PE targets).
+5. Drop `EXTRA_TARGETS = wine-debug.apk` from `Makefile.in`; Umeshu
    packages its own Android app and Wine's legacy Gradle 2.2.1 script
    cannot build on modern toolchains.
 ---
  dlls/wineandroid.drv/Makefile.in | 2 --
  dlls/wineandroid.drv/android.h   | 3 +--
+ dlls/wineandroid.drv/dllmain.c   | 2 +-
  dlls/wineandroid.drv/init.c      | 1 -
  dlls/wineandroid.drv/opengl.c    | 8 --------
- 4 files changed, 1 insertion(+), 13 deletions(-)
+ 5 files changed, 2 insertions(+), 14 deletions(-)
 
 diff --git a/dlls/wineandroid.drv/Makefile.in b/dlls/wineandroid.drv/Makefile.in
 index c927100c369..51673e20737 100644
@@ -55,6 +59,18 @@ index 99123a6f357..f82734525f7 100644
                                        const struct window_rects *new_rects, struct window_surface *surface );
  extern ANativeWindow *get_client_window( HWND hwnd );
  extern BOOL has_client_surface( HWND hwnd );
+diff --git a/dlls/wineandroid.drv/dllmain.c b/dlls/wineandroid.drv/dllmain.c
+index c47ec434b5c..679565a0b3a 100644
+--- a/dlls/wineandroid.drv/dllmain.c
++++ b/dlls/wineandroid.drv/dllmain.c
+@@ -123,5 +123,5 @@ BOOL WINAPI DllMain( HINSTANCE inst, DWORD reason, LPVOID reserved )
+     if (__wine_init_unix_call()) return FALSE;
+
+     params.register_window_callback = register_window_callback;
+-    params.start_device_callback = android_start_device;
++    params.start_device_callback = (UINT_PTR)android_start_device;
+     return !ANDROID_CALL( init, &params );
+ }
 diff --git a/dlls/wineandroid.drv/init.c b/dlls/wineandroid.drv/init.c
 index 2e94173c859..fb7a56cb32e 100644
 --- a/dlls/wineandroid.drv/init.c
