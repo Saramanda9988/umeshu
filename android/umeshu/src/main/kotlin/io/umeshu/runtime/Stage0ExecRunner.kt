@@ -110,15 +110,9 @@ class Stage0ExecRunner(private val context: Context) {
         }
         val prefix = File(runDir, "prefix-$arch")
         val system32 = File(prefix, "drive_c/windows/system32")
-        val translators = JSONObject()
         try {
-            check(system32.mkdirs()) { "Could not create $system32" }
-            // Wine can run native-width initialization helpers even when the requested PE is x86.
-            for ((source, name) in listOf("libwow64fex.dll" to "xtajit.dll", "libarm64ecfex.dll" to "xtajit64.dll")) {
-                staged.find(source)?.let { translators.put(source, it.copyTo(File(system32, name)).path) }
-            }
+            check(prefix.mkdirs()) { "Could not create $prefix" }
         } catch (e: Exception) { return info.put("outcome", ExecOutcome.LAUNCH_FAILURE.name).put("reason", e.toString()) }
-        info.put("translatorModules", translators)
         val env = mapOf("WINEPREFIX" to prefix.path, "WINELOADER" to wine.path, "WINESERVER" to server.path,
             "WINEUNIXLIBDIR" to staged.nativeDir.path,
             "WINE_DLL_DIR" to File(staged.wineDir, "lib/wine").path,
@@ -133,6 +127,19 @@ class Stage0ExecRunner(private val context: Context) {
         info.put("serverStart", start.json())
         try {
             if (start.exit != 0 || start.error != null) return info.put("outcome", ExecOutcome.LAUNCH_FAILURE.name)
+            // Initialize the prefix before placing FEX translators so wineboot does not overwrite
+            // xtajit64.dll with Wine 11.0's stub implementation.
+            val init = command(listOf(wine.path, "wineboot", "--init"), env, 60)
+            info.put("prefixInit", init.json())
+            if (init.exit != 0 || init.error != null) return info.put("outcome", ExecOutcome.LAUNCH_FAILURE.name)
+            val translators = JSONObject()
+            try {
+                if (!system32.isDirectory) check(system32.mkdirs()) { "Could not create $system32" }
+                for ((source, dllName) in listOf("libwow64fex.dll" to "xtajit.dll", "libarm64ecfex.dll" to "xtajit64.dll")) {
+                    staged.find(source)?.let { translators.put(source, it.copyTo(File(system32, dllName), overwrite = true).path) }
+                }
+            } catch (e: Exception) { return info.put("outcome", ExecOutcome.LAUNCH_FAILURE.name).put("reason", e.toString()) }
+            info.put("translatorModules", translators)
             val cmd = command(listOf(wine.path, exe.path), env, 90)
             val loaded = cmd.stderr.lineSequence().filter { it.contains("loaddll:", ignoreCase = true) }.distinct().toList()
             return info.put("command", cmd.json()).put("loadedModules", JSONArray(loaded)).put("outcome", classify(cmd, arch).name)
