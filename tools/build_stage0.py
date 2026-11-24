@@ -261,7 +261,7 @@ CC="$cc" CXX="$cxx" \
     "$src/configure" --build="$(sh "$src/tools/config.guess")" --host=aarch64-linux-android \
     --with-wine-tools="$work/host" --with-mingw=clang \
     --enable-archs="${WINE_ARCHS:-i386,aarch64,arm64ec}" --disable-tests --without-x --without-freetype \
-    --prefix="$work/install"
+    --prefix="$work/install" --exec-prefix="$work/install"
 make -s -j"${JOBS:-2}" loader/wine server/wineserver
 make -s -j"${JOBS:-2}" all
 '''

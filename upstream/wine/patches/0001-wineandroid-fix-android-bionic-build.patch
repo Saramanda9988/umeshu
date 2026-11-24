@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Umeshu Contributors <umeshu@local>
+Date: Tue, 24 Nov 2026 00:00:00 +0800
+Subject: [PATCH] wineandroid.drv: fix Wine 11.0 Android Bionic build
+
+Fix four build issues in wineandroid.drv when cross-compiling Wine 11.0
+for aarch64-linux-android with Android NDK Clang:
+
+1. Remove the stale `BOOL fullscreen` parameter from the
+   `ANDROID_WindowPosChanged` prototype in `android.h` so it matches
+   `user_driver_funcs.pWindowPosChanged` in `include/wine/gdi_driver.h`
+   and the implementation in `window.c`.
+2. Remove the dead `drawable_mutex` declaration/initialization that no
+   longer has a definition (would fail linking under `-Wl,-z,defs`).
+3. Remove the unused `update_gl_drawable()` helper in `opengl.c` which
+   calls win32u's internal static `set_window_opengl_drawable()`.
+4. Drop `EXTRA_TARGETS = wine-debug.apk` from `Makefile.in`; Umeshu
+   packages its own Android app and Wine's legacy Gradle 2.2.1 script
+   cannot build on modern toolchains.
+---
+ dlls/wineandroid.drv/Makefile.in | 2 --
+ dlls/wineandroid.drv/android.h   | 3 +--
+ dlls/wineandroid.drv/init.c      | 1 -
+ dlls/wineandroid.drv/opengl.c    | 8 --------
+ 4 files changed, 1 insertion(+), 13 deletions(-)
+
+diff --git a/dlls/wineandroid.drv/Makefile.in b/dlls/wineandroid.drv/Makefile.in
+index c927100c369..51673e20737 100644
+--- a/dlls/wineandroid.drv/Makefile.in
++++ b/dlls/wineandroid.drv/Makefile.in
+@@ -12,5 +12,3 @@ SOURCES = \
+ 	opengl.c \
+ 	window.c \
+ 	wine.svg
+-
+-EXTRA_TARGETS = wine-debug.apk
+diff --git a/dlls/wineandroid.drv/android.h b/dlls/wineandroid.drv/android.h
+index 99123a6f357..f82734525f7 100644
+--- a/dlls/wineandroid.drv/android.h
++++ b/dlls/wineandroid.drv/android.h
+@@ -53,7 +53,6 @@ DECL_FUNCPTR( ANativeWindow_release );
+  * OpenGL driver
+  */
+
+-extern pthread_mutex_t drawable_mutex;
+ extern UINT ANDROID_OpenGLInit( UINT version, const struct opengl_funcs *opengl_funcs, const struct opengl_driver_funcs **driver_funcs );
+
+
+@@ -95,7 +94,7 @@ extern UINT ANDROID_ShowWindow( HWND hwnd, INT cmd, RECT *rect, UINT swp );
+ extern LRESULT ANDROID_WindowMessage( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp );
+ extern BOOL ANDROID_WindowPosChanging( HWND hwnd, UINT swp_flags, BOOL shaped, const struct window_rects *rects );
+ extern BOOL ANDROID_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_rect, struct window_surface **surface );
+-extern void ANDROID_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UINT swp_flags, BOOL fullscreen,
++extern void ANDROID_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UINT swp_flags,
+                                       const struct window_rects *new_rects, struct window_surface *surface );
+ extern ANativeWindow *get_client_window( HWND hwnd );
+ extern BOOL has_client_surface( HWND hwnd );
+diff --git a/dlls/wineandroid.drv/init.c b/dlls/wineandroid.drv/init.c
+index 2e94173c859..fb7a56cb32e 100644
+--- a/dlls/wineandroid.drv/init.c
++++ b/dlls/wineandroid.drv/init.c
+@@ -537,7 +537,6 @@ static HRESULT android_init( void *arg )
+
+     pthread_mutexattr_init( &attr );
+     pthread_mutexattr_settype( &attr, PTHREAD_MUTEX_RECURSIVE );
+-    pthread_mutex_init( &drawable_mutex, &attr );
+     pthread_mutex_init( &win_data_mutex, &attr );
+     pthread_mutexattr_destroy( &attr );
+
+diff --git a/dlls/wineandroid.drv/opengl.c b/dlls/wineandroid.drv/opengl.c
+index f3c8f886b68..224d8623d58 100644
+--- a/dlls/wineandroid.drv/opengl.c
++++ b/dlls/wineandroid.drv/opengl.c
+@@ -75,14 +75,6 @@ static void android_drawable_destroy( struct opengl_drawable *base )
+     release_ioctl_window( gl->window );
+ }
+
+-void update_gl_drawable( HWND hwnd )
+-{
+-    /* clear any cached opengl drawable */
+-    set_window_opengl_drawable( hwnd, NULL, TRUE );
+-    set_window_opengl_drawable( hwnd, NULL, FALSE );
+-    NtUserRedrawWindow( hwnd, NULL, 0, RDW_INVALIDATE | RDW_ERASE );
+-}
+-
+ static BOOL android_surface_create( HWND hwnd, int format, struct opengl_drawable **drawable )
+ {
+     struct gl_drawable *gl;
+--
+2.47.0
