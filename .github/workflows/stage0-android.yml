@@ -251,6 +251,11 @@ jobs:
           mkdir -p target/stage0-artifacts/wine/jniLibs/arm64-v8a
           cp "${WINE_WORK}/android/loader/wine" target/stage0-artifacts/wine/jniLibs/arm64-v8a/libwine_unix.so
           cp "${WINE_WORK}/android/server/wineserver" target/stage0-artifacts/wine/jniLibs/arm64-v8a/libwineserver.so
+          for so in "${WINE_WORK}/install/lib/wine/aarch64-unix/"*.so; do
+            [ -f "${so}" ] || continue
+            cp "${so}" "target/stage0-artifacts/wine/jniLibs/arm64-v8a/libwine_$(basename "${so}")"
+          done
+          test -f target/stage0-artifacts/wine/jniLibs/arm64-v8a/libwine_ntdll.so
           tar -C "${WINE_WORK}/install" -czf target/stage0-artifacts/wine/wine-android-arm64-v8a.tar.gz .
           ls -lh target/stage0-artifacts/wine/ target/stage0-artifacts/wine/jniLibs/arm64-v8a/
 
@@ -274,8 +279,7 @@ jobs:
         with:
           name: stage0-wine-android-arm64
           path: |
-            target/stage0-artifacts/wine/jniLibs/arm64-v8a/libwine_unix.so
-            target/stage0-artifacts/wine/jniLibs/arm64-v8a/libwineserver.so
+            target/stage0-artifacts/wine/jniLibs/arm64-v8a/*.so
             target/stage0-artifacts/wine/wine-android-arm64-v8a.tar.gz
           if-no-files-found: error
 
@@ -330,8 +334,8 @@ jobs:
         if: ${{ needs.wine-android-arm64.result == 'success' }}
         run: |
           mkdir -p android/stage0-app/src/main/jniLibs/arm64-v8a
-          cp target/stage0-wine-download/jniLibs/arm64-v8a/libwine_unix.so android/stage0-app/src/main/jniLibs/arm64-v8a/
-          cp target/stage0-wine-download/jniLibs/arm64-v8a/libwineserver.so android/stage0-app/src/main/jniLibs/arm64-v8a/
+          cp target/stage0-wine-download/jniLibs/arm64-v8a/*.so android/stage0-app/src/main/jniLibs/arm64-v8a/
+          test -f android/stage0-app/src/main/jniLibs/arm64-v8a/libwine_ntdll.so
 
       - name: Build :umeshu AAR and :stage0-app APK (arm64-v8a only)
         working-directory: android
@@ -358,6 +362,14 @@ jobs:
             "assets/stage0/stage0_probe_x64.exe"; do
             grep -q "${entry}" target/apk-contents.txt || { echo "Missing ${entry} in APK" >&2; exit 1; }
           done
+          if [ "${{ needs.wine-android-arm64.result }}" = "success" ]; then
+            for entry in \
+              "lib/arm64-v8a/libwine_unix.so" \
+              "lib/arm64-v8a/libwineserver.so" \
+              "lib/arm64-v8a/libwine_ntdll.so"; do
+              grep -q "${entry}" target/apk-contents.txt || { echo "Missing ${entry} in APK" >&2; exit 1; }
+            done
+          fi
 
       - name: Upload :umeshu AAR (arm64-v8a)
         uses: actions/upload-artifact@v4

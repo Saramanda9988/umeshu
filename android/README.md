@@ -18,7 +18,7 @@ Gradle 将 `target/stage0-pe/stage0_probe_{x86,x64}.exe` 放入 APK 的 `assets/
 
 ## 准备执行环境
 
-把适配 Bionic 的 ARM64 Wine 加载器和 wineserver 分别以 `libwine_unix.so`、`libwineserver.so` 放到 `stage0-app/src/main/jniLibs/arm64-v8a/` 后重新构建和安装。也会检查应用私有 `files/wine/bin/` 下的 `wine`、`wineserver`，其执行受设备策略约束。将匹配的 Wine 模块按原目录结构放在 `files/wine/`，并提供 `libwow64fex.dll` 和 `libarm64ecfex.dll`。如需比较 Turnip，可打包 `libvulkan_freedreno.so` 或把驱动及其依赖放入 `files/turnip/`。报告记录可发现的文件、驱动探测结果和实际执行输出。
+把适配 Bionic 的 ARM64 Wine 加载器、wineserver 以及 `aarch64-unix/*.so` 原生 Unix 库分别以 `libwine_unix.so`、`libwineserver.so` 和 `libwine_<name>.so`（含 `libwine_ntdll.so`）放到 `stage0-app/src/main/jniLibs/arm64-v8a/` 后重新构建和安装。也会检查应用私有 `files/wine/bin/` 下的 `wine`、`wineserver`，其执行受设备策略约束。将匹配的 Wine PE/数据模块按原目录结构放在 `files/wine/`，并提供 `libwow64fex.dll` 和 `libarm64ecfex.dll`。如需比较 Turnip，可打包 `libvulkan_freedreno.so` 或把驱动及其依赖放入 `files/turnip/`。报告记录可发现的文件、驱动探测结果和实际执行输出。
 
 ## 真机验证与导出
 

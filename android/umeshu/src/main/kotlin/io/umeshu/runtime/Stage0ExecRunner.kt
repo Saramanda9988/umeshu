@@ -120,6 +120,10 @@ class Stage0ExecRunner(private val context: Context) {
         } catch (e: Exception) { return info.put("outcome", ExecOutcome.LAUNCH_FAILURE.name).put("reason", e.toString()) }
         info.put("translatorModules", translators)
         val env = mapOf("WINEPREFIX" to prefix.path, "WINELOADER" to wine.path, "WINESERVER" to server.path,
+            "WINEUNIXLIBDIR" to staged.nativeDir.path,
+            "WINE_DLL_DIR" to File(staged.wineDir, "lib/wine").path,
+            "WINE_DATA_DIR" to File(staged.wineDir, "share/wine").path,
+            "WINEDLLOVERRIDES" to "mscoree,mshtml,winemenubuilder.exe=d",
             "TMPDIR" to context.cacheDir.path, "HOME" to context.filesDir.path,
             "LD_LIBRARY_PATH" to "${staged.nativeDir}:${File(staged.wineDir, "lib")}", "WINEDEBUG" to "+loaddll",
             "WINEDLLPATH" to listOfNotNull(fex.parent, File(staged.wineDir, "lib/wine").path).joinToString(":"))
