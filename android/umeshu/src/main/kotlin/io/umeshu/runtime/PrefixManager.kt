@@ -1,0 +1,227 @@
+package io.umeshu.runtime
+
+import android.content.Context
+import android.system.ErrnoException
+import android.system.Os
+import java.io.File
+import java.io.RandomAccessFile
+import java.nio.file.Files
+import java.util.concurrent.TimeUnit
+
+class PrefixManager(private val context: Context, private val checkCancelled: () -> Unit = {}) {
+    private val staged get() = StagedRuntime(context)
+
+    fun prefixDir(id: String): File {
+        val name = id.replace(Regex("[^a-zA-Z0-9._-]"), "").takeUnless { it.isEmpty() || it == "." || it == ".." }
+        return File(File(context.filesDir, "prefixes"), name ?: "default")
+    }
+
+    fun buildWineEnv(prefix: File, profile: GameProfile, socketPath: String? = null, extraDebug: String? = null): Map<String, String> {
+        val runtime = staged
+        val modules = File(runtime.wineDir, "lib/wine")
+        val overrides = linkedMapOf<String, String>()
+        fun merge(spec: String) {
+            for (entry in spec.split(';')) {
+                if ('=' !in entry) continue
+                for (name in entry.substringBefore('=').split(',')) {
+                    if (name.isNotBlank()) overrides[name.trim().lowercase()] = entry.substringAfter('=').trim()
+                }
+            }
+        }
+        merge(profile.winedlloverrides)
+        val disabled = listOf("mscoree", "mshtml", "winemenubuilder.exe")
+        disabled.forEach(overrides::remove)
+        if (profile.graphics == "cnc_ddraw" && runtime.ensureCncDdraw() != null) overrides["ddraw"] = "n,b"
+        val wineOverrides = overrides.entries.map { (name, mode) -> "$name=$mode" } + "${disabled.joinToString(",")}=d"
+        val dllPath = listOfNotNull(runtime.fexDir, runtime.find(translator(profile.arch))?.parentFile,
+            modules, File(prefix, "umeshu-overrides").takeIf { it.isDirectory }).distinct()
+        return buildMap {
+            put("WINEPREFIX", prefix.path)
+            put("WINESERVER", checkNotNull(runtime.wineserver) { "Stage the Wine server before launch" }.path)
+            put("WINELOADER", checkNotNull(runtime.wine) { "Stage the Wine loader before launch" }.path)
+            put("WINEUNIXLIBDIR", runtime.nativeDir.path)
+            put("WINE_DLL_DIR", modules.path)
+            put("WINE_DATA_DIR", File(runtime.wineDir, "share/wine").path)
+            put("LD_LIBRARY_PATH", "${runtime.nativeDir}:${File(runtime.wineDir, "lib")}")
+            put("WINEDLLPATH", dllPath.joinToString(":"))
+            put("WINEDLLOVERRIDES", wineOverrides.joinToString(";"))
+            put("TMPDIR", context.cacheDir.path)
+            put("HOME", context.filesDir.path)
+            put("LC_ALL", profile.wineLcAll)
+            put("FEX_TSOENABLED", if (profile.fexTsoEnabled) "1" else "0")
+            put("WINEDEBUG", extraDebug ?: "-all,err+all")
+            if (socketPath != null) put("UMESHU_HOST_SOCKET", socketPath)
+        }
+    }
+
+    private fun translator(arch: String) = when (arch) {
+        "x86" -> "libwow64fex.dll"
+        "x64" -> "libarm64ecfex.dll"
+        else -> error("Unsupported executable architecture $arch")
+    }
+
+    fun ensureReady(prefix: File, profile: GameProfile, logDir: File, onProgress: (String) -> Unit = {}): Result<Unit> = runCatching {
+        val runtime = staged
+        val required = translator(profile.arch)
+        check(runtime.find(required) != null) { "Stage $required in ${runtime.fexDir}" }
+        val env = buildWineEnv(prefix, profile)
+        Files.createDirectories(prefix.toPath())
+        Files.createDirectories(logDir.toPath())
+        val stamp = File(prefix, ".umeshu-prefix-v1")
+        val registry = File(prefix, "system.reg")
+        val initialize = !stamp.isFile || !registry.isFile
+        val system32 = File(prefix, "drive_c/windows/system32")
+        fun installTranslators() {
+            Files.createDirectories(system32.toPath())
+            for ((source, name) in listOf("libwow64fex.dll" to "xtajit.dll", "libarm64ecfex.dll" to "xtajit64.dll")) {
+                val dll = runtime.find(source) ?: continue
+                val target = File(system32, name)
+                if (initialize || !target.isFile || target.length() != dll.length()) copyDll(dll, target)
+            }
+        }
+        if (initialize) {
+            Files.deleteIfExists(stamp.toPath())
+            onProgress("Initializing Wine prefix")
+            try {
+                runCommand(listOf(env.getValue("WINESERVER"), "-p60"), env, prefix, File(logDir, "wineserver-init.log"), 10)
+                runCommand(listOf(env.getValue("WINELOADER"), "wineboot", "--init"), env, prefix, File(logDir, "wineboot.log"), 90)
+                // Wine 11 installs its own xtajit64.dll during wineboot.
+                installTranslators()
+                onProgress("Configuring fonts and audio")
+                configureFonts(prefix, env, logDir)
+            } finally { killWineServer(prefix, env) }
+            check(registry.isFile) { "Wine did not create $registry. See $logDir/wineboot.log" }
+            stamp.writeText("1\n")
+        } else {
+            onProgress("Checking Wine translators")
+            installTranslators()
+        }
+        configureCncDdraw(prefix, profile)
+    }
+
+    private fun copyDll(source: File, target: File) {
+        val dir = requireNotNull(target.parentFile)
+        Files.createDirectories(dir.toPath())
+        val temp = File.createTempFile(".dll-", null, dir)
+        try {
+            source.inputStream().use { input -> temp.outputStream().use { input.copyTo(it) } }
+            Os.rename(temp.path, target.path)
+        } finally { temp.delete() }
+    }
+
+    private fun configureCncDdraw(prefix: File, profile: GameProfile) {
+        if (profile.graphics != "cnc_ddraw") return
+        val dll = staged.ensureCncDdraw() ?: return
+        copyDll(dll, File(prefix, "umeshu-overrides/ddraw.dll"))
+        if (profile.arch == "x86") copyDll(dll, File(prefix, "drive_c/windows/syswow64/ddraw.dll"))
+        val ini = File(profile.gameDir, "ddraw.ini")
+        if (!ini.exists()) ini.writeText("[ddraw]\nrenderer=gdi\nwindowed=true\nfullscreen=false\nborder=false\nmaintas=true\nvsync=false\nmaxfps=60\n")
+    }
+
+    private fun configureFonts(prefix: File, env: Map<String, String>, logDir: File) {
+        val system = File("/system/fonts")
+        val latin = File(system, "Roboto-Regular.ttf").takeIf { it.canRead() }
+        val packaged = staged.fontsDir.walkTopDown().filter { it.isFile && it.extension.lowercase() in setOf("ttf", "otf", "ttc") }
+        val cjk = listOf("NotoSansCJK-Regular.ttc", "NotoSerifCJK-Regular.ttc", "DroidSansFallback.ttf")
+            .map { File(system, it) }.firstOrNull { it.canRead() } ?: packaged.sortedBy { it.path }.firstOrNull() ?: latin
+        val windows = File(prefix, "drive_c/windows")
+        val fonts = windows.listFiles()?.firstOrNull { it.isDirectory && it.name.equals("Fonts", ignoreCase = true) }
+            ?: File(windows, "Fonts")
+        Files.createDirectories(fonts.toPath())
+        fun link(source: File, name: String): String {
+            val target = File(fonts, "$name.${source.extension.lowercase()}")
+            Files.deleteIfExists(target.toPath())
+            try { Os.symlink(source.path, target.path) } catch (_: ErrnoException) { source.copyTo(target) }
+            return target.name
+        }
+        val reg = File(prefix, "umeshu-setup.reg")
+        val text = buildString {
+            appendLine("Windows Registry Editor Version 5.00")
+            if (cjk != null) {
+                val file = link(cjk, "umeshu_cjk")
+                if (latin != null && latin != cjk) link(latin, "umeshu_latin")
+                val family = when (cjk.name) {
+                    "NotoSansCJK-Regular.ttc" -> "Noto Sans CJK SC"
+                    "NotoSerifCJK-Regular.ttc" -> "Noto Serif CJK SC"
+                    "DroidSansFallback.ttf" -> "Droid Sans Fallback"
+                    "Roboto-Regular.ttf" -> "Roboto"
+                    else -> fontFamily(cjk) ?: cjk.nameWithoutExtension
+                }
+                val aliases = listOf("MS Shell Dlg", "MS Shell Dlg 2", "MS Gothic", "MS PGothic", "MS UI Gothic", "MS Mincho",
+                    "SimSun", "NSimSun", "SimHei", "Microsoft YaHei", "Tahoma", "Arial")
+                val key = "HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion"
+                appendLine("\n[$key\\FontSubstitutes]")
+                val escaped = family.replace("\\", "\\\\").replace("\"", "\\\"")
+                aliases.forEach { appendLine("\"$it\"=\"$escaped\"") }
+                // FontLink values are REG_MULTI_SZ containing a filename and a TTC face name.
+                val value = "$file,$family\u0000\u0000".toByteArray(Charsets.UTF_16LE).joinToString(",") { "%02x".format(it) }
+                appendLine("\n[$key\\FontLink\\SystemLink]")
+                aliases.forEach { appendLine("\"$it\"=hex(7):$value") }
+            }
+            appendLine("\n[HKEY_CURRENT_USER\\Software\\Wine\\Drivers]")
+            appendLine("\"Audio\"=\"aaudio\"")
+        }
+        reg.writeText(0xfeff.toChar() + text.replace("\n", "\r\n"), Charsets.UTF_16LE)
+        val log = File(logDir, "regedit.log")
+        try {
+            runCommand(listOf(env.getValue("WINELOADER"), "regedit", "/S", "Z:" + reg.absolutePath.replace('/', '\\')), env, prefix, log, 30)
+        } catch (e: java.io.IOException) { log.appendText("\n$e\n") }
+    }
+
+    // Read the Unicode family name of the first face in an imported OpenType font or collection.
+    private fun fontFamily(file: File): String? = runCatching {
+        RandomAccessFile(file, "r").use { font ->
+            var face = 0L
+            if (font.readInt() == 0x74746366) { // ttcf
+                font.seek(12)
+                face = font.readInt().toLong() and 0xffffffffL
+            }
+            font.seek(face + 4)
+            val tables = font.readUnsignedShort()
+            for (i in 0 until tables) {
+                font.seek(face + 12 + 16L * i)
+                if (font.readInt() != 0x6e616d65) continue // name
+                font.readInt()
+                val table = font.readInt().toLong() and 0xffffffffL
+                font.seek(table + 2)
+                val count = font.readUnsignedShort()
+                val strings = table + font.readUnsignedShort()
+                for (j in 0 until count) {
+                    font.seek(table + 6 + 12L * j)
+                    val platform = font.readUnsignedShort()
+                    font.skipBytes(4)
+                    val name = font.readUnsignedShort()
+                    val length = font.readUnsignedShort()
+                    val offset = font.readUnsignedShort()
+                    if (name == 1 && platform in listOf(0, 3) && length in 2..512) {
+                        font.seek(strings + offset)
+                        val bytes = ByteArray(length).also(font::readFully)
+                        return@use String(bytes, Charsets.UTF_16BE).takeIf { it.isNotBlank() && it.none(Char::isISOControl) }
+                    }
+                }
+                break
+            }
+            null
+        }
+    }.getOrNull()
+
+    fun killWineServer(prefix: File, env: Map<String, String>) {
+        runCatching { runCommand(listOf(env.getValue("WINESERVER"), "-k"), env, prefix, File("/dev/null"), 5, cancellable = false) }
+    }
+
+    internal fun runCommand(args: List<String>, env: Map<String, String>, dir: File, log: File, seconds: Long, cancellable: Boolean = true) {
+        val builder = ProcessBuilder(args).directory(dir).redirectInput(File("/dev/null")).redirectErrorStream(true).redirectOutput(log)
+        builder.environment().putAll(env)
+        val process = builder.start()
+        try {
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(seconds)
+            while (!process.waitFor(250, TimeUnit.MILLISECONDS)) {
+                if (cancellable) checkCancelled()
+                if (System.nanoTime() >= deadline) throw java.io.IOException("${args.joinToString(" ")} timed out after ${seconds}s. See $log")
+            }
+            if (process.exitValue() != 0) throw java.io.IOException("${args.joinToString(" ")} exited with ${process.exitValue()}. See $log")
+        } finally {
+            if (process.isAlive) process.destroyForcibly().waitFor(2, TimeUnit.SECONDS)
+        }
+    }
+}

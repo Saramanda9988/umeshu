@@ -31,7 +31,7 @@ env:
 
 jobs:
   pe-probes:
-    name: Build PE probes (x86 & x64)
+    name: Build PE probes (x86 & x64) and cnc-ddraw (x86)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -53,6 +53,31 @@ jobs:
           path: |
             target/pe-probe/pe_probe_x86.exe
             target/pe-probe/pe_probe_x64.exe
+          if-no-files-found: error
+
+      - name: Build and verify x86/x64 GDI probes
+        run: python3 tools/build_android.py gdi-probes --out-dir target/gdi-probe
+
+      - name: Upload GDI probes
+        uses: actions/upload-artifact@v4
+        with:
+          name: umeshu-gdi-probes
+          path: |
+            target/gdi-probe/gdi_probe_x86.exe
+            target/gdi-probe/gdi_probe_x64.exe
+          if-no-files-found: error
+
+      - name: Fetch pinned cnc-ddraw source and build x86 DirectDraw DLL
+        run: |
+          python3 tools/upstream.py fetch --component cnc-ddraw
+          python3 tools/upstream.py verify-pins
+          python3 tools/build_android.py cnc-ddraw --out-dir target/cnc-ddraw
+
+      - name: Upload cnc-ddraw
+        uses: actions/upload-artifact@v4
+        with:
+          name: umeshu-cnc-ddraw
+          path: target/cnc-ddraw/ddraw.dll
           if-no-files-found: error
 
   rust-host-arm64:
@@ -255,7 +280,9 @@ jobs:
             [ -f "${so}" ] || continue
             cp "${so}" "target/android-artifacts/wine/jniLibs/arm64-v8a/libwine_$(basename "${so}")"
           done
-          test -f target/android-artifacts/wine/jniLibs/arm64-v8a/libwine_ntdll.so
+          test -s target/android-artifacts/wine/jniLibs/arm64-v8a/libwine_ntdll.so
+          test -s target/android-artifacts/wine/jniLibs/arm64-v8a/libwine_wineandroid.so
+          test -s target/android-artifacts/wine/jniLibs/arm64-v8a/libwine_wineaaudio.so
           tar -C "${WINE_WORK}/install" -czf target/android-artifacts/wine/wine-android-arm64-v8a.tar.gz .
           ls -lh target/android-artifacts/wine/ target/android-artifacts/wine/jniLibs/arm64-v8a/
 
@@ -317,6 +344,18 @@ jobs:
           name: umeshu-pe-probes
           path: target/pe-probe
 
+      - name: Download GDI probes
+        uses: actions/download-artifact@v4
+        with:
+          name: umeshu-gdi-probes
+          path: target/gdi-probe
+
+      - name: Download cnc-ddraw
+        uses: actions/download-artifact@v4
+        with:
+          name: umeshu-cnc-ddraw
+          path: target/cnc-ddraw
+
       - name: Download libumeshu_host.so (arm64-v8a)
         uses: actions/download-artifact@v4
         with:
@@ -343,7 +382,7 @@ jobs:
           chmod +x gradlew
           ./gradlew --no-daemon :umeshu:assembleDebug :mobile:assembleDebug :mobile:assembleRelease
 
-      - name: Verify APK contains arm64-v8a native libs and PE probe assets
+      - name: Verify APK contains arm64-v8a native libraries, probes and DirectDraw
         run: |
           APK="apps/mobile/build/outputs/apk/debug/mobile-debug.apk"
           unzip -Z1 "${APK}" > target/apk-contents.txt
@@ -358,14 +397,19 @@ jobs:
             "lib/arm64-v8a/libumeshu_android_jni.so" \
             "lib/arm64-v8a/libumeshu_exec_probe.so" \
             "assets/probes/pe_probe_x86.exe" \
-            "assets/probes/pe_probe_x64.exe"; do
+            "assets/probes/pe_probe_x64.exe" \
+            "assets/probes/gdi_probe_x86.exe" \
+            "assets/probes/gdi_probe_x64.exe" \
+            "assets/runtime/ddraw.dll"; do
             grep -Fxq "${entry}" target/apk-contents.txt || { echo "Missing ${entry} in APK" >&2; exit 1; }
           done
           if [ "${{ needs.wine-android-arm64.result }}" = "success" ]; then
             for entry in \
               "lib/arm64-v8a/libwine_unix.so" \
               "lib/arm64-v8a/libwineserver.so" \
-              "lib/arm64-v8a/libwine_ntdll.so"; do
+              "lib/arm64-v8a/libwine_ntdll.so" \
+              "lib/arm64-v8a/libwine_wineandroid.so" \
+              "lib/arm64-v8a/libwine_wineaaudio.so"; do
               grep -Fxq "${entry}" target/apk-contents.txt || { echo "Missing ${entry} in APK" >&2; exit 1; }
             done
           fi

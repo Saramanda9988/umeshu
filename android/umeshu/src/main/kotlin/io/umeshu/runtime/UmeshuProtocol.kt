@@ -20,6 +20,9 @@ object UmeshuProtocol {
     const val INPUT_POINTER_MOVE = 1
     const val INPUT_MOUSE_DOWN = 2
     const val INPUT_MOUSE_UP = 3
+    const val INPUT_MOUSE_WHEEL = 4
+    const val INPUT_KEY_DOWN = 5
+    const val INPUT_KEY_UP = 6
     const val LIFECYCLE_RESUME_FOREGROUND = 1
     const val LIFECYCLE_PREPARE_BACKGROUND = 2
     const val LIFECYCLE_REQUEST_SHUTDOWN = 3
@@ -54,5 +57,8 @@ data class SurfaceSnapshot(
     val deliveryMode: SurfaceDeliveryMode? = null,
     val deliveryReason: String? = null,
     val frame: Long = 0,
-    val surfaceReady: Boolean = false
+    val surfaceReady: Boolean = false,
+    val contentWidth: Int = 0,
+    val contentHeight: Int = 0,
+    val peerCount: Int = 0
 )

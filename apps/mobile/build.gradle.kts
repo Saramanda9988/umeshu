@@ -24,14 +24,27 @@ android {
 }
 
 val stagePeAssets by tasks.registering(Sync::class) {
-    val probes = listOf("pe_probe_x86.exe", "pe_probe_x64.exe")
-    val bundled = fileTree("src/main/assets/probes") { include(probes) }
-    inputs.files(bundled)
-    from(rootProject.file("../target/pe-probe")) {
-        include(probes)
-        exclude { it.file.name in bundled.files.map { file -> file.name } }
+    val peProbes = listOf("pe_probe_x86.exe", "pe_probe_x64.exe")
+    val gdiProbes = listOf("gdi_probe_x86.exe", "gdi_probe_x64.exe")
+    val bundled = file("src/main/assets")
+    inputs.files(fileTree(bundled) {
+        include((peProbes + gdiProbes).map { "probes/$it" } + "runtime/ddraw.dll")
+    })
+    into(layout.buildDirectory.dir("generated/peAssets"))
+    into("probes") {
+        exclude { bundled.resolve("probes/${it.file.name}").isFile }
+        from(rootProject.file("../target/pe-probe")) { include(peProbes) }
+        from(rootProject.file("../target/gdi-probe")) { include(gdiProbes) }
+        from(rootProject.file("../tests/gdi-probe")) {
+            include(gdiProbes)
+            duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+        }
     }
-    into(layout.buildDirectory.dir("generated/peAssets/probes"))
+    from(rootProject.file("../target/cnc-ddraw")) {
+        into("runtime")
+        include("ddraw.dll")
+        exclude { bundled.resolve("runtime/ddraw.dll").isFile }
+    }
 }
 android.sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("generated/peAssets"))
 tasks.named("preBuild").configure { dependsOn(stagePeAssets) }

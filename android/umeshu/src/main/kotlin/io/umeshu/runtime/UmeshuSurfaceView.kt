@@ -3,6 +3,7 @@ package io.umeshu.runtime
 import android.content.Context
 import android.os.Build
 import android.os.RemoteException
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -30,7 +31,11 @@ class UmeshuSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
     private val ack = LongArray(8)
     private val poll = Runnable { pollFrames() }
 
-    init { holder.addCallback(this) }
+    init {
+        isFocusable = true
+        isFocusableInTouchMode = true
+        holder.addCallback(this)
+    }
 
     fun attachSession(handle: Long, surfaceDelivery: ISurfaceDelivery? = null, rendererPid: Int? = null) {
         check(!closed) { "Viewport is closed" }
@@ -48,7 +53,7 @@ class UmeshuSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
         releaseSurface(P.RELEASE_SHUTDOWN)
         session = 0L
         delivery = null
-        snapshot = snapshot.copy(rendererPid = null, frame = 0)
+        snapshot = snapshot.copy(rendererPid = null, frame = 0, contentWidth = 0, contentHeight = 0, peerCount = 0)
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
@@ -110,11 +115,19 @@ class UmeshuSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
         val h = snapshot.height
         if (session == 0L || !foreground || !snapshot.surfaceReady || !surface.isValid ||
             w <= 0 || h <= 0 || snapshot.deliveryMode != null) return
-        if (!Host.nativeSetViewSize(session, width, height, viewport)) return
-        val remote = delivery ?: return
+        val remote = delivery
+        if (remote != null && !Host.nativeSetViewSize(session, width, height, viewport)) return
         val generation = generations.incrementAndGet()
         val producer = snapshot.backend.id
-        snapshot = snapshot.copy(generation = generation, frame = 0, deliveryReason = null)
+        snapshot = snapshot.copy(generation = generation, frame = if (remote == null) snapshot.frame else 0, deliveryReason = null)
+        if (remote == null) {
+            val rc = Host.nativeAttachHostSurface(session, surface, generation, w, h, producer, flags)
+            if (rc == 0) {
+                snapshot = snapshot.copy(deliveryMode = SurfaceDeliveryMode.SharedAhbFallback)
+                postOnAnimation(poll)
+            } else snapshot = snapshot.copy(deliveryReason = "Host surface attach returned $rc")
+            return
+        }
         var mode = SurfaceDeliveryMode.BinderJavaSurface
         var reason = "API ${Build.VERSION.SDK_INT} uses Java Surface delivery"
         if (Build.VERSION.SDK_INT >= 34) {
@@ -153,6 +166,11 @@ class UmeshuSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
         if (snapshot.deliveryMode == null) return
         removeCallbacks(poll)
         val generation = snapshot.generation
+        if (delivery == null) {
+            val rc = Host.nativeDetachHostSurface(session, generation, reason)
+            snapshot = snapshot.copy(deliveryMode = null, deliveryReason = if (rc == 0) null else "Host surface detach returned $rc")
+            return
+        }
         Host.nativeSendSurfaceRelease(session, generation, reason)
         val error = try {
             delivery?.releaseSurface(generation, reason)?.takeIf { it != 0 }?.let { "Surface release returned $it" }
@@ -168,6 +186,27 @@ class UmeshuSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
 
     private fun pollFrames() {
         if (snapshot.deliveryMode == null) return
+        if (delivery == null) {
+            if (!Host.nativeGetHostSnapshot(session, ack)) {
+                detachSession()
+                return
+            }
+            if (ack[5].toInt() == snapshot.generation) {
+                val frame = ack[0]
+                val w = ack[1].toInt()
+                val h = ack[2].toInt()
+                val pid = ack[3].toInt().takeIf { it > 0 }
+                val count = ack[4].toInt()
+                val error = if (ack[6].toInt() == P.ACK_FAILED || ack[7] != 0L) "Renderer failed (${ack[7]})" else null
+                if (snapshot.frame != frame || snapshot.contentWidth != w || snapshot.contentHeight != h ||
+                    snapshot.rendererPid != pid || snapshot.peerCount != count || snapshot.deliveryReason != error) {
+                    snapshot = snapshot.copy(frame = frame, contentWidth = w, contentHeight = h, rendererPid = pid,
+                        peerCount = count, deliveryReason = error)
+                }
+            }
+            if (snapshot.deliveryMode != null) postOnAnimation(poll)
+            return
+        }
         var frame = snapshot.frame
         for (i in 0 until 32) {
             val result = Host.nativePollSurfaceAck(session, 0, ack)
@@ -193,8 +232,8 @@ class UmeshuSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (session == 0L || !foreground || !snapshot.surfaceReady ||
-            (delivery != null && snapshot.deliveryMode == null)) return false
+        if (session == 0L || !foreground || !snapshot.surfaceReady || snapshot.deliveryMode == null) return false
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) requestFocus()
         val kind = when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> P.INPUT_MOUSE_DOWN
             MotionEvent.ACTION_MOVE -> P.INPUT_POINTER_MOVE
@@ -208,6 +247,33 @@ class UmeshuSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
         if (event.actionMasked == MotionEvent.ACTION_UP) performClick()
         return true
     }
+
+    fun sendKeyEvent(win32Vk: Int, down: Boolean): Boolean {
+        if (session == 0L || !foreground || snapshot.deliveryMode == null || win32Vk !in 1..255) return false
+        return Host.nativeSendInputEvent(session, if (down) P.INPUT_KEY_DOWN else P.INPUT_KEY_UP,
+            0, 0, win32Vk, if (down) 1 else 0) == 0
+    }
+
+    private fun virtualKey(keyCode: Int) = when (keyCode) {
+        KeyEvent.KEYCODE_SPACE -> 0x20
+        KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> 0x0d
+        KeyEvent.KEYCODE_ESCAPE -> 0x1b
+        KeyEvent.KEYCODE_TAB -> 0x09
+        KeyEvent.KEYCODE_DEL -> 0x08
+        KeyEvent.KEYCODE_DPAD_LEFT -> 0x25
+        KeyEvent.KEYCODE_DPAD_UP -> 0x26
+        KeyEvent.KEYCODE_DPAD_RIGHT -> 0x27
+        KeyEvent.KEYCODE_DPAD_DOWN -> 0x28
+        in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z -> 'A'.code + (keyCode - KeyEvent.KEYCODE_A)
+        in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 -> '0'.code + (keyCode - KeyEvent.KEYCODE_0)
+        else -> 0
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean =
+        sendKeyEvent(virtualKey(keyCode), true) || super.onKeyDown(keyCode, event)
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean =
+        sendKeyEvent(virtualKey(keyCode), false) || super.onKeyUp(keyCode, event)
 
     override fun performClick(): Boolean { super.performClick(); return true }
 

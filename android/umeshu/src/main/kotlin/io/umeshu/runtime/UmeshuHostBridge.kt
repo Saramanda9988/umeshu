@@ -10,8 +10,13 @@ object UmeshuHostBridge {
     external fun nativeCreateHostSession(socketPath: String, contentWidth: Int, contentHeight: Int): Long
     external fun nativeDestroyHostSession(handle: Long)
     external fun nativeAcceptRenderer(handle: Long, displayW: Int, displayH: Int, maxRefreshMhz: Int, timeoutMs: Int): Int
+    external fun nativeStartHostLoop(handle: Long, displayW: Int, displayH: Int, maxRefreshMhz: Int): Int
+    external fun nativeSetContentSize(handle: Long, contentW: Int, contentH: Int): Boolean
     external fun nativeSetViewSize(handle: Long, viewW: Int, viewH: Int, outRect: IntArray): Boolean
     external fun nativeMapTouch(handle: Long, viewX: Float, viewY: Float, outMapped: IntArray): Boolean
+    external fun nativeAttachHostSurface(handle: Long, surface: Surface, generation: Int, viewW: Int, viewH: Int, producer: Int, flags: Int): Int
+    external fun nativeDetachHostSurface(handle: Long, generation: Int, reason: Int): Int
+    external fun nativeGetHostSnapshot(handle: Long, outStats: LongArray): Boolean
     external fun nativeSendSurfaceDelivered(handle: Long, generation: Int, width: Int, height: Int, producer: Int, deliveryMode: Int, flags: Int): Int
     external fun nativeSendSurfaceRelease(handle: Long, generation: Int, reason: Int): Int
     external fun nativeSendProducerSwitch(handle: Long, generation: Int, targetProducer: Int, flags: Int): Int
@@ -19,5 +24,7 @@ object UmeshuHostBridge {
     external fun nativeSendLifecycleCmd(handle: Long, command: Int, epoch: Int): Int
     external fun nativePollSurfaceAck(handle: Long, timeoutMs: Int, outAck: LongArray): Int
     external fun nativeDeliverWindowViaAParcel(binder: IBinder, surface: Surface, generation: Int, width: Int, height: Int, producer: Int, flags: Int): Int
+    external fun nativeDetectGameDir(gameDir: String): String?
+    external fun nativeParsePeArch(header: ByteArray): Int
     external fun nativeGetPageSize(): Long
 }

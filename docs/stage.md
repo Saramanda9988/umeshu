@@ -49,6 +49,15 @@ Linux x86-64 先用现有 Wine 建立对照，记录发行版、Wine 版本、�
 
 再以 64 位 Unity 游戏验证 DXVK。先通过 Win32 Vulkan 示例验证 Wine 的 Android 表面适配，再加载 D3D11 游戏，核对实际使用的 DXVK 模块架构、驱动、纹理格式和显示模式。测试启动器、模态窗口、场景切换、连续触控及音频焦点变化。
 
+里程碑 1A：打通 Wine 显示与触控闭环（wineandroid.drv ↔ UmeshuSurfaceView）
+在 upstream/wine/patches/ 编写 0003-wineandroid-umeshu-surface-bridge.patch：让独立运行的 Wine 进程（无 JavaVM）通过 Umeshu 控制 socket + Binder AParcel（ANativeWindow）连接宿主 UmeshuSurfaceView，把 Win32 窗口 GDI 画面直接提交到 ANativeWindow，并把宿主传来的 UMESHU_MSG_INPUT_EVENT 注入 Wine 鼠标/点击事件。
+在 tests/ 新增一个极简 Win32 GDI 窗口探针（tests/gdi-probe/），先脱离版权游戏验证「真机上 Wine Win32 窗口 → 出图到 UmeshuSurfaceView → 点击响应 → 旋转/后台恢复」。
+里程碑 1B：接入 umeshu-profile + 游戏会话管理 + cnc-ddraw + 字体/音频
+把 Rust umeshu-profile 通过 JNI 暴露给 :umeshu，实现游戏目录扫描、PE 位数/引擎/汉化 DLL 识别、PrefixManager 与 GameSession 启动监管（含异常退出清理和重开）。
+在 apps/mobile 加上选择/导入游戏目录并启动的最小界面，补齐中文字体映射、cnc-ddraw（GDI 后端）和 Wine Android 音频输出。
+里程碑 1C：64 位 Unity + DXVK（Vulkan）
+补齐 wineandroid.drv Vulkan surface 桥接（vkCreateAndroidSurfaceKHR 走同一 ANativeWindow）与 DXVK 打包，跑通 64 位 Unity 游戏。
+
 **通过条件。** 两款游戏均从 Android 测试应用进入同一个游戏视图，能按正确坐标交互，切至后台再返回后能继续操作。记录一次游戏子进程异常退出后的资源释放与再次启动。保存样本版本、补丁版本和日志，供后续对照。
 
 ## Android 阶段 2　测量与节能

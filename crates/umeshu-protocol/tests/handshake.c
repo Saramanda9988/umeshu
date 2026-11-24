@@ -1,14 +1,14 @@
 #include "umeshu_protocol.h"
 #include <stdio.h>
 
-/* Emit a handshake plus v2 surface delivery, release, and ack packets using the public C header. */
-static int write_packet(uint16_t kind, const void *payload, uint32_t payload_len)
+/* Emit wire bytes only. attached_fds describes the ancillary data on a real socket. */
+static int write_packet(uint16_t kind, uint16_t attached_fds, const void *payload, uint32_t payload_len)
 {
     const struct umeshu_packet_header header = {
         .magic = UMESHU_PROTOCOL_MAGIC,
         .version = UMESHU_PROTOCOL_VERSION,
         .kind = kind,
-        .attached_fds = 0,
+        .attached_fds = attached_fds,
         .payload_len = payload_len,
     };
     return fwrite(&header, sizeof header, 1, stdout) != 1 ||
@@ -20,6 +20,38 @@ int main(void)
     const struct umeshu_handshake_payload hello = {
         .pid = 0x12345678u,
         .client_role = UMESHU_ROLE_WINEANDROID_DRV,
+    };
+    const struct umeshu_handshake_ack_payload hello_ack = {
+        .display_width = 1920, .display_height = 1080, .max_refresh_mhz = 120000,
+        .feature_flags = UMESHU_FEATURE_PRESENT_PACER,
+    };
+    const uint64_t window_id = UINT64_C(0x123456789abcdef0);
+    const struct umeshu_buffer_register_payload buffer = {
+        .window_id = window_id, .slot_index = 3, .generation = 9,
+        .width = 800, .height = 600, .stride_pixels = 832, .ahb_format = 1,
+    };
+    const struct umeshu_frame_present_payload frame = {
+        .window_id = window_id, .frame_digest = UINT64_C(0xfedcba9876543210),
+        .slot_index = 3, .generation = 9, .width = 800, .height = 600,
+        .backend = UMESHU_BACKEND_GDI_SURFACE, .dirty_count = 2,
+        .dirty_rects = {
+            {.x = 4, .y = 8, .width = 12, .height = 16},
+            {.x = 301, .y = 207, .width = 33, .height = 51},
+        },
+    };
+    const struct umeshu_window_geometry_payload geometry = {
+        .window_id = window_id, .client_x = -14, .client_y = 27,
+        .width = 800, .height = 600, .state = UMESHU_WINDOW_RESIZED,
+    };
+    const struct umeshu_input_event_payload mouse = {
+        .window_id = window_id, .x = 317, .y = 123, .code = UMESHU_MOUSE_RIGHT,
+        .value = 0, .kind = UMESHU_INPUT_MOUSE_DOWN,
+    };
+    const struct umeshu_input_event_payload key = {
+        .window_id = 0, .x = 0, .y = 0, .code = 0x20, .value = 1, .kind = UMESHU_INPUT_KEY_DOWN,
+    };
+    const struct umeshu_lifecycle_cmd_payload lifecycle = {
+        .command = UMESHU_LIFECYCLE_PREPARE_BACKGROUND, .epoch = 17,
     };
     const struct umeshu_surface_delivered_payload delivered = {
         .window_id = 1u,
@@ -53,20 +85,16 @@ int main(void)
         .reserved = 0u,
     };
 
-    if (write_packet(UMESHU_MSG_HANDSHAKE, &hello, sizeof hello)) {
-        return 1;
-    }
-    if (write_packet(UMESHU_MSG_SURFACE_DELIVERED, &delivered, sizeof delivered)) {
-        return 2;
-    }
-    if (write_packet(UMESHU_MSG_SURFACE_RELEASE, &release, sizeof release)) {
-        return 3;
-    }
-    if (write_packet(UMESHU_MSG_SURFACE_ACK, &ack, sizeof ack)) {
-        return 4;
-    }
-    if (write_packet(UMESHU_MSG_PRODUCER_SWITCH, &sw, sizeof sw)) {
-        return 5;
-    }
-    return 0;
+    return write_packet(UMESHU_MSG_HANDSHAKE, 0, &hello, sizeof hello) ||
+           write_packet(UMESHU_MSG_HANDSHAKE_ACK, 0, &hello_ack, sizeof hello_ack) ||
+           write_packet(UMESHU_MSG_BUFFER_REGISTER, 1, &buffer, sizeof buffer) ||
+           write_packet(UMESHU_MSG_FRAME_PRESENT, 0, &frame, sizeof frame) ||
+           write_packet(UMESHU_MSG_WINDOW_GEOMETRY, 0, &geometry, sizeof geometry) ||
+           write_packet(UMESHU_MSG_INPUT_EVENT, 0, &mouse, sizeof mouse) ||
+           write_packet(UMESHU_MSG_INPUT_EVENT, 0, &key, sizeof key) ||
+           write_packet(UMESHU_MSG_LIFECYCLE_CMD, 0, &lifecycle, sizeof lifecycle) ||
+           write_packet(UMESHU_MSG_SURFACE_DELIVERED, 0, &delivered, sizeof delivered) ||
+           write_packet(UMESHU_MSG_SURFACE_RELEASE, 0, &release, sizeof release) ||
+           write_packet(UMESHU_MSG_SURFACE_ACK, 0, &ack, sizeof ack) ||
+           write_packet(UMESHU_MSG_PRODUCER_SWITCH, 0, &sw, sizeof sw);
 }

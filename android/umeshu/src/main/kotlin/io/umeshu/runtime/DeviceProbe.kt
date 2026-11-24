@@ -8,10 +8,52 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
-internal class StagedRuntime(context: Context) {
+internal class StagedRuntime(private val context: Context) {
     val nativeDir = File(context.applicationInfo.nativeLibraryDir)
     val wineDir = File(context.filesDir, "wine")
-    private val roots = listOf(nativeDir, wineDir, File(context.filesDir, "fex"), File(context.filesDir, "turnip"))
+    val fexDir = File(context.filesDir, "fex")
+    val turnipDir = File(context.filesDir, "turnip")
+    val runtimeDir = File(context.filesDir, "runtime")
+    val fontsDir = File(context.filesDir, "fonts")
+    private val roots = listOf(nativeDir, wineDir, fexDir, turnipDir)
+    val allFiles: List<File> get() = files
+    val wineAndroidPresent get() = driverPresent("wineandroid")
+    val wineAAudioPresent get() = driverPresent("wineaaudio")
+
+    private fun driverPresent(name: String): Boolean = File(nativeDir, "libwine_$name.so").isFile ||
+        wineDir.walkTopDown().any { it.name == "$name.so" && it.isFile }
+
+    private fun extractAsset(asset: String, target: File): File? {
+        val input = try { context.assets.open(asset) } catch (_: java.io.FileNotFoundException) { return null }
+        return input.use {
+            val dir = requireNotNull(target.parentFile)
+            check(dir.isDirectory || dir.mkdirs() || dir.isDirectory) { "Cannot create $dir" }
+            val temp = File.createTempFile(".asset-", null, dir)
+            try {
+                temp.outputStream().use { output -> input.copyTo(output) }
+                Os.rename(temp.path, target.path)
+                target
+            } finally { temp.delete() }
+        }
+    }
+
+    fun ensureGdiProbe(arch: String): File? {
+        require(arch == "x86" || arch == "x64") { "Unsupported probe architecture $arch" }
+        val name = "gdi_probe_$arch.exe"
+        val target = File(runtimeDir, "probes/$name")
+        return extractAsset("probes/$name", target) ?: listOf(target, File(context.filesDir, "runtime-probes/$name"))
+            .firstOrNull { it.isFile }
+    }
+
+    fun ensureCncDdraw(): File? {
+        val target = File(runtimeDir, "ddraw.dll")
+        if (target.isFile) return target
+        val builtins = File(wineDir, "lib/wine")
+        return sequenceOf(runtimeDir, wineDir).flatMap { dir -> dir.walkTopDown().onEnter { it != builtins } }
+            .firstOrNull { it.name.equals("ddraw.dll", ignoreCase = true) && it.isFile }
+            ?: extractAsset("runtime/ddraw.dll", target)
+    }
+
     val files by lazy { roots.flatMap { root -> root.walkTopDown().filter { it.isFile }.toList() } }
     fun find(vararg names: String): File? = names.firstNotNullOfOrNull { name -> files.find { it.name == name } }
     private fun launcher(vararg names: String): File? = listOf(nativeDir, File(wineDir, "bin")).firstNotNullOfOrNull { dir ->
@@ -48,6 +90,9 @@ object DeviceProbe {
             put("nativeLibraryDir", staged.nativeDir.path)
             put("stagedFiles", JSONArray(staged.files.map { it.path }.sorted()))
             put("ndkVersion", "27.2.12479018")
+            put("wineAndroidPresent", staged.wineAndroidPresent)
+            put("wineAAudioPresent", staged.wineAAudioPresent)
+            put("cncDdrawStaged", runCatching { staged.ensureCncDdraw() != null }.getOrDefault(false))
         }
     }
 }

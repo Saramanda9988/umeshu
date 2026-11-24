@@ -6,12 +6,13 @@ import os
 from pathlib import Path
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
-import tomllib
 
+import upstream
 from verify import check_pe
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -161,8 +162,9 @@ def stage_file(source, destination):
     print(destination)
 
 
-def pe_probes(args):
-    destination = args.out_dir or (ASSETS if ASSETS.is_dir() else TARGET / "pe-probe")
+def build_probes(args):
+    source = ROOT / "tests" / args.probe_dir
+    destination = args.out_dir or (ASSETS if ASSETS.is_dir() else TARGET / args.probe_dir)
     env = os.environ.copy()
     for arch, (cpu, _) in PROBES.items():
         key = "CC_" + arch.upper()
@@ -170,15 +172,43 @@ def pe_probes(args):
         if not compiler:
             raise RuntimeError(f"Missing {arch} PE compiler. Set {key} or install {cpu}-w64-mingw32-clang/gcc")
         env[key] = compiler
-    with tempfile.TemporaryDirectory(prefix="pe-probe-") as scratch:
-        subprocess.run(["make", "-C", ROOT / "tests/pe-probe", f"OUT_DIR={scratch}"], env=env, check=True)
+    with tempfile.TemporaryDirectory(prefix=args.probe_dir + "-") as scratch:
+        subprocess.run(["make", "-C", source, f"OUT_DIR={scratch}"], env=env, check=True)
         images = []
         for arch, (_, machine) in PROBES.items():
-            image = Path(scratch) / f"pe_probe_{arch}.exe"
+            image = Path(scratch) / f"{args.probe_dir.replace('-', '_')}_{arch}.exe"
             check_pe(image, machine)
             images.append(image)
         for image in images:
             stage_file(image, destination / image.name)
+    return 0
+
+
+def cnc_ddraw(args):
+    component = "cnc-ddraw"
+    revision = upstream.load_versions()[component]["rev"]
+    checkout = upstream.UPSTREAM / "src" / component
+    if not (checkout / ".git").exists():
+        raise RuntimeError(f"Missing {checkout}. Run tools/upstream.py fetch --component {component}")
+    compiler = mingw("i686", "CC_X86")
+    if not compiler:
+        raise RuntimeError("Missing i686 MinGW compiler. Set CC_X86 or install i686-w64-mingw32-clang/gcc")
+    compiler = os.path.abspath(compiler)
+    bin_dirs = [os.path.dirname(compiler)]
+    if os.environ.get("LLVM_MINGW"):
+        bin_dirs.append(str(Path(os.environ["LLVM_MINGW"]).absolute() / "bin"))
+    path = os.pathsep.join([*bin_dirs, os.environ.get("PATH", os.defpath)])
+    windres = shutil.which("i686-w64-mingw32-windres", path=path)
+    if not windres:
+        raise RuntimeError("Missing i686-w64-mingw32-windres in the compiler directory, LLVM_MINGW/bin or PATH")
+    with tempfile.TemporaryDirectory(prefix="cnc-ddraw-") as scratch:
+        src = Path(scratch) / component
+        upstream.prepare_tree(src, checkout, revision, upstream.patches(component))
+        subprocess.run(["make", "-C", src, f"CC={shlex.quote(compiler)}",
+                        f"WINDRES={shlex.quote(os.path.abspath(windres))}", "ddraw.dll"], env=dict(os.environ, PATH=path), check=True)
+        dll = src / "ddraw.dll"
+        check_pe(dll, 0x014c)
+        stage_file(dll, args.out_dir / dll.name)
     return 0
 
 
@@ -259,11 +289,13 @@ CC="$cc" CXX="$cxx" \
     CFLAGS="${WINE_CFLAGS:--O2}" CXXFLAGS="${WINE_CXXFLAGS:--O2}" CROSSCFLAGS="${WINE_CROSSCFLAGS:--O2}" \
     LD="$ndk_bin/ld.lld" STRIP="$ndk_bin/llvm-strip" READELF="$ndk_bin/llvm-readelf" \
     "$src/configure" --build="$(sh "$src/tools/config.guess")" --host=aarch64-linux-android \
-    --with-wine-tools="$work/host" --with-mingw=clang \
+    --with-wine-tools="$work/host" --with-mingw=clang --with-aaudio \
     --enable-archs="${WINE_ARCHS:-i386,aarch64,arm64ec}" --disable-tests --without-x --without-freetype \
     --prefix="$work/install" --exec-prefix="$work/install"
 make -s -j"${JOBS:-2}" loader/wine server/wineserver
 make -s -j"${JOBS:-2}" all
+test -s dlls/wineandroid.drv/wineandroid.so
+test -s dlls/wineaaudio.drv/wineaaudio.so
 '''
 
 FEX_COMMANDS = r'''
@@ -292,10 +324,7 @@ done
 
 
 def wine_fex_plan(args):
-    import shlex
-
-    with (ROOT / "upstream" / "versions.toml").open("rb") as source:
-        versions = tomllib.load(source)
+    versions = upstream.load_versions()
     directory = ROOT / "target" / "android-build" / "scripts"
     for component, filename, commands in (
         ("wine", "build_wine_android.sh", WINE_COMMANDS),
@@ -360,9 +389,14 @@ def main():
     env = commands.add_parser("check-env", help="report Android build prerequisites")
     env.add_argument("--strict", action="store_true", help="exit 2 if a prerequisite is missing")
     env.set_defaults(run=check_env)
-    probes = commands.add_parser("pe-probes", help="build and validate both console executables")
-    probes.add_argument("--out-dir", type=Path, help="destination (default: existing app assets/probes or target/pe-probe)")
-    probes.set_defaults(run=pe_probes)
+    for probe_dir, kind in (("pe-probe", "console"), ("gdi-probe", "GDI")):
+        probes = commands.add_parser(probe_dir + "s", help=f"build and validate both {kind} executables")
+        probes.add_argument("--out-dir", type=Path,
+                            help=f"destination (default: existing app assets/probes or target/{probe_dir})")
+        probes.set_defaults(run=build_probes, probe_dir=probe_dir)
+    ddraw = commands.add_parser("cnc-ddraw", help="build the pinned x86 DirectDraw DLL")
+    ddraw.add_argument("--out-dir", type=Path, default=TARGET / "cnc-ddraw", help="destination (default: target/cnc-ddraw)")
+    ddraw.set_defaults(run=cnc_ddraw)
     commands.add_parser("rust-android", help="build and stage the Android host library").set_defaults(run=rust_android)
     commands.add_parser("wine-fex-plan", help="write pinned out-of-tree build scripts").set_defaults(run=wine_fex_plan)
     evidence = commands.add_parser("collect-device", aliases=["collect-evidence"], help="pull device reports via adb")

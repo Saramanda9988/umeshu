@@ -53,6 +53,7 @@ def require(*names):
 
 def host(run):
     require("cargo", "rustc", "cc", "mktemp")
+    run.command("python-syntax", [sys.executable, "-m", "py_compile", "tools/build_android.py", "tools/verify.py"])
     run.command("rust-version", ["rustc", "-Vv"])
     run.command("check", ["cargo", "check", "--workspace", "--locked"])
     run.command("clippy", ["cargo", "clippy", "--workspace", "--all-targets", "--locked"])
