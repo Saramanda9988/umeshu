@@ -67,9 +67,10 @@ class PrefixManager(private val context: Context, private val checkCancelled: ()
         val env = buildWineEnv(prefix, profile)
         Files.createDirectories(prefix.toPath())
         Files.createDirectories(logDir.toPath())
-        val stamp = File(prefix, ".umeshu-prefix-v1")
+        val stamp = File(prefix, ".umeshu-prefix-v2")
         val registry = File(prefix, "system.reg")
-        val initialize = !stamp.isFile || !registry.isFile
+        val syswow64Kernel32 = File(prefix, "drive_c/windows/syswow64/kernel32.dll")
+        val initialize = !stamp.isFile || !registry.isFile || (profile.arch == "x86" && !syswow64Kernel32.isFile)
         val system32 = File(prefix, "drive_c/windows/system32")
         fun installTranslators() {
             Files.createDirectories(system32.toPath())
@@ -81,17 +82,22 @@ class PrefixManager(private val context: Context, private val checkCancelled: ()
         }
         if (initialize) {
             Files.deleteIfExists(stamp.toPath())
+            Files.deleteIfExists(File(prefix, ".update-timestamp").toPath())
             onProgress("Initializing Wine prefix")
             try {
                 runCommand(listOf(env.getValue("WINESERVER"), "-p60"), env, prefix, File(logDir, "wineserver-init.log"), 10)
+                // Stage FEX translators before wineboot so Wow64Install (syswow64\rundll32.exe)
+                // can load xtajit.dll and populate drive_c/windows/syswow64.
+                installTranslators()
+                Files.createDirectories(File(prefix, "drive_c/windows/syswow64").toPath())
                 runCommand(listOf(env.getValue("WINELOADER"), "wineboot", "--init"), env, prefix, File(logDir, "wineboot.log"), 90)
                 // Wine 11 installs its own xtajit64.dll during wineboot.
                 installTranslators()
-                onProgress("Configuring fonts and audio")
+                onProgress("Configuring fonts and drivers")
                 configureFonts(prefix, env, logDir)
             } finally { killWineServer(prefix, env) }
             check(registry.isFile) { "Wine did not create $registry. See $logDir/wineboot.log" }
-            stamp.writeText("1\n")
+            stamp.writeText("2\n")
         } else {
             onProgress("Checking Wine translators")
             installTranslators()
@@ -160,6 +166,7 @@ class PrefixManager(private val context: Context, private val checkCancelled: ()
             }
             appendLine("\n[HKEY_CURRENT_USER\\Software\\Wine\\Drivers]")
             appendLine("\"Audio\"=\"aaudio\"")
+            appendLine("\"Graphics\"=\"android\"")
         }
         reg.writeText(0xfeff.toChar() + text.replace("\n", "\r\n"), Charsets.UTF_16LE)
         val log = File(logDir, "regedit.log")

@@ -127,18 +127,25 @@ class RuntimeProbeRunner(private val context: Context) {
         info.put("serverStart", start.json())
         try {
             if (start.exit != 0 || start.error != null) return info.put("outcome", ExecOutcome.LAUNCH_FAILURE.name)
-            // Initialize the prefix before placing FEX translators so wineboot does not overwrite
-            // xtajit64.dll with Wine 11.0's stub implementation.
+            fun stageTranslators(): JSONObject {
+                if (!system32.isDirectory) check(system32.mkdirs()) { "Could not create $system32" }
+                val map = JSONObject()
+                for ((source, dllName) in listOf("libwow64fex.dll" to "xtajit.dll", "libarm64ecfex.dll" to "xtajit64.dll")) {
+                    staged.find(source)?.let { map.put(source, it.copyTo(File(system32, dllName), overwrite = true).path) }
+                }
+                return map
+            }
+            // Stage xtajit.dll before wineboot so Wow64Install (syswow64\rundll32.exe) can populate
+            // syswow64, then re-stage after wineboot because Wine 11.0 overwrites xtajit64.dll.
+            try { stageTranslators() } catch (e: Exception) {
+                return info.put("outcome", ExecOutcome.LAUNCH_FAILURE.name).put("reason", e.toString())
+            }
             val init = command(listOf(wine.path, "wineboot", "--init"), env, 60)
             info.put("prefixInit", init.json())
             if (init.exit != 0 || init.error != null) return info.put("outcome", ExecOutcome.LAUNCH_FAILURE.name)
-            val translators = JSONObject()
-            try {
-                if (!system32.isDirectory) check(system32.mkdirs()) { "Could not create $system32" }
-                for ((source, dllName) in listOf("libwow64fex.dll" to "xtajit.dll", "libarm64ecfex.dll" to "xtajit64.dll")) {
-                    staged.find(source)?.let { translators.put(source, it.copyTo(File(system32, dllName), overwrite = true).path) }
-                }
-            } catch (e: Exception) { return info.put("outcome", ExecOutcome.LAUNCH_FAILURE.name).put("reason", e.toString()) }
+            val translators = try { stageTranslators() } catch (e: Exception) {
+                return info.put("outcome", ExecOutcome.LAUNCH_FAILURE.name).put("reason", e.toString())
+            }
             info.put("translatorModules", translators)
             val cmd = command(listOf(wine.path, exe.path), env, 90)
             val loaded = cmd.stderr.lineSequence().filter { it.contains("loaddll:", ignoreCase = true) }.distinct().toList()
