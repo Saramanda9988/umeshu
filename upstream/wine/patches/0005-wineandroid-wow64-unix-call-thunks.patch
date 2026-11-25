@@ -1,7 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Umeshu Contributors <umeshu@local>
-Date: Wed, 25 Nov 2026 23:30:00 +0800
-Subject: [PATCH] wineandroid.drv: export __wine_unix_call_wow64_funcs for 32-bit WoW64 processes
+Date: Wed, 25 Nov 2026 23:48:06 +0800
+Subject: [PATCH] wineandroid.drv: export __wine_unix_call_wow64_funcs for
+ 32-bit WoW64 processes
 
 In Wine's new-WoW64 mode on aarch64, 32-bit PE processes load
 syswow64\wineandroid.drv and resolve __wine_unix_call_wow64_funcs from
@@ -13,16 +14,16 @@ Add WoW64 unix call thunks matching winemac.drv / winewayland.drv so
 32-bit PE processes initialize wineandroid.drv and attach to the Umeshu
 surface bridge.
 ---
- dlls/wineandroid.drv/init.c | 45 +++++++++++++++++++++++++++++++++++++++++++++
- 1 file changed, 45 insertions(+)
+ dlls/wineandroid.drv/init.c | 50 +++++++++++++++++++++++++++++++++++++
+ 1 file changed, 50 insertions(+)
 
 diff --git a/dlls/wineandroid.drv/init.c b/dlls/wineandroid.drv/init.c
-index 7fcfd85..c1b4a62 100644
+index 7fcfd85..c1fcfac 100644
 --- a/dlls/wineandroid.drv/init.c
 +++ b/dlls/wineandroid.drv/init.c
-@@ -589,3 +589,48 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
-
-
+@@ -589,3 +589,53 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
+ 
+ 
  C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == unix_funcs_count );
 +
 +#ifdef _WIN64
@@ -74,5 +75,6 @@ index 7fcfd85..c1b4a62 100644
 +C_ASSERT( ARRAYSIZE(__wine_unix_call_wow64_funcs) == unix_funcs_count );
 +
 +#endif /* _WIN64 */
---
-2.47.0
+-- 
+2.54.0
+
