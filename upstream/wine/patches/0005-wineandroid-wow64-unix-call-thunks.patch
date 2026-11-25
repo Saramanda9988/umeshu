@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Umeshu Contributors <umeshu@local>
+Date: Wed, 25 Nov 2026 23:30:00 +0800
+Subject: [PATCH] wineandroid.drv: export __wine_unix_call_wow64_funcs for 32-bit WoW64 processes
+
+In Wine's new-WoW64 mode on aarch64, 32-bit PE processes load
+syswow64\wineandroid.drv and resolve __wine_unix_call_wow64_funcs from
+wineandroid.so (libwine_wineandroid.so). Without this symbol,
+__wine_init_unix_call() fails with STATUS_ENTRYPOINT_NOT_FOUND and every
+32-bit x86 process falls back to null_user_driver (nodrv_CreateWindow).
+
+Add WoW64 unix call thunks matching winemac.drv / winewayland.drv so
+32-bit PE processes initialize wineandroid.drv and attach to the Umeshu
+surface bridge.
+---
+ dlls/wineandroid.drv/init.c | 45 +++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 45 insertions(+)
+
+diff --git a/dlls/wineandroid.drv/init.c b/dlls/wineandroid.drv/init.c
+index 7fcfd85..c1b4a62 100644
+--- a/dlls/wineandroid.drv/init.c
++++ b/dlls/wineandroid.drv/init.c
+@@ -589,3 +589,48 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
+
+
+ C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == unix_funcs_count );
++
++#ifdef _WIN64
++
++static NTSTATUS wow64_dispatch_ioctl( void *arg )
++{
++    return STATUS_NOT_SUPPORTED;
++}
++
++static NTSTATUS wow64_init( void *arg )
++{
++    struct
++    {
++        ULONG register_window_callback;
++        UINT64 start_device_callback;
++    } *params32 = arg;
++    struct init_params params;
++
++    params.register_window_callback = (PNTAPCFUNC)UlongToPtr( params32->register_window_callback );
++    params.start_device_callback = params32->start_device_callback;
++    return android_init( &params );
++}
++
++static NTSTATUS wow64_register_window( void *arg )
++{
++    struct
++    {
++        ULONG arg1;
++        ULONG arg2;
++        ULONG arg3;
++    } *params32 = arg;
++    struct register_window_params params;
++
++    params.arg1 = params32->arg1;
++    params.arg2 = params32->arg2;
++    params.arg3 = params32->arg3;
++    return android_register_window( &params );
++}
++
++const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
++{
++    wow64_dispatch_ioctl,
++    wow64_init,
++    android_java_init,
++    android_java_uninit,
++    wow64_register_window,
++};
++
++C_ASSERT( ARRAYSIZE(__wine_unix_call_wow64_funcs) == unix_funcs_count );
++
++#endif /* _WIN64 */
+--
+2.47.0
