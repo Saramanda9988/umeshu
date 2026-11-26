@@ -208,7 +208,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            autoconf bison flex gcc g++ make pkg-config xz-utils curl jq ccache
+            autoconf bison flex gcc g++ make pkg-config xz-utils curl jq ccache \
+            cmake ninja-build libfreetype-dev
 
       - name: Install Android NDK ${{ env.ANDROID_NDK_VERSION }}
         run: |
@@ -267,15 +268,18 @@ jobs:
           ccache --zero-stats
           export JOBS="$(nproc)"
           python3 tools/upstream.py fetch --component wine
+          python3 tools/upstream.py fetch --component freetype
           python3 tools/upstream.py verify-pins
           python3 tools/build_android.py wine-fex-plan
           sh target/android-build/scripts/build_wine_android.sh
           WINE_WORK="$(ls -d target/android-build/wine.* | head -n 1)"
           export PATH="/tmp/llvm-mingw/bin:${PATH}"
           make -s -C "${WINE_WORK}/android" install
-          mkdir -p target/android-artifacts/wine/jniLibs/arm64-v8a
+          mkdir -p target/android-artifacts/wine/jniLibs/arm64-v8a "${WINE_WORK}/install/lib"
           cp "${WINE_WORK}/android/loader/wine" target/android-artifacts/wine/jniLibs/arm64-v8a/libwine_unix.so
           cp "${WINE_WORK}/android/server/wineserver" target/android-artifacts/wine/jniLibs/arm64-v8a/libwineserver.so
+          cp "${WINE_WORK}/freetype-install/lib/libfreetype.so" target/android-artifacts/wine/jniLibs/arm64-v8a/libfreetype.so
+          cp "${WINE_WORK}/freetype-install/lib/libfreetype.so" "${WINE_WORK}/install/lib/libfreetype.so"
           for so in "${WINE_WORK}/install/lib/wine/aarch64-unix/"*.so; do
             [ -f "${so}" ] || continue
             cp "${so}" "target/android-artifacts/wine/jniLibs/arm64-v8a/libwine_$(basename "${so}")"
@@ -283,6 +287,7 @@ jobs:
           test -s target/android-artifacts/wine/jniLibs/arm64-v8a/libwine_ntdll.so
           test -s target/android-artifacts/wine/jniLibs/arm64-v8a/libwine_wineandroid.so
           test -s target/android-artifacts/wine/jniLibs/arm64-v8a/libwine_wineaaudio.so
+          test -s target/android-artifacts/wine/jniLibs/arm64-v8a/libfreetype.so
           tar -C "${WINE_WORK}/install" -czf target/android-artifacts/wine/wine-android-arm64-v8a.tar.gz .
           ls -lh target/android-artifacts/wine/ target/android-artifacts/wine/jniLibs/arm64-v8a/
 
@@ -409,7 +414,8 @@ jobs:
               "lib/arm64-v8a/libwineserver.so" \
               "lib/arm64-v8a/libwine_ntdll.so" \
               "lib/arm64-v8a/libwine_wineandroid.so" \
-              "lib/arm64-v8a/libwine_wineaaudio.so"; do
+              "lib/arm64-v8a/libwine_wineaaudio.so" \
+              "lib/arm64-v8a/libfreetype.so"; do
               grep -Fxq "${entry}" target/apk-contents.txt || { echo "Missing ${entry} in APK" >&2; exit 1; }
             done
           fi

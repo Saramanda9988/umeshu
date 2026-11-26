@@ -69,6 +69,8 @@ class PrefixManager(private val context: Context, private val checkCancelled: ()
         Files.createDirectories(prefix.toPath())
         Files.createDirectories(logDir.toPath())
         val stamp = File(prefix, ".umeshu-prefix-v2")
+        val fontStamp = File(prefix, ".umeshu-fonts-v2")
+        val expectedFontStamp = "2:${profile.locale}\n"
         val registry = File(prefix, "system.reg")
         val syswow64Kernel32 = File(prefix, "drive_c/windows/syswow64/kernel32.dll")
         val initialize = !stamp.isFile || !registry.isFile || (profile.arch == "x86" && !syswow64Kernel32.isFile)
@@ -83,8 +85,10 @@ class PrefixManager(private val context: Context, private val checkCancelled: ()
         }
         if (initialize) {
             Files.deleteIfExists(stamp.toPath())
+            Files.deleteIfExists(fontStamp.toPath())
             Files.deleteIfExists(File(prefix, ".update-timestamp").toPath())
             onProgress("Initializing Wine prefix")
+            var fontsConfigured = false
             try {
                 runCommand(listOf(env.getValue("WINESERVER"), "-p60"), env, prefix, File(logDir, "wineserver-init.log"), 10)
                 // Stage FEX translators before wineboot so Wow64Install (syswow64\rundll32.exe)
@@ -95,13 +99,20 @@ class PrefixManager(private val context: Context, private val checkCancelled: ()
                 // Wine 11 installs its own xtajit64.dll during wineboot.
                 installTranslators()
                 onProgress("Configuring fonts and drivers")
-                configureFonts(prefix, env, logDir)
+                fontsConfigured = configureFonts(prefix, profile, env, logDir)
             } finally { killWineServer(prefix, env) }
             check(registry.isFile) { "Wine did not create $registry. See $logDir/wineboot.log" }
             stamp.writeText("2\n")
+            if (fontsConfigured) fontStamp.writeText(expectedFontStamp)
         } else {
             onProgress("Checking Wine translators")
             installTranslators()
+            if (!fontStamp.isFile || runCatching { fontStamp.readText() }.getOrNull() != expectedFontStamp) {
+                onProgress("Updating font configuration")
+                try {
+                    if (configureFonts(prefix, profile, env, logDir)) fontStamp.writeText(expectedFontStamp)
+                } finally { killWineServer(prefix, env) }
+            }
         }
         installGameFonts(prefix, profile.gameDir)
         configureCncDdraw(prefix, profile)
@@ -198,7 +209,7 @@ class PrefixManager(private val context: Context, private val checkCancelled: ()
         }
     }
 
-    private fun configureFonts(prefix: File, env: Map<String, String>, logDir: File) {
+    private fun configureFonts(prefix: File, profile: GameProfile, env: Map<String, String>, logDir: File): Boolean {
         val system = File("/system/fonts")
         val latin = File(system, "Roboto-Regular.ttf").takeIf { it.canRead() }
         val packaged = staged.fontsDir.walkTopDown().filter { it.isFile && it.extension.lowercase() in setOf("ttf", "otf", "ttc") }
@@ -211,29 +222,77 @@ class PrefixManager(private val context: Context, private val checkCancelled: ()
             try { Os.symlink(source.path, target.path) } catch (_: ErrnoException) { source.copyTo(target) }
             return target.name
         }
+        fun escapeReg(value: String) = value.replace("\\", "\\\\").replace("\"", "\\\"")
+        fun multiSzHex(entries: List<String>): String =
+            (entries.joinToString("\u0000") + "\u0000\u0000").toByteArray(Charsets.UTF_16LE)
+                .joinToString(",") { "%02x".format(it) }
         val reg = File(prefix, "umeshu-setup.reg")
         val text = buildString {
             appendLine("Windows Registry Editor Version 5.00")
             if (cjk != null) {
                 val file = link(cjk, "umeshu_cjk")
                 if (latin != null && latin != cjk) link(latin, "umeshu_latin")
-                val family = when (cjk.name) {
-                    "NotoSansCJK-Regular.ttc" -> "Noto Sans CJK SC"
-                    "NotoSerifCJK-Regular.ttc" -> "Noto Serif CJK SC"
-                    "DroidSansFallback.ttf" -> "Droid Sans Fallback"
-                    "Roboto-Regular.ttf" -> "Roboto"
-                    else -> fontFamily(cjk) ?: cjk.nameWithoutExtension
-                }
-                val aliases = listOf("MS Shell Dlg", "MS Shell Dlg 2", "MS Gothic", "MS PGothic", "MS UI Gothic", "MS Mincho",
-                    "SimSun", "NSimSun", "SimHei", "Microsoft YaHei", "Tahoma", "Arial")
+                val discovered = fontFamilies(cjk)
+                fun pickFamily(vararg preferred: String): String =
+                    preferred.firstOrNull { candidate -> discovered.any { it.equals(candidate, ignoreCase = true) } }
+                        ?: discovered.firstOrNull()
+                        ?: when (cjk.name) {
+                            "NotoSansCJK-Regular.ttc" -> preferred.firstOrNull() ?: "Noto Sans CJK SC"
+                            "NotoSerifCJK-Regular.ttc" -> preferred.firstOrNull() ?: "Noto Serif CJK SC"
+                            "DroidSansFallback.ttf" -> "Droid Sans Fallback"
+                            "Roboto-Regular.ttf" -> "Roboto"
+                            else -> cjk.nameWithoutExtension
+                        }
+                val isSerif = cjk.name.contains("Serif", ignoreCase = true)
+                val jpFamily = if (isSerif) pickFamily("Noto Serif CJK JP", "Noto Serif CJK SC")
+                else pickFamily("Noto Sans CJK JP", "Noto Sans CJK SC")
+                val scFamily = if (isSerif) pickFamily("Noto Serif CJK SC", "Noto Serif CJK JP")
+                else pickFamily("Noto Sans CJK SC", "Noto Sans CJK JP")
+                val tcFamily = if (isSerif) pickFamily("Noto Serif CJK TC", "Noto Serif CJK SC")
+                else pickFamily("Noto Sans CJK TC", "Noto Sans CJK SC")
+                val uiFamily = if (profile.locale == "ja_jp_sjis") jpFamily else scFamily
+
+                val jpAliases = listOf(
+                    "MS Gothic", "MS PGothic", "MS UI Gothic", "MS Mincho", "MS PMincho",
+                    "Meiryo", "Meiryo UI", "Yu Gothic", "Yu Gothic UI", "Yu Mincho",
+                    "ＭＳ ゴシック", "ＭＳ Ｐゴシック", "ＭＳ 明朝", "ＭＳ Ｐ明朝",
+                    "メイリオ", "游ゴシック", "游明朝",
+                )
+                val scAliases = listOf(
+                    "SimSun", "NSimSun", "SimHei", "Microsoft YaHei", "Microsoft YaHei UI",
+                    "FangSong", "KaiTi", "SimSun-ExtB",
+                    "宋体", "新宋体", "黑体", "微软雅黑", "仿宋", "楷体",
+                )
+                val tcAliases = listOf(
+                    "MingLiU", "PMingLiU", "Microsoft JhengHei",
+                    "細明體", "新細明體", "微軟正黑體",
+                )
+                val uiAliases = listOf("MS Shell Dlg", "MS Shell Dlg 2", "Tahoma", "Arial", "Segoe UI", "System", "Fixedsys")
+                val substitutions = linkedMapOf<String, String>()
+                uiAliases.forEach { substitutions[it] = uiFamily }
+                jpAliases.forEach { substitutions[it] = jpFamily }
+                scAliases.forEach { substitutions[it] = scFamily }
+                tcAliases.forEach { substitutions[it] = tcFamily }
+
                 val key = "HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion"
                 appendLine("\n[$key\\FontSubstitutes]")
-                val escaped = family.replace("\\", "\\\\").replace("\"", "\\\"")
-                aliases.forEach { appendLine("\"$it\"=\"$escaped\"") }
-                // FontLink values are REG_MULTI_SZ containing a filename and a TTC face name.
-                val value = "$file,$family\u0000\u0000".toByteArray(Charsets.UTF_16LE).joinToString(",") { "%02x".format(it) }
+                substitutions.forEach { (alias, target) ->
+                    appendLine("\"${escapeReg(alias)}\"=\"${escapeReg(target)}\"")
+                }
+                // FontLink values are REG_MULTI_SZ containing a filename and TTC face name.
+                val linkEntries = (if (profile.locale == "ja_jp_sjis") listOf(jpFamily, scFamily) else listOf(scFamily, jpFamily))
+                    .distinct().map { "$file,$it" }
+                val defaultLinkHex = multiSzHex(linkEntries)
+                val jpLinkHex = multiSzHex(listOf(jpFamily, scFamily).distinct().map { "$file,$it" })
+                val scLinkHex = multiSzHex(listOf(scFamily, jpFamily).distinct().map { "$file,$it" })
+                val tcLinkHex = multiSzHex(listOf(tcFamily, scFamily, jpFamily).distinct().map { "$file,$it" })
                 appendLine("\n[$key\\FontLink\\SystemLink]")
-                aliases.forEach { appendLine("\"$it\"=hex(7):$value") }
+                (uiAliases + listOf("Roboto", "DejaVu Sans", "Liberation Sans")).forEach { alias ->
+                    appendLine("\"${escapeReg(alias)}\"=hex(7):$defaultLinkHex")
+                }
+                jpAliases.forEach { alias -> appendLine("\"${escapeReg(alias)}\"=hex(7):$jpLinkHex") }
+                scAliases.forEach { alias -> appendLine("\"${escapeReg(alias)}\"=hex(7):$scLinkHex") }
+                tcAliases.forEach { alias -> appendLine("\"${escapeReg(alias)}\"=hex(7):$tcLinkHex") }
             }
             appendLine("\n[HKEY_CURRENT_USER\\Software\\Wine\\Drivers]")
             appendLine("\"Audio\"=\"aaudio\"")
@@ -241,47 +300,68 @@ class PrefixManager(private val context: Context, private val checkCancelled: ()
         }
         reg.writeText(0xfeff.toChar() + text.replace("\n", "\r\n"), Charsets.UTF_16LE)
         val log = File(logDir, "regedit.log")
-        try {
+        return try {
             runCommand(listOf(env.getValue("WINELOADER"), "regedit", "/S", "Z:" + reg.absolutePath.replace('/', '\\')), env, prefix, log, 30)
-        } catch (e: java.io.IOException) { log.appendText("\n$e\n") }
+            true
+        } catch (e: java.io.IOException) {
+            log.appendText("\n$e\n")
+            false
+        }
     }
 
-    // Read the Unicode family name of the first face in an imported OpenType font or collection.
-    private fun fontFamily(file: File): String? = runCatching {
+    // Read Unicode family names of all faces in an OpenType font or TTC collection.
+    private fun fontFamilies(file: File): List<String> = runCatching {
+        val result = linkedSetOf<String>()
         RandomAccessFile(file, "r").use { font ->
-            var face = 0L
-            if (font.readInt() == 0x74746366) { // ttcf
-                font.seek(12)
-                face = font.readInt().toLong() and 0xffffffffL
+            val faces = if (font.readInt() == 0x74746366) { // ttcf
+                font.seek(8)
+                val count = font.readInt().coerceIn(0, 64)
+                List(count) { font.readInt().toLong() and 0xffffffffL }
+            } else {
+                listOf(0L)
             }
-            font.seek(face + 4)
-            val tables = font.readUnsignedShort()
-            for (i in 0 until tables) {
-                font.seek(face + 12 + 16L * i)
-                if (font.readInt() != 0x6e616d65) continue // name
-                font.readInt()
-                val table = font.readInt().toLong() and 0xffffffffL
-                font.seek(table + 2)
-                val count = font.readUnsignedShort()
-                val strings = table + font.readUnsignedShort()
-                for (j in 0 until count) {
-                    font.seek(table + 6 + 12L * j)
-                    val platform = font.readUnsignedShort()
-                    font.skipBytes(4)
-                    val name = font.readUnsignedShort()
-                    val length = font.readUnsignedShort()
-                    val offset = font.readUnsignedShort()
-                    if (name == 1 && platform in listOf(0, 3) && length in 2..512) {
-                        font.seek(strings + offset)
-                        val bytes = ByteArray(length).also(font::readFully)
-                        return@use String(bytes, Charsets.UTF_16BE).takeIf { it.isNotBlank() && it.none(Char::isISOControl) }
+            for (face in faces) {
+                font.seek(face + 4)
+                val tables = font.readUnsignedShort()
+                for (i in 0 until tables) {
+                    font.seek(face + 12 + 16L * i)
+                    if (font.readInt() != 0x6e616d65) continue // name
+                    font.readInt()
+                    val table = font.readInt().toLong() and 0xffffffffL
+                    font.seek(table + 2)
+                    val count = font.readUnsignedShort()
+                    val strings = table + font.readUnsignedShort()
+                    var fallback: String? = null
+                    var english: String? = null
+                    for (j in 0 until count) {
+                        font.seek(table + 6 + 12L * j)
+                        val platform = font.readUnsignedShort()
+                        font.skipBytes(2) // encodingID
+                        val lang = font.readUnsignedShort()
+                        val name = font.readUnsignedShort()
+                        val length = font.readUnsignedShort()
+                        val offset = font.readUnsignedShort()
+                        if (name == 1 && platform in listOf(0, 3) && length in 2..512) {
+                            font.seek(strings + offset)
+                            val bytes = ByteArray(length).also(font::readFully)
+                            val value = String(bytes, Charsets.UTF_16BE)
+                                .takeIf { it.isNotBlank() && it.none(Char::isISOControl) }
+                            if (value != null) {
+                                if (platform == 3 && lang == 0x0409) {
+                                    english = value
+                                    break
+                                }
+                                if (fallback == null) fallback = value
+                            }
+                        }
                     }
+                    (english ?: fallback)?.let(result::add)
+                    break
                 }
-                break
             }
-            null
         }
-    }.getOrNull()
+        result.toList()
+    }.getOrDefault(emptyList())
 
     fun killWineServer(prefix: File, env: Map<String, String>) {
         runCatching { runCommand(listOf(env.getValue("WINESERVER"), "-k"), env, prefix, File("/dev/null"), 5, cancellable = false) }

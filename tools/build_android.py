@@ -261,9 +261,57 @@ for host in "$os-$(uname -m)" "$os-x86_64"; do
 done
 ndk_bin=$(CDPATH= cd -- "$ndk_bin" && pwd -P)
 test -x "$ndk_bin/aarch64-linux-android33-clang"
+
+# Cross-compile pinned FreeType for Android arm64-v8a with an unversioned
+# libfreetype.so SONAME so Wine win32u/dwrite can dlopen() it from nativeLibraryDir.
+ft_checkout="$root/upstream/src/freetype"
+test -d "$ft_checkout/.git"
+ft_src="$work/freetype-src"
+ft_build="$work/freetype-build"
+ft_prefix="$work/freetype-install"
+git init -q "$ft_src"
+git -C "$ft_src" fetch --quiet --no-tags --depth 1 "$ft_checkout" "$freetype_revision"
+git -C "$ft_src" checkout --quiet --detach FETCH_HEAD
+test "$(git -C "$ft_src" rev-parse HEAD)" = "$freetype_revision"
+for patch in "$root/upstream/freetype/patches/"*.patch; do
+    [ -f "$patch" ] || continue
+    git -C "$ft_src" apply --check "$patch"
+    git -C "$ft_src" apply "$patch"
+done
+cmake_gen=""
+if command -v ninja >/dev/null 2>&1; then
+    cmake_gen="-G Ninja"
+fi
+# shellcheck disable=SC2086
+cmake -S "$ft_src" -B "$ft_build" $cmake_gen \
+    -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+    -DANDROID_ABI=arm64-v8a \
+    -DANDROID_PLATFORM=android-33 \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DBUILD_SHARED_LIBS=ON \
+    -DCMAKE_PLATFORM_NO_VERSIONED_SONAME=ON \
+    -DFT_DISABLE_ZLIB=TRUE \
+    -DFT_DISABLE_BZIP2=TRUE \
+    -DFT_DISABLE_PNG=TRUE \
+    -DFT_DISABLE_HARFBUZZ=TRUE \
+    -DFT_DISABLE_BROTLI=TRUE \
+    -DCMAKE_INSTALL_PREFIX="$ft_prefix" \
+    -DCMAKE_INSTALL_LIBDIR=lib
+cmake --build "$ft_build" --parallel "${JOBS:-2}"
+cmake --install "$ft_build"
+test -s "$ft_prefix/lib/libfreetype.so"
+"$ndk_bin/llvm-readelf" -d "$ft_prefix/lib/libfreetype.so" | grep -Fq '[libfreetype.so]'
+
 mkdir "$work/host" "$work/android"
 cd "$work/host"
-"$src/configure" --enable-archs=none --disable-tests --without-x --without-freetype
+if pkg-config --exists freetype2 2>/dev/null; then
+    host_ft="--with-freetype"
+    target_fonts=""
+else
+    host_ft="--without-freetype"
+    target_fonts="enable_fonts=no"
+fi
+"$src/configure" --enable-archs=none --disable-tests --without-x "$host_ft"
 make -j"${JOBS:-2}" __tooldeps__
 
 cd "$work/android"
@@ -287,11 +335,15 @@ else
 fi
 CC="$cc" CXX="$cxx" \
     CFLAGS="${WINE_CFLAGS:--O2}" CXXFLAGS="${WINE_CXXFLAGS:--O2}" CROSSCFLAGS="${WINE_CROSSCFLAGS:--O2}" \
+    FREETYPE_CFLAGS="-I$ft_prefix/include/freetype2" \
+    FREETYPE_LIBS="-L$ft_prefix/lib -lfreetype" \
     LD="$ndk_bin/ld.lld" STRIP="$ndk_bin/llvm-strip" READELF="$ndk_bin/llvm-readelf" \
     "$src/configure" --build="$(sh "$src/tools/config.guess")" --host=aarch64-linux-android \
-    --with-wine-tools="$work/host" --with-mingw=clang --with-aaudio \
-    --enable-archs="${WINE_ARCHS:-i386,aarch64,arm64ec}" --disable-tests --without-x --without-freetype \
+    --with-wine-tools="$work/host" --with-mingw=clang --with-aaudio --with-freetype \
+    --enable-archs="${WINE_ARCHS:-i386,aarch64,arm64ec}" --disable-tests --without-x \
+    ${target_fonts:+"$target_fonts"} \
     --prefix="$work/install" --exec-prefix="$work/install"
+grep -q 'SONAME_LIBFREETYPE.*"libfreetype\.so"' include/config.h
 make -s -j"${JOBS:-2}" loader/wine server/wineserver
 make -s -j"${JOBS:-2}" all
 test -s dlls/wineandroid.drv/wineandroid.so
@@ -326,6 +378,9 @@ done
 def wine_fex_plan(args):
     versions = upstream.load_versions()
     directory = ROOT / "target" / "android-build" / "scripts"
+    ft_pin = versions.get("freetype", {})
+    if not ft_pin.get("version") or not ft_pin.get("rev"):
+        raise RuntimeError("Missing version or revision for freetype")
     for component, filename, commands in (
         ("wine", "build_wine_android.sh", WINE_COMMANDS),
         ("fex", "build_fex_pe.sh", FEX_COMMANDS),
@@ -333,8 +388,13 @@ def wine_fex_plan(args):
         pin = versions.get(component, {})
         if not pin.get("version") or not pin.get("rev"):
             raise RuntimeError(f"Missing version or revision for {component}")
+        extra_vars = ""
+        if component == "wine":
+            extra_vars = (f"freetype_version={shlex.quote(ft_pin['version'])}\n"
+                          + f"freetype_revision={shlex.quote(ft_pin['rev'])}\n")
         script = ("#!/bin/sh\nset -eu\n" + f"component={component}\n"
                   + f"version={shlex.quote(pin['version'])}\nrevision={shlex.quote(pin['rev'])}\n"
+                  + extra_vars
                   + PLAN_SETUP + commands)
         path = directory / filename
         if path.resolve().is_relative_to((ROOT / "upstream" / "src").resolve()):

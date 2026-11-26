@@ -11,6 +11,13 @@ rev = "db11d0fe6a169c457e23d007e20404643d067aa8"
 license = "LGPL-2.1-or-later"
 role = "Windows 用户态与 WoW64；ARM64 宿主可使用 ARM64EC，Android Unix 侧面向 Bionic"
 
+[freetype]
+url = "https://gitlab.freedesktop.org/freetype/freetype.git"
+version = "VER-2-13-3"
+rev = "42608f77f20749dd6ddc9e0536788eaad70ea4b5"
+license = "FTL OR GPL-2.0-or-later"
+role = "Android 端 Wine (win32u/dwrite) 的 TrueType/OpenType/TTC 字体光栅化引擎"
+
 [fex]
 url = "https://github.com/FEX-Emu/FEX.git"
 version = "FEX-2611.1"
