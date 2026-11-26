@@ -124,13 +124,26 @@ class PrefixManager(private val context: Context, private val checkCancelled: ()
         copyDll(dll, File(overridesDir, "ddraw.dll"))
         val syswow64Dir = File(prefix, "drive_c/windows/syswow64")
         if (profile.arch == "x86") copyDll(dll, File(syswow64Dir, "ddraw.dll"))
-        val defaultIni = "[ddraw]\nrenderer=gdi\nwindowed=true\nfullscreen=false\nborder=false\nmaintas=true\nvsync=false\nmaxfps=60\n"
+        // singlecpu=false is critical on big.LITTLE Android SoCs: cnc-ddraw's default singlecpu=true
+        // pins the entire game process to CPU 0 (a slow LITTLE efficiency core).
+        val defaultIni = "[ddraw]\nrenderer=gdi\nwindowed=true\nfullscreen=false\nborder=false\nmaintas=true\nvsync=false\nmaxfps=60\nsinglecpu=false\n"
         val gameIni = File(profile.gameDir, "ddraw.ini")
-        val iniContent = if (gameIni.isFile) {
+        val rawIni = if (gameIni.isFile) {
             runCatching { gameIni.readText() }.getOrDefault(defaultIni)
         } else {
             runCatching { gameIni.writeText(defaultIni) }
             defaultIni
+        }
+        val iniContent = if (Regex("(?im)^\\s*singlecpu\\s*=").containsMatchIn(rawIni)) {
+            rawIni
+        } else {
+            val patched = if (Regex("(?im)^\\s*\\[ddraw\\]\\s*$").containsMatchIn(rawIni)) {
+                rawIni.replaceFirst(Regex("(?im)^(\\s*\\[ddraw\\]\\s*)$"), "$1\nsinglecpu=false")
+            } else {
+                "$rawIni\n[ddraw]\nsinglecpu=false\n"
+            }
+            if (gameIni.isFile) runCatching { gameIni.writeText(patched) }
+            patched
         }
         // cnc-ddraw loads ddraw.ini relative to ddraw.dll's directory (syswow64 or umeshu-overrides).
         File(overridesDir, "ddraw.ini").writeText(iniContent)
