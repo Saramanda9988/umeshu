@@ -48,6 +48,7 @@ class PrefixManager(private val context: Context, private val checkCancelled: ()
             put("TMPDIR", context.cacheDir.path)
             put("HOME", context.filesDir.path)
             put("LC_ALL", profile.wineLcAll)
+            put("LANG", profile.wineLcAll)
             put("FEX_TSOENABLED", if (profile.fexTsoEnabled) "1" else "0")
             put("WINEDEBUG", extraDebug ?: "-all,err+all")
             if (socketPath != null) put("UMESHU_HOST_SOCKET", socketPath)
@@ -102,6 +103,7 @@ class PrefixManager(private val context: Context, private val checkCancelled: ()
             onProgress("Checking Wine translators")
             installTranslators()
         }
+        installGameFonts(prefix, profile.gameDir)
         configureCncDdraw(prefix, profile)
     }
 
@@ -118,10 +120,69 @@ class PrefixManager(private val context: Context, private val checkCancelled: ()
     private fun configureCncDdraw(prefix: File, profile: GameProfile) {
         if (profile.graphics != "cnc_ddraw") return
         val dll = staged.ensureCncDdraw() ?: return
-        copyDll(dll, File(prefix, "umeshu-overrides/ddraw.dll"))
-        if (profile.arch == "x86") copyDll(dll, File(prefix, "drive_c/windows/syswow64/ddraw.dll"))
-        val ini = File(profile.gameDir, "ddraw.ini")
-        if (!ini.exists()) ini.writeText("[ddraw]\nrenderer=gdi\nwindowed=true\nfullscreen=false\nborder=false\nmaintas=true\nvsync=false\nmaxfps=60\n")
+        val overridesDir = File(prefix, "umeshu-overrides")
+        copyDll(dll, File(overridesDir, "ddraw.dll"))
+        val syswow64Dir = File(prefix, "drive_c/windows/syswow64")
+        if (profile.arch == "x86") copyDll(dll, File(syswow64Dir, "ddraw.dll"))
+        val defaultIni = "[ddraw]\nrenderer=gdi\nwindowed=true\nfullscreen=false\nborder=false\nmaintas=true\nvsync=false\nmaxfps=60\n"
+        val gameIni = File(profile.gameDir, "ddraw.ini")
+        val iniContent = if (gameIni.isFile) {
+            runCatching { gameIni.readText() }.getOrDefault(defaultIni)
+        } else {
+            runCatching { gameIni.writeText(defaultIni) }
+            defaultIni
+        }
+        // cnc-ddraw loads ddraw.ini relative to ddraw.dll's directory (syswow64 or umeshu-overrides).
+        File(overridesDir, "ddraw.ini").writeText(iniContent)
+        if (profile.arch == "x86") File(syswow64Dir, "ddraw.ini").writeText(iniContent)
+    }
+
+    private fun windowsFontsDir(prefix: File): File {
+        val windows = File(prefix, "drive_c/windows")
+        val fonts = windows.listFiles()?.firstOrNull { it.isDirectory && it.name.equals("Fonts", ignoreCase = true) }
+            ?: File(windows, "Fonts")
+        Files.createDirectories(fonts.toPath())
+        return fonts
+    }
+
+    private fun installGameFonts(prefix: File, gameDir: File) {
+        if (!gameDir.isDirectory) return
+        val fonts = windowsFontsDir(prefix)
+        val extensions = setOf("ttf", "otf", "ttc")
+        val discovered = gameDir.walkTopDown().maxDepth(2)
+            .filter { it.isFile && !Files.isSymbolicLink(it.toPath()) && it.extension.lowercase() in extensions }
+            .sortedWith(compareBy<File> { it.relativeTo(gameDir).path.count { ch -> ch == File.separatorChar } }.thenBy { it.path })
+            .toList()
+        val seenNames = hashSetOf<String>()
+        val installed = hashSetOf<String>()
+        var index = 0
+        for (source in discovered) {
+            if (!seenNames.add(source.name.lowercase())) continue
+            val stem = source.nameWithoutExtension
+                .replace(Regex("[^a-zA-Z0-9._-]+"), "_")
+                .trim('_')
+                .take(40)
+                .ifBlank { "font" }
+            val targetName = "umeshu_game_${index++}_${stem}.${source.extension.lowercase()}"
+            val target = File(fonts, targetName)
+            installed.add(targetName)
+            runCatching {
+                val linked = if (Files.isSymbolicLink(target.toPath())) {
+                    runCatching { Os.readlink(target.path) == source.path }.getOrDefault(false)
+                } else {
+                    target.isFile && target.length() == source.length()
+                }
+                if (!linked) {
+                    Files.deleteIfExists(target.toPath())
+                    try { Os.symlink(source.path, target.path) } catch (_: ErrnoException) { source.copyTo(target, overwrite = true) }
+                }
+            }
+        }
+        fonts.listFiles()?.forEach { existing ->
+            if (existing.name.startsWith("umeshu_game_") && existing.name !in installed) {
+                runCatching { Files.deleteIfExists(existing.toPath()) }
+            }
+        }
     }
 
     private fun configureFonts(prefix: File, env: Map<String, String>, logDir: File) {
@@ -130,10 +191,7 @@ class PrefixManager(private val context: Context, private val checkCancelled: ()
         val packaged = staged.fontsDir.walkTopDown().filter { it.isFile && it.extension.lowercase() in setOf("ttf", "otf", "ttc") }
         val cjk = listOf("NotoSansCJK-Regular.ttc", "NotoSerifCJK-Regular.ttc", "DroidSansFallback.ttf")
             .map { File(system, it) }.firstOrNull { it.canRead() } ?: packaged.sortedBy { it.path }.firstOrNull() ?: latin
-        val windows = File(prefix, "drive_c/windows")
-        val fonts = windows.listFiles()?.firstOrNull { it.isDirectory && it.name.equals("Fonts", ignoreCase = true) }
-            ?: File(windows, "Fonts")
-        Files.createDirectories(fonts.toPath())
+        val fonts = windowsFontsDir(prefix)
         fun link(source: File, name: String): String {
             val target = File(fonts, "$name.${source.extension.lowercase()}")
             Files.deleteIfExists(target.toPath())
