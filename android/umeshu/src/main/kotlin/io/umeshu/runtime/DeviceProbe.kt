@@ -54,6 +54,27 @@ internal class StagedRuntime(private val context: Context) {
             ?: extractAsset("runtime/ddraw.dll", target)
     }
 
+    fun ensureDxvk(arch: String): Map<String, File> {
+        val dir = when (arch) {
+            "x86", "x32" -> "x32"
+            "x64" -> "x64"
+            else -> throw IllegalArgumentException("Unsupported DXVK architecture $arch")
+        }
+        val targetDir = File(runtimeDir, "dxvk/$dir")
+        val dlls = linkedMapOf<String, File>()
+        for (name in DXVK_DLLS) {
+            val target = File(targetDir, name)
+            val file = if (target.isFile) target else extractAsset("runtime/dxvk/$dir/$name", target)
+            if (file != null && file.isFile) dlls[name] = file
+        }
+        return dlls
+    }
+
+    companion object {
+        val DXVK_CORE_DLLS = listOf("d3d9.dll", "d3d11.dll", "dxgi.dll")
+        val DXVK_DLLS = DXVK_CORE_DLLS + "d3d10core.dll"
+    }
+
     val files by lazy { roots.flatMap { root -> root.walkTopDown().filter { it.isFile }.toList() } }
     fun find(vararg names: String): File? = names.firstNotNullOfOrNull { name -> files.find { it.name == name } }
     private fun launcher(vararg names: String): File? = listOf(nativeDir, File(wineDir, "bin")).firstNotNullOfOrNull { dir ->
@@ -93,6 +114,8 @@ object DeviceProbe {
             put("wineAndroidPresent", staged.wineAndroidPresent)
             put("wineAAudioPresent", staged.wineAAudioPresent)
             put("cncDdrawStaged", runCatching { staged.ensureCncDdraw() != null }.getOrDefault(false))
+            put("dxvkX86Staged", runCatching { staged.ensureDxvk("x86").keys.containsAll(StagedRuntime.DXVK_CORE_DLLS) }.getOrDefault(false))
+            put("dxvkX64Staged", runCatching { staged.ensureDxvk("x64").keys.containsAll(StagedRuntime.DXVK_CORE_DLLS) }.getOrDefault(false))
         }
     }
 }

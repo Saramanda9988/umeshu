@@ -80,6 +80,36 @@ jobs:
           path: target/cnc-ddraw/ddraw.dll
           if-no-files-found: error
 
+  dxvk-pe:
+    name: Build DXVK DLLs (x32 & x64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Meson, glslang and MinGW-w64 POSIX compilers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            meson ninja-build glslang-tools \
+            gcc-mingw-w64-i686-posix g++-mingw-w64-i686-posix \
+            gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix
+
+      - name: Fetch pinned DXVK source and build x32/x64 DLLs
+        run: |
+          python3 tools/upstream.py fetch --component dxvk
+          python3 tools/upstream.py verify-pins
+          python3 tools/build_android.py dxvk --out-dir target/dxvk
+          ls -lh target/dxvk/x32 target/dxvk/x64
+
+      - name: Upload DXVK DLLs
+        uses: actions/upload-artifact@v4
+        with:
+          name: umeshu-dxvk
+          path: |
+            target/dxvk/x32/*.dll
+            target/dxvk/x64/*.dll
+          if-no-files-found: error
+
   rust-host-arm64:
     name: Build umeshu-host (arm64-v8a)
     runs-on: ubuntu-24.04
@@ -318,8 +348,8 @@ jobs:
   mobile-app-arm64:
     name: Build Android AAR & mobile APK (arm64-v8a)
     runs-on: ubuntu-24.04
-    needs: [pe-probes, rust-host-arm64, fex-pe-arm64, wine-android-arm64]
-    if: ${{ !failure() && !cancelled() && needs.pe-probes.result == 'success' && needs.rust-host-arm64.result == 'success' }}
+    needs: [pe-probes, dxvk-pe, rust-host-arm64, fex-pe-arm64, wine-android-arm64]
+    if: ${{ !failure() && !cancelled() && needs.pe-probes.result == 'success' && needs.dxvk-pe.result == 'success' && needs.rust-host-arm64.result == 'success' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -360,6 +390,12 @@ jobs:
         with:
           name: umeshu-cnc-ddraw
           path: target/cnc-ddraw
+
+      - name: Download DXVK DLLs
+        uses: actions/download-artifact@v4
+        with:
+          name: umeshu-dxvk
+          path: target/dxvk
 
       - name: Download libumeshu_host.so (arm64-v8a)
         uses: actions/download-artifact@v4
@@ -405,7 +441,13 @@ jobs:
             "assets/probes/pe_probe_x64.exe" \
             "assets/probes/gdi_probe_x86.exe" \
             "assets/probes/gdi_probe_x64.exe" \
-            "assets/runtime/ddraw.dll"; do
+            "assets/runtime/ddraw.dll" \
+            "assets/runtime/dxvk/x32/d3d9.dll" \
+            "assets/runtime/dxvk/x32/d3d11.dll" \
+            "assets/runtime/dxvk/x32/dxgi.dll" \
+            "assets/runtime/dxvk/x64/d3d9.dll" \
+            "assets/runtime/dxvk/x64/d3d11.dll" \
+            "assets/runtime/dxvk/x64/dxgi.dll"; do
             grep -Fxq "${entry}" target/apk-contents.txt || { echo "Missing ${entry} in APK" >&2; exit 1; }
           done
           if [ "${{ needs.wine-android-arm64.result }}" = "success" ]; then

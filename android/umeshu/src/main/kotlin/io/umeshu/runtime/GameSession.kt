@@ -3,6 +3,7 @@ package io.umeshu.runtime
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.view.WindowManager
 import org.json.JSONObject
 import java.io.File
 import java.io.RandomAccessFile
@@ -134,14 +135,17 @@ class GameSession(context: Context, private val surfaceView: UmeshuSurfaceView) 
             request.checkActive()
             socket = File(context.cacheDir, "u${System.nanoTime().toString(16)}.sock")
             env = prefixes.buildWineEnv(prefix, profile, socket.path)
-            val display = context.resources.displayMetrics
+            val (desktopW, desktopH) = resolveVirtualDesktop()
             handle = UmeshuHostBridge.nativeCreateHostSession(socket.path, 640, 480)
             check(handle != 0L) { "Cannot create host socket $socket" }
-            val status = UmeshuHostBridge.nativeStartHostLoop(handle, display.widthPixels, display.heightPixels, 60000)
+            val status = UmeshuHostBridge.nativeStartHostLoop(handle, desktopW, desktopH, 60000)
             check(status >= 0) { "Cannot start host loop ($status)" }
             attached = true // attachSession can throw after it stores the handle.
+            val backend = if (profile.graphics == "dxvk_vulkan") SurfaceBackend.VULKAN else SurfaceBackend.CPU
+            val useTurnip = profile.preferTurnipDriver
             onMain {
-                surfaceView.setBackend(SurfaceBackend.CPU)
+                surfaceView.setBackend(backend)
+                surfaceView.setUseTurnip(useTurnip)
                 surfaceView.attachSession(handle)
             }
             request.checkActive()
@@ -193,6 +197,21 @@ class GameSession(context: Context, private val surfaceView: UmeshuSurfaceView) 
         }.exceptionOrNull() }
         val detail = if (reportError == null) summary else "$summary. Could not write session report: ${reportError.message}"
         publish(if (failure != null) State.Failed(title, detail, logDir) else State.Exited(title, exitCode, abnormal, detail, logDir))
+    }
+
+    private fun resolveVirtualDesktop(): Pair<Int, Int> {
+        val bounds = runCatching {
+            context.getSystemService(WindowManager::class.java)?.maximumWindowMetrics?.bounds
+        }.getOrNull()
+        val (rawW, rawH) = if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
+            bounds.width() to bounds.height()
+        } else {
+            val metrics = context.resources.displayMetrics
+            metrics.widthPixels to metrics.heightPixels
+        }
+        val landW = maxOf(rawW, rawH)
+        val landH = minOf(rawW, rawH)
+        return maxOf(landW, 1920) to maxOf(landH, 1080)
     }
 
     private fun processId(process: Process): Int {

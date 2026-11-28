@@ -32,6 +32,15 @@ class PrefixManager(private val context: Context, private val checkCancelled: ()
         val disabled = listOf("mscoree", "mshtml", "winemenubuilder.exe")
         disabled.forEach(overrides::remove)
         if (profile.graphics == "cnc_ddraw" && runtime.ensureCncDdraw() != null) overrides["ddraw"] = "n,b"
+        if (profile.graphics == "dxvk_vulkan") {
+            val dxvkDlls = runtime.ensureDxvk(profile.arch)
+            if (dxvkDlls.keys.containsAll(StagedRuntime.DXVK_CORE_DLLS)) {
+                overrides["d3d9"] = "n,b"
+                overrides["d3d11"] = "n,b"
+                overrides["dxgi"] = "n,b"
+                if ("d3d10core.dll" in dxvkDlls) overrides["d3d10core"] = "n,b"
+            }
+        }
         val wineOverrides = overrides.entries.map { (name, mode) -> "$name=$mode" } + "${disabled.joinToString(",")}=d"
         val dllPath = listOfNotNull(runtime.fexDir, runtime.find(translator(profile.arch))?.parentFile,
             modules, File(prefix, "umeshu-overrides").takeIf { it.isDirectory }).distinct()
@@ -51,6 +60,12 @@ class PrefixManager(private val context: Context, private val checkCancelled: ()
             put("LANG", profile.wineLcAll)
             put("FEX_TSOENABLED", if (profile.fexTsoEnabled) "1" else "0")
             put("WINEDEBUG", extraDebug ?: "-all,err+all")
+            if (profile.graphics == "dxvk_vulkan") {
+                put("DXVK_LOG_PATH", "none")
+                put("DXVK_LOG_LEVEL", "info")
+                put("DXVK_CONFIG_FILE", File(prefix, "dxvk.conf").path)
+                put("DXVK_STATE_CACHE_PATH", File(prefix, "dxvk-cache").path)
+            }
             if (socketPath != null) put("UMESHU_HOST_SOCKET", socketPath)
         }
     }
@@ -110,12 +125,14 @@ class PrefixManager(private val context: Context, private val checkCancelled: ()
             if (!fontStamp.isFile || runCatching { fontStamp.readText() }.getOrNull() != expectedFontStamp) {
                 onProgress("Updating font configuration")
                 try {
+                    runCommand(listOf(env.getValue("WINESERVER"), "-p60"), env, prefix, File(logDir, "wineserver-fonts.log"), 10)
                     if (configureFonts(prefix, profile, env, logDir)) fontStamp.writeText(expectedFontStamp)
                 } finally { killWineServer(prefix, env) }
             }
         }
         installGameFonts(prefix, profile.gameDir)
         configureCncDdraw(prefix, profile)
+        configureDxvk(prefix, profile)
     }
 
     private fun copyDll(source: File, target: File) {
@@ -159,6 +176,31 @@ class PrefixManager(private val context: Context, private val checkCancelled: ()
         // cnc-ddraw loads ddraw.ini relative to ddraw.dll's directory (syswow64 or umeshu-overrides).
         File(overridesDir, "ddraw.ini").writeText(iniContent)
         if (profile.arch == "x86") File(syswow64Dir, "ddraw.ini").writeText(iniContent)
+    }
+
+    private fun configureDxvk(prefix: File, profile: GameProfile) {
+        if (profile.graphics != "dxvk_vulkan") return
+        val runtime = staged
+        val overridesDir = File(prefix, "umeshu-overrides")
+        val syswow64Dir = File(prefix, "drive_c/windows/syswow64")
+        val system32Dir = File(prefix, "drive_c/windows/system32")
+        fun stageSet(dlls: Map<String, File>, windowsDir: File, copyToOverrides: Boolean) {
+            for ((name, source) in dlls) {
+                val winTarget = File(windowsDir, name)
+                if (!winTarget.isFile || winTarget.length() != source.length()) copyDll(source, winTarget)
+                if (copyToOverrides) {
+                    val overrideTarget = File(overridesDir, name)
+                    if (!overrideTarget.isFile || overrideTarget.length() != source.length()) copyDll(source, overrideTarget)
+                }
+            }
+        }
+        stageSet(runtime.ensureDxvk("x86"), syswow64Dir, profile.arch == "x86")
+        stageSet(runtime.ensureDxvk("x64"), system32Dir, profile.arch == "x64")
+        Files.createDirectories(File(prefix, "dxvk-cache").toPath())
+        val dxvkConf = File(prefix, "dxvk.conf")
+        if (!dxvkConf.isFile) {
+            dxvkConf.writeText("d3d9.maxFrameRate = 60\ndxgi.maxFrameRate = 60\n")
+        }
     }
 
     private fun windowsFontsDir(prefix: File): File {

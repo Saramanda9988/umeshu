@@ -3,21 +3,26 @@ package io.umeshu.mobile
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
 import android.os.SystemClock
-import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowInsets
 import android.view.WindowInsetsController
+import android.view.WindowManager
 import android.widget.Button
-import android.widget.HorizontalScrollView
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import io.umeshu.runtime.DeviceProbe
 import io.umeshu.runtime.GameSession
 import io.umeshu.runtime.RuntimeProbeRunner
@@ -31,13 +36,14 @@ class MainActivity : Activity() {
     private lateinit var library: GameLibraryStore
     private lateinit var gameSession: GameSession
     private lateinit var surfaceView: UmeshuSurfaceView
-    private lateinit var hud: ScrollView
+    private lateinit var menuButton: Button
+    private lateinit var scrim: View
+    private lateinit var drawer: ScrollView
+    private lateinit var drawerContent: LinearLayout
     private lateinit var sessionStatus: TextView
     private lateinit var deviceStatus: TextView
     private lateinit var telemetry: TextView
     private lateinit var message: TextView
-    private lateinit var toggle: Button
-    private lateinit var compactStop: Button
     private lateinit var stopButton: Button
     private lateinit var x86Button: Button
     private lateinit var x64Button: Button
@@ -45,76 +51,145 @@ class MainActivity : Activity() {
     private lateinit var refreshButton: Button
     private lateinit var gamesButton: Button
     private lateinit var testButton: Button
-    private var hudVisible = true
+    private var drawerOpen = true
+    private var gameRunning = false
+    private var backCallbackRegistered = false
+    private val backCallback = OnBackInvokedCallback { setDrawerOpen(false) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.setDecorFitsSystemWindows(false)
+        window.attributes = window.attributes.apply {
+            layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+        }
         library = GameLibraryStore(applicationContext)
         surfaceView = UmeshuSurfaceView(this)
         gameSession = GameSession(this, surfaceView)
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setOnApplyWindowInsetsListener { view, insets ->
-                val safe = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
-                view.setPadding(safe.left, safe.top, safe.right, safe.bottom)
-                insets
-            }
-        }
-        sessionStatus = TextView(this).apply {
-            setSingleLine()
-            ellipsize = TextUtils.TruncateAt.END
-            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
-        }
-        toggle = button("Hide HUD") { setHudVisible(!hudVisible) }
-        compactStop = button("Stop") { gameSession.stop() }
-        val strip = LinearLayout(this).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(8), 0, dp(4), 0)
-            addView(sessionStatus, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-            addView(compactStop)
-            addView(toggle)
-        }
-        root.addView(strip, MATCH_PARENT, WRAP_CONTENT)
 
-        val panel = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(8), 0, dp(8), dp(4))
+        val root = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
         }
-        deviceStatus = TextView(this)
-        telemetry = TextView(this)
-        message = TextView(this).apply { visibility = View.GONE }
-        panel.addView(deviceStatus)
-        panel.addView(telemetry)
-        panel.addView(message)
+        root.addView(surfaceView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+
+        menuButton = Button(this).apply {
+            text = "Menu"
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            background = GradientDrawable().apply {
+                setColor(Color.argb(176, 20, 24, 32))
+                cornerRadius = dp(8).toFloat()
+                setStroke(dp(1), Color.argb(90, 255, 255, 255))
+            }
+            setOnClickListener { setDrawerOpen(!drawerOpen) }
+        }
+        val menuParams = FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.START).apply {
+            setMargins(dp(12), dp(12), 0, 0)
+        }
+        root.addView(menuButton, menuParams)
+
+        scrim = View(this).apply {
+            setBackgroundColor(Color.argb(140, 0, 0, 0))
+            isClickable = true
+            setOnClickListener { setDrawerOpen(false) }
+        }
+        root.addView(scrim, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+
+        val titleView = TextView(this).apply {
+            text = "Umeshu"
+            textSize = 18f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+        }
+        val closeButton = button("Close") { setDrawerOpen(false) }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(titleView, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(closeButton)
+        }
+
+        sessionStatus = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            setPadding(0, dp(8), 0, dp(4))
+        }
+        deviceStatus = TextView(this).apply {
+            setTextColor(Color.argb(220, 225, 232, 242))
+            textSize = 12f
+            setPadding(0, dp(4), 0, dp(4))
+        }
+        telemetry = TextView(this).apply {
+            setTextColor(Color.argb(200, 185, 205, 225))
+            textSize = 11.5f
+            setPadding(0, dp(4), 0, dp(6))
+        }
+        message = TextView(this).apply {
+            setTextColor(Color.argb(240, 255, 225, 165))
+            textSize = 12f
+            setPadding(0, dp(4), 0, dp(8))
+            visibility = View.GONE
+        }
+
+        gamesButton = button("Games…") { openGames() }
+        importButton = button("Import Game") { pickGame() }
+        stopButton = button("Stop") { gameSession.stop() }
         x86Button = button("GDI x86") { gameSession.launchGdiProbe("x86", 640, 480) }
         x64Button = button("GDI x64") { gameSession.launchGdiProbe("x64", 640, 480) }
-        importButton = button("Import Game") { pickGame() }
-        gamesButton = button("Games…") { openGames() }
-        stopButton = button("Stop") { gameSession.stop() }
         testButton = button("Self-Test") { runSelfTest() }
         refreshButton = button("Refresh") { refreshStatus() }
-        val actions = LinearLayout(this).apply {
-            for (action in listOf(x86Button, x64Button, importButton, gamesButton, stopButton, testButton, refreshButton)) {
-                addView(action)
-            }
+
+        drawerContent = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            addView(header, MATCH_PARENT, WRAP_CONTENT)
+            addView(sessionStatus, MATCH_PARENT, WRAP_CONTENT)
+            addView(deviceStatus, MATCH_PARENT, WRAP_CONTENT)
+            addView(telemetry, MATCH_PARENT, WRAP_CONTENT)
+            addView(message, MATCH_PARENT, WRAP_CONTENT)
+            addView(gamesButton, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
+            addView(buttonRow(importButton, stopButton), MATCH_PARENT, WRAP_CONTENT)
+            addView(buttonRow(x86Button, x64Button), MATCH_PARENT, WRAP_CONTENT)
+            addView(buttonRow(testButton, refreshButton), MATCH_PARENT, WRAP_CONTENT)
         }
-        panel.addView(HorizontalScrollView(this).apply { addView(actions) }, MATCH_PARENT, WRAP_CONTENT)
-        // Leave space for the game even with a landscape viewport or a large accessibility font.
-        hud = object : ScrollView(this) {
-            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-                val limit = MeasureSpec.getSize(heightMeasureSpec) / 2
-                super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(limit, MeasureSpec.AT_MOST))
+
+        drawer = ScrollView(this).apply {
+            setBackgroundColor(Color.argb(232, 18, 22, 30))
+            isClickable = true
+            isFillViewport = true
+            addView(drawerContent, MATCH_PARENT, WRAP_CONTENT)
+        }
+        val drawerWidth = minOf(dp(300), (resources.displayMetrics.widthPixels * 0.85f).toInt().coerceAtLeast(dp(240)))
+        root.addView(drawer, FrameLayout.LayoutParams(drawerWidth, MATCH_PARENT, Gravity.START))
+
+        root.setOnApplyWindowInsetsListener { _, insets ->
+            val safe = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+            (menuButton.layoutParams as FrameLayout.LayoutParams).apply {
+                leftMargin = safe.left + dp(12)
+                topMargin = safe.top + dp(12)
             }
-        }.apply { addView(panel) }
-        root.addView(hud, MATCH_PARENT, WRAP_CONTENT)
-        root.addView(surfaceView, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+            menuButton.requestLayout()
+            drawerContent.setPadding(
+                safe.left + dp(12),
+                safe.top + dp(12),
+                dp(12),
+                safe.bottom + dp(12),
+            )
+            insets
+        }
+
         setContentView(root)
         window.insetsController?.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         surfaceView.isFocusableInTouchMode = true
-        surfaceView.onSnapshot = { if (hudVisible) updateTelemetry() }
+        surfaceView.onSnapshot = { if (drawerOpen) updateTelemetry() }
         gameSession.onStateChanged = { state -> onUi { showState(state) } }
-        setHudVisible(savedInstanceState?.getBoolean("hudVisible", true) ?: true)
+        setDrawerOpen(savedInstanceState?.getBoolean("drawerOpen", true) ?: true)
         showState(gameSession.currentState)
         refreshStatus()
     }
@@ -127,17 +202,39 @@ class MainActivity : Activity() {
         setOnClickListener { action() }
     }
 
-    private fun setHudVisible(visible: Boolean) {
-        hudVisible = visible
-        hud.visibility = if (visible) View.VISIBLE else View.GONE
-        toggle.text = if (visible) "Hide HUD" else "Show HUD"
-        compactStop.visibility = if (visible) View.GONE else View.VISIBLE
-        if (visible) {
+    private fun buttonRow(first: Button, second: Button) = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        addView(first, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = dp(4) })
+        addView(second, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = dp(4) })
+    }
+
+    private fun setDrawerOpen(open: Boolean) {
+        drawerOpen = open
+        val vis = if (open) View.VISIBLE else View.GONE
+        scrim.visibility = vis
+        drawer.visibility = vis
+        menuButton.visibility = if (open) View.GONE else View.VISIBLE
+        menuButton.alpha = if (gameRunning) 0.45f else 0.85f
+        syncBackCallback(open)
+        if (open) {
             window.insetsController?.show(WindowInsets.Type.systemBars())
             updateTelemetry()
         } else {
             window.insetsController?.hide(WindowInsets.Type.systemBars())
             surfaceView.requestFocus()
+        }
+    }
+
+    private fun syncBackCallback(register: Boolean) {
+        if (register && !backCallbackRegistered) {
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                backCallback,
+            )
+            backCallbackRegistered = true
+        } else if (!register && backCallbackRegistered) {
+            onBackInvokedDispatcher.unregisterOnBackInvokedCallback(backCallback)
+            backCallbackRegistered = false
         }
     }
 
@@ -149,14 +246,23 @@ class MainActivity : Activity() {
             is GameSession.State.Exited -> "Exited · ${state.title} · ${state.exitCode ?: "unknown code"}"
             is GameSession.State.Failed -> "Failed · ${state.title}"
         }
+        gameRunning = state is GameSession.State.Running
         when (state) {
-            is GameSession.State.Running -> surfaceView.requestFocus()
-            is GameSession.State.Failed -> notifyUser(listOfNotNull(state.error, state.logDir?.path).joinToString("\n"))
-            is GameSession.State.Exited -> notifyUser(listOfNotNull(state.summary, state.logDir?.path).joinToString("\n"))
-            else -> Unit
+            is GameSession.State.Running -> {
+                setDrawerOpen(false)
+                surfaceView.requestFocus()
+            }
+            is GameSession.State.Failed -> {
+                notifyUser(listOfNotNull(state.error, state.logDir?.path).joinToString("\n"))
+                setDrawerOpen(true)
+            }
+            is GameSession.State.Exited -> {
+                notifyUser(listOfNotNull(state.summary, state.logDir?.path).joinToString("\n"))
+                setDrawerOpen(true)
+            }
+            else -> menuButton.alpha = 0.85f
         }
         val active = state is GameSession.State.Preparing || state is GameSession.State.Running
-        compactStop.isEnabled = active
         stopButton.isEnabled = active
         x86Button.isEnabled = !active
         x64Button.isEnabled = !active
@@ -204,7 +310,8 @@ class MainActivity : Activity() {
             "Wine ${staged(wine)} · FEX x86 ${staged(paths.any { it.name == "libwow64fex.dll" })} · " +
             "FEX x64 ${staged(paths.any { it.name == "libarm64ecfex.dll" })}\n" +
             "wineandroid ${staged(device.optBoolean("wineAndroidPresent"))} · " +
-            "wineaaudio ${staged(device.optBoolean("wineAAudioPresent"))} · cnc-ddraw ${staged(device.optBoolean("cncDdrawStaged"))}"
+            "wineaaudio ${staged(device.optBoolean("wineAAudioPresent"))} · cnc-ddraw ${staged(device.optBoolean("cncDdrawStaged"))}\n" +
+            "DXVK x86 ${staged(device.optBoolean("dxvkX86Staged"))} · DXVK x64 ${staged(device.optBoolean("dxvkX64Staged"))}"
     }
 
     @Suppress("DEPRECATION")
@@ -309,14 +416,25 @@ class MainActivity : Activity() {
         }
     }
 
+    @Deprecated("Framework back navigation")
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        if (drawerOpen) {
+            setDrawerOpen(false)
+            return
+        }
+        super.onBackPressed()
+    }
+
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        outState.putBoolean("hudVisible", hudVisible)
+        outState.putBoolean("drawerOpen", drawerOpen)
     }
 
     override fun onResume() {
         super.onResume()
         surfaceView.onForeground()
+        if (!drawerOpen) window.insetsController?.hide(WindowInsets.Type.systemBars())
     }
 
     override fun onPause() {
@@ -325,6 +443,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        syncBackCallback(false)
         gameSession.onStateChanged = {}
         surfaceView.onSnapshot = {}
         gameSession.close()

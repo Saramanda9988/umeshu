@@ -26,9 +26,14 @@ android {
 val stagePeAssets by tasks.registering(Sync::class) {
     val peProbes = listOf("pe_probe_x86.exe", "pe_probe_x64.exe")
     val gdiProbes = listOf("gdi_probe_x86.exe", "gdi_probe_x64.exe")
+    val dxvkDlls = listOf("d3d9.dll", "d3d11.dll", "dxgi.dll", "d3d10core.dll")
     val bundled = file("src/main/assets")
     inputs.files(fileTree(bundled) {
-        include((peProbes + gdiProbes).map { "probes/$it" } + "runtime/ddraw.dll")
+        include(
+            (peProbes + gdiProbes).map { "probes/$it" } +
+                listOf("runtime/ddraw.dll") +
+                listOf("x32", "x64").flatMap { arch -> dxvkDlls.map { "runtime/dxvk/$arch/$it" } }
+        )
     })
     into(layout.buildDirectory.dir("generated/peAssets"))
     into("probes") {
@@ -44,6 +49,13 @@ val stagePeAssets by tasks.registering(Sync::class) {
         into("runtime")
         include("ddraw.dll")
         exclude { bundled.resolve("runtime/ddraw.dll").isFile }
+    }
+    for (arch in listOf("x32", "x64")) {
+        from(rootProject.file("../target/dxvk/$arch")) {
+            into("runtime/dxvk/$arch")
+            include(dxvkDlls)
+            exclude { bundled.resolve("runtime/dxvk/$arch/${it.file.name}").isFile }
+        }
     }
 }
 android.sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("generated/peAssets"))

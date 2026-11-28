@@ -244,11 +244,12 @@ pub fn build_profile_from_entries(entries: &[ScannedEntry]) -> Result<LaunchProf
     };
 
     let graphics = match engine {
-        EngineKind::UnityIl2Cpp | EngineKind::UnityMono | EngineKind::SiglusEngine => {
-            GraphicsPath::DxvkVulkan
-        }
+        EngineKind::UnityIl2Cpp
+        | EngineKind::UnityMono
+        | EngineKind::SiglusEngine
+        | EngineKind::Artemis => GraphicsPath::DxvkVulkan,
         EngineKind::Kirikiri | EngineKind::Bgi | EngineKind::CatSystem2 => GraphicsPath::CncDdraw,
-        EngineKind::Artemis | EngineKind::GenericWindows => match arch {
+        EngineKind::GenericWindows => match arch {
             ExecutableArch::X64 => GraphicsPath::DxvkVulkan,
             ExecutableArch::X86 => GraphicsPath::CncDdraw,
         },
@@ -484,5 +485,29 @@ mod tests {
         assert_eq!(profile.graphics, GraphicsPath::DxvkVulkan);
         assert_eq!(profile.extra_args, vec!["-force-d3d11"]);
         assert!(!profile.busy_wait_throttle);
+    }
+
+    #[test]
+    fn detects_32bit_artemis_pfs_game_uses_dxvk() {
+        let entries = vec![
+            ScannedEntry {
+                rel_path: "Game.exe".to_string(),
+                pe_arch: Some(ExecutableArch::X86),
+            },
+            ScannedEntry {
+                rel_path: "root.pfs".to_string(),
+                pe_arch: None,
+            },
+        ];
+
+        let profile = build_profile_from_entries(&entries).expect("profile should resolve");
+        assert_eq!(profile.executable, PathBuf::from("Game.exe"));
+        assert_eq!(profile.engine, EngineKind::Artemis);
+        assert_eq!(profile.arch, ExecutableArch::X86);
+        assert_eq!(profile.graphics, GraphicsPath::DxvkVulkan);
+        assert_eq!(
+            profile.format_winedlloverrides(),
+            "d3d9=native,builtin;d3d11=native,builtin;dxgi=native,builtin"
+        );
     }
 }

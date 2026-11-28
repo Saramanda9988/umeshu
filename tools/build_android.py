@@ -212,6 +212,127 @@ def cnc_ddraw(args):
     return 0
 
 
+def find_dxvk_toolchain(cpu):
+    path = os.environ.get("PATH", os.defpath)
+    if os.environ.get("LLVM_MINGW"):
+        path = str(Path(os.environ["LLVM_MINGW"]).absolute() / "bin") + os.pathsep + path
+    cc = cxx = None
+    for c_name, cxx_name in (
+        (f"{cpu}-w64-mingw32-gcc-posix", f"{cpu}-w64-mingw32-g++-posix"),
+        (f"{cpu}-w64-mingw32-gcc", f"{cpu}-w64-mingw32-g++"),
+        (f"{cpu}-w64-mingw32-clang", f"{cpu}-w64-mingw32-clang++"),
+    ):
+        found_c = shutil.which(c_name, path=path)
+        found_cxx = shutil.which(cxx_name, path=path)
+        if found_c and found_cxx:
+            cc, cxx = os.path.abspath(found_c), os.path.abspath(found_cxx)
+            break
+    if not cc or not cxx:
+        raise RuntimeError(
+            f"Missing {cpu} MinGW C/C++ compiler. Install {cpu}-w64-mingw32-gcc-posix/g++-posix "
+            f"(or gcc/g++ or clang/clang++)"
+        )
+    search_path = os.pathsep.join([os.path.dirname(cc), path])
+    tools = {"c": cc, "cpp": cxx}
+    for key, candidates in (
+        ("ar", (f"{cpu}-w64-mingw32-ar", "llvm-ar")),
+        ("strip", (f"{cpu}-w64-mingw32-strip", "llvm-strip")),
+        ("windres", (f"{cpu}-w64-mingw32-windres", "llvm-windres")),
+    ):
+        found = next((shutil.which(name, path=search_path) for name in candidates if shutil.which(name, path=search_path)), None)
+        if not found:
+            raise RuntimeError(f"Missing {cpu} MinGW tool {key} (tried {', '.join(candidates)})")
+        tools[key] = os.path.abspath(found)
+    return tools
+
+
+def dxvk(args):
+    component = "dxvk"
+    revision = upstream.load_versions()[component]["rev"]
+    checkout = upstream.UPSTREAM / "src" / component
+    if not (checkout / ".git").exists():
+        raise RuntimeError(f"Missing {checkout}. Run tools/upstream.py fetch --component {component}")
+    meson = shutil.which("meson")
+    ninja = shutil.which("ninja")
+    if not meson or not ninja:
+        raise RuntimeError("Missing meson or ninja. Install meson and ninja-build")
+    if not (shutil.which("glslangValidator") or shutil.which("glslang")):
+        raise RuntimeError("Missing glslangValidator. Install glslang-tools")
+    targets = (
+        ("x32", "i686", "x86", 0x014c),
+        ("x64", "x86_64", "x86_64", 0x8664),
+    )
+    toolchains = {subdir: find_dxvk_toolchain(cpu) for subdir, cpu, _, _ in targets}
+    required_dlls = ("d3d9.dll", "d3d11.dll", "dxgi.dll")
+    optional_dlls = ("d3d10core.dll",)
+
+    def meson_quote(value):
+        return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+    with tempfile.TemporaryDirectory(prefix="dxvk-") as scratch:
+        scratch_dir = Path(scratch)
+        src = scratch_dir / component
+        upstream.prepare_tree(src, checkout, revision, upstream.patches(component))
+        sub_cmd = ["git", "-C", str(src), "submodule", "update", "--init", "--recursive", "--depth", "1"]
+        if subprocess.run(sub_cmd).returncode != 0:
+            subprocess.run(["git", "-C", str(src), "submodule", "update", "--init", "--recursive"], check=True)
+        for subdir, cpu, cpu_family, machine in targets:
+            tools = toolchains[subdir]
+            cross_file = scratch_dir / f"cross-{subdir}.txt"
+            cross_file.write_text(
+                "[binaries]\n"
+                f"c = {meson_quote(tools['c'])}\n"
+                f"cpp = {meson_quote(tools['cpp'])}\n"
+                f"ar = {meson_quote(tools['ar'])}\n"
+                f"strip = {meson_quote(tools['strip'])}\n"
+                f"windres = {meson_quote(tools['windres'])}\n\n"
+                "[properties]\n"
+                "needs_exe_wrapper = true\n\n"
+                "[host_machine]\n"
+                "system = 'windows'\n"
+                f"cpu_family = {meson_quote(cpu_family)}\n"
+                f"cpu = {meson_quote(cpu)}\n"
+                "endian = 'little'\n",
+                encoding="utf-8",
+            )
+            build_dir = scratch_dir / f"build-{subdir}"
+            install_dir = scratch_dir / f"install-{subdir}"
+            subprocess.run(
+                [
+                    meson, "setup",
+                    "--buildtype", "release",
+                    "--strip",
+                    "-Db_ndebug=if-release",
+                    "--cross-file", str(cross_file),
+                    "--prefix", str(install_dir),
+                    "--bindir", "bin",
+                    str(build_dir),
+                    str(src),
+                ],
+                check=True,
+            )
+            subprocess.run([ninja, "-C", str(build_dir), "install"], check=True)
+
+            def locate_dll(name):
+                direct = install_dir / "bin" / name
+                if direct.is_file():
+                    return direct
+                return next((p for p in install_dir.rglob(name) if p.is_file()), None)
+
+            for name in required_dlls:
+                dll = locate_dll(name)
+                if not dll:
+                    raise RuntimeError(f"DXVK {subdir} build did not produce {name}")
+                check_pe(dll, machine)
+                stage_file(dll, args.out_dir / subdir / name)
+            for name in optional_dlls:
+                dll = locate_dll(name)
+                if dll:
+                    check_pe(dll, machine)
+                    stage_file(dll, args.out_dir / subdir / name)
+    return 0
+
+
 def rust_android(args):
     ndk = ndk_path()
     linker = ndk_linker(ndk)
@@ -344,6 +465,7 @@ CC="$cc" CXX="$cxx" \
     ${target_fonts:+"$target_fonts"} \
     --prefix="$work/install" --exec-prefix="$work/install"
 grep -q 'SONAME_LIBFREETYPE.*"libfreetype\.so"' include/config.h
+grep -q 'SONAME_LIBVULKAN.*"libvulkan\.so"' include/config.h
 make -s -j"${JOBS:-2}" loader/wine server/wineserver
 make -s -j"${JOBS:-2}" all
 test -s dlls/wineandroid.drv/wineandroid.so
@@ -457,6 +579,9 @@ def main():
     ddraw = commands.add_parser("cnc-ddraw", help="build the pinned x86 DirectDraw DLL")
     ddraw.add_argument("--out-dir", type=Path, default=TARGET / "cnc-ddraw", help="destination (default: target/cnc-ddraw)")
     ddraw.set_defaults(run=cnc_ddraw)
+    dxvk_cmd = commands.add_parser("dxvk", help="build pinned x32 and x64 DXVK DLLs")
+    dxvk_cmd.add_argument("--out-dir", type=Path, default=TARGET / "dxvk", help="destination (default: target/dxvk)")
+    dxvk_cmd.set_defaults(run=dxvk)
     commands.add_parser("rust-android", help="build and stage the Android host library").set_defaults(run=rust_android)
     commands.add_parser("wine-fex-plan", help="write pinned out-of-tree build scripts").set_defaults(run=wine_fex_plan)
     evidence = commands.add_parser("collect-device", aliases=["collect-evidence"], help="pull device reports via adb")

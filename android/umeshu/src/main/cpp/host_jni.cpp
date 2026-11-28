@@ -8,7 +8,9 @@
 #include <atomic>
 #include <climits>
 #include <cmath>
+#include <android/hardware_buffer.h>
 #include <android/sharedmem.h>
+#include <android/surface_control.h>
 #include <memory>
 #include <mutex>
 #include <sys/mman.h>
@@ -24,6 +26,7 @@ struct Peer {
         int fd = -1;
         void *mapping = nullptr;
         size_t mapped_size = 0;
+        AHardwareBuffer *ahb = nullptr;
         uint32_t generation = 0, width = 0, height = 0, stride_pixels = 0, ahb_format = 0;
         void reset() {
             if (mapping && mapped_size) munmap(mapping, mapped_size);
@@ -31,6 +34,8 @@ struct Peer {
             mapped_size = 0;
             if (fd >= 0) close(fd);
             fd = -1;
+            if (ahb) AHardwareBuffer_release(ahb);
+            ahb = nullptr;
             generation = width = height = stride_pixels = ahb_format = 0;
         }
     };
@@ -125,6 +130,8 @@ struct Session {
     // and frame statistics below share render_mutex so touch and blits use the same rect.
     std::mutex render_mutex;
     ANativeWindow *host_window = nullptr;
+    ASurfaceControl *vk_surface = nullptr;
+    bool vk_visible = false;
     uint32_t surface_gen = 0, surface_producer = 0, surface_flags = 0;
     jint view_w = 0, view_h = 0, width = 0, height = 0;
     jint buf_w = 0, buf_h = 0;
@@ -244,13 +251,30 @@ bool sync_buffer_geometry(Session &s) {
     return true;
 }
 
+void release_vk_surface(Session &s) {
+    if (!s.vk_surface) {
+        s.vk_visible = false;
+        return;
+    }
+    if (ASurfaceTransaction *tx = ASurfaceTransaction_create()) {
+        ASurfaceTransaction_setVisibility(tx, s.vk_surface, ASURFACE_TRANSACTION_VISIBILITY_HIDE);
+        ASurfaceTransaction_reparent(tx, s.vk_surface, nullptr);
+        ASurfaceTransaction_apply(tx);
+        ASurfaceTransaction_delete(tx);
+    }
+    ASurfaceControl_release(s.vk_surface);
+    s.vk_surface = nullptr;
+    s.vk_visible = false;
+}
+
 bool set_view_size(Session &s, jint w, jint h) {
     s.view_w = w;
     s.view_h = h;
     s.needs_full_clear = true;
     s.cleared_buffers = 4;
 #ifdef UMESHU_HAS_RUST_HOST
-    return umeshu_host_session_set_view_size(s.geometry, std::max(0, w), std::max(0, h), s.vp_rect);
+    if (!umeshu_host_session_set_view_size(s.geometry, std::max(0, w), std::max(0, h), s.vp_rect))
+        return false;
 #else
     if (w <= 0 || h <= 0) { s.scale = 0; return false; }
     s.scale = std::min(double(w) / s.width, double(h) / s.height);
@@ -258,8 +282,18 @@ bool set_view_size(Session &s, jint w, jint h) {
     s.vp_rect[3] = std::clamp(jint(std::round(s.height * s.scale)), 1, h);
     s.vp_rect[0] = s.left = (w - s.vp_rect[2]) / 2;
     s.vp_rect[1] = s.top = (h - s.vp_rect[3]) / 2;
-    return true;
 #endif
+    if (s.vk_surface && s.vk_visible && s.width > 0 && s.height > 0 &&
+        s.vp_rect[2] > 0 && s.vp_rect[3] > 0) {
+        if (ASurfaceTransaction *tx = ASurfaceTransaction_create()) {
+            ARect src{0, 0, s.width, s.height};
+            ARect dst{s.vp_rect[0], s.vp_rect[1], s.vp_rect[0] + s.vp_rect[2], s.vp_rect[1] + s.vp_rect[3]};
+            ASurfaceTransaction_setGeometry(tx, s.vk_surface, src, dst, 0);
+            ASurfaceTransaction_apply(tx);
+            ASurfaceTransaction_delete(tx);
+        }
+    }
+    return true;
 }
 
 bool set_content_size(Session &s, uint32_t w, uint32_t h) {
@@ -336,12 +370,36 @@ void blit(const ANativeWindow_Buffer &buf, const int32_t (&vp)[4], const Peer::S
     }
 }
 
+void clear_host_window_black(ANativeWindow *win) {
+    ANativeWindow_Buffer buf{};
+    if (ANativeWindow_lock(win, &buf, nullptr) != 0) return;
+    if (buf.bits && buf.format == WINDOW_FORMAT_RGBA_8888 && buf.stride >= buf.width &&
+        buf.width > 0 && buf.height > 0) {
+        constexpr uint32_t black = 0xff000000;
+        for (int y = 0; y < buf.height; ++y) {
+            auto *dst = static_cast<uint32_t *>(buf.bits) + size_t(y) * buf.stride;
+            std::fill(dst, dst + buf.width, black);
+        }
+    }
+    ANativeWindow_unlockAndPost(win);
+}
+
 void present_shared_frame(Session &s, const Peer::Slot &slot, const umeshu_frame_present_payload &f) {
     if (!slot.mapping || slot.fd < 0 || slot.generation != f.generation ||
         slot.width != f.width || slot.height != f.height ||
         slot.ahb_format != WINDOW_FORMAT_RGBA_8888) return;
     std::lock_guard lock(s.render_mutex);
     if (!s.host_window || !s.surface_active || s.surface_gen != f.generation) return;
+    if (s.vk_surface && s.vk_visible) {
+        if (ASurfaceTransaction *tx = ASurfaceTransaction_create()) {
+            ASurfaceTransaction_setVisibility(tx, s.vk_surface, ASURFACE_TRANSACTION_VISIBILITY_HIDE);
+            ASurfaceTransaction_apply(tx);
+            ASurfaceTransaction_delete(tx);
+        }
+        s.vk_visible = false;
+        s.needs_full_clear = true;
+        s.cleared_buffers = 4;
+    }
     ARect area{};
     bool partial = frame_damage(s, f, area);
     ANativeWindow_Buffer buf{};
@@ -357,6 +415,42 @@ void present_shared_frame(Session &s, const Peer::Slot &slot, const umeshu_frame
         s.stat_frames.store(s.presented_frames, std::memory_order_relaxed);
         if (s.cleared_buffers && --s.cleared_buffers == 0) s.needs_full_clear = false;
     }
+}
+
+void present_ahb_frame(Session &s, const Peer::Slot &slot, const umeshu_frame_present_payload &f, int acquire_fence_fd) {
+    struct FenceGuard {
+        int fd;
+        ~FenceGuard() { if (fd >= 0) close(fd); }
+    } fence{acquire_fence_fd};
+
+    if (!slot.ahb || slot.generation != f.generation ||
+        slot.width != f.width || slot.height != f.height) return;
+    std::lock_guard lock(s.render_mutex);
+    if (!s.host_window || !s.surface_active || s.surface_gen != f.generation) return;
+    if (s.vp_rect[2] <= 0 || s.vp_rect[3] <= 0) return;
+    if (!s.vk_surface) {
+        s.vk_surface = ASurfaceControl_createFromWindow(s.host_window, "umeshu-vk");
+        if (!s.vk_surface) return;
+    }
+    if (!s.vk_visible || s.needs_full_clear) {
+        clear_host_window_black(s.host_window);
+        s.needs_full_clear = false;
+        s.cleared_buffers = 0;
+    }
+    ASurfaceTransaction *tx = ASurfaceTransaction_create();
+    if (!tx) return;
+    ASurfaceTransaction_setVisibility(tx, s.vk_surface, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
+    ASurfaceTransaction_setZOrder(tx, s.vk_surface, 1);
+    ASurfaceTransaction_setBuffer(tx, s.vk_surface, slot.ahb, fence.fd);
+    fence.fd = -1; // ASurfaceTransaction_setBuffer takes ownership of acquire_fence_fd.
+    ARect src{0, 0, int32_t(slot.width), int32_t(slot.height)};
+    ARect dst{s.vp_rect[0], s.vp_rect[1], s.vp_rect[0] + s.vp_rect[2], s.vp_rect[1] + s.vp_rect[3]};
+    ASurfaceTransaction_setGeometry(tx, s.vk_surface, src, dst, 0);
+    ASurfaceTransaction_apply(tx);
+    ASurfaceTransaction_delete(tx);
+    s.vk_visible = true;
+    ++s.presented_frames;
+    s.stat_frames.store(s.presented_frames, std::memory_order_relaxed);
 }
 
 template<class T>
@@ -390,14 +484,23 @@ int admit_peer(Session &s, const std::shared_ptr<Peer> &peer) {
 int handle_packet(Session &s, const std::shared_ptr<Peer> &peer, PendingPresent &pending) {
     auto &reader = peer->reader;
     if (!peer->pid) return admit_peer(s, peer);
-    if (reader.fd_count != (reader.header.kind == UMESHU_MSG_BUFFER_REGISTER ? 1 : 0)) return -EPROTO;
+    const bool fd_ok = reader.header.kind == UMESHU_MSG_BUFFER_REGISTER
+        ? reader.fd_count == 1
+        : reader.header.kind == UMESHU_MSG_FRAME_PRESENT
+            ? (reader.fd_count == 0 || reader.fd_count == 1)
+            : reader.fd_count == 0;
+    if (!fd_ok) {
+        umeshu_sock_reader_reset_fds(&reader);
+        return -EPROTO;
+    }
     switch (reader.header.kind) {
     case UMESHU_MSG_BUFFER_REGISTER: {
         auto r = read_payload<umeshu_buffer_register_payload>(*peer);
+        const int fd = reader.fds[0];
+        reader.fd_count = 0;
         if (r.slot_index >= UMESHU_MAX_SWAPCHAIN_SLOTS || !r.width || !r.height ||
-            r.stride_pixels < r.width || r.ahb_format != WINDOW_FORMAT_RGBA_8888 ||
-            r.stride_pixels > SIZE_MAX / sizeof(uint32_t) / r.height) {
-            umeshu_sock_reader_reset_fds(&reader);
+            r.width > INT_MAX || r.height > INT_MAX || r.stride_pixels < r.width || !r.ahb_format) {
+            close(fd);
             break;
         }
         if (pending.active && pending.frame.slot_index == r.slot_index) {
@@ -405,16 +508,37 @@ int handle_packet(Session &s, const std::shared_ptr<Peer> &peer, PendingPresent 
             pending.clear();
             present_shared_frame(s, peer->slots[f.slot_index], f);
         }
-        const int fd = reader.fds[0];
-        reader.fd_count = 0;
-        const size_t size = size_t(r.stride_pixels) * r.height * sizeof(uint32_t);
         struct stat st{};
-        void *mapping = MAP_FAILED;
-        if (fstat(fd, &st) == 0 &&
-            (S_ISREG(st.st_mode) ? uint64_t(st.st_size) >= size : ASharedMemory_getSize(fd) >= size)) {
-            mapping = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
+        if (fstat(fd, &st) != 0) {
+            close(fd);
+            break;
         }
         auto &slot = peer->slots[r.slot_index];
+        if (S_ISSOCK(st.st_mode)) {
+            AHardwareBuffer *ahb = nullptr;
+            int rc = AHardwareBuffer_recvHandleFromUnixSocket(fd, &ahb);
+            close(fd);
+            if (rc == 0 && ahb) {
+                slot.reset();
+                slot.ahb = ahb;
+                slot.generation = r.generation;
+                slot.width = r.width;
+                slot.height = r.height;
+                slot.stride_pixels = r.stride_pixels;
+                slot.ahb_format = r.ahb_format;
+            }
+            break;
+        }
+        if (r.ahb_format != WINDOW_FORMAT_RGBA_8888 ||
+            r.stride_pixels > SIZE_MAX / sizeof(uint32_t) / r.height) {
+            close(fd);
+            break;
+        }
+        const size_t size = size_t(r.stride_pixels) * r.height * sizeof(uint32_t);
+        void *mapping = MAP_FAILED;
+        if (S_ISREG(st.st_mode) ? uint64_t(st.st_size) >= size : ASharedMemory_getSize(fd) >= size) {
+            mapping = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
+        }
         slot.reset();
         if (mapping == MAP_FAILED) {
             close(fd);
@@ -444,17 +568,34 @@ int handle_packet(Session &s, const std::shared_ptr<Peer> &peer, PendingPresent 
     }
     case UMESHU_MSG_FRAME_PRESENT: {
         auto f = read_payload<umeshu_frame_present_payload>(*peer);
+        int fence_fd = -1;
+        if (reader.fd_count == 1) {
+            fence_fd = reader.fds[0];
+            reader.fd_count = 0;
+        }
+        bool ready = false;
         {
             std::lock_guard lock(s.mutex);
             std::lock_guard render(s.render_mutex);
-            if (!s.surface_active || s.surface_gen != f.generation) break;
-            s.primary_peer = peer;
-            s.active_pid = peer->pid;
-            s.stat_pid.store(s.active_pid, std::memory_order_relaxed);
-            if ((uint32_t(s.width) != f.width || uint32_t(s.height) != f.height) &&
-                !set_content_size(s, f.width, f.height)) break;
+            if (s.surface_active && s.surface_gen == f.generation) {
+                s.primary_peer = peer;
+                s.active_pid = peer->pid;
+                s.stat_pid.store(s.active_pid, std::memory_order_relaxed);
+                ready = (uint32_t(s.width) == f.width && uint32_t(s.height) == f.height) ||
+                    set_content_size(s, f.width, f.height);
+            }
         }
-        if (f.slot_index < UMESHU_MAX_SWAPCHAIN_SLOTS) pending.merge(f);
+        if (!ready || f.slot_index >= UMESHU_MAX_SWAPCHAIN_SLOTS) {
+            if (fence_fd >= 0) close(fence_fd);
+            break;
+        }
+        if (f.backend == UMESHU_BACKEND_VULKAN_SWAPCHAIN) {
+            pending.clear();
+            present_ahb_frame(s, peer->slots[f.slot_index], f, fence_fd);
+        } else {
+            if (fence_fd >= 0) close(fence_fd);
+            pending.merge(f);
+        }
         break;
     }
     case UMESHU_MSG_SURFACE_ACK: {
@@ -602,6 +743,7 @@ extern "C" JNIEXPORT void JNICALL HOST(nativeDestroyHostSession)(JNIEnv *, jobje
     if (s->loop_thread.joinable()) s->loop_thread.join();
     for (int fd : s->wake_pipe) if (fd >= 0) close(fd);
     std::lock_guard render(s->render_mutex);
+    release_vk_surface(*s);
     if (s->host_window) ANativeWindow_release(s->host_window);
     s->host_window = nullptr;
     s->buf_w = s->buf_h = 0;
@@ -752,6 +894,7 @@ extern "C" JNIEXPORT jint JNICALL HOST(nativeAttachHostSurface)(JNIEnv *env, job
         ANativeWindow_release(win);
         return rc;
     }
+    release_vk_surface(*s);
     if (s->host_window) ANativeWindow_release(s->host_window);
     s->host_window = win;
     s->buf_w = target_w;
@@ -777,6 +920,7 @@ extern "C" JNIEXPORT jint JNICALL HOST(nativeDetachHostSurface)(JNIEnv *, jobjec
     std::lock_guard render(s->render_mutex);
     if (!s->surface_active || s->surface_gen != uint32_t(gen)) return 0;
     broadcast(*s, UMESHU_MSG_SURFACE_RELEASE, umeshu_surface_release_payload{1, uint32_t(gen), uint32_t(reason)});
+    release_vk_surface(*s);
     ANativeWindow_release(s->host_window);
     s->host_window = nullptr;
     s->buf_w = s->buf_h = 0;
