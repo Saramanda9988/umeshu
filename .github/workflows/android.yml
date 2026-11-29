@@ -314,11 +314,35 @@ jobs:
             [ -f "${so}" ] || continue
             cp "${so}" "target/android-artifacts/wine/jniLibs/arm64-v8a/libwine_$(basename "${so}")"
           done
+          NDK_STRIP="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+          PE_STRIP="/tmp/llvm-mingw/bin/llvm-strip"
+          "${NDK_STRIP}" --strip-unneeded \
+            target/android-artifacts/wine/jniLibs/arm64-v8a/*.so \
+            "${WINE_WORK}/install/lib/libfreetype.so" \
+            "${WINE_WORK}/install/lib/wine/aarch64-unix/"*.so \
+            "${WINE_WORK}/install/bin/wineserver"
           test -s target/android-artifacts/wine/jniLibs/arm64-v8a/libwine_ntdll.so
           test -s target/android-artifacts/wine/jniLibs/arm64-v8a/libwine_wineandroid.so
           test -s target/android-artifacts/wine/jniLibs/arm64-v8a/libwine_wineaaudio.so
           test -s target/android-artifacts/wine/jniLibs/arm64-v8a/libfreetype.so
-          tar -C "${WINE_WORK}/install" -czf target/android-artifacts/wine/wine-android-arm64-v8a.tar.gz .
+          rm -rf "${WINE_WORK}/install/include" "${WINE_WORK}/install/share/man" "${WINE_WORK}/install/lib/pkgconfig"
+          find "${WINE_WORK}/install" -type f -name '*.a' -delete
+          find "${WINE_WORK}/install/lib/wine/aarch64-windows" "${WINE_WORK}/install/lib/wine/i386-windows" -type f \( \
+            -iname '*.dll' -o -iname '*.exe' -o -iname '*.drv' -o -iname '*.ocx' -o \
+            -iname '*.cpl' -o -iname '*.sys' -o -iname '*.acm' -o -iname '*.ax' -o \
+            -iname '*.ds' -o -iname '*.scr' -o -iname '*.tsp' \
+          \) -print0 | xargs -0 -r -n 16 -P "${JOBS}" sh -eu -c '
+            strip="$1"; shift
+            for f in "$@"; do
+              if [ "$(dd if="$f" bs=2 count=1 2>/dev/null)" = "MZ" ]; then
+                "$strip" --strip-unneeded "$f"
+              fi
+            done
+          ' _ "${PE_STRIP}"
+          test -s "${WINE_WORK}/install/lib/wine/aarch64-windows/ntdll.dll"
+          test -s "${WINE_WORK}/install/lib/wine/i386-windows/kernel32.dll"
+          du -sh "${WINE_WORK}/install"
+          tar -C "${WINE_WORK}/install" -cf - . | xz -T0 -6 > target/android-artifacts/wine/wine-android-arm64-v8a.tar.xz
           ls -lh target/android-artifacts/wine/ target/android-artifacts/wine/jniLibs/arm64-v8a/
 
       - name: Report Wine ccache and disk usage
@@ -342,7 +366,7 @@ jobs:
           name: umeshu-wine-android-arm64
           path: |
             target/android-artifacts/wine/jniLibs/arm64-v8a/*.so
-            target/android-artifacts/wine/wine-android-arm64-v8a.tar.gz
+            target/android-artifacts/wine/wine-android-arm64-v8a.tar.xz
           if-no-files-found: error
 
   mobile-app-arm64:
