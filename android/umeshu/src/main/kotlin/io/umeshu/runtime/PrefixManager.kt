@@ -71,9 +71,9 @@ class PrefixManager(private val context: Context, private val checkCancelled: ()
                     put("UMESHU_VULKAN_LIBRARY", vkLoader.path)
                     put("UMESHU_VULKAN_DRIVER", turnip.path)
                     put("MESA_SHADER_CACHE_DIR", File(prefix, "mesa-cache").path)
-                    // Adreno 7xx GMEM tiled resolves into linear external AHBs leave 16x16 black
-                    // tile artifacts; sysmem renders directly to linear memory cleanly.
-                    put("TU_DEBUG", "sysmem")
+                    // Adreno 7xx GMEM/UBWC resolves into external AHBs and offscreen targets can
+                    // trigger black-tile artifacts when SurfaceFlinger uses CLIENT composition.
+                    put("TU_DEBUG", "sysmem,noubwc")
                 }
             }
             if (socketPath != null) put("UMESHU_HOST_SOCKET", socketPath)

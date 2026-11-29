@@ -197,7 +197,8 @@ constexpr int kNwApiEgl = 1;
 constexpr int kHalFormatRgba8888 = 1;
 constexpr int kHalFormatBgra8888 = 5;
 
-constexpr uint64_t kAhbUsageCpuReadRarely = 1ULL << 1;
+constexpr uint64_t kAhbUsageCpuReadOften = 3ULL;
+constexpr uint64_t kAhbUsageCpuWriteRarely = 2ULL << 4;
 constexpr uint64_t kAhbUsageGpuSampledImage = 1ULL << 8;
 constexpr uint64_t kAhbUsageGpuFramebuffer = 1ULL << 9;
 constexpr uint64_t kAhbUsageComposerOverlay = 1ULL << 11;
@@ -1096,13 +1097,16 @@ VKAPI_ATTR VkResult VKAPI_CALL shim_vkCreateSwapchainKHR(
         }
     }
 
-    // Adding CPU_READ_RARELY ensures linear AHB allocation so there is no UBWC mismatch.
+    // Request CPU_READ_OFTEN | CPU_WRITE_RARELY so Qualcomm Gralloc4 guarantees an
+    // uncompressed linear AHB (no UBWC flag-hint mismatch when SurfaceFlinger falls
+    // back to RenderEngine/CLIENT composition for mirroring, recents, or overlays).
     const uint64_t combined_usage =
         consumer_usage | producer_usage |
         kAhbUsageGpuSampledImage |
         kAhbUsageGpuFramebuffer |
         kAhbUsageComposerOverlay |
-        kAhbUsageCpuReadRarely;
+        kAhbUsageCpuReadOften |
+        kAhbUsageCpuWriteRarely;
 
     const uint32_t image_count = std::clamp<uint32_t>(
         pCreateInfo->minImageCount, kMinSwapchainImages, kMaxSwapchainImages);
@@ -1170,6 +1174,15 @@ VKAPI_ATTR VkResult VKAPI_CALL shim_vkCreateSwapchainKHR(
         }
         sc->slots[i].anb = anb;
         sc->slots[i].dequeued = true;
+
+        if (i == 0 && anb->handle->numInts >= 2) {
+            const uint32_t magic = static_cast<uint32_t>(anb->handle->data[anb->handle->numFds]);
+            const uint32_t qflags = static_cast<uint32_t>(anb->handle->data[anb->handle->numFds + 1]);
+            const bool ubwc = (magic == 0x676d736du) && ((qflags & 0x08000000u) != 0);
+            __android_log_print(ANDROID_LOG_INFO, kLogTag,
+                                "swapchain slot0 handle: numFds=%d numInts=%d magic=0x%08x qflags=0x%08x ubwc=%d stride=%d",
+                                anb->handle->numFds, anb->handle->numInts, magic, qflags, ubwc ? 1 : 0, anb->stride);
+        }
 
         UmeshuVkNativeBufferANDROID nat_buf{};
         nat_buf.sType = kStructureTypeNativeBufferAndroid;
