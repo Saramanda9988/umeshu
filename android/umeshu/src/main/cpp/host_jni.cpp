@@ -134,6 +134,7 @@ struct Session {
     ASurfaceControl *vk_surface = nullptr;
     AHardwareBuffer *vk_current_ahb = nullptr;
     bool vk_visible = false;
+    bool vk_geom_dirty = true;
     uint32_t surface_gen = 0, surface_producer = 0, surface_flags = 0;
     jint view_w = 0, view_h = 0, width = 0, height = 0;
     jint buf_w = 0, buf_h = 0;
@@ -269,6 +270,7 @@ void release_vk_surface(Session &s) {
         s.vk_current_ahb = nullptr;
     }
     s.vk_visible = false;
+    s.vk_geom_dirty = true;
 }
 
 bool set_view_size(Session &s, jint w, jint h) {
@@ -296,7 +298,10 @@ bool set_view_size(Session &s, jint w, jint h) {
             ASurfaceTransaction_setGeometry(tx, s.vk_surface, src, dst, 0);
             ASurfaceTransaction_apply(tx);
             ASurfaceTransaction_delete(tx);
+            s.vk_geom_dirty = false;
         }
+    } else {
+        s.vk_geom_dirty = true;
     }
     return true;
 }
@@ -313,6 +318,7 @@ bool set_content_size(Session &s, uint32_t w, uint32_t h) {
     s.stat_height.store(h, std::memory_order_relaxed);
     s.needs_full_clear = true;
     s.cleared_buffers = 4;
+    s.vk_geom_dirty = true;
     if (s.view_w > 0 && s.view_h > 0) {
         if (!set_view_size(s, s.view_w, s.view_h)) return false;
         sync_buffer_geometry(s);
@@ -443,14 +449,17 @@ void present_ahb_frame(Session &s, const Peer::Slot &slot, const umeshu_frame_pr
     ASurfaceTransaction *tx = ASurfaceTransaction_create();
     if (!tx) return;
     AHardwareBuffer_acquire(slot.ahb);
-    ASurfaceTransaction_setVisibility(tx, s.vk_surface, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
-    ASurfaceTransaction_setZOrder(tx, s.vk_surface, 1);
-    ASurfaceTransaction_setBufferTransparency(tx, s.vk_surface, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
+    const bool configure_layer = !s.vk_visible || s.vk_geom_dirty;
+    ARect dst{s.vp_rect[0], s.vp_rect[1], s.vp_rect[0] + s.vp_rect[2], s.vp_rect[1] + s.vp_rect[3]};
+    if (configure_layer) {
+        ASurfaceTransaction_setVisibility(tx, s.vk_surface, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
+        ASurfaceTransaction_setZOrder(tx, s.vk_surface, 1);
+        ASurfaceTransaction_setBufferTransparency(tx, s.vk_surface, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
+        ARect src{0, 0, int32_t(slot.width), int32_t(slot.height)};
+        ASurfaceTransaction_setGeometry(tx, s.vk_surface, src, dst, 0);
+    }
     ASurfaceTransaction_setBuffer(tx, s.vk_surface, slot.ahb, fence.fd);
     fence.fd = -1; // ASurfaceTransaction_setBuffer takes ownership of acquire_fence_fd.
-    ARect src{0, 0, int32_t(slot.width), int32_t(slot.height)};
-    ARect dst{s.vp_rect[0], s.vp_rect[1], s.vp_rect[0] + s.vp_rect[2], s.vp_rect[1] + s.vp_rect[3]};
-    ASurfaceTransaction_setGeometry(tx, s.vk_surface, src, dst, 0);
     ASurfaceTransaction_apply(tx);
     ASurfaceTransaction_delete(tx);
     if (s.vk_current_ahb) AHardwareBuffer_release(s.vk_current_ahb);
@@ -461,6 +470,7 @@ void present_ahb_frame(Session &s, const Peer::Slot &slot, const umeshu_frame_pr
             slot.width, slot.height, dst.left, dst.top, dst.right, dst.bottom, f.slot_index);
     }
     s.vk_visible = true;
+    s.vk_geom_dirty = false;
     ++s.presented_frames;
     s.stat_frames.store(s.presented_frames, std::memory_order_relaxed);
 }

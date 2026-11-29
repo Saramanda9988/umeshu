@@ -213,6 +213,35 @@ int64_t monotonic_now_ns() {
     return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
 }
 
+void sleep_until_monotonic_ns(int64_t target_ns) {
+    const int64_t now = monotonic_now_ns();
+    if (target_ns <= now) return;
+#if defined(__ANDROID__) || defined(__linux__)
+    struct timespec ts{
+        static_cast<time_t>(target_ns / 1000000000LL),
+        static_cast<long>(target_ns % 1000000000LL),
+    };
+    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr) == EINTR) {}
+#else
+    const int64_t rem = target_ns - now;
+    struct timespec ts{
+        static_cast<time_t>(rem / 1000000000LL),
+        static_cast<long>(rem % 1000000000LL),
+    };
+    while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {}
+#endif
+}
+
+uint32_t resolve_target_fps() {
+    const char *env = std::getenv("UMESHU_TARGET_FPS");
+    if (!env || !env[0]) return 60;
+    char *end = nullptr;
+    long parsed = std::strtol(env, &end, 10);
+    if (end == env || parsed < 0) return 60;
+    if (parsed == 0) return 0;
+    return static_cast<uint32_t>(std::clamp<long>(parsed, 15, 120));
+}
+
 void wait_sync_fd(int fd, int timeout_ms) {
     if (fd < 0) return;
     struct pollfd pfd{};
@@ -282,6 +311,9 @@ struct UmeshuSwapchain {
     bool retired = false;
     uint32_t width = 0;
     uint32_t height = 0;
+    uint32_t target_fps = 60;
+    int64_t frame_interval_ns = 0;
+    int64_t next_present_ns = 0;
     std::vector<SwapchainSlot> slots;
 };
 
@@ -1116,6 +1148,8 @@ VKAPI_ATTR VkResult VKAPI_CALL shim_vkCreateSwapchainKHR(
     sc->window = window;
     sc->width = width;
     sc->height = height;
+    sc->target_fps = resolve_target_fps();
+    sc->frame_interval_ns = sc->target_fps > 0 ? (1000000000LL / sc->target_fps) : 0;
     if (window->common.incRef) {
         window->common.incRef(&window->common);
         sc->owns_window_ref = true;
@@ -1230,9 +1264,9 @@ VKAPI_ATTR VkResult VKAPI_CALL shim_vkCreateSwapchainKHR(
     }
 
     __android_log_print(ANDROID_LOG_INFO, kLogTag,
-                        "created swapchain %ux%u format=%d images=%u usage=0x%llx",
+                        "created swapchain %ux%u format=%d images=%u usage=0x%llx target_fps=%u",
                         width, height, static_cast<int>(pCreateInfo->imageFormat), image_count,
-                        static_cast<unsigned long long>(combined_usage));
+                        static_cast<unsigned long long>(combined_usage), sc->target_fps);
     *pSwapchain = to_vk_handle<VkSwapchainKHR>(sc);
     return VK_SUCCESS;
 }
@@ -1385,9 +1419,24 @@ VKAPI_ATTR VkResult VKAPI_CALL shim_vkQueuePresentKHR(
                     dev->queue_wait_idle(queue);
                 }
                 int qrc = sc->window->queueBuffer(sc->window, sc->slots[idx].anb, -1);
-                sc->slots[idx].last_present_ns = monotonic_now_ns();
+                const int64_t now = monotonic_now_ns();
+                sc->slots[idx].last_present_ns = now;
                 sc->slots[idx].dequeued = false;
-                if (qrc != 0) r = VK_ERROR_OUT_OF_DATE_KHR;
+                if (qrc != 0) {
+                    r = VK_ERROR_OUT_OF_DATE_KHR;
+                } else if (sc->frame_interval_ns > 0) {
+                    // Pace frames natively in the kernel (0% busy-wait) instead of DXVK's
+                    // x86 spin-wait FpsLimiter.
+                    if (sc->next_present_ns == 0 ||
+                        now > sc->next_present_ns + sc->frame_interval_ns) {
+                        sc->next_present_ns = now + sc->frame_interval_ns;
+                    } else {
+                        if (now < sc->next_present_ns) {
+                            sleep_until_monotonic_ns(sc->next_present_ns);
+                        }
+                        sc->next_present_ns += sc->frame_interval_ns;
+                    }
+                }
             } else {
                 if (release_fence >= 0) close(release_fence);
                 sc->window->cancelBuffer(sc->window, sc->slots[idx].anb, -1);

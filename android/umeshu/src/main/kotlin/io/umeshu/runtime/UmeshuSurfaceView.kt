@@ -124,7 +124,7 @@ class UmeshuSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
             val rc = Host.nativeAttachHostSurface(session, surface, generation, w, h, producer, flags)
             if (rc == 0) {
                 snapshot = snapshot.copy(deliveryMode = SurfaceDeliveryMode.SharedAhbFallback)
-                postOnAnimation(poll)
+                postDelayed(poll, HOST_POLL_INTERVAL_MS)
             } else snapshot = snapshot.copy(deliveryReason = "Host surface attach returned $rc")
             return
         }
@@ -204,7 +204,7 @@ class UmeshuSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
                         peerCount = count, deliveryReason = error)
                 }
             }
-            if (snapshot.deliveryMode != null) postOnAnimation(poll)
+            if (snapshot.deliveryMode != null) postDelayed(poll, HOST_POLL_INTERVAL_MS)
             return
         }
         var frame = snapshot.frame
@@ -285,5 +285,8 @@ class UmeshuSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
         snapshot = snapshot.copy(surfaceReady = false, width = 0, height = 0)
     }
 
-    private companion object { val generations = AtomicInteger() }
+    private companion object {
+        const val HOST_POLL_INTERVAL_MS = 250L
+        val generations = AtomicInteger()
+    }
 }

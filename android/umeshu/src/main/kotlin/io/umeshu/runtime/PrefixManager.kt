@@ -59,10 +59,15 @@ class PrefixManager(private val context: Context, private val checkCancelled: ()
             put("LC_ALL", profile.wineLcAll)
             put("LANG", profile.wineLcAll)
             put("FEX_TSOENABLED", if (profile.fexTsoEnabled) "1" else "0")
+            if (profile.arch == "x86") {
+                // Emulate x87 with 64-bit precision to avoid expensive software 80-bit float
+                // emulation in 32-bit visual novel engines and Lua scripts.
+                put("FEX_X87REDUCEDPRECISION", "1")
+            }
             put("WINEDEBUG", extraDebug ?: "-all,err+all")
             if (profile.graphics == "dxvk_vulkan") {
                 put("DXVK_LOG_PATH", "none")
-                put("DXVK_LOG_LEVEL", "info")
+                put("DXVK_LOG_LEVEL", "warn")
                 put("DXVK_CONFIG_FILE", File(prefix, "dxvk.conf").path)
                 put("DXVK_STATE_CACHE_PATH", File(prefix, "dxvk-cache").path)
                 val turnip = runtime.turnip
@@ -71,6 +76,7 @@ class PrefixManager(private val context: Context, private val checkCancelled: ()
                     put("UMESHU_VULKAN_LIBRARY", vkLoader.path)
                     put("UMESHU_VULKAN_DRIVER", turnip.path)
                     put("MESA_SHADER_CACHE_DIR", File(prefix, "mesa-cache").path)
+                    put("UMESHU_TARGET_FPS", "60")
                     // Adreno 7xx GMEM/UBWC resolves into external AHBs and offscreen targets can
                     // trigger black-tile artifacts when SurfaceFlinger uses CLIENT composition.
                     put("TU_DEBUG", "sysmem,noubwc")
@@ -209,8 +215,14 @@ class PrefixManager(private val context: Context, private val checkCancelled: ()
         Files.createDirectories(File(prefix, "dxvk-cache").toPath())
         Files.createDirectories(File(prefix, "mesa-cache").toPath())
         val dxvkConf = File(prefix, "dxvk.conf")
-        if (!dxvkConf.isFile) {
-            dxvkConf.writeText("d3d9.maxFrameRate = 60\ndxgi.maxFrameRate = 60\n")
+        val legacyV1 = "d3d9.maxFrameRate = 60\ndxgi.maxFrameRate = 60\n"
+        // Disable DXVK's x86 FpsLimiter (whose Sleep::sleep busy-waits 4ms + duration/6 per frame
+        // inside FEX JIT); frame pacing is handled natively in libumeshu_vk_loader.so via
+        // clock_nanosleep with 0% spin-wait.
+        val managedV2 = "# umeshu-managed-v2\nd3d9.maxFrameRate = 0\ndxgi.maxFrameRate = 0\ndxvk.latencySleep = False\n"
+        val existing = if (dxvkConf.isFile) runCatching { dxvkConf.readText() }.getOrNull() else null
+        if (existing == null || existing == legacyV1) {
+            dxvkConf.writeText(managedV2)
         }
     }
 

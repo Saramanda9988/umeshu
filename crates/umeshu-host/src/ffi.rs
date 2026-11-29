@@ -504,7 +504,7 @@ mod tests {
                     r#""wine_lc_all":"zh_CN.UTF-8","codepage":936,"graphics":"cnc_ddraw","#,
                     r#""dll_overrides":[{"dll":"version","mode":"native,builtin"},{"dll":"ddraw","mode":"native,builtin"}],"#,
                     r#""winedlloverrides":"version=n,b;ddraw=n,b","extra_args":[],"#,
-                    r#""fex_tso_enabled":true,"busy_wait_throttle":false,"prefer_turnip_driver":false}"#
+                    r#""fex_tso_enabled":false,"busy_wait_throttle":false,"prefer_turnip_driver":false}"#
                 )
             );
         });
