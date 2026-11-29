@@ -132,6 +132,7 @@ struct Session {
     std::mutex render_mutex;
     ANativeWindow *host_window = nullptr;
     ASurfaceControl *vk_surface = nullptr;
+    AHardwareBuffer *vk_current_ahb = nullptr;
     bool vk_visible = false;
     uint32_t surface_gen = 0, surface_producer = 0, surface_flags = 0;
     jint view_w = 0, view_h = 0, width = 0, height = 0;
@@ -253,22 +254,25 @@ bool sync_buffer_geometry(Session &s) {
 }
 
 void release_vk_surface(Session &s) {
-    if (!s.vk_surface) {
-        s.vk_visible = false;
-        return;
+    if (s.vk_surface) {
+        if (ASurfaceTransaction *tx = ASurfaceTransaction_create()) {
+            ASurfaceTransaction_setVisibility(tx, s.vk_surface, ASURFACE_TRANSACTION_VISIBILITY_HIDE);
+            ASurfaceTransaction_reparent(tx, s.vk_surface, nullptr);
+            ASurfaceTransaction_apply(tx);
+            ASurfaceTransaction_delete(tx);
+        }
+        ASurfaceControl_release(s.vk_surface);
+        s.vk_surface = nullptr;
     }
-    if (ASurfaceTransaction *tx = ASurfaceTransaction_create()) {
-        ASurfaceTransaction_setVisibility(tx, s.vk_surface, ASURFACE_TRANSACTION_VISIBILITY_HIDE);
-        ASurfaceTransaction_reparent(tx, s.vk_surface, nullptr);
-        ASurfaceTransaction_apply(tx);
-        ASurfaceTransaction_delete(tx);
+    if (s.vk_current_ahb) {
+        AHardwareBuffer_release(s.vk_current_ahb);
+        s.vk_current_ahb = nullptr;
     }
-    ASurfaceControl_release(s.vk_surface);
-    s.vk_surface = nullptr;
     s.vk_visible = false;
 }
 
 bool set_view_size(Session &s, jint w, jint h) {
+    if (s.view_w == w && s.view_h == h && !s.needs_full_clear && s.vp_rect[2] > 0 && s.vp_rect[3] > 0) return true;
     s.view_w = w;
     s.view_h = h;
     s.needs_full_clear = true;
@@ -299,6 +303,7 @@ bool set_view_size(Session &s, jint w, jint h) {
 
 bool set_content_size(Session &s, uint32_t w, uint32_t h) {
     if (!w || !h || w > INT_MAX || h > INT_MAX) return false;
+    if (uint32_t(s.width) == w && uint32_t(s.height) == h) return true;
 #ifdef UMESHU_HAS_RUST_HOST
     if (!umeshu_host_session_set_content_size(s.geometry, w, h)) return false;
 #endif
@@ -391,16 +396,9 @@ void present_shared_frame(Session &s, const Peer::Slot &slot, const umeshu_frame
         slot.ahb_format != WINDOW_FORMAT_RGBA_8888) return;
     std::lock_guard lock(s.render_mutex);
     if (!s.host_window || !s.surface_active || s.surface_gen != f.generation) return;
-    if (s.vk_surface && s.vk_visible) {
-        if (ASurfaceTransaction *tx = ASurfaceTransaction_create()) {
-            ASurfaceTransaction_setVisibility(tx, s.vk_surface, ASURFACE_TRANSACTION_VISIBILITY_HIDE);
-            ASurfaceTransaction_apply(tx);
-            ASurfaceTransaction_delete(tx);
-        }
-        s.vk_visible = false;
-        s.needs_full_clear = true;
-        s.cleared_buffers = 4;
-    }
+    // Once a Vulkan AHB swapchain is actively presenting on this surface generation,
+    // ignore background Wine GDI repaints so they never hide vk_surface and flash black.
+    if (s.vk_surface && s.vk_visible) return;
     ARect area{};
     bool partial = frame_damage(s, f, area);
     ANativeWindow_Buffer buf{};
@@ -444,6 +442,7 @@ void present_ahb_frame(Session &s, const Peer::Slot &slot, const umeshu_frame_pr
     }
     ASurfaceTransaction *tx = ASurfaceTransaction_create();
     if (!tx) return;
+    AHardwareBuffer_acquire(slot.ahb);
     ASurfaceTransaction_setVisibility(tx, s.vk_surface, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
     ASurfaceTransaction_setZOrder(tx, s.vk_surface, 1);
     ASurfaceTransaction_setBufferTransparency(tx, s.vk_surface, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
@@ -454,6 +453,8 @@ void present_ahb_frame(Session &s, const Peer::Slot &slot, const umeshu_frame_pr
     ASurfaceTransaction_setGeometry(tx, s.vk_surface, src, dst, 0);
     ASurfaceTransaction_apply(tx);
     ASurfaceTransaction_delete(tx);
+    if (s.vk_current_ahb) AHardwareBuffer_release(s.vk_current_ahb);
+    s.vk_current_ahb = slot.ahb;
     if (!s.vk_visible) {
         __android_log_print(ANDROID_LOG_INFO, "umeshu_host",
             "presented first Vulkan AHB frame %ux%u -> dst(%d,%d,%d,%d) slot=%u",
@@ -592,7 +593,10 @@ int handle_packet(Session &s, const std::shared_ptr<Peer> &peer, PendingPresent 
         {
             std::lock_guard lock(s.mutex);
             std::lock_guard render(s.render_mutex);
-            if (s.surface_active && s.surface_gen == f.generation) {
+            if (f.backend != UMESHU_BACKEND_VULKAN_SWAPCHAIN && s.vk_surface && s.vk_visible &&
+                s.surface_gen == f.generation) {
+                ready = false;
+            } else if (s.surface_active && s.surface_gen == f.generation) {
                 s.primary_peer = peer;
                 s.active_pid = peer->pid;
                 s.stat_pid.store(s.active_pid, std::memory_order_relaxed);

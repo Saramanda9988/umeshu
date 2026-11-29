@@ -71,6 +71,9 @@ class PrefixManager(private val context: Context, private val checkCancelled: ()
                     put("UMESHU_VULKAN_LIBRARY", vkLoader.path)
                     put("UMESHU_VULKAN_DRIVER", turnip.path)
                     put("MESA_SHADER_CACHE_DIR", File(prefix, "mesa-cache").path)
+                    // Adreno 7xx GMEM tiled resolves into linear external AHBs leave 16x16 black
+                    // tile artifacts; sysmem renders directly to linear memory cleanly.
+                    put("TU_DEBUG", "sysmem")
                 }
             }
             if (socketPath != null) put("UMESHU_HOST_SOCKET", socketPath)

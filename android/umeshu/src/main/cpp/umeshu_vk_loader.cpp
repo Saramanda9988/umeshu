@@ -8,6 +8,8 @@
 #include <android/log.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <poll.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -200,8 +202,27 @@ constexpr uint64_t kAhbUsageGpuSampledImage = 1ULL << 8;
 constexpr uint64_t kAhbUsageGpuFramebuffer = 1ULL << 9;
 constexpr uint64_t kAhbUsageComposerOverlay = 1ULL << 11;
 
-constexpr uint32_t kMinSwapchainImages = 2;
+constexpr uint32_t kMinSwapchainImages = 4;
 constexpr uint32_t kMaxSwapchainImages = 8;
+constexpr int64_t kMinSlotReuseNs = 34000000LL; // ~2 display refresh intervals at 60Hz
+
+int64_t monotonic_now_ns() {
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+}
+
+void wait_sync_fd(int fd, int timeout_ms) {
+    if (fd < 0) return;
+    struct pollfd pfd{};
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    while (true) {
+        int rc = poll(&pfd, 1, timeout_ms);
+        if (rc < 0 && errno == EINTR) continue;
+        break;
+    }
+}
 
 template <typename Handle, typename Ptr>
 Handle to_vk_handle(Ptr *ptr) {
@@ -230,6 +251,7 @@ struct DeviceState {
     PFN_vkGetDeviceProcAddr gdpa = nullptr;
     PFN_vkDestroyDevice destroy_device = nullptr;
     PFN_vkDeviceWaitIdle device_wait_idle = nullptr;
+    PFN_vkQueueWaitIdle queue_wait_idle = nullptr;
     PFN_vkGetDeviceQueue get_device_queue = nullptr;
     PFN_vkGetDeviceQueue2 get_device_queue2 = nullptr;
     PFN_vkCreateImage create_image = nullptr;
@@ -247,6 +269,7 @@ struct UmeshuSurface {
 struct SwapchainSlot {
     UmeshuNativeWindowBuffer *anb = nullptr;
     VkImage image = VK_NULL_HANDLE;
+    int64_t last_present_ns = 0;
     bool dequeued = false;
 };
 
@@ -757,6 +780,7 @@ VKAPI_ATTR VkResult VKAPI_CALL shim_vkCreateDevice(
 
     dev->destroy_device = reinterpret_cast<PFN_vkDestroyDevice>(resolve("vkDestroyDevice"));
     dev->device_wait_idle = reinterpret_cast<PFN_vkDeviceWaitIdle>(resolve("vkDeviceWaitIdle"));
+    dev->queue_wait_idle = reinterpret_cast<PFN_vkQueueWaitIdle>(resolve("vkQueueWaitIdle"));
     dev->get_device_queue = reinterpret_cast<PFN_vkGetDeviceQueue>(resolve("vkGetDeviceQueue"));
     dev->get_device_queue2 = reinterpret_cast<PFN_vkGetDeviceQueue2>(resolve("vkGetDeviceQueue2"));
     dev->create_image = reinterpret_cast<PFN_vkCreateImage>(resolve("vkCreateImage"));
@@ -1276,6 +1300,16 @@ VkResult acquire_next_image_impl(VkDevice device,
         return VK_ERROR_OUT_OF_DATE_KHR;
     }
 
+    if (sc->slots[matched].last_present_ns > 0) {
+        const int64_t elapsed = monotonic_now_ns() - sc->slots[matched].last_present_ns;
+        if (elapsed >= 0 && elapsed < kMinSlotReuseNs) {
+            const int64_t rem = kMinSlotReuseNs - elapsed;
+            struct timespec ts{static_cast<time_t>(rem / 1000000000LL),
+                               static_cast<long>(rem % 1000000000LL)};
+            while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {}
+        }
+    }
+
     sc->slots[matched].dequeued = true;
     // vkAcquireImageANDROID takes ownership of fence_fd even on error.
     VkResult rc = sc->dev->acquire_image_android(
@@ -1328,8 +1362,17 @@ VKAPI_ATTR VkResult VKAPI_CALL shim_vkQueuePresentKHR(
             r = dev->queue_signal_release_image_android(
                 queue, wait_count, wait_sems, sc->slots[idx].image, &release_fence);
             if (r == VK_SUCCESS) {
-                // queueBuffer takes ownership of release_fence.
-                int qrc = sc->window->queueBuffer(sc->window, sc->slots[idx].anb, release_fence);
+                // Ensure Turnip GPU tile resolves and cache flushes complete in DRAM
+                // before handing the AHB to SurfaceFlinger via host_jni.
+                if (release_fence >= 0) {
+                    wait_sync_fd(release_fence, 1000);
+                    close(release_fence);
+                    release_fence = -1;
+                } else if (dev->queue_wait_idle) {
+                    dev->queue_wait_idle(queue);
+                }
+                int qrc = sc->window->queueBuffer(sc->window, sc->slots[idx].anb, -1);
+                sc->slots[idx].last_present_ns = monotonic_now_ns();
                 sc->slots[idx].dequeued = false;
                 if (qrc != 0) r = VK_ERROR_OUT_OF_DATE_KHR;
             } else {
