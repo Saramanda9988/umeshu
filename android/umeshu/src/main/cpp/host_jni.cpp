@@ -9,6 +9,7 @@
 #include <climits>
 #include <cmath>
 #include <android/hardware_buffer.h>
+#include <android/log.h>
 #include <android/sharedmem.h>
 #include <android/surface_control.h>
 #include <memory>
@@ -430,7 +431,11 @@ void present_ahb_frame(Session &s, const Peer::Slot &slot, const umeshu_frame_pr
     if (s.vp_rect[2] <= 0 || s.vp_rect[3] <= 0) return;
     if (!s.vk_surface) {
         s.vk_surface = ASurfaceControl_createFromWindow(s.host_window, "umeshu-vk");
-        if (!s.vk_surface) return;
+        if (!s.vk_surface) {
+            __android_log_print(ANDROID_LOG_ERROR, "umeshu_host",
+                "ASurfaceControl_createFromWindow failed for AHB %ux%u", slot.width, slot.height);
+            return;
+        }
     }
     if (!s.vk_visible || s.needs_full_clear) {
         clear_host_window_black(s.host_window);
@@ -441,6 +446,7 @@ void present_ahb_frame(Session &s, const Peer::Slot &slot, const umeshu_frame_pr
     if (!tx) return;
     ASurfaceTransaction_setVisibility(tx, s.vk_surface, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
     ASurfaceTransaction_setZOrder(tx, s.vk_surface, 1);
+    ASurfaceTransaction_setBufferTransparency(tx, s.vk_surface, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
     ASurfaceTransaction_setBuffer(tx, s.vk_surface, slot.ahb, fence.fd);
     fence.fd = -1; // ASurfaceTransaction_setBuffer takes ownership of acquire_fence_fd.
     ARect src{0, 0, int32_t(slot.width), int32_t(slot.height)};
@@ -448,6 +454,11 @@ void present_ahb_frame(Session &s, const Peer::Slot &slot, const umeshu_frame_pr
     ASurfaceTransaction_setGeometry(tx, s.vk_surface, src, dst, 0);
     ASurfaceTransaction_apply(tx);
     ASurfaceTransaction_delete(tx);
+    if (!s.vk_visible) {
+        __android_log_print(ANDROID_LOG_INFO, "umeshu_host",
+            "presented first Vulkan AHB frame %ux%u -> dst(%d,%d,%d,%d) slot=%u",
+            slot.width, slot.height, dst.left, dst.top, dst.right, dst.bottom, f.slot_index);
+    }
     s.vk_visible = true;
     ++s.presented_frames;
     s.stat_frames.store(s.presented_frames, std::memory_order_relaxed);
@@ -526,6 +537,10 @@ int handle_packet(Session &s, const std::shared_ptr<Peer> &peer, PendingPresent 
                 slot.height = r.height;
                 slot.stride_pixels = r.stride_pixels;
                 slot.ahb_format = r.ahb_format;
+            } else {
+                __android_log_print(ANDROID_LOG_ERROR, "umeshu_host",
+                    "AHardwareBuffer_recvHandleFromUnixSocket slot=%u failed: rc=%d ahb=%p",
+                    r.slot_index, rc, static_cast<void *>(ahb));
             }
             break;
         }

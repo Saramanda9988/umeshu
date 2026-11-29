@@ -261,10 +261,14 @@ struct UmeshuSwapchain {
     std::vector<SwapchainSlot> slots;
 };
 
+using PFN_ANativeWindowBuffer_getHardwareBuffer =
+    struct AHardwareBuffer *(*)(UmeshuNativeWindowBuffer *anwb);
+
 std::once_flag g_icd_once;
 void *g_icd_handle = nullptr;
 UmeshuHwVulkanDevice *g_hal_device = nullptr;
 PFN_vkGetInstanceProcAddr g_icd_gipa = nullptr;
+PFN_ANativeWindowBuffer_getHardwareBuffer g_anb_get_ahb = nullptr;
 
 std::mutex g_state_mutex;
 std::unordered_map<VkInstance, InstanceState *> g_instances;
@@ -274,6 +278,11 @@ std::unordered_map<VkQueue, DeviceState *> g_queue_to_dev;
 
 void init_icd() {
     std::call_once(g_icd_once, []() {
+        if (void *nw = dlopen("libnativewindow.so", RTLD_NOW | RTLD_LOCAL)) {
+            g_anb_get_ahb = reinterpret_cast<PFN_ANativeWindowBuffer_getHardwareBuffer>(
+                dlsym(nw, "ANativeWindowBuffer_getHardwareBuffer"));
+        }
+
         const char *env_path = std::getenv("UMESHU_VULKAN_DRIVER");
         const char *path = (env_path && env_path[0]) ? env_path : "libvulkan_freedreno.so";
         g_icd_handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
@@ -1150,7 +1159,7 @@ VKAPI_ATTR VkResult VKAPI_CALL shim_vkCreateSwapchainKHR(
         nat_buf.usage2.consumer = consumer_usage;
         nat_buf.usage2.producer = producer_usage;
         nat_buf.usage3 = anb->usage ? anb->usage : combined_usage;
-        nat_buf.ahb = reinterpret_cast<struct AHardwareBuffer *>(anb);
+        nat_buf.ahb = g_anb_get_ahb ? g_anb_get_ahb(anb) : nullptr;
 
         VkImageCreateInfo img_ci{};
         img_ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -1183,6 +1192,10 @@ VKAPI_ATTR VkResult VKAPI_CALL shim_vkCreateSwapchainKHR(
         sc->slots[i].dequeued = false;
     }
 
+    __android_log_print(ANDROID_LOG_INFO, kLogTag,
+                        "created swapchain %ux%u format=%d images=%u usage=0x%llx",
+                        width, height, static_cast<int>(pCreateInfo->imageFormat), image_count,
+                        static_cast<unsigned long long>(combined_usage));
     *pSwapchain = to_vk_handle<VkSwapchainKHR>(sc);
     return VK_SUCCESS;
 }
