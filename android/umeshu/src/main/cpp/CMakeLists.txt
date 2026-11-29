@@ -30,3 +30,7 @@ if(CMAKE_LIBRARY_OUTPUT_DIRECTORY)
 endif()
 target_link_libraries(umeshu_exec_probe PRIVATE dl log)
 add_dependencies(umeshu_android_jni umeshu_exec_probe)
+
+add_library(umeshu_vk_loader SHARED umeshu_vk_loader.cpp)
+target_link_libraries(umeshu_vk_loader PRIVATE dl log)
+add_dependencies(umeshu_android_jni umeshu_vk_loader)

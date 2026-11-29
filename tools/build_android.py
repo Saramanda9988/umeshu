@@ -333,6 +333,108 @@ def dxvk(args):
     return 0
 
 
+def turnip(args):
+    component = "mesa"
+    revision = upstream.load_versions()[component]["rev"]
+    checkout = upstream.UPSTREAM / "src" / component
+    if not (checkout / ".git").exists():
+        raise RuntimeError(f"Missing {checkout}. Run tools/upstream.py fetch --component {component}")
+    meson = shutil.which("meson")
+    ninja = shutil.which("ninja")
+    if not meson or not ninja:
+        raise RuntimeError("Missing meson or ninja. Install meson and ninja-build")
+    ndk = ndk_path()
+    cc = ndk_linker(ndk)
+    if not cc or ndk_version(ndk) < (26,):
+        raise RuntimeError(f"NDK r26+ with {NDK_CC} required. See check-env")
+    ndk_bin = cc.parent
+    cxx = ndk_bin / f"{NDK_CC}++"
+    ar = ndk_bin / "llvm-ar"
+    strip = ndk_bin / "llvm-strip"
+    readelf = ndk_bin / "llvm-readelf"
+    for tool in (cxx, ar, strip, readelf):
+        if not (tool.is_file() and os.access(tool, os.X_OK)):
+            raise RuntimeError(f"Missing NDK tool {tool}")
+
+    def meson_quote(value):
+        return "'" + str(value).replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+    with tempfile.TemporaryDirectory(prefix="turnip-") as scratch:
+        scratch_dir = Path(scratch)
+        src = scratch_dir / component
+        upstream.prepare_tree(src, checkout, revision, upstream.patches(component))
+        cross_file = scratch_dir / "cross-android-aarch64.txt"
+        cross_file.write_text(
+            "[binaries]\n"
+            f"c = {meson_quote(cc)}\n"
+            f"cpp = {meson_quote(cxx)}\n"
+            f"ar = {meson_quote(ar)}\n"
+            f"strip = {meson_quote(strip)}\n"
+            "pkgconfig = '/bin/false'\n"
+            "pkg-config = '/bin/false'\n\n"
+            "[properties]\n"
+            "needs_exe_wrapper = true\n\n"
+            "[host_machine]\n"
+            "system = 'android'\n"
+            "cpu_family = 'aarch64'\n"
+            "cpu = 'aarch64'\n"
+            "endian = 'little'\n",
+            encoding="utf-8",
+        )
+        build_dir = scratch_dir / "build"
+        subprocess.run(
+            [
+                meson, "setup",
+                "--cross-file", str(cross_file),
+                "--buildtype=release",
+                "--strip",
+                "-Dplatforms=android",
+                "-Dplatform-sdk-version=33",
+                "-Dandroid-stub=true",
+                "-Dandroid-strict=false",
+                "-Dandroid-libbacktrace=disabled",
+                "-Dandroid-libperfetto=disabled",
+                "-Dvulkan-drivers=freedreno",
+                "-Dfreedreno-kmds=kgsl",
+                "-Dgallium-drivers=",
+                "-Dglx=disabled",
+                "-Degl=disabled",
+                "-Dgles1=disabled",
+                "-Dgles2=disabled",
+                "-Dopengl=false",
+                "-Dllvm=disabled",
+                "-Dzstd=disabled",
+                "-Dxmlconfig=disabled",
+                "-Dbuild-tests=false",
+                str(build_dir),
+                str(src),
+            ],
+            check=True,
+        )
+        subprocess.run(
+            [ninja, "-C", str(build_dir), "src/freedreno/vulkan/libvulkan_freedreno.so"],
+            check=True,
+        )
+        so = build_dir / "src/freedreno/vulkan/libvulkan_freedreno.so"
+        if not so.is_file():
+            so = next((p for p in build_dir.rglob("libvulkan_freedreno.so") if p.is_file()), None)
+        if not so or not so.is_file():
+            raise RuntimeError("Mesa Turnip build did not produce libvulkan_freedreno.so")
+
+        hdr = subprocess.run([str(readelf), "-h", str(so)], capture_output=True, text=True, check=True)
+        if "AArch64" not in hdr.stdout:
+            raise RuntimeError(f"{so.name} is not an AArch64 ELF binary")
+        dyn = subprocess.run([str(readelf), "-d", str(so)], capture_output=True, text=True, check=True)
+        needed = [line.strip() for line in dyn.stdout.splitlines() if "(NEEDED)" in line]
+        for line in needed:
+            print(line)
+        if any("libhardware.so" in line for line in needed):
+            raise RuntimeError(f"{so.name} unexpectedly links against libhardware.so")
+
+        stage_file(so, args.out_dir / "libvulkan_freedreno.so")
+    return 0
+
+
 def rust_android(args):
     ndk = ndk_path()
     linker = ndk_linker(ndk)
@@ -582,6 +684,9 @@ def main():
     dxvk_cmd = commands.add_parser("dxvk", help="build pinned x32 and x64 DXVK DLLs")
     dxvk_cmd.add_argument("--out-dir", type=Path, default=TARGET / "dxvk", help="destination (default: target/dxvk)")
     dxvk_cmd.set_defaults(run=dxvk)
+    turnip_cmd = commands.add_parser("turnip", help="build pinned Mesa Turnip Vulkan driver for Android arm64-v8a")
+    turnip_cmd.add_argument("--out-dir", type=Path, default=TARGET / "turnip", help="destination (default: target/turnip)")
+    turnip_cmd.set_defaults(run=turnip)
     commands.add_parser("rust-android", help="build and stage the Android host library").set_defaults(run=rust_android)
     commands.add_parser("wine-fex-plan", help="write pinned out-of-tree build scripts").set_defaults(run=wine_fex_plan)
     evidence = commands.add_parser("collect-device", aliases=["collect-evidence"], help="pull device reports via adb")

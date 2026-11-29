@@ -65,6 +65,13 @@ class PrefixManager(private val context: Context, private val checkCancelled: ()
                 put("DXVK_LOG_LEVEL", "info")
                 put("DXVK_CONFIG_FILE", File(prefix, "dxvk.conf").path)
                 put("DXVK_STATE_CACHE_PATH", File(prefix, "dxvk-cache").path)
+                val turnip = runtime.turnip
+                val vkLoader = runtime.vkLoader
+                if (turnip != null && vkLoader != null) {
+                    put("UMESHU_VULKAN_LIBRARY", vkLoader.path)
+                    put("UMESHU_VULKAN_DRIVER", turnip.path)
+                    put("MESA_SHADER_CACHE_DIR", File(prefix, "mesa-cache").path)
+                }
             }
             if (socketPath != null) put("UMESHU_HOST_SOCKET", socketPath)
         }
@@ -197,6 +204,7 @@ class PrefixManager(private val context: Context, private val checkCancelled: ()
         stageSet(runtime.ensureDxvk("x86"), syswow64Dir, profile.arch == "x86")
         stageSet(runtime.ensureDxvk("x64"), system32Dir, profile.arch == "x64")
         Files.createDirectories(File(prefix, "dxvk-cache").toPath())
+        Files.createDirectories(File(prefix, "mesa-cache").toPath())
         val dxvkConf = File(prefix, "dxvk.conf")
         if (!dxvkConf.isFile) {
             dxvkConf.writeText("d3d9.maxFrameRate = 60\ndxgi.maxFrameRate = 60\n")

@@ -311,7 +311,8 @@ class MainActivity : Activity() {
             "FEX x64 ${staged(paths.any { it.name == "libarm64ecfex.dll" })}\n" +
             "wineandroid ${staged(device.optBoolean("wineAndroidPresent"))} · " +
             "wineaaudio ${staged(device.optBoolean("wineAAudioPresent"))} · cnc-ddraw ${staged(device.optBoolean("cncDdrawStaged"))}\n" +
-            "DXVK x86 ${staged(device.optBoolean("dxvkX86Staged"))} · DXVK x64 ${staged(device.optBoolean("dxvkX64Staged"))}"
+            "DXVK x86 ${staged(device.optBoolean("dxvkX86Staged"))} · DXVK x64 ${staged(device.optBoolean("dxvkX64Staged"))} · " +
+            "Turnip ${staged(device.optBoolean("turnipStaged") && device.optBoolean("vkLoaderStaged"))}"
     }
 
     @Suppress("DEPRECATION")

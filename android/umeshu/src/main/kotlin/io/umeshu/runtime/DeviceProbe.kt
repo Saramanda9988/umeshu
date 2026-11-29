@@ -85,6 +85,7 @@ internal class StagedRuntime(private val context: Context) {
     val turnip = listOf(nativeDir, File(context.filesDir, "turnip")).firstNotNullOfOrNull { dir ->
         listOf("libvulkan_freedreno.so", "libvulkan_turnip.so").map { File(dir, it) }.firstOrNull { it.isFile }
     }
+    val vkLoader = File(nativeDir, "libumeshu_vk_loader.so").takeIf { it.isFile }
 }
 
 object DeviceProbe {
@@ -116,6 +117,8 @@ object DeviceProbe {
             put("cncDdrawStaged", runCatching { staged.ensureCncDdraw() != null }.getOrDefault(false))
             put("dxvkX86Staged", runCatching { staged.ensureDxvk("x86").keys.containsAll(StagedRuntime.DXVK_CORE_DLLS) }.getOrDefault(false))
             put("dxvkX64Staged", runCatching { staged.ensureDxvk("x64").keys.containsAll(StagedRuntime.DXVK_CORE_DLLS) }.getOrDefault(false))
+            put("turnipStaged", staged.turnip != null)
+            put("vkLoaderStaged", staged.vkLoader != null)
         }
     }
 }

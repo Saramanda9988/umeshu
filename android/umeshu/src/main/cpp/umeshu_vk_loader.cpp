@@ -1,0 +1,1386 @@
+// Self-contained Android Vulkan ICD loader and WSI shim for Turnip.
+// Runs inside the game process: no signal handlers, no extra runtime dependencies.
+
+#define VK_USE_PLATFORM_ANDROID_KHR
+#define VK_NO_PROTOTYPES
+#include <vulkan/vulkan.h>
+
+#include <android/log.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace {
+
+constexpr const char *kLogTag = "umeshu_vk_loader";
+
+// ABI-exact internal copies of AOSP native_handle_t, android_native_base_t,
+// ANativeWindowBuffer (nativebase.h API 26+), and ANativeWindow (system/window.h).
+// Distinct names prevent conflicts with NDK <android/native_window.h>.
+struct UmeshuNativeHandle {
+    int version;
+    int numFds;
+    int numInts;
+    int data[1];
+};
+
+struct UmeshuNativeBase {
+    int magic;
+    int version;
+    void *reserved[4];
+    void (*incRef)(UmeshuNativeBase *base);
+    void (*decRef)(UmeshuNativeBase *base);
+};
+
+struct UmeshuNativeWindowBuffer {
+    UmeshuNativeBase common;
+    int width;
+    int height;
+    int stride;
+    int format;
+    int usage_deprecated;
+    uintptr_t layerCount;
+    void *reserved[1];
+    const UmeshuNativeHandle *handle;
+    uint64_t usage;
+    void *reserved_proc[8 - (sizeof(uint64_t) / sizeof(void *))];
+};
+
+struct UmeshuNativeWindow {
+    UmeshuNativeBase common;
+    uint32_t flags;
+    int minSwapInterval;
+    int maxSwapInterval;
+    float xdpi;
+    float ydpi;
+    intptr_t oem[4];
+    int (*setSwapInterval)(UmeshuNativeWindow *window, int interval);
+    int (*dequeueBuffer_DEPRECATED)(UmeshuNativeWindow *window, UmeshuNativeWindowBuffer **buffer);
+    int (*lockBuffer_DEPRECATED)(UmeshuNativeWindow *window, UmeshuNativeWindowBuffer *buffer);
+    int (*queueBuffer_DEPRECATED)(UmeshuNativeWindow *window, UmeshuNativeWindowBuffer *buffer);
+    int (*query)(const UmeshuNativeWindow *window, int what, int *value);
+    int (*perform)(UmeshuNativeWindow *window, int operation, ...);
+    int (*cancelBuffer_DEPRECATED)(UmeshuNativeWindow *window, UmeshuNativeWindowBuffer *buffer);
+    int (*dequeueBuffer)(UmeshuNativeWindow *window, UmeshuNativeWindowBuffer **buffer, int *fenceFd);
+    int (*queueBuffer)(UmeshuNativeWindow *window, UmeshuNativeWindowBuffer *buffer, int fenceFd);
+    int (*cancelBuffer)(UmeshuNativeWindow *window, UmeshuNativeWindowBuffer *buffer, int fenceFd);
+};
+
+#if defined(__LP64__)
+static_assert(sizeof(UmeshuNativeBase) == 56, "android_native_base_t 64-bit size");
+static_assert(offsetof(UmeshuNativeWindowBuffer, handle) == 96, "ANativeWindowBuffer::handle offset");
+static_assert(offsetof(UmeshuNativeWindowBuffer, usage) == 104, "ANativeWindowBuffer::usage offset");
+static_assert(sizeof(UmeshuNativeWindowBuffer) == 168, "ANativeWindowBuffer 64-bit size");
+#endif
+
+// AOSP / Mesa VK_ANDROID_native_buffer ABI (spec version 11).
+constexpr const char *kAndroidNativeBufferExt = "VK_ANDROID_native_buffer";
+constexpr VkStructureType kStructureTypeNativeBufferAndroid =
+    static_cast<VkStructureType>(1000010000);
+
+struct UmeshuVkNativeBufferUsage2ANDROID {
+    uint64_t consumer;
+    uint64_t producer;
+};
+
+struct UmeshuVkNativeBufferANDROID {
+    VkStructureType sType;
+    const void *pNext;
+    const UmeshuNativeHandle *handle;
+    int stride;
+    int format;
+    int usage;
+    UmeshuVkNativeBufferUsage2ANDROID usage2;
+    uint64_t usage3;
+    struct AHardwareBuffer *ahb;
+};
+
+using PFN_vkGetSwapchainGrallocUsageANDROID = VkResult (VKAPI_PTR *)(
+    VkDevice device, VkFormat format, VkImageUsageFlags imageUsage, int *grallocUsage);
+using PFN_vkGetSwapchainGrallocUsage2ANDROID = VkResult (VKAPI_PTR *)(
+    VkDevice device, VkFormat format, VkImageUsageFlags imageUsage,
+    VkFlags swapchainImageUsage, uint64_t *grallocConsumerUsage, uint64_t *grallocProducerUsage);
+using PFN_vkAcquireImageANDROID = VkResult (VKAPI_PTR *)(
+    VkDevice device, VkImage image, int nativeFenceFd, VkSemaphore semaphore, VkFence fence);
+using PFN_vkQueueSignalReleaseImageANDROID = VkResult (VKAPI_PTR *)(
+    VkQueue queue, uint32_t waitSemaphoreCount, const VkSemaphore *pWaitSemaphores,
+    VkImage image, int *pNativeFenceFd);
+using PFN_vk_icdNegotiateLoaderICDInterfaceVersion = VkResult (VKAPI_PTR *)(uint32_t *pSupportedVersion);
+
+// ANativeWindow query / perform opcodes matching system/window.h and umeshu_bridge.c.
+constexpr int kNwQueryWidth = 0;
+constexpr int kNwQueryHeight = 1;
+constexpr int kNwQueryMinUndequeuedBuffers = 3;
+constexpr int kNwQueryDefaultWidth = 6;
+constexpr int kNwQueryDefaultHeight = 7;
+constexpr int kNwQueryMaxBufferCount = 21;
+
+constexpr int kNwPerformSetUsage = 0;
+constexpr int kNwPerformSetBufferCount = 4;
+constexpr int kNwPerformSetBuffersDimensions = 8;
+constexpr int kNwPerformSetBuffersFormat = 9;
+constexpr int kNwPerformApiConnect = 13;
+constexpr int kNwPerformApiDisconnect = 14;
+constexpr int kNwPerformSetUsage64 = 30;
+constexpr int kNwApiEgl = 1;
+
+constexpr int kHalFormatRgba8888 = 1;
+constexpr int kHalFormatBgra8888 = 5;
+
+constexpr uint64_t kAhbUsageCpuReadRarely = 1ULL << 1;
+constexpr uint64_t kAhbUsageGpuSampledImage = 1ULL << 8;
+constexpr uint64_t kAhbUsageGpuFramebuffer = 1ULL << 9;
+constexpr uint64_t kAhbUsageComposerOverlay = 1ULL << 11;
+
+constexpr uint32_t kMinSwapchainImages = 2;
+constexpr uint32_t kMaxSwapchainImages = 8;
+
+template <typename Handle, typename Ptr>
+Handle to_vk_handle(Ptr *ptr) {
+    return reinterpret_cast<Handle>(reinterpret_cast<uintptr_t>(ptr));
+}
+
+template <typename Ptr, typename Handle>
+Ptr *from_vk_handle(Handle handle) {
+    return reinterpret_cast<Ptr *>(static_cast<uintptr_t>(reinterpret_cast<uintptr_t>(handle)));
+}
+
+struct InstanceState {
+    VkInstance instance = VK_NULL_HANDLE;
+    PFN_vkGetInstanceProcAddr gipa = nullptr;
+    PFN_vkDestroyInstance destroy_instance = nullptr;
+    PFN_vkEnumeratePhysicalDevices enumerate_physical_devices = nullptr;
+    PFN_vkEnumeratePhysicalDeviceGroups enumerate_physical_device_groups = nullptr;
+    PFN_vkEnumerateDeviceExtensionProperties enumerate_device_extension_properties = nullptr;
+    PFN_vkCreateDevice create_device = nullptr;
+};
+
+struct DeviceState {
+    VkDevice device = VK_NULL_HANDLE;
+    VkPhysicalDevice phys = VK_NULL_HANDLE;
+    InstanceState *inst = nullptr;
+    PFN_vkGetDeviceProcAddr gdpa = nullptr;
+    PFN_vkDestroyDevice destroy_device = nullptr;
+    PFN_vkDeviceWaitIdle device_wait_idle = nullptr;
+    PFN_vkGetDeviceQueue get_device_queue = nullptr;
+    PFN_vkGetDeviceQueue2 get_device_queue2 = nullptr;
+    PFN_vkCreateImage create_image = nullptr;
+    PFN_vkDestroyImage destroy_image = nullptr;
+    PFN_vkGetSwapchainGrallocUsageANDROID get_gralloc_usage = nullptr;
+    PFN_vkGetSwapchainGrallocUsage2ANDROID get_gralloc_usage2 = nullptr;
+    PFN_vkAcquireImageANDROID acquire_image_android = nullptr;
+    PFN_vkQueueSignalReleaseImageANDROID queue_signal_release_image_android = nullptr;
+};
+
+struct UmeshuSurface {
+    UmeshuNativeWindow *window = nullptr;
+};
+
+struct SwapchainSlot {
+    UmeshuNativeWindowBuffer *anb = nullptr;
+    VkImage image = VK_NULL_HANDLE;
+    bool dequeued = false;
+};
+
+struct UmeshuSwapchain {
+    DeviceState *dev = nullptr;
+    UmeshuNativeWindow *window = nullptr;
+    bool owns_window_ref = false;
+    bool api_connected = false;
+    bool retired = false;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    std::vector<SwapchainSlot> slots;
+};
+
+std::once_flag g_icd_once;
+void *g_icd_handle = nullptr;
+PFN_vkGetInstanceProcAddr g_icd_gipa = nullptr;
+
+std::mutex g_state_mutex;
+std::unordered_map<VkInstance, InstanceState *> g_instances;
+std::unordered_map<VkPhysicalDevice, InstanceState *> g_phys_to_inst;
+std::unordered_map<VkDevice, DeviceState *> g_devices;
+std::unordered_map<VkQueue, DeviceState *> g_queue_to_dev;
+
+void init_icd() {
+    std::call_once(g_icd_once, []() {
+        const char *env_path = std::getenv("UMESHU_VULKAN_DRIVER");
+        const char *path = (env_path && env_path[0]) ? env_path : "libvulkan_freedreno.so";
+        g_icd_handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+        if (!g_icd_handle) {
+            const char *err = dlerror();
+            __android_log_print(ANDROID_LOG_ERROR, kLogTag, "dlopen(%s) failed: %s",
+                                path, err ? err : "unknown error");
+            return;
+        }
+
+        auto negotiate = reinterpret_cast<PFN_vk_icdNegotiateLoaderICDInterfaceVersion>(
+            dlsym(g_icd_handle, "vk_icdNegotiateLoaderICDInterfaceVersion"));
+        if (negotiate) {
+            uint32_t ver = 5;
+            VkResult rc = negotiate(&ver);
+            __android_log_print(ANDROID_LOG_INFO, kLogTag,
+                                "negotiated ICD interface version=%u rc=%d", ver, static_cast<int>(rc));
+        }
+
+        g_icd_gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
+            dlsym(g_icd_handle, "vk_icdGetInstanceProcAddr"));
+        if (!g_icd_gipa) {
+            g_icd_gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
+                dlsym(g_icd_handle, "vkGetInstanceProcAddr"));
+        }
+        if (!g_icd_gipa) {
+            __android_log_print(ANDROID_LOG_ERROR, kLogTag,
+                                "ICD %s exports neither vk_icdGetInstanceProcAddr nor vkGetInstanceProcAddr",
+                                path);
+        } else {
+            __android_log_print(ANDROID_LOG_INFO, kLogTag, "loaded Vulkan ICD %s", path);
+        }
+    });
+}
+
+InstanceState *find_instance(VkInstance instance) {
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    auto it = g_instances.find(instance);
+    return it == g_instances.end() ? nullptr : it->second;
+}
+
+InstanceState *find_instance_for_phys(VkPhysicalDevice phys) {
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    auto it = g_phys_to_inst.find(phys);
+    return it == g_phys_to_inst.end() ? nullptr : it->second;
+}
+
+DeviceState *find_device(VkDevice device) {
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    auto it = g_devices.find(device);
+    return it == g_devices.end() ? nullptr : it->second;
+}
+
+DeviceState *find_device_for_queue(VkQueue queue) {
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    auto it = g_queue_to_dev.find(queue);
+    return it == g_queue_to_dev.end() ? nullptr : it->second;
+}
+
+void append_extension_if_missing(std::vector<VkExtensionProperties> &exts,
+                                 const char *name,
+                                 uint32_t spec_version) {
+    for (const auto &ext : exts) {
+        if (std::strcmp(ext.extensionName, name) == 0) return;
+    }
+    VkExtensionProperties prop{};
+    std::strncpy(prop.extensionName, name, VK_MAX_EXTENSION_NAME_SIZE - 1);
+    prop.extensionName[VK_MAX_EXTENSION_NAME_SIZE - 1] = '\0';
+    prop.specVersion = spec_version;
+    exts.push_back(prop);
+}
+
+VkResult query_icd_instance_extensions(std::vector<VkExtensionProperties> &out) {
+    out.clear();
+    if (!g_icd_gipa) return VK_ERROR_INITIALIZATION_FAILED;
+    auto fn = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(
+        g_icd_gipa(VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties"));
+    if (!fn) return VK_SUCCESS;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        uint32_t count = 0;
+        VkResult rc = fn(nullptr, &count, nullptr);
+        if (rc != VK_SUCCESS) return rc;
+        out.resize(count);
+        if (count == 0) return VK_SUCCESS;
+        rc = fn(nullptr, &count, out.data());
+        if (rc == VK_INCOMPLETE) continue;
+        if (rc == VK_SUCCESS) out.resize(count);
+        return rc;
+    }
+    return VK_INCOMPLETE;
+}
+
+bool is_synthetic_instance_extension(const char *name) {
+    return std::strcmp(name, VK_KHR_SURFACE_EXTENSION_NAME) == 0 ||
+           std::strcmp(name, VK_KHR_ANDROID_SURFACE_EXTENSION_NAME) == 0 ||
+           std::strcmp(name, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) == 0 ||
+           std::strcmp(name, "VK_EXT_surface_maintenance1") == 0;
+}
+
+bool is_synthetic_device_extension(const char *name) {
+    return std::strcmp(name, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0 ||
+           std::strcmp(name, VK_KHR_SWAPCHAIN_MUTABLE_FORMAT_EXTENSION_NAME) == 0;
+}
+
+int vk_format_to_hal_format(VkFormat format) {
+    switch (format) {
+    case VK_FORMAT_B8G8R8A8_UNORM:
+    case VK_FORMAT_B8G8R8A8_SRGB:
+        return kHalFormatBgra8888;
+    case VK_FORMAT_R8G8B8A8_UNORM:
+    case VK_FORMAT_R8G8B8A8_SRGB:
+    default:
+        return kHalFormatRgba8888;
+    }
+}
+
+void query_window_extent(const UmeshuNativeWindow *window, uint32_t &out_w, uint32_t &out_h) {
+    int w = 0, h = 0;
+    if (window && window->query) {
+        if (window->query(window, kNwQueryDefaultWidth, &w) != 0 || w <= 0) {
+            window->query(window, kNwQueryWidth, &w);
+        }
+        if (window->query(window, kNwQueryDefaultHeight, &h) != 0 || h <= 0) {
+            window->query(window, kNwQueryHeight, &h);
+        }
+    }
+    out_w = w > 0 ? static_cast<uint32_t>(w) : 1280u;
+    out_h = h > 0 ? static_cast<uint32_t>(h) : 720u;
+}
+
+void fill_surface_capabilities(const UmeshuSurface *surf, VkSurfaceCapabilitiesKHR *caps) {
+    uint32_t w = 1280, h = 720;
+    int min_undequeued = 1;
+    int max_buffers = static_cast<int>(kMaxSwapchainImages);
+    if (surf && surf->window) {
+        query_window_extent(surf->window, w, h);
+        if (surf->window->query) {
+            int val = 0;
+            if (surf->window->query(surf->window, kNwQueryMinUndequeuedBuffers, &val) == 0 && val >= 0) {
+                min_undequeued = val;
+            }
+            if (surf->window->query(surf->window, kNwQueryMaxBufferCount, &val) == 0 && val > 0) {
+                max_buffers = val;
+            }
+        }
+    }
+    const uint32_t min_images = std::max<uint32_t>(kMinSwapchainImages, static_cast<uint32_t>(min_undequeued + 1));
+    const uint32_t max_images = std::max<uint32_t>(min_images, static_cast<uint32_t>(max_buffers));
+
+    caps->minImageCount = min_images;
+    caps->maxImageCount = max_images;
+    caps->currentExtent = {w, h};
+    caps->minImageExtent = {1, 1};
+    caps->maxImageExtent = {std::max<uint32_t>(w, 4096u), std::max<uint32_t>(h, 4096u)};
+    caps->maxImageArrayLayers = 1;
+    caps->supportedTransforms = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    caps->currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+    caps->supportedCompositeAlpha =
+        VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR | VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
+    caps->supportedUsageFlags =
+        VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+        VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+        VK_IMAGE_USAGE_SAMPLED_BIT |
+        VK_IMAGE_USAGE_STORAGE_BIT |
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+        VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+}
+
+const VkImageFormatListCreateInfo *find_format_list_info(const void *pNext) {
+    const auto *cur = static_cast<const VkBaseInStructure *>(pNext);
+    while (cur) {
+        if (cur->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) {
+            return reinterpret_cast<const VkImageFormatListCreateInfo *>(cur);
+        }
+        cur = cur->pNext;
+    }
+    return nullptr;
+}
+
+// ---------- Instance / Global Shims ----------
+
+VKAPI_ATTR VkResult VKAPI_CALL shim_vkEnumerateInstanceLayerProperties(
+    uint32_t *pPropertyCount, VkLayerProperties * /*pProperties*/) {
+    if (!pPropertyCount) return VK_ERROR_INITIALIZATION_FAILED;
+    *pPropertyCount = 0;
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL shim_vkEnumerateDeviceLayerProperties(
+    VkPhysicalDevice /*physicalDevice*/, uint32_t *pPropertyCount, VkLayerProperties * /*pProperties*/) {
+    if (!pPropertyCount) return VK_ERROR_INITIALIZATION_FAILED;
+    *pPropertyCount = 0;
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL shim_vkEnumerateInstanceExtensionProperties(
+    const char *pLayerName, uint32_t *pPropertyCount, VkExtensionProperties *pProperties) {
+    init_icd();
+    if (!pPropertyCount) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!g_icd_gipa) return VK_ERROR_INITIALIZATION_FAILED;
+
+    if (pLayerName != nullptr) {
+        auto fn = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(
+            g_icd_gipa(VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties"));
+        return fn ? fn(pLayerName, pPropertyCount, pProperties) : VK_ERROR_LAYER_NOT_PRESENT;
+    }
+
+    std::vector<VkExtensionProperties> exts;
+    VkResult rc = query_icd_instance_extensions(exts);
+    if (rc != VK_SUCCESS) return rc;
+
+    append_extension_if_missing(exts, VK_KHR_SURFACE_EXTENSION_NAME, 25);
+    append_extension_if_missing(exts, VK_KHR_ANDROID_SURFACE_EXTENSION_NAME, 6);
+    append_extension_if_missing(exts, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME, 1);
+
+    if (!pProperties) {
+        *pPropertyCount = static_cast<uint32_t>(exts.size());
+        return VK_SUCCESS;
+    }
+    const uint32_t capacity = *pPropertyCount;
+    const uint32_t to_copy = std::min<uint32_t>(capacity, static_cast<uint32_t>(exts.size()));
+    if (to_copy > 0) {
+        std::memcpy(pProperties, exts.data(), to_copy * sizeof(VkExtensionProperties));
+    }
+    *pPropertyCount = to_copy;
+    return to_copy < exts.size() ? VK_INCOMPLETE : VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL shim_vkCreateInstance(
+    const VkInstanceCreateInfo *pCreateInfo,
+    const VkAllocationCallbacks *pAllocator,
+    VkInstance *pInstance) {
+    init_icd();
+    if (!g_icd_gipa || !pCreateInfo || !pInstance) return VK_ERROR_INITIALIZATION_FAILED;
+
+    auto icd_create = reinterpret_cast<PFN_vkCreateInstance>(
+        g_icd_gipa(VK_NULL_HANDLE, "vkCreateInstance"));
+    if (!icd_create) return VK_ERROR_INITIALIZATION_FAILED;
+
+    std::vector<VkExtensionProperties> icd_exts;
+    query_icd_instance_extensions(icd_exts);
+    std::unordered_set<std::string> native_exts;
+    native_exts.reserve(icd_exts.size());
+    for (const auto &ext : icd_exts) native_exts.emplace(ext.extensionName);
+
+    std::vector<const char *> filtered_exts;
+    filtered_exts.reserve(pCreateInfo->enabledExtensionCount);
+    for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i) {
+        const char *name = pCreateInfo->ppEnabledExtensionNames[i];
+        if (!name) continue;
+        if (is_synthetic_instance_extension(name) && native_exts.find(name) == native_exts.end()) {
+            continue;
+        }
+        filtered_exts.push_back(name);
+    }
+
+    VkInstanceCreateInfo ci = *pCreateInfo;
+    ci.enabledLayerCount = 0;
+    ci.ppEnabledLayerNames = nullptr;
+    ci.enabledExtensionCount = static_cast<uint32_t>(filtered_exts.size());
+    ci.ppEnabledExtensionNames = filtered_exts.empty() ? nullptr : filtered_exts.data();
+
+    VkResult rc = icd_create(&ci, pAllocator, pInstance);
+    if (rc != VK_SUCCESS) {
+        __android_log_print(ANDROID_LOG_ERROR, kLogTag, "ICD vkCreateInstance failed: %d", static_cast<int>(rc));
+        return rc;
+    }
+
+    auto *state = new InstanceState();
+    state->instance = *pInstance;
+    state->gipa = g_icd_gipa;
+    state->destroy_instance = reinterpret_cast<PFN_vkDestroyInstance>(
+        g_icd_gipa(*pInstance, "vkDestroyInstance"));
+    state->enumerate_physical_devices = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(
+        g_icd_gipa(*pInstance, "vkEnumeratePhysicalDevices"));
+    state->enumerate_physical_device_groups = reinterpret_cast<PFN_vkEnumeratePhysicalDeviceGroups>(
+        g_icd_gipa(*pInstance, "vkEnumeratePhysicalDeviceGroups"));
+    if (!state->enumerate_physical_device_groups) {
+        state->enumerate_physical_device_groups = reinterpret_cast<PFN_vkEnumeratePhysicalDeviceGroups>(
+            g_icd_gipa(*pInstance, "vkEnumeratePhysicalDeviceGroupsKHR"));
+    }
+    state->enumerate_device_extension_properties = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
+        g_icd_gipa(*pInstance, "vkEnumerateDeviceExtensionProperties"));
+    state->create_device = reinterpret_cast<PFN_vkCreateDevice>(
+        g_icd_gipa(*pInstance, "vkCreateDevice"));
+
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        g_instances[*pInstance] = state;
+    }
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL shim_vkDestroyInstance(
+    VkInstance instance, const VkAllocationCallbacks *pAllocator) {
+    if (instance == VK_NULL_HANDLE) return;
+    InstanceState *state = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        auto it = g_instances.find(instance);
+        if (it != g_instances.end()) {
+            state = it->second;
+            g_instances.erase(it);
+            for (auto pit = g_phys_to_inst.begin(); pit != g_phys_to_inst.end(); ) {
+                if (pit->second == state) pit = g_phys_to_inst.erase(pit);
+                else ++pit;
+            }
+        }
+    }
+    if (state) {
+        if (state->destroy_instance) state->destroy_instance(instance, pAllocator);
+        delete state;
+    }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL shim_vkEnumeratePhysicalDevices(
+    VkInstance instance, uint32_t *pPhysicalDeviceCount, VkPhysicalDevice *pPhysicalDevices) {
+    InstanceState *inst = find_instance(instance);
+    if (!inst || !inst->enumerate_physical_devices) return VK_ERROR_INITIALIZATION_FAILED;
+    VkResult rc = inst->enumerate_physical_devices(instance, pPhysicalDeviceCount, pPhysicalDevices);
+    if ((rc == VK_SUCCESS || rc == VK_INCOMPLETE) && pPhysicalDevices && pPhysicalDeviceCount) {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        for (uint32_t i = 0; i < *pPhysicalDeviceCount; ++i) {
+            g_phys_to_inst[pPhysicalDevices[i]] = inst;
+        }
+    }
+    return rc;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL shim_vkEnumeratePhysicalDeviceGroups(
+    VkInstance instance,
+    uint32_t *pPhysicalDeviceGroupCount,
+    VkPhysicalDeviceGroupProperties *pPhysicalDeviceGroupProperties) {
+    InstanceState *inst = find_instance(instance);
+    if (!inst || !inst->enumerate_physical_device_groups) return VK_ERROR_INITIALIZATION_FAILED;
+    VkResult rc = inst->enumerate_physical_device_groups(
+        instance, pPhysicalDeviceGroupCount, pPhysicalDeviceGroupProperties);
+    if ((rc == VK_SUCCESS || rc == VK_INCOMPLETE) &&
+        pPhysicalDeviceGroupProperties && pPhysicalDeviceGroupCount) {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        for (uint32_t g = 0; g < *pPhysicalDeviceGroupCount; ++g) {
+            const auto &group = pPhysicalDeviceGroupProperties[g];
+            for (uint32_t i = 0; i < group.physicalDeviceCount; ++i) {
+                g_phys_to_inst[group.physicalDevices[i]] = inst;
+            }
+        }
+    }
+    return rc;
+}
+
+// ---------- Device Shims ----------
+
+VKAPI_ATTR VkResult VKAPI_CALL shim_vkEnumerateDeviceExtensionProperties(
+    VkPhysicalDevice physicalDevice,
+    const char *pLayerName,
+    uint32_t *pPropertyCount,
+    VkExtensionProperties *pProperties) {
+    if (!pPropertyCount) return VK_ERROR_INITIALIZATION_FAILED;
+    InstanceState *inst = find_instance_for_phys(physicalDevice);
+    if (!inst || !inst->enumerate_device_extension_properties) return VK_ERROR_INITIALIZATION_FAILED;
+
+    if (pLayerName != nullptr) {
+        return inst->enumerate_device_extension_properties(
+            physicalDevice, pLayerName, pPropertyCount, pProperties);
+    }
+
+    std::vector<VkExtensionProperties> exts;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        uint32_t count = 0;
+        VkResult rc = inst->enumerate_device_extension_properties(physicalDevice, nullptr, &count, nullptr);
+        if (rc != VK_SUCCESS) return rc;
+        exts.resize(count);
+        if (count == 0) break;
+        rc = inst->enumerate_device_extension_properties(physicalDevice, nullptr, &count, exts.data());
+        if (rc == VK_INCOMPLETE) continue;
+        if (rc != VK_SUCCESS) return rc;
+        exts.resize(count);
+        break;
+    }
+
+    append_extension_if_missing(exts, VK_KHR_SWAPCHAIN_EXTENSION_NAME, 70);
+    append_extension_if_missing(exts, VK_KHR_SWAPCHAIN_MUTABLE_FORMAT_EXTENSION_NAME, 1);
+
+    if (!pProperties) {
+        *pPropertyCount = static_cast<uint32_t>(exts.size());
+        return VK_SUCCESS;
+    }
+    const uint32_t capacity = *pPropertyCount;
+    const uint32_t to_copy = std::min<uint32_t>(capacity, static_cast<uint32_t>(exts.size()));
+    if (to_copy > 0) {
+        std::memcpy(pProperties, exts.data(), to_copy * sizeof(VkExtensionProperties));
+    }
+    *pPropertyCount = to_copy;
+    return to_copy < exts.size() ? VK_INCOMPLETE : VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL shim_vkCreateDevice(
+    VkPhysicalDevice physicalDevice,
+    const VkDeviceCreateInfo *pCreateInfo,
+    const VkAllocationCallbacks *pAllocator,
+    VkDevice *pDevice) {
+    InstanceState *inst = find_instance_for_phys(physicalDevice);
+    if (!inst || !inst->create_device || !pCreateInfo || !pDevice) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+
+    bool swapchain_requested = false;
+    bool anb_present = false;
+    std::vector<const char *> filtered_exts;
+    filtered_exts.reserve(pCreateInfo->enabledExtensionCount + 1);
+    for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i) {
+        const char *name = pCreateInfo->ppEnabledExtensionNames[i];
+        if (!name) continue;
+        if (is_synthetic_device_extension(name)) {
+            swapchain_requested = true;
+            continue;
+        }
+        if (std::strcmp(name, kAndroidNativeBufferExt) == 0) {
+            if (anb_present) continue;
+            anb_present = true;
+        }
+        filtered_exts.push_back(name);
+    }
+    if (swapchain_requested && !anb_present) {
+        filtered_exts.push_back(kAndroidNativeBufferExt);
+    }
+
+    VkDeviceCreateInfo ci = *pCreateInfo;
+    ci.enabledLayerCount = 0;
+    ci.ppEnabledLayerNames = nullptr;
+    ci.enabledExtensionCount = static_cast<uint32_t>(filtered_exts.size());
+    ci.ppEnabledExtensionNames = filtered_exts.empty() ? nullptr : filtered_exts.data();
+
+    VkResult rc = inst->create_device(physicalDevice, &ci, pAllocator, pDevice);
+    if (rc != VK_SUCCESS) {
+        __android_log_print(ANDROID_LOG_ERROR, kLogTag, "ICD vkCreateDevice failed: %d", static_cast<int>(rc));
+        return rc;
+    }
+
+    auto *dev = new DeviceState();
+    dev->device = *pDevice;
+    dev->phys = physicalDevice;
+    dev->inst = inst;
+    dev->gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(
+        inst->gipa(inst->instance, "vkGetDeviceProcAddr"));
+
+    auto resolve = [&](const char *name) -> PFN_vkVoidFunction {
+        PFN_vkVoidFunction fn = dev->gdpa ? dev->gdpa(dev->device, name) : nullptr;
+        if (!fn && inst->gipa) fn = inst->gipa(inst->instance, name);
+        return fn;
+    };
+
+    dev->destroy_device = reinterpret_cast<PFN_vkDestroyDevice>(resolve("vkDestroyDevice"));
+    dev->device_wait_idle = reinterpret_cast<PFN_vkDeviceWaitIdle>(resolve("vkDeviceWaitIdle"));
+    dev->get_device_queue = reinterpret_cast<PFN_vkGetDeviceQueue>(resolve("vkGetDeviceQueue"));
+    dev->get_device_queue2 = reinterpret_cast<PFN_vkGetDeviceQueue2>(resolve("vkGetDeviceQueue2"));
+    dev->create_image = reinterpret_cast<PFN_vkCreateImage>(resolve("vkCreateImage"));
+    dev->destroy_image = reinterpret_cast<PFN_vkDestroyImage>(resolve("vkDestroyImage"));
+    dev->get_gralloc_usage = reinterpret_cast<PFN_vkGetSwapchainGrallocUsageANDROID>(
+        resolve("vkGetSwapchainGrallocUsageANDROID"));
+    dev->get_gralloc_usage2 = reinterpret_cast<PFN_vkGetSwapchainGrallocUsage2ANDROID>(
+        resolve("vkGetSwapchainGrallocUsage2ANDROID"));
+    dev->acquire_image_android = reinterpret_cast<PFN_vkAcquireImageANDROID>(
+        resolve("vkAcquireImageANDROID"));
+    dev->queue_signal_release_image_android = reinterpret_cast<PFN_vkQueueSignalReleaseImageANDROID>(
+        resolve("vkQueueSignalReleaseImageANDROID"));
+
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        g_devices[*pDevice] = dev;
+    }
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL shim_vkDestroyDevice(
+    VkDevice device, const VkAllocationCallbacks *pAllocator) {
+    if (device == VK_NULL_HANDLE) return;
+    DeviceState *dev = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        auto it = g_devices.find(device);
+        if (it != g_devices.end()) {
+            dev = it->second;
+            g_devices.erase(it);
+            for (auto qit = g_queue_to_dev.begin(); qit != g_queue_to_dev.end(); ) {
+                if (qit->second == dev) qit = g_queue_to_dev.erase(qit);
+                else ++qit;
+            }
+        }
+    }
+    if (dev) {
+        if (dev->destroy_device) dev->destroy_device(device, pAllocator);
+        delete dev;
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL shim_vkGetDeviceQueue(
+    VkDevice device, uint32_t queueFamilyIndex, uint32_t queueIndex, VkQueue *pQueue) {
+    DeviceState *dev = find_device(device);
+    if (!dev || !dev->get_device_queue) return;
+    dev->get_device_queue(device, queueFamilyIndex, queueIndex, pQueue);
+    if (pQueue && *pQueue != VK_NULL_HANDLE) {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        g_queue_to_dev[*pQueue] = dev;
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL shim_vkGetDeviceQueue2(
+    VkDevice device, const VkDeviceQueueInfo2 *pQueueInfo, VkQueue *pQueue) {
+    DeviceState *dev = find_device(device);
+    if (!dev || !dev->get_device_queue2) return;
+    dev->get_device_queue2(device, pQueueInfo, pQueue);
+    if (pQueue && *pQueue != VK_NULL_HANDLE) {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        g_queue_to_dev[*pQueue] = dev;
+    }
+}
+
+// ---------- Surface Shims ----------
+
+VKAPI_ATTR VkResult VKAPI_CALL shim_vkCreateAndroidSurfaceKHR(
+    VkInstance /*instance*/,
+    const VkAndroidSurfaceCreateInfoKHR *pCreateInfo,
+    const VkAllocationCallbacks * /*pAllocator*/,
+    VkSurfaceKHR *pSurface) {
+    if (!pCreateInfo || !pCreateInfo->window || !pSurface) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    auto *win = reinterpret_cast<UmeshuNativeWindow *>(pCreateInfo->window);
+    if (win->common.incRef) win->common.incRef(&win->common);
+    auto *surf = new UmeshuSurface();
+    surf->window = win;
+    *pSurface = to_vk_handle<VkSurfaceKHR>(surf);
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL shim_vkDestroySurfaceKHR(
+    VkInstance /*instance*/, VkSurfaceKHR surface, const VkAllocationCallbacks * /*pAllocator*/) {
+    if (surface == VK_NULL_HANDLE) return;
+    auto *surf = from_vk_handle<UmeshuSurface>(surface);
+    if (surf->window && surf->window->common.decRef) {
+        surf->window->common.decRef(&surf->window->common);
+    }
+    delete surf;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL shim_vkGetPhysicalDeviceSurfaceSupportKHR(
+    VkPhysicalDevice /*physicalDevice*/,
+    uint32_t /*queueFamilyIndex*/,
+    VkSurfaceKHR /*surface*/,
+    VkBool32 *pSupported) {
+    if (pSupported) *pSupported = VK_TRUE;
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL shim_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
+    VkPhysicalDevice /*physicalDevice*/,
+    VkSurfaceKHR surface,
+    VkSurfaceCapabilitiesKHR *pSurfaceCapabilities) {
+    if (!pSurfaceCapabilities || surface == VK_NULL_HANDLE) return VK_ERROR_SURFACE_LOST_KHR;
+    const auto *surf = from_vk_handle<UmeshuSurface>(surface);
+    fill_surface_capabilities(surf, pSurfaceCapabilities);
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL shim_vkGetPhysicalDeviceSurfaceCapabilities2KHR(
+    VkPhysicalDevice /*physicalDevice*/,
+    const VkPhysicalDeviceSurfaceInfo2KHR *pSurfaceInfo,
+    VkSurfaceCapabilities2KHR *pSurfaceCapabilities) {
+    if (!pSurfaceInfo || pSurfaceInfo->surface == VK_NULL_HANDLE || !pSurfaceCapabilities) {
+        return VK_ERROR_SURFACE_LOST_KHR;
+    }
+    const auto *surf = from_vk_handle<UmeshuSurface>(pSurfaceInfo->surface);
+    fill_surface_capabilities(surf, &pSurfaceCapabilities->surfaceCapabilities);
+    return VK_SUCCESS;
+}
+
+constexpr VkSurfaceFormatKHR kSurfaceFormats[] = {
+    {VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR},
+    {VK_FORMAT_R8G8B8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR},
+};
+constexpr uint32_t kSurfaceFormatCount = sizeof(kSurfaceFormats) / sizeof(kSurfaceFormats[0]);
+
+VKAPI_ATTR VkResult VKAPI_CALL shim_vkGetPhysicalDeviceSurfaceFormatsKHR(
+    VkPhysicalDevice /*physicalDevice*/,
+    VkSurfaceKHR /*surface*/,
+    uint32_t *pSurfaceFormatCount,
+    VkSurfaceFormatKHR *pSurfaceFormats) {
+    if (!pSurfaceFormatCount) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!pSurfaceFormats) {
+        *pSurfaceFormatCount = kSurfaceFormatCount;
+        return VK_SUCCESS;
+    }
+    const uint32_t to_copy = std::min<uint32_t>(*pSurfaceFormatCount, kSurfaceFormatCount);
+    for (uint32_t i = 0; i < to_copy; ++i) pSurfaceFormats[i] = kSurfaceFormats[i];
+    *pSurfaceFormatCount = to_copy;
+    return to_copy < kSurfaceFormatCount ? VK_INCOMPLETE : VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL shim_vkGetPhysicalDeviceSurfaceFormats2KHR(
+    VkPhysicalDevice /*physicalDevice*/,
+    const VkPhysicalDeviceSurfaceInfo2KHR * /*pSurfaceInfo*/,
+    uint32_t *pSurfaceFormatCount,
+    VkSurfaceFormat2KHR *pSurfaceFormats) {
+    if (!pSurfaceFormatCount) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!pSurfaceFormats) {
+        *pSurfaceFormatCount = kSurfaceFormatCount;
+        return VK_SUCCESS;
+    }
+    const uint32_t to_copy = std::min<uint32_t>(*pSurfaceFormatCount, kSurfaceFormatCount);
+    for (uint32_t i = 0; i < to_copy; ++i) {
+        pSurfaceFormats[i].sType = VK_STRUCTURE_TYPE_SURFACE_FORMAT_2_KHR;
+        pSurfaceFormats[i].surfaceFormat = kSurfaceFormats[i];
+    }
+    *pSurfaceFormatCount = to_copy;
+    return to_copy < kSurfaceFormatCount ? VK_INCOMPLETE : VK_SUCCESS;
+}
+
+constexpr VkPresentModeKHR kPresentModes[] = {
+    VK_PRESENT_MODE_FIFO_KHR,
+    VK_PRESENT_MODE_IMMEDIATE_KHR,
+    VK_PRESENT_MODE_MAILBOX_KHR,
+};
+constexpr uint32_t kPresentModeCount = sizeof(kPresentModes) / sizeof(kPresentModes[0]);
+
+VKAPI_ATTR VkResult VKAPI_CALL shim_vkGetPhysicalDeviceSurfacePresentModesKHR(
+    VkPhysicalDevice /*physicalDevice*/,
+    VkSurfaceKHR /*surface*/,
+    uint32_t *pPresentModeCount,
+    VkPresentModeKHR *pPresentModes) {
+    if (!pPresentModeCount) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!pPresentModes) {
+        *pPresentModeCount = kPresentModeCount;
+        return VK_SUCCESS;
+    }
+    const uint32_t to_copy = std::min<uint32_t>(*pPresentModeCount, kPresentModeCount);
+    for (uint32_t i = 0; i < to_copy; ++i) pPresentModes[i] = kPresentModes[i];
+    *pPresentModeCount = to_copy;
+    return to_copy < kPresentModeCount ? VK_INCOMPLETE : VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL shim_vkGetPhysicalDevicePresentRectanglesKHR(
+    VkPhysicalDevice /*physicalDevice*/,
+    VkSurfaceKHR surface,
+    uint32_t *pRectCount,
+    VkRect2D *pRects) {
+    if (!pRectCount) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!pRects) {
+        *pRectCount = 1;
+        return VK_SUCCESS;
+    }
+    if (*pRectCount == 0) return VK_INCOMPLETE;
+    uint32_t w = 1280, h = 720;
+    if (surface != VK_NULL_HANDLE) {
+        const auto *surf = from_vk_handle<UmeshuSurface>(surface);
+        query_window_extent(surf->window, w, h);
+    }
+    pRects[0] = {{0, 0}, {w, h}};
+    *pRectCount = 1;
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL shim_vkGetDeviceGroupPresentCapabilitiesKHR(
+    VkDevice /*device*/, VkDeviceGroupPresentCapabilitiesKHR *pDeviceGroupPresentCapabilities) {
+    if (!pDeviceGroupPresentCapabilities) return VK_ERROR_INITIALIZATION_FAILED;
+    std::memset(pDeviceGroupPresentCapabilities->presentMask, 0,
+                sizeof(pDeviceGroupPresentCapabilities->presentMask));
+    pDeviceGroupPresentCapabilities->presentMask[0] = 1u;
+    pDeviceGroupPresentCapabilities->modes = VK_DEVICE_GROUP_PRESENT_MODE_LOCAL_BIT_KHR;
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL shim_vkGetDeviceGroupSurfacePresentModesKHR(
+    VkDevice /*device*/, VkSurfaceKHR /*surface*/, VkDeviceGroupPresentModeFlagsKHR *pModes) {
+    if (!pModes) return VK_ERROR_INITIALIZATION_FAILED;
+    *pModes = VK_DEVICE_GROUP_PRESENT_MODE_LOCAL_BIT_KHR;
+    return VK_SUCCESS;
+}
+
+// ---------- Swapchain Shims ----------
+
+void cleanup_swapchain_partial(UmeshuSwapchain *sc,
+                               VkDevice device,
+                               const VkAllocationCallbacks *pAllocator) {
+    for (auto &slot : sc->slots) {
+        if (slot.image != VK_NULL_HANDLE && sc->dev && sc->dev->destroy_image) {
+            sc->dev->destroy_image(device, slot.image, pAllocator);
+            slot.image = VK_NULL_HANDLE;
+        }
+        if (slot.dequeued && sc->window && sc->window->cancelBuffer) {
+            sc->window->cancelBuffer(sc->window, slot.anb, -1);
+            slot.dequeued = false;
+        }
+    }
+    if (sc->api_connected && sc->window && sc->window->perform) {
+        sc->window->perform(sc->window, kNwPerformApiDisconnect, kNwApiEgl);
+        sc->api_connected = false;
+    }
+    if (sc->owns_window_ref && sc->window && sc->window->common.decRef) {
+        sc->window->common.decRef(&sc->window->common);
+        sc->owns_window_ref = false;
+    }
+    delete sc;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL shim_vkCreateSwapchainKHR(
+    VkDevice device,
+    const VkSwapchainCreateInfoKHR *pCreateInfo,
+    const VkAllocationCallbacks *pAllocator,
+    VkSwapchainKHR *pSwapchain) {
+    DeviceState *dev = find_device(device);
+    if (!dev || !dev->create_image || !dev->acquire_image_android ||
+        !dev->queue_signal_release_image_android || !pCreateInfo || !pSwapchain) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (pCreateInfo->surface == VK_NULL_HANDLE ||
+        pCreateInfo->imageExtent.width == 0 || pCreateInfo->imageExtent.height == 0) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+
+    auto *surf = from_vk_handle<UmeshuSurface>(pCreateInfo->surface);
+    UmeshuNativeWindow *window = surf ? surf->window : nullptr;
+    if (!window || !window->perform || !window->dequeueBuffer ||
+        !window->queueBuffer || !window->cancelBuffer) {
+        return VK_ERROR_SURFACE_LOST_KHR;
+    }
+
+    // Retire oldSwapchain before reconnecting the ANativeWindow so its slots are
+    // released cleanly and its later vkDestroySwapchainKHR won't disconnect us.
+    if (pCreateInfo->oldSwapchain != VK_NULL_HANDLE) {
+        auto *old_sc = from_vk_handle<UmeshuSwapchain>(pCreateInfo->oldSwapchain);
+        if (dev->device_wait_idle) dev->device_wait_idle(device);
+        for (auto &slot : old_sc->slots) {
+            if (slot.dequeued && old_sc->window && old_sc->window->cancelBuffer) {
+                old_sc->window->cancelBuffer(old_sc->window, slot.anb, -1);
+                slot.dequeued = false;
+            }
+        }
+        if (old_sc->api_connected && old_sc->window == window) {
+            window->perform(window, kNwPerformApiDisconnect, kNwApiEgl);
+            old_sc->api_connected = false;
+        }
+        old_sc->retired = true;
+    }
+
+    const uint32_t width = pCreateInfo->imageExtent.width;
+    const uint32_t height = pCreateInfo->imageExtent.height;
+    const int hal_fmt = vk_format_to_hal_format(pCreateInfo->imageFormat);
+
+    uint64_t consumer_usage = 0;
+    uint64_t producer_usage = 0;
+    if (dev->get_gralloc_usage2) {
+        VkResult urc = dev->get_gralloc_usage2(
+            device, pCreateInfo->imageFormat, pCreateInfo->imageUsage, 0,
+            &consumer_usage, &producer_usage);
+        if (urc != VK_SUCCESS) {
+            __android_log_print(ANDROID_LOG_WARN, kLogTag,
+                                "vkGetSwapchainGrallocUsage2ANDROID returned %d; using fallback usage",
+                                static_cast<int>(urc));
+        }
+    } else if (dev->get_gralloc_usage) {
+        int gralloc0 = 0;
+        VkResult urc = dev->get_gralloc_usage(
+            device, pCreateInfo->imageFormat, pCreateInfo->imageUsage, &gralloc0);
+        if (urc == VK_SUCCESS) {
+            producer_usage = static_cast<uint64_t>(static_cast<uint32_t>(gralloc0));
+        }
+    }
+
+    // Adding CPU_READ_RARELY ensures linear AHB allocation so there is no UBWC mismatch.
+    const uint64_t combined_usage =
+        consumer_usage | producer_usage |
+        kAhbUsageGpuSampledImage |
+        kAhbUsageGpuFramebuffer |
+        kAhbUsageComposerOverlay |
+        kAhbUsageCpuReadRarely;
+
+    const uint32_t image_count = std::clamp<uint32_t>(
+        pCreateInfo->minImageCount, kMinSwapchainImages, kMaxSwapchainImages);
+
+    auto *sc = new UmeshuSwapchain();
+    sc->dev = dev;
+    sc->window = window;
+    sc->width = width;
+    sc->height = height;
+    if (window->common.incRef) {
+        window->common.incRef(&window->common);
+        sc->owns_window_ref = true;
+    }
+
+    if (window->perform(window, kNwPerformApiConnect, kNwApiEgl) != 0) {
+        cleanup_swapchain_partial(sc, device, pAllocator);
+        return VK_ERROR_NATIVE_WINDOW_IN_USE_KHR;
+    }
+    sc->api_connected = true;
+
+    window->perform(window, kNwPerformSetBuffersDimensions,
+                    static_cast<int>(width), static_cast<int>(height));
+    window->perform(window, kNwPerformSetBuffersFormat, hal_fmt);
+    if (window->perform(window, kNwPerformSetUsage64, combined_usage) != 0) {
+        window->perform(window, kNwPerformSetUsage, static_cast<int>(combined_usage & 0xffffffffULL));
+    }
+    window->perform(window, kNwPerformSetBufferCount, static_cast<size_t>(image_count));
+    if (window->setSwapInterval) {
+        const int interval =
+            (pCreateInfo->presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR ||
+             pCreateInfo->presentMode == VK_PRESENT_MODE_MAILBOX_KHR) ? 0 : 1;
+        window->setSwapInterval(window, interval);
+    }
+
+    const bool mutable_format =
+        (pCreateInfo->flags & VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR) != 0;
+    const VkImageFormatListCreateInfo *format_list =
+        mutable_format ? find_format_list_info(pCreateInfo->pNext) : nullptr;
+    VkImageFormatListCreateInfo format_list_copy{};
+    if (format_list) {
+        format_list_copy = *format_list;
+        format_list_copy.pNext = nullptr;
+    }
+
+    VkImageCreateFlags img_flags = 0;
+    if (mutable_format) img_flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    if (pCreateInfo->flags & VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR) {
+        img_flags |= VK_IMAGE_CREATE_PROTECTED_BIT;
+    }
+
+    sc->slots.resize(image_count);
+
+    // Dequeue all image_count buffers before cancelling any so every slot gets a distinct buffer.
+    for (uint32_t i = 0; i < image_count; ++i) {
+        UmeshuNativeWindowBuffer *anb = nullptr;
+        int fence_fd = -1;
+        int drc = window->dequeueBuffer(window, &anb, &fence_fd);
+        if (fence_fd >= 0) close(fence_fd);
+        if (drc != 0 || !anb || !anb->handle) {
+            __android_log_print(ANDROID_LOG_ERROR, kLogTag,
+                                "dequeueBuffer[%u/%u] failed: %d (anb=%p)",
+                                i, image_count, drc, static_cast<void *>(anb));
+            cleanup_swapchain_partial(sc, device, pAllocator);
+            return VK_ERROR_SURFACE_LOST_KHR;
+        }
+        sc->slots[i].anb = anb;
+        sc->slots[i].dequeued = true;
+
+        UmeshuVkNativeBufferANDROID nat_buf{};
+        nat_buf.sType = kStructureTypeNativeBufferAndroid;
+        nat_buf.pNext = format_list ? &format_list_copy : nullptr;
+        nat_buf.handle = anb->handle;
+        nat_buf.stride = anb->stride;
+        nat_buf.format = anb->format;
+        nat_buf.usage = anb->usage_deprecated
+                            ? anb->usage_deprecated
+                            : static_cast<int>(combined_usage & 0xffffffffULL);
+        nat_buf.usage2.consumer = consumer_usage;
+        nat_buf.usage2.producer = producer_usage;
+        nat_buf.usage3 = anb->usage ? anb->usage : combined_usage;
+        nat_buf.ahb = reinterpret_cast<struct AHardwareBuffer *>(anb);
+
+        VkImageCreateInfo img_ci{};
+        img_ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        img_ci.pNext = &nat_buf;
+        img_ci.flags = img_flags;
+        img_ci.imageType = VK_IMAGE_TYPE_2D;
+        img_ci.format = pCreateInfo->imageFormat;
+        img_ci.extent = {width, height, 1};
+        img_ci.mipLevels = 1;
+        img_ci.arrayLayers = pCreateInfo->imageArrayLayers ? pCreateInfo->imageArrayLayers : 1;
+        img_ci.samples = VK_SAMPLE_COUNT_1_BIT;
+        img_ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+        img_ci.usage = pCreateInfo->imageUsage;
+        img_ci.sharingMode = pCreateInfo->imageSharingMode;
+        img_ci.queueFamilyIndexCount = pCreateInfo->queueFamilyIndexCount;
+        img_ci.pQueueFamilyIndices = pCreateInfo->pQueueFamilyIndices;
+        img_ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+        VkResult irc = dev->create_image(device, &img_ci, pAllocator, &sc->slots[i].image);
+        if (irc != VK_SUCCESS) {
+            __android_log_print(ANDROID_LOG_ERROR, kLogTag,
+                                "ICD vkCreateImage(ANB) slot %u failed: %d", i, static_cast<int>(irc));
+            cleanup_swapchain_partial(sc, device, pAllocator);
+            return irc;
+        }
+    }
+
+    for (uint32_t i = 0; i < image_count; ++i) {
+        window->cancelBuffer(window, sc->slots[i].anb, -1);
+        sc->slots[i].dequeued = false;
+    }
+
+    *pSwapchain = to_vk_handle<VkSwapchainKHR>(sc);
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL shim_vkDestroySwapchainKHR(
+    VkDevice device, VkSwapchainKHR swapchain, const VkAllocationCallbacks *pAllocator) {
+    if (swapchain == VK_NULL_HANDLE) return;
+    auto *sc = from_vk_handle<UmeshuSwapchain>(swapchain);
+    if (sc->dev && sc->dev->device_wait_idle) sc->dev->device_wait_idle(device);
+
+    for (auto &slot : sc->slots) {
+        if (slot.image != VK_NULL_HANDLE && sc->dev && sc->dev->destroy_image) {
+            sc->dev->destroy_image(device, slot.image, pAllocator);
+            slot.image = VK_NULL_HANDLE;
+        }
+        if (slot.dequeued && !sc->retired && sc->window && sc->window->cancelBuffer) {
+            sc->window->cancelBuffer(sc->window, slot.anb, -1);
+            slot.dequeued = false;
+        }
+    }
+    if (!sc->retired && sc->api_connected && sc->window && sc->window->perform) {
+        sc->window->perform(sc->window, kNwPerformApiDisconnect, kNwApiEgl);
+        sc->api_connected = false;
+    }
+    if (sc->owns_window_ref && sc->window && sc->window->common.decRef) {
+        sc->window->common.decRef(&sc->window->common);
+        sc->owns_window_ref = false;
+    }
+    delete sc;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL shim_vkGetSwapchainImagesKHR(
+    VkDevice /*device*/,
+    VkSwapchainKHR swapchain,
+    uint32_t *pSwapchainImageCount,
+    VkImage *pSwapchainImages) {
+    if (swapchain == VK_NULL_HANDLE || !pSwapchainImageCount) return VK_ERROR_INITIALIZATION_FAILED;
+    const auto *sc = from_vk_handle<UmeshuSwapchain>(swapchain);
+    const uint32_t count = static_cast<uint32_t>(sc->slots.size());
+    if (!pSwapchainImages) {
+        *pSwapchainImageCount = count;
+        return VK_SUCCESS;
+    }
+    const uint32_t to_copy = std::min<uint32_t>(*pSwapchainImageCount, count);
+    for (uint32_t i = 0; i < to_copy; ++i) pSwapchainImages[i] = sc->slots[i].image;
+    *pSwapchainImageCount = to_copy;
+    return to_copy < count ? VK_INCOMPLETE : VK_SUCCESS;
+}
+
+VkResult acquire_next_image_impl(VkDevice device,
+                                 VkSwapchainKHR swapchain,
+                                 VkSemaphore semaphore,
+                                 VkFence fence,
+                                 uint32_t *pImageIndex) {
+    if (swapchain == VK_NULL_HANDLE || !pImageIndex) return VK_ERROR_INITIALIZATION_FAILED;
+    auto *sc = from_vk_handle<UmeshuSwapchain>(swapchain);
+    if (!sc->dev || !sc->dev->acquire_image_android || !sc->window || sc->retired) {
+        return VK_ERROR_OUT_OF_DATE_KHR;
+    }
+
+    UmeshuNativeWindowBuffer *anb = nullptr;
+    int fence_fd = -1;
+    int drc = sc->window->dequeueBuffer(sc->window, &anb, &fence_fd);
+    if (drc != 0 || !anb) {
+        if (fence_fd >= 0) close(fence_fd);
+        return (drc == -EAGAIN) ? VK_NOT_READY : VK_ERROR_OUT_OF_DATE_KHR;
+    }
+
+    uint32_t matched = static_cast<uint32_t>(sc->slots.size());
+    for (uint32_t i = 0; i < sc->slots.size(); ++i) {
+        if (sc->slots[i].anb == anb) {
+            matched = i;
+            break;
+        }
+    }
+    if (matched >= sc->slots.size()) {
+        sc->window->cancelBuffer(sc->window, anb, fence_fd);
+        return VK_ERROR_OUT_OF_DATE_KHR;
+    }
+
+    sc->slots[matched].dequeued = true;
+    // vkAcquireImageANDROID takes ownership of fence_fd even on error.
+    VkResult rc = sc->dev->acquire_image_android(
+        device, sc->slots[matched].image, fence_fd, semaphore, fence);
+    if (rc != VK_SUCCESS) {
+        sc->window->cancelBuffer(sc->window, anb, -1);
+        sc->slots[matched].dequeued = false;
+        return rc;
+    }
+
+    *pImageIndex = matched;
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL shim_vkAcquireNextImageKHR(
+    VkDevice device,
+    VkSwapchainKHR swapchain,
+    uint64_t /*timeout*/,
+    VkSemaphore semaphore,
+    VkFence fence,
+    uint32_t *pImageIndex) {
+    return acquire_next_image_impl(device, swapchain, semaphore, fence, pImageIndex);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL shim_vkAcquireNextImage2KHR(
+    VkDevice device, const VkAcquireNextImageInfoKHR *pAcquireInfo, uint32_t *pImageIndex) {
+    if (!pAcquireInfo) return VK_ERROR_INITIALIZATION_FAILED;
+    return acquire_next_image_impl(
+        device, pAcquireInfo->swapchain, pAcquireInfo->semaphore, pAcquireInfo->fence, pImageIndex);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL shim_vkQueuePresentKHR(
+    VkQueue queue, const VkPresentInfoKHR *pPresentInfo) {
+    DeviceState *dev = find_device_for_queue(queue);
+    if (!dev || !dev->queue_signal_release_image_android || !pPresentInfo) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+
+    VkResult overall = VK_SUCCESS;
+    for (uint32_t k = 0; k < pPresentInfo->swapchainCount; ++k) {
+        VkResult r = VK_SUCCESS;
+        auto *sc = from_vk_handle<UmeshuSwapchain>(pPresentInfo->pSwapchains[k]);
+        const uint32_t idx = pPresentInfo->pImageIndices[k];
+        if (!sc || sc->retired || !sc->window || idx >= sc->slots.size()) {
+            r = VK_ERROR_OUT_OF_DATE_KHR;
+        } else {
+            int release_fence = -1;
+            const uint32_t wait_count = (k == 0) ? pPresentInfo->waitSemaphoreCount : 0;
+            const VkSemaphore *wait_sems = (k == 0) ? pPresentInfo->pWaitSemaphores : nullptr;
+            r = dev->queue_signal_release_image_android(
+                queue, wait_count, wait_sems, sc->slots[idx].image, &release_fence);
+            if (r == VK_SUCCESS) {
+                // queueBuffer takes ownership of release_fence.
+                int qrc = sc->window->queueBuffer(sc->window, sc->slots[idx].anb, release_fence);
+                sc->slots[idx].dequeued = false;
+                if (qrc != 0) r = VK_ERROR_OUT_OF_DATE_KHR;
+            } else {
+                if (release_fence >= 0) close(release_fence);
+                sc->window->cancelBuffer(sc->window, sc->slots[idx].anb, -1);
+                sc->slots[idx].dequeued = false;
+            }
+        }
+        if (pPresentInfo->pResults) pPresentInfo->pResults[k] = r;
+        if (overall == VK_SUCCESS && r != VK_SUCCESS) overall = r;
+    }
+    return overall;
+}
+
+PFN_vkVoidFunction lookup_device_shim(const char *pName) {
+    if (std::strcmp(pName, "vkDestroyDevice") == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(shim_vkDestroyDevice);
+    }
+    if (std::strcmp(pName, "vkGetDeviceQueue") == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(shim_vkGetDeviceQueue);
+    }
+    if (std::strcmp(pName, "vkGetDeviceQueue2") == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(shim_vkGetDeviceQueue2);
+    }
+    if (std::strcmp(pName, "vkCreateSwapchainKHR") == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(shim_vkCreateSwapchainKHR);
+    }
+    if (std::strcmp(pName, "vkDestroySwapchainKHR") == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(shim_vkDestroySwapchainKHR);
+    }
+    if (std::strcmp(pName, "vkGetSwapchainImagesKHR") == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(shim_vkGetSwapchainImagesKHR);
+    }
+    if (std::strcmp(pName, "vkAcquireNextImageKHR") == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(shim_vkAcquireNextImageKHR);
+    }
+    if (std::strcmp(pName, "vkAcquireNextImage2KHR") == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(shim_vkAcquireNextImage2KHR);
+    }
+    if (std::strcmp(pName, "vkQueuePresentKHR") == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(shim_vkQueuePresentKHR);
+    }
+    if (std::strcmp(pName, "vkGetDeviceGroupPresentCapabilitiesKHR") == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(shim_vkGetDeviceGroupPresentCapabilitiesKHR);
+    }
+    if (std::strcmp(pName, "vkGetDeviceGroupSurfacePresentModesKHR") == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(shim_vkGetDeviceGroupSurfacePresentModesKHR);
+    }
+    return nullptr;
+}
+
+}  // namespace
+
+extern "C" {
+
+__attribute__((visibility("default")))
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice device, const char *pName) {
+    if (!device || !pName) return nullptr;
+    if (std::strcmp(pName, "vkGetDeviceProcAddr") == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(vkGetDeviceProcAddr);
+    }
+    if (PFN_vkVoidFunction fn = lookup_device_shim(pName)) return fn;
+
+    DeviceState *dev = find_device(device);
+    if (!dev || !dev->gdpa) return nullptr;
+    return dev->gdpa(device, pName);
+}
+
+__attribute__((visibility("default")))
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instance, const char *pName) {
+    init_icd();
+    if (!pName) return nullptr;
+
+    if (std::strcmp(pName, "vkGetInstanceProcAddr") == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(vkGetInstanceProcAddr);
+    }
+    if (std::strcmp(pName, "vkEnumerateInstanceExtensionProperties") == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(shim_vkEnumerateInstanceExtensionProperties);
+    }
+    if (std::strcmp(pName, "vkEnumerateInstanceLayerProperties") == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(shim_vkEnumerateInstanceLayerProperties);
+    }
+    if (std::strcmp(pName, "vkCreateInstance") == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(shim_vkCreateInstance);
+    }
+
+    if (instance == VK_NULL_HANDLE) {
+        return g_icd_gipa ? g_icd_gipa(VK_NULL_HANDLE, pName) : nullptr;
+    }
+
+    if (std::strcmp(pName, "vkGetDeviceProcAddr") == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(vkGetDeviceProcAddr);
+    }
+    if (std::strcmp(pName, "vkDestroyInstance") == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(shim_vkDestroyInstance);
+    }
+    if (std::strcmp(pName, "vkEnumeratePhysicalDevices") == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(shim_vkEnumeratePhysicalDevices);
+    }
+    if (std::strcmp(pName, "vkEnumeratePhysicalDeviceGroups") == 0 ||
+        std::strcmp(pName, "vkEnumeratePhysicalDeviceGroupsKHR") == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(shim_vkEnumeratePhysicalDeviceGroups);
+    }
+    if (std::strcmp(pName, "vkEnumerateDeviceExtensionProperties") == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(shim_vkEnumerateDeviceExtensionProperties);
+    }
+    if (std::strcmp(pName, "vkEnumerateDeviceLayerProperties") == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(shim_vkEnumerateDeviceLayerProperties);
+    }
+    if (std::strcmp(pName, "vkCreateDevice") == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(shim_vkCreateDevice);
+    }
+    if (std::strcmp(pName, "vkCreateAndroidSurfaceKHR") == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(shim_vkCreateAndroidSurfaceKHR);
+    }
+    if (std::strcmp(pName, "vkDestroySurfaceKHR") == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(shim_vkDestroySurfaceKHR);
+    }
+    if (std::strcmp(pName, "vkGetPhysicalDeviceSurfaceSupportKHR") == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(shim_vkGetPhysicalDeviceSurfaceSupportKHR);
+    }
+    if (std::strcmp(pName, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR") == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(shim_vkGetPhysicalDeviceSurfaceCapabilitiesKHR);
+    }
+    if (std::strcmp(pName, "vkGetPhysicalDeviceSurfaceCapabilities2KHR") == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(shim_vkGetPhysicalDeviceSurfaceCapabilities2KHR);
+    }
+    if (std::strcmp(pName, "vkGetPhysicalDeviceSurfaceFormatsKHR") == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(shim_vkGetPhysicalDeviceSurfaceFormatsKHR);
+    }
+    if (std::strcmp(pName, "vkGetPhysicalDeviceSurfaceFormats2KHR") == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(shim_vkGetPhysicalDeviceSurfaceFormats2KHR);
+    }
+    if (std::strcmp(pName, "vkGetPhysicalDeviceSurfacePresentModesKHR") == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(shim_vkGetPhysicalDeviceSurfacePresentModesKHR);
+    }
+    if (std::strcmp(pName, "vkGetPhysicalDevicePresentRectanglesKHR") == 0) {
+        return reinterpret_cast<PFN_vkVoidFunction>(shim_vkGetPhysicalDevicePresentRectanglesKHR);
+    }
+    if (PFN_vkVoidFunction fn = lookup_device_shim(pName)) return fn;
+
+    return g_icd_gipa ? g_icd_gipa(instance, pName) : nullptr;
+}
+
+}  // extern "C"

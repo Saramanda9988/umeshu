@@ -110,6 +110,40 @@ jobs:
             target/dxvk/x64/*.dll
           if-no-files-found: error
 
+  turnip-arm64:
+    name: Build Mesa Turnip Vulkan driver (arm64-v8a)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Mesa Turnip build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            meson ninja-build python3-mako python3-yaml python3-packaging \
+            glslang-tools bison flex cmake
+
+      - name: Install Android NDK ${{ env.ANDROID_NDK_VERSION }}
+        run: |
+          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          (yes || true) | "${SDKMANAGER}" --licenses >/dev/null || true
+          "${SDKMANAGER}" "ndk;${ANDROID_NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}" >> "${GITHUB_ENV}"
+
+      - name: Fetch pinned Mesa source and build Turnip arm64-v8a driver
+        run: |
+          python3 tools/upstream.py fetch --component mesa
+          python3 tools/upstream.py verify-pins
+          python3 tools/build_android.py turnip --out-dir target/turnip
+          ls -lh target/turnip/libvulkan_freedreno.so
+
+      - name: Upload Turnip Vulkan driver (arm64-v8a)
+        uses: actions/upload-artifact@v4
+        with:
+          name: umeshu-turnip-arm64
+          path: target/turnip/libvulkan_freedreno.so
+          if-no-files-found: error
+
   rust-host-arm64:
     name: Build umeshu-host (arm64-v8a)
     runs-on: ubuntu-24.04
@@ -372,8 +406,8 @@ jobs:
   mobile-app-arm64:
     name: Build Android AAR & mobile APK (arm64-v8a)
     runs-on: ubuntu-24.04
-    needs: [pe-probes, dxvk-pe, rust-host-arm64, fex-pe-arm64, wine-android-arm64]
-    if: ${{ !failure() && !cancelled() && needs.pe-probes.result == 'success' && needs.dxvk-pe.result == 'success' && needs.rust-host-arm64.result == 'success' }}
+    needs: [pe-probes, dxvk-pe, turnip-arm64, rust-host-arm64, fex-pe-arm64, wine-android-arm64]
+    if: ${{ !failure() && !cancelled() && needs.pe-probes.result == 'success' && needs.dxvk-pe.result == 'success' && needs.turnip-arm64.result == 'success' && needs.rust-host-arm64.result == 'success' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -421,6 +455,18 @@ jobs:
           name: umeshu-dxvk
           path: target/dxvk
 
+      - name: Download Turnip Vulkan driver (arm64-v8a)
+        uses: actions/download-artifact@v4
+        with:
+          name: umeshu-turnip-arm64
+          path: target/turnip
+
+      - name: Stage Turnip Vulkan driver into APK jniLibs
+        run: |
+          mkdir -p apps/mobile/src/main/jniLibs/arm64-v8a
+          cp target/turnip/libvulkan_freedreno.so apps/mobile/src/main/jniLibs/arm64-v8a/libvulkan_freedreno.so
+          test -s apps/mobile/src/main/jniLibs/arm64-v8a/libvulkan_freedreno.so
+
       - name: Download libumeshu_host.so (arm64-v8a)
         uses: actions/download-artifact@v4
         with:
@@ -461,6 +507,8 @@ jobs:
             "lib/arm64-v8a/libumeshu_host.so" \
             "lib/arm64-v8a/libumeshu_android_jni.so" \
             "lib/arm64-v8a/libumeshu_exec_probe.so" \
+            "lib/arm64-v8a/libumeshu_vk_loader.so" \
+            "lib/arm64-v8a/libvulkan_freedreno.so" \
             "assets/probes/pe_probe_x86.exe" \
             "assets/probes/pe_probe_x64.exe" \
             "assets/probes/gdi_probe_x86.exe" \
