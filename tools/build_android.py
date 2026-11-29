@@ -341,8 +341,9 @@ def turnip(args):
         raise RuntimeError(f"Missing {checkout}. Run tools/upstream.py fetch --component {component}")
     meson = shutil.which("meson")
     ninja = shutil.which("ninja")
-    if not meson or not ninja:
-        raise RuntimeError("Missing meson or ninja. Install meson and ninja-build")
+    pkg_config = shutil.which("pkg-config")
+    if not meson or not ninja or not pkg_config:
+        raise RuntimeError("Missing meson, ninja, or pkg-config. Install meson (>=1.5), ninja-build, and pkg-config")
     ndk = ndk_path()
     cc = ndk_linker(ndk)
     if not cc or ndk_version(ndk) < (26,):
@@ -363,6 +364,17 @@ def turnip(args):
         scratch_dir = Path(scratch)
         src = scratch_dir / component
         upstream.prepare_tree(src, checkout, revision, upstream.patches(component))
+        # Expose only Android NDK's public libz.so to cross pkg-config so host
+        # .pc files are never picked up and Meson does not download WrapDB fallbacks.
+        pc_dir = scratch_dir / "pkgconfig"
+        pc_dir.mkdir()
+        (pc_dir / "zlib.pc").write_text(
+            "Name: zlib\n"
+            "Description: Android NDK zlib\n"
+            "Version: 1.3.0\n"
+            "Libs: -lz\n",
+            encoding="utf-8",
+        )
         cross_file = scratch_dir / "cross-android-aarch64.txt"
         cross_file.write_text(
             "[binaries]\n"
@@ -370,10 +382,11 @@ def turnip(args):
             f"cpp = {meson_quote(cxx)}\n"
             f"ar = {meson_quote(ar)}\n"
             f"strip = {meson_quote(strip)}\n"
-            "pkgconfig = '/bin/false'\n"
-            "pkg-config = '/bin/false'\n\n"
+            f"pkgconfig = {meson_quote(pkg_config)}\n"
+            f"pkg-config = {meson_quote(pkg_config)}\n\n"
             "[properties]\n"
-            "needs_exe_wrapper = true\n\n"
+            "needs_exe_wrapper = true\n"
+            f"pkg_config_libdir = {meson_quote(pc_dir)}\n\n"
             "[host_machine]\n"
             "system = 'android'\n"
             "cpu_family = 'aarch64'\n"
@@ -386,6 +399,7 @@ def turnip(args):
             [
                 meson, "setup",
                 "--cross-file", str(cross_file),
+                "--wrap-mode=nofallback",
                 "--buildtype=release",
                 "--strip",
                 "-Dplatforms=android",
@@ -404,6 +418,7 @@ def turnip(args):
                 "-Dopengl=false",
                 "-Dllvm=disabled",
                 "-Dzstd=disabled",
+                "-Dexpat=disabled",
                 "-Dxmlconfig=disabled",
                 "-Dbuild-tests=false",
                 str(build_dir),
@@ -430,6 +445,9 @@ def turnip(args):
             print(line)
         if any("libhardware.so" in line for line in needed):
             raise RuntimeError(f"{so.name} unexpectedly links against libhardware.so")
+        syms = subprocess.run([str(readelf), "--dyn-syms", str(so)], capture_output=True, text=True, check=True)
+        if " HMI" not in syms.stdout and " vk_icdGetInstanceProcAddr" not in syms.stdout:
+            raise RuntimeError(f"{so.name} exports neither Android HAL HMI nor vk_icdGetInstanceProcAddr")
 
         stage_file(so, args.out_dir / "libvulkan_freedreno.so")
     return 0

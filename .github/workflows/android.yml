@@ -120,8 +120,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            meson ninja-build python3-mako python3-yaml python3-packaging \
+            ninja-build pkg-config python3-pip python3-mako python3-yaml python3-packaging \
             glslang-tools bison flex cmake
+          python3 -m pip install --user --break-system-packages 'meson>=1.5.0,<2.0'
+          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+          "${HOME}/.local/bin/meson" --version
 
       - name: Install Android NDK ${{ env.ANDROID_NDK_VERSION }}
         run: |
