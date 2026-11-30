@@ -50,7 +50,9 @@ class MainActivity : Activity() {
     private lateinit var importButton: Button
     private lateinit var refreshButton: Button
     private lateinit var gamesButton: Button
+    private lateinit var fpsButton: Button
     private lateinit var testButton: Button
+    private var targetFps = 60
     private var drawerOpen = true
     private var gameRunning = false
     private var backCallbackRegistered = false
@@ -65,6 +67,9 @@ class MainActivity : Activity() {
         library = GameLibraryStore(applicationContext)
         surfaceView = UmeshuSurfaceView(this)
         gameSession = GameSession(this, surfaceView)
+        targetFps = getSharedPreferences("umeshu_prefs", MODE_PRIVATE).getInt("target_fps", 60)
+            .takeIf { it in FPS_PRESETS } ?: 60
+        gameSession.setTargetFps(targetFps)
 
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -138,6 +143,7 @@ class MainActivity : Activity() {
         }
 
         gamesButton = button("Games…") { openGames() }
+        fpsButton = button("FPS: $targetFps") { cycleTargetFps() }
         importButton = button("Import Game") { pickGame() }
         stopButton = button("Stop") { gameSession.stop() }
         x86Button = button("GDI x86") { gameSession.launchGdiProbe("x86", 640, 480) }
@@ -153,7 +159,7 @@ class MainActivity : Activity() {
             addView(deviceStatus, MATCH_PARENT, WRAP_CONTENT)
             addView(telemetry, MATCH_PARENT, WRAP_CONTENT)
             addView(message, MATCH_PARENT, WRAP_CONTENT)
-            addView(gamesButton, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
+            addView(buttonRow(gamesButton, fpsButton), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
             addView(buttonRow(importButton, stopButton), MATCH_PARENT, WRAP_CONTENT)
             addView(buttonRow(x86Button, x64Button), MATCH_PARENT, WRAP_CONTENT)
             addView(buttonRow(testButton, refreshButton), MATCH_PARENT, WRAP_CONTENT)
@@ -453,5 +459,22 @@ class MainActivity : Activity() {
         super.onDestroy()
     }
 
-    private companion object { const val PICK_GAME = 1001 }
+    private fun cycleTargetFps() {
+        val nextIndex = (FPS_PRESETS.indexOf(targetFps).takeIf { it >= 0 } ?: 0) + 1
+        targetFps = FPS_PRESETS[nextIndex % FPS_PRESETS.size]
+        fpsButton.text = "FPS: $targetFps"
+        getSharedPreferences("umeshu_prefs", MODE_PRIVATE).edit().putInt("target_fps", targetFps).apply()
+        gameSession.setTargetFps(targetFps)
+        val state = gameSession.currentState
+        if (state is GameSession.State.Running && state.profile.graphics == "cnc_ddraw") {
+            notifyUser("Target FPS set to $targetFps (cnc-ddraw applies on next launch)")
+        } else if (state is GameSession.State.Running && state.profile.graphics == "dxvk_vulkan") {
+            notifyUser("Target FPS switched to $targetFps (live)")
+        }
+    }
+
+    private companion object {
+        const val PICK_GAME = 1001
+        val FPS_PRESETS = intArrayOf(60, 45, 30)
+    }
 }

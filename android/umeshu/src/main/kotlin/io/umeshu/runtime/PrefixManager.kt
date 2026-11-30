@@ -16,7 +16,13 @@ class PrefixManager(private val context: Context, private val checkCancelled: ()
         return File(File(context.filesDir, "prefixes"), name ?: "default")
     }
 
-    fun buildWineEnv(prefix: File, profile: GameProfile, socketPath: String? = null, extraDebug: String? = null): Map<String, String> {
+    fun buildWineEnv(
+        prefix: File,
+        profile: GameProfile,
+        socketPath: String? = null,
+        extraDebug: String? = null,
+        targetFps: Int = 60,
+    ): Map<String, String> {
         val runtime = staged
         val modules = File(runtime.wineDir, "lib/wine")
         val overrides = linkedMapOf<String, String>()
@@ -76,10 +82,13 @@ class PrefixManager(private val context: Context, private val checkCancelled: ()
                     put("UMESHU_VULKAN_LIBRARY", vkLoader.path)
                     put("UMESHU_VULKAN_DRIVER", turnip.path)
                     put("MESA_SHADER_CACHE_DIR", File(prefix, "mesa-cache").path)
-                    put("UMESHU_TARGET_FPS", "60")
-                    // Adreno 7xx GMEM/UBWC resolves into external AHBs and offscreen targets can
-                    // trigger black-tile artifacts when SurfaceFlinger uses CLIENT composition.
-                    put("TU_DEBUG", "sysmem,noubwc")
+                    val clampedFps = targetFps.coerceIn(15, 120)
+                    put("UMESHU_TARGET_FPS", clampedFps.toString())
+                    put("UMESHU_TARGET_FPS_FILE", targetFpsFile(prefix).path)
+                    // External swapchain AHBs are allocated linear (ubwc=0 via usage=0xb23);
+                    // keeping sysmem avoids Adreno 7xx GMEM tile resolves while allowing
+                    // internal Turnip textures to retain UBWC (~70% lower GPU load).
+                    put("TU_DEBUG", "sysmem")
                 }
             }
             if (socketPath != null) put("UMESHU_HOST_SOCKET", socketPath)
@@ -92,11 +101,42 @@ class PrefixManager(private val context: Context, private val checkCancelled: ()
         else -> error("Unsupported executable architecture $arch")
     }
 
-    fun ensureReady(prefix: File, profile: GameProfile, logDir: File, onProgress: (String) -> Unit = {}): Result<Unit> = runCatching {
+    fun targetFpsFile(prefix: File): File = File(prefix, "umeshu-target-fps")
+
+    fun writeTargetFps(prefix: File, targetFps: Int) {
+        val clamped = targetFps.coerceIn(15, 120)
+        runCatching {
+            Files.createDirectories(prefix.toPath())
+            val target = targetFpsFile(prefix)
+            val temp = File.createTempFile(".fps-", null, prefix)
+            try {
+                temp.writeText("$clamped\n")
+                Os.rename(temp.path, target.path)
+            } finally {
+                temp.delete()
+            }
+        }
+    }
+
+    fun updateTargetFps(prefix: File, profile: GameProfile?, targetFps: Int) {
+        val clamped = targetFps.coerceIn(15, 120)
+        writeTargetFps(prefix, clamped)
+        if (profile != null && profile.graphics == "cnc_ddraw") {
+            runCatching { configureCncDdraw(prefix, profile, clamped) }
+        }
+    }
+
+    fun ensureReady(
+        prefix: File,
+        profile: GameProfile,
+        logDir: File,
+        targetFps: Int = 60,
+        onProgress: (String) -> Unit = {},
+    ): Result<Unit> = runCatching {
         val runtime = staged
         val required = translator(profile.arch)
         check(runtime.find(required) != null) { "Stage $required in ${runtime.fexDir}" }
-        val env = buildWineEnv(prefix, profile)
+        val env = buildWineEnv(prefix, profile, targetFps = targetFps)
         Files.createDirectories(prefix.toPath())
         Files.createDirectories(logDir.toPath())
         val stamp = File(prefix, ".umeshu-prefix-v2")
@@ -147,8 +187,8 @@ class PrefixManager(private val context: Context, private val checkCancelled: ()
             }
         }
         installGameFonts(prefix, profile.gameDir)
-        configureCncDdraw(prefix, profile)
-        configureDxvk(prefix, profile)
+        configureCncDdraw(prefix, profile, targetFps)
+        configureDxvk(prefix, profile, targetFps)
     }
 
     private fun copyDll(source: File, target: File) {
@@ -161,8 +201,21 @@ class PrefixManager(private val context: Context, private val checkCancelled: ()
         } finally { temp.delete() }
     }
 
-    private fun configureCncDdraw(prefix: File, profile: GameProfile) {
+    private fun patchIniKey(content: String, key: String, value: String): String {
+        val keyRegex = Regex("(?im)^(\\s*${Regex.escape(key)}\\s*=).*$")
+        if (keyRegex.containsMatchIn(content)) {
+            return content.replaceFirst(keyRegex, "$1$value")
+        }
+        return if (Regex("(?im)^\\s*\\[ddraw\\]\\s*$").containsMatchIn(content)) {
+            content.replaceFirst(Regex("(?im)^(\\s*\\[ddraw\\]\\s*)$"), "$1\n$key=$value")
+        } else {
+            "$content\n[ddraw]\n$key=$value\n"
+        }
+    }
+
+    private fun configureCncDdraw(prefix: File, profile: GameProfile, targetFps: Int) {
         if (profile.graphics != "cnc_ddraw") return
+        val clampedFps = targetFps.coerceIn(15, 120)
         val dll = staged.ensureCncDdraw() ?: return
         val overridesDir = File(prefix, "umeshu-overrides")
         copyDll(dll, File(overridesDir, "ddraw.dll"))
@@ -170,7 +223,7 @@ class PrefixManager(private val context: Context, private val checkCancelled: ()
         if (profile.arch == "x86") copyDll(dll, File(syswow64Dir, "ddraw.dll"))
         // singlecpu=false is critical on big.LITTLE Android SoCs: cnc-ddraw's default singlecpu=true
         // pins the entire game process to CPU 0 (a slow LITTLE efficiency core).
-        val defaultIni = "[ddraw]\nrenderer=gdi\nwindowed=true\nfullscreen=false\nborder=false\nmaintas=true\nvsync=false\nmaxfps=60\nsinglecpu=false\n"
+        val defaultIni = "[ddraw]\nrenderer=gdi\nwindowed=true\nfullscreen=false\nborder=false\nmaintas=true\nvsync=false\nmaxfps=$clampedFps\nsinglecpu=false\n"
         val gameIni = File(profile.gameDir, "ddraw.ini")
         val rawIni = if (gameIni.isFile) {
             runCatching { gameIni.readText() }.getOrDefault(defaultIni)
@@ -178,23 +231,21 @@ class PrefixManager(private val context: Context, private val checkCancelled: ()
             runCatching { gameIni.writeText(defaultIni) }
             defaultIni
         }
-        val iniContent = if (Regex("(?im)^\\s*singlecpu\\s*=").containsMatchIn(rawIni)) {
+        var iniContent = if (Regex("(?im)^\\s*singlecpu\\s*=").containsMatchIn(rawIni)) {
             rawIni
         } else {
-            val patched = if (Regex("(?im)^\\s*\\[ddraw\\]\\s*$").containsMatchIn(rawIni)) {
-                rawIni.replaceFirst(Regex("(?im)^(\\s*\\[ddraw\\]\\s*)$"), "$1\nsinglecpu=false")
-            } else {
-                "$rawIni\n[ddraw]\nsinglecpu=false\n"
-            }
-            if (gameIni.isFile) runCatching { gameIni.writeText(patched) }
-            patched
+            patchIniKey(rawIni, "singlecpu", "false")
+        }
+        iniContent = patchIniKey(iniContent, "maxfps", clampedFps.toString())
+        if (iniContent != rawIni && gameIni.isFile) {
+            runCatching { gameIni.writeText(iniContent) }
         }
         // cnc-ddraw loads ddraw.ini relative to ddraw.dll's directory (syswow64 or umeshu-overrides).
         File(overridesDir, "ddraw.ini").writeText(iniContent)
         if (profile.arch == "x86") File(syswow64Dir, "ddraw.ini").writeText(iniContent)
     }
 
-    private fun configureDxvk(prefix: File, profile: GameProfile) {
+    private fun configureDxvk(prefix: File, profile: GameProfile, targetFps: Int) {
         if (profile.graphics != "dxvk_vulkan") return
         val runtime = staged
         val overridesDir = File(prefix, "umeshu-overrides")
@@ -214,6 +265,7 @@ class PrefixManager(private val context: Context, private val checkCancelled: ()
         stageSet(runtime.ensureDxvk("x64"), system32Dir, profile.arch == "x64")
         Files.createDirectories(File(prefix, "dxvk-cache").toPath())
         Files.createDirectories(File(prefix, "mesa-cache").toPath())
+        writeTargetFps(prefix, targetFps)
         val dxvkConf = File(prefix, "dxvk.conf")
         val legacyV1 = "d3d9.maxFrameRate = 60\ndxgi.maxFrameRate = 60\n"
         // Disable DXVK's x86 FpsLimiter (whose Sleep::sleep busy-waits 4ms + duration/6 per frame

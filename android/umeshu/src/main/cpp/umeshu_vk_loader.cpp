@@ -8,7 +8,9 @@
 #include <android/log.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -232,14 +234,20 @@ void sleep_until_monotonic_ns(int64_t target_ns) {
 #endif
 }
 
-uint32_t resolve_target_fps() {
-    const char *env = std::getenv("UMESHU_TARGET_FPS");
-    if (!env || !env[0]) return 60;
+bool parse_target_fps_str(const char *str, uint32_t &out_fps) {
+    if (!str || !str[0]) return false;
     char *end = nullptr;
-    long parsed = std::strtol(env, &end, 10);
-    if (end == env || parsed < 0) return 60;
-    if (parsed == 0) return 0;
-    return static_cast<uint32_t>(std::clamp<long>(parsed, 15, 120));
+    long parsed = std::strtol(str, &end, 10);
+    if (end == str || parsed < 0) return false;
+    out_fps = (parsed == 0) ? 0u : static_cast<uint32_t>(std::clamp<long>(parsed, 15, 120));
+    return true;
+}
+
+uint32_t resolve_target_fps() {
+    uint32_t fps = 60;
+    const char *env = std::getenv("UMESHU_TARGET_FPS");
+    if (parse_target_fps_str(env, fps)) return fps;
+    return 60;
 }
 
 void wait_sync_fd(int fd, int timeout_ms) {
@@ -314,8 +322,35 @@ struct UmeshuSwapchain {
     uint32_t target_fps = 60;
     int64_t frame_interval_ns = 0;
     int64_t next_present_ns = 0;
+    std::string target_fps_file;
+    time_t target_fps_mtime = 0;
+    int64_t last_fps_check_ns = 0;
     std::vector<SwapchainSlot> slots;
 };
+
+void refresh_target_fps_from_file(UmeshuSwapchain *sc, int64_t now_ns) {
+    if (!sc || sc->target_fps_file.empty()) return;
+    constexpr int64_t kPollIntervalNs = 1000000000LL; // 1 Hz stat check
+    if (sc->last_fps_check_ns != 0 && (now_ns - sc->last_fps_check_ns) < kPollIntervalNs) return;
+    sc->last_fps_check_ns = now_ns;
+    struct stat st{};
+    if (stat(sc->target_fps_file.c_str(), &st) != 0) return;
+    if (st.st_mtime == sc->target_fps_mtime && sc->target_fps_mtime != 0) return;
+    int fd = open(sc->target_fps_file.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    char buf[32]{};
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return;
+    sc->target_fps_mtime = st.st_mtime;
+    uint32_t fps = sc->target_fps;
+    if (parse_target_fps_str(buf, fps) && fps != sc->target_fps) {
+        sc->target_fps = fps;
+        sc->frame_interval_ns = fps > 0 ? (1000000000LL / fps) : 0;
+        sc->next_present_ns = 0;
+        __android_log_print(ANDROID_LOG_INFO, kLogTag, "updated live target_fps=%u", fps);
+    }
+}
 
 using PFN_ANativeWindowBuffer_getHardwareBuffer =
     struct AHardwareBuffer *(*)(UmeshuNativeWindowBuffer *anwb);
@@ -1149,6 +1184,10 @@ VKAPI_ATTR VkResult VKAPI_CALL shim_vkCreateSwapchainKHR(
     sc->width = width;
     sc->height = height;
     sc->target_fps = resolve_target_fps();
+    if (const char *fps_file = std::getenv("UMESHU_TARGET_FPS_FILE"); fps_file && fps_file[0]) {
+        sc->target_fps_file = fps_file;
+        refresh_target_fps_from_file(sc, monotonic_now_ns());
+    }
     sc->frame_interval_ns = sc->target_fps > 0 ? (1000000000LL / sc->target_fps) : 0;
     if (window->common.incRef) {
         window->common.incRef(&window->common);
@@ -1424,17 +1463,20 @@ VKAPI_ATTR VkResult VKAPI_CALL shim_vkQueuePresentKHR(
                 sc->slots[idx].dequeued = false;
                 if (qrc != 0) {
                     r = VK_ERROR_OUT_OF_DATE_KHR;
-                } else if (sc->frame_interval_ns > 0) {
-                    // Pace frames natively in the kernel (0% busy-wait) instead of DXVK's
-                    // x86 spin-wait FpsLimiter.
-                    if (sc->next_present_ns == 0 ||
-                        now > sc->next_present_ns + sc->frame_interval_ns) {
-                        sc->next_present_ns = now + sc->frame_interval_ns;
-                    } else {
-                        if (now < sc->next_present_ns) {
-                            sleep_until_monotonic_ns(sc->next_present_ns);
+                } else {
+                    refresh_target_fps_from_file(sc, now);
+                    if (sc->frame_interval_ns > 0) {
+                        // Pace frames natively in the kernel (0% busy-wait) instead of DXVK's
+                        // x86 spin-wait FpsLimiter.
+                        if (sc->next_present_ns == 0 ||
+                            now > sc->next_present_ns + sc->frame_interval_ns) {
+                            sc->next_present_ns = now + sc->frame_interval_ns;
+                        } else {
+                            if (now < sc->next_present_ns) {
+                                sleep_until_monotonic_ns(sc->next_present_ns);
+                            }
+                            sc->next_present_ns += sc->frame_interval_ns;
                         }
-                        sc->next_present_ns += sc->frame_interval_ns;
                     }
                 }
             } else {

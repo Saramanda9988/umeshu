@@ -36,6 +36,20 @@ class GameSession(context: Context, private val surfaceView: UmeshuSurfaceView) 
     @Volatile var onStateChanged: (State) -> Unit = {}
     @Volatile var currentState: State = State.Idle
         private set
+    @Volatile var targetFps: Int = 60
+        private set
+    @Volatile private var activePrefix: File? = null
+    @Volatile private var activeProfile: GameProfile? = null
+
+    fun setTargetFps(fps: Int) {
+        val clamped = fps.coerceIn(15, 120)
+        targetFps = clamped
+        val prefix = activePrefix
+        val profile = activeProfile
+        if (prefix != null) {
+            PrefixManager(context).updateTargetFps(prefix, profile, clamped)
+        }
+    }
 
     private class Request {
         // The worker sleeps until either Wine exits or a caller requests shutdown.
@@ -127,14 +141,17 @@ class GameSession(context: Context, private val surfaceView: UmeshuSurfaceView) 
             check(profile.executableFile.isFile) { "Missing game executable ${profile.executableFile}" }
             val id = prefixId ?: UUID.nameUUIDFromBytes(profile.gameDir.canonicalPath.toByteArray()).toString()
             prefix = prefixes.prefixDir(id)
+            activePrefix = prefix
+            activeProfile = profile
+            val fps = targetFps
             request.checkActive()
-            prefixes.ensureReady(prefix, profile, logDir) { message ->
+            prefixes.ensureReady(prefix, profile, logDir, targetFps = fps) { message ->
                 request.checkActive()
                 publish(State.Preparing(message))
             }.getOrThrow()
             request.checkActive()
             socket = File(context.cacheDir, "u${System.nanoTime().toString(16)}.sock")
-            env = prefixes.buildWineEnv(prefix, profile, socket.path)
+            env = prefixes.buildWineEnv(prefix, profile, socket.path, targetFps = fps)
             val (desktopW, desktopH) = resolveVirtualDesktop()
             handle = UmeshuHostBridge.nativeCreateHostSession(socket.path, 640, 480)
             check(handle != 0L) { "Cannot create host socket $socket" }
@@ -183,6 +200,8 @@ class GameSession(context: Context, private val surfaceView: UmeshuSurfaceView) 
             if (attached) cleanup { onMain { surfaceView.detachSession() } }
             if (handle != 0L) cleanup { UmeshuHostBridge.nativeDestroyHostSession(handle) }
             socket?.let { cleanup { Files.deleteIfExists(it.toPath()) } }
+            activePrefix = null
+            activeProfile = null
         }
         val stopped = request.stopRequested
         val abnormal = !stopped && exitCode != 0
