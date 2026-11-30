@@ -85,10 +85,10 @@ class PrefixManager(private val context: Context, private val checkCancelled: ()
                     val clampedFps = targetFps.coerceIn(15, 120)
                     put("UMESHU_TARGET_FPS", clampedFps.toString())
                     put("UMESHU_TARGET_FPS_FILE", targetFpsFile(prefix).path)
-                    // External swapchain AHBs are allocated linear (ubwc=0 via usage=0xb23);
-                    // keeping sysmem avoids Adreno 7xx GMEM tile resolves while allowing
-                    // internal Turnip textures to retain UBWC (~70% lower GPU load).
-                    put("TU_DEBUG", "sysmem")
+                    // Adreno 7xx needs both sysmem and noubwc: external AHBs are linear (ubwc=0),
+                    // and internal DXVK offscreen render targets hit UBWC checkerboard artifacts
+                    // during scene transitions if noubwc is omitted.
+                    put("TU_DEBUG", "sysmem,noubwc")
                 }
             }
             if (socketPath != null) put("UMESHU_HOST_SOCKET", socketPath)
