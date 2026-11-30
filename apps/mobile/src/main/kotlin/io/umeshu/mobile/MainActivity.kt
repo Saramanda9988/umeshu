@@ -3,10 +3,12 @@ package io.umeshu.mobile
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.os.BatteryManager
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.Gravity
@@ -29,7 +31,9 @@ import io.umeshu.runtime.RuntimeProbeRunner
 import io.umeshu.runtime.UmeshuSurfaceView
 import org.json.JSONObject
 import java.io.File
+import java.util.Locale
 import java.util.concurrent.Executors
+import kotlin.math.abs
 
 class MainActivity : Activity() {
     private val workers = Executors.newFixedThreadPool(2)
@@ -37,6 +41,7 @@ class MainActivity : Activity() {
     private lateinit var gameSession: GameSession
     private lateinit var surfaceView: UmeshuSurfaceView
     private lateinit var menuButton: Button
+    private lateinit var hudOverlay: TextView
     private lateinit var scrim: View
     private lateinit var drawer: ScrollView
     private lateinit var drawerContent: LinearLayout
@@ -51,12 +56,26 @@ class MainActivity : Activity() {
     private lateinit var refreshButton: Button
     private lateinit var gamesButton: Button
     private lateinit var fpsButton: Button
+    private lateinit var hudButton: Button
     private lateinit var testButton: Button
+    private var batteryManager: BatteryManager? = null
     private var targetFps = 60
+    private var hudEnabled = false
     private var drawerOpen = true
     private var gameRunning = false
+    private var activityResumed = false
+    private var telemetryScheduled = false
+    private var lastPluggedState: Boolean? = null
+    private val powerSamples = ArrayDeque<Double>()
+    private var lastPowerDrawerText = "Power sampling…"
     private var backCallbackRegistered = false
     private val backCallback = OnBackInvokedCallback { setDrawerOpen(false) }
+    private val telemetryTick = Runnable {
+        telemetryScheduled = false
+        if (!activityResumed || isDestroyed || isFinishing) return@Runnable
+        samplePower()
+        scheduleTelemetryIfNeeded()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -65,10 +84,13 @@ class MainActivity : Activity() {
             layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
         }
         library = GameLibraryStore(applicationContext)
+        batteryManager = getSystemService(BatteryManager::class.java)
         surfaceView = UmeshuSurfaceView(this)
         gameSession = GameSession(this, surfaceView)
-        targetFps = getSharedPreferences("umeshu_prefs", MODE_PRIVATE).getInt("target_fps", 60)
+        val prefs = getSharedPreferences("umeshu_prefs", MODE_PRIVATE)
+        targetFps = prefs.getInt("target_fps", 60)
             .takeIf { it in FPS_PRESETS } ?: 60
+        hudEnabled = prefs.getBoolean("power_hud_enabled", false)
         gameSession.setTargetFps(targetFps)
 
         val root = FrameLayout(this).apply {
@@ -97,6 +119,25 @@ class MainActivity : Activity() {
             setMargins(dp(12), dp(12), 0, 0)
         }
         root.addView(menuButton, menuParams)
+
+        hudOverlay = TextView(this).apply {
+            setTextColor(Color.argb(235, 230, 242, 255))
+            typeface = Typeface.MONOSPACE
+            textSize = 11.5f
+            isClickable = false
+            isFocusable = false
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            background = GradientDrawable().apply {
+                setColor(Color.argb(168, 20, 24, 32))
+                cornerRadius = dp(8).toFloat()
+                setStroke(dp(1), Color.argb(72, 255, 255, 255))
+            }
+            visibility = View.GONE
+        }
+        val hudParams = FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.RIGHT).apply {
+            setMargins(0, dp(12), dp(12), 0)
+        }
+        root.addView(hudOverlay, hudParams)
 
         scrim = View(this).apply {
             setBackgroundColor(Color.argb(140, 0, 0, 0))
@@ -150,6 +191,7 @@ class MainActivity : Activity() {
         x64Button = button("GDI x64") { gameSession.launchGdiProbe("x64", 640, 480) }
         testButton = button("Self-Test") { runSelfTest() }
         refreshButton = button("Refresh") { refreshStatus() }
+        hudButton = button(hudButtonLabel()) { toggleHud() }
 
         drawerContent = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -163,6 +205,7 @@ class MainActivity : Activity() {
             addView(buttonRow(importButton, stopButton), MATCH_PARENT, WRAP_CONTENT)
             addView(buttonRow(x86Button, x64Button), MATCH_PARENT, WRAP_CONTENT)
             addView(buttonRow(testButton, refreshButton), MATCH_PARENT, WRAP_CONTENT)
+            addView(hudButton, MATCH_PARENT, WRAP_CONTENT)
         }
 
         drawer = ScrollView(this).apply {
@@ -181,6 +224,11 @@ class MainActivity : Activity() {
                 topMargin = safe.top + dp(12)
             }
             menuButton.requestLayout()
+            (hudOverlay.layoutParams as FrameLayout.LayoutParams).apply {
+                rightMargin = safe.right + dp(12)
+                topMargin = safe.top + dp(12)
+            }
+            hudOverlay.requestLayout()
             drawerContent.setPadding(
                 safe.left + dp(12),
                 safe.top + dp(12),
@@ -221,6 +269,7 @@ class MainActivity : Activity() {
         drawer.visibility = vis
         menuButton.visibility = if (open) View.GONE else View.VISIBLE
         menuButton.alpha = if (gameRunning) 0.45f else 0.85f
+        hudOverlay.visibility = if (hudEnabled && !open) View.VISIBLE else View.GONE
         syncBackCallback(open)
         if (open) {
             window.insetsController?.show(WindowInsets.Type.systemBars())
@@ -229,6 +278,7 @@ class MainActivity : Activity() {
             window.insetsController?.hide(WindowInsets.Type.systemBars())
             surfaceView.requestFocus()
         }
+        syncTelemetryTicker()
     }
 
     private fun syncBackCallback(register: Boolean) {
@@ -277,7 +327,121 @@ class MainActivity : Activity() {
     private fun updateTelemetry() {
         val s = surfaceView.snapshot
         telemetry.text = "Frame ${s.frame} · Content ${s.contentWidth}×${s.contentHeight} · View ${s.width}×${s.height}" +
-            " · Peers ${s.peerCount} · Renderer PID ${s.rendererPid ?: "—"} · ${s.deliveryReason ?: "Awaiting surface delivery"}"
+            " · Peers ${s.peerCount} · Renderer PID ${s.rendererPid ?: "—"} · ${s.deliveryReason ?: "Awaiting surface delivery"}" +
+            "\n$lastPowerDrawerText"
+    }
+
+    private fun shouldTickTelemetry() = activityResumed && (drawerOpen || hudEnabled)
+
+    private fun syncTelemetryTicker() {
+        if (shouldTickTelemetry()) {
+            samplePower()
+            scheduleTelemetryIfNeeded()
+        } else {
+            telemetry.removeCallbacks(telemetryTick)
+            telemetryScheduled = false
+            powerSamples.clear()
+            lastPluggedState = null
+        }
+    }
+
+    private fun scheduleTelemetryIfNeeded() {
+        if (telemetryScheduled || !shouldTickTelemetry()) return
+        telemetryScheduled = true
+        telemetry.postDelayed(telemetryTick, POWER_POLL_INTERVAL_MS)
+    }
+
+    private fun samplePower() {
+        val snap = readPowerSnapshot()
+        if (lastPluggedState != snap.plugged) {
+            powerSamples.clear()
+            lastPluggedState = snap.plugged
+        }
+        val avgWatts = if (!snap.plugged && snap.watts != null) {
+            if (powerSamples.size >= POWER_AVG_WINDOW) powerSamples.removeFirst()
+            powerSamples.addLast(snap.watts)
+            if (powerSamples.size >= 2) powerSamples.average() else null
+        } else {
+            null
+        }
+        lastPowerDrawerText = formatPowerDrawer(snap, avgWatts)
+        if (drawerOpen) updateTelemetry()
+        if (hudEnabled) hudOverlay.text = formatPowerHud(snap)
+    }
+
+    private fun readPowerSnapshot(): PowerSnapshot {
+        val rawUa = runCatching {
+            batteryManager?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)
+        }.getOrNull()
+        val currentUa = rawUa?.takeIf { it != Int.MIN_VALUE }
+        val intent = runCatching {
+            applicationContext.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        }.getOrNull()
+        val voltageRaw = intent?.getIntExtra(BatteryManager.EXTRA_VOLTAGE, -1) ?: -1
+        val volts = when {
+            voltageRaw > 100_000 -> voltageRaw / 1_000_000.0
+            voltageRaw > 0 -> voltageRaw / 1_000.0
+            else -> null
+        }
+        val tempRaw = intent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE) ?: Int.MIN_VALUE
+        val tempC = if (tempRaw != Int.MIN_VALUE) tempRaw / 10.0 else null
+        val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+        val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+        val levelPct = if (level >= 0 && scale > 0) (level * 100) / scale else null
+        val plugged = (intent?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0) != 0
+        val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, BatteryManager.BATTERY_STATUS_UNKNOWN)
+            ?: BatteryManager.BATTERY_STATUS_UNKNOWN
+        val currentMa = currentUa?.let { abs(it.toDouble()) / 1_000.0 }
+        val watts = if (currentUa != null && volts != null) (abs(currentUa.toDouble()) / 1_000_000.0) * volts else null
+        return PowerSnapshot(watts, currentMa, tempC, levelPct, plugged, status)
+    }
+
+    private fun formatPowerDrawer(snap: PowerSnapshot, avgWatts: Double?): String {
+        val parts = mutableListOf<String>()
+        if (snap.plugged) {
+            val state = when (snap.status) {
+                BatteryManager.BATTERY_STATUS_FULL -> "Full (Plugged)"
+                BatteryManager.BATTERY_STATUS_CHARGING -> "Charging"
+                else -> "Plugged"
+            }
+            val bat = snap.watts?.let { "bat ${String.format(Locale.US, "%.2f", it)} W · " } ?: ""
+            parts += "Power $state (${bat}unplug for load)"
+        } else if (snap.watts != null) {
+            val avg = avgWatts?.let { " (avg ${String.format(Locale.US, "%.2f", it)} W)" } ?: ""
+            parts += "Power ${String.format(Locale.US, "%.2f", snap.watts)} W$avg"
+            snap.currentMa?.let { parts += "${String.format(Locale.US, "%.0f", it)} mA" }
+        } else {
+            parts += "Power unavailable"
+        }
+        snap.tempC?.let { parts += "${String.format(Locale.US, "%.1f", it)}°C" }
+        snap.levelPct?.let { parts += "$it%" }
+        return parts.joinToString(" · ")
+    }
+
+    private fun formatPowerHud(snap: PowerSnapshot): String {
+        val parts = mutableListOf<String>()
+        if (snap.plugged) {
+            val label = if (snap.status == BatteryManager.BATTERY_STATUS_CHARGING) "Charging" else "Plugged"
+            parts += label
+            snap.watts?.let { parts += "${String.format(Locale.US, "%.2f", it)} W" }
+        } else if (snap.watts != null) {
+            parts += "${String.format(Locale.US, "%.2f", snap.watts)} W"
+            snap.currentMa?.let { parts += "${String.format(Locale.US, "%.0f", it)} mA" }
+        } else {
+            parts += "Power n/a"
+        }
+        snap.tempC?.let { parts += "${String.format(Locale.US, "%.1f", it)}°C" }
+        return parts.joinToString(" · ")
+    }
+
+    private fun hudButtonLabel() = if (hudEnabled) "Power HUD: On" else "Power HUD: Off"
+
+    private fun toggleHud() {
+        hudEnabled = !hudEnabled
+        hudButton.text = hudButtonLabel()
+        getSharedPreferences("umeshu_prefs", MODE_PRIVATE).edit().putBoolean("power_hud_enabled", hudEnabled).apply()
+        hudOverlay.visibility = if (hudEnabled && !drawerOpen) View.VISIBLE else View.GONE
+        syncTelemetryTicker()
     }
 
     private fun notifyUser(text: String) {
@@ -440,16 +604,23 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        activityResumed = true
         surfaceView.onForeground()
         if (!drawerOpen) window.insetsController?.hide(WindowInsets.Type.systemBars())
+        syncTelemetryTicker()
     }
 
     override fun onPause() {
+        activityResumed = false
+        syncTelemetryTicker()
         surfaceView.onBackground()
         super.onPause()
     }
 
     override fun onDestroy() {
+        activityResumed = false
+        telemetry.removeCallbacks(telemetryTick)
+        telemetryScheduled = false
         syncBackCallback(false)
         gameSession.onStateChanged = {}
         surfaceView.onSnapshot = {}
@@ -473,8 +644,19 @@ class MainActivity : Activity() {
         }
     }
 
+    private data class PowerSnapshot(
+        val watts: Double?,
+        val currentMa: Double?,
+        val tempC: Double?,
+        val levelPct: Int?,
+        val plugged: Boolean,
+        val status: Int,
+    )
+
     private companion object {
         const val PICK_GAME = 1001
+        const val POWER_POLL_INTERVAL_MS = 1000L
+        const val POWER_AVG_WINDOW = 5
         val FPS_PRESETS = intArrayOf(60, 45, 30)
     }
 }
