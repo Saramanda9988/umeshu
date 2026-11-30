@@ -86,7 +86,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Cache DXVK DLLs (x32 & x64)
+        id: dxvk-cache
+        uses: actions/cache@v4
+        with:
+          path: target/dxvk
+          key: dxvk-pe-${{ hashFiles('upstream/versions.toml', 'upstream/dxvk/patches/**', 'tools/build_android.py') }}
+
       - name: Install Meson, glslang and MinGW-w64 POSIX compilers
+        if: steps.dxvk-cache.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -95,6 +103,7 @@ jobs:
             gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix
 
       - name: Fetch pinned DXVK source and build x32/x64 DLLs
+        if: steps.dxvk-cache.outputs.cache-hit != 'true'
         run: |
           python3 tools/upstream.py fetch --component dxvk
           python3 tools/upstream.py verify-pins
