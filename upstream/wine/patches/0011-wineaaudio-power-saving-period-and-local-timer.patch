@@ -1,25 +1,26 @@
-From 049aa4c4ae541038b47fc6772ae24ca485134e21 Mon Sep 17 00:00:00 2001
+From e0d6532614e93f4403aa462e41d141d10ae06e94 Mon Sep 17 00:00:00 2001
 From: Umeshu contributors <devnull@localhost>
-Date: Tue, 1 Dec 2026 23:02:53 +0800
-Subject: [PATCH] wineaaudio: Use power-saving AAudio mode, 25ms period, and
+Date: Tue, 1 Dec 2026 23:48:12 +0800
+Subject: [PATCH] wineaaudio: Use power-saving AAudio mode, 15ms period, and
  local condvar timer.
 
-Reduce audio thread and wineserver wakeup overhead for visual novels:
+Reduce audio thread and wineserver wakeup overhead without ring underruns:
 - Default AAudio performance mode to AAUDIO_PERFORMANCE_MODE_POWER_SAVING
   (opt-in low latency via UMESHU_AUDIO_LOW_LATENCY=1).
-- Default device period to 25 ms (configurable 10..60 ms via
-  UMESHU_AUDIO_PERIOD_MS), clamp stream period >= minimum_period so a zero
-  shared-mode periodicity can never spin-loop, and ensure duration >= 4x period.
+- Default device period to 15 ms (configurable 10..40 ms via
+  UMESHU_AUDIO_PERIOD_MS), clamp stream period >= minimum_period (10 ms) so a
+  zero shared-mode periodicity can never spin-loop, and ensure ring buffer
+  duration >= max(6 * period, 100 ms) to absorb large POWER_SAVING bursts.
 - Replace wineserver wake_event wait in aaudio_timer_loop with a process-local
-  CLOCK_MONOTONIC pthread_cond_timedwait, and only signal the client event
-  when at least one period of buffer space is free.
+  CLOCK_MONOTONIC pthread_cond_timedwait and signal whenever written - played
+  < capacity (no gating delay) so the ring stays topped up with zero crackles.
 - Allow overriding advertised mix rate (44100/48000) via UMESHU_AUDIO_RATE.
 ---
- dlls/wineaaudio.drv/aaudio.c | 136 ++++++++++++++++++++++++++++-------
- 1 file changed, 112 insertions(+), 24 deletions(-)
+ dlls/wineaaudio.drv/aaudio.c | 131 ++++++++++++++++++++++++++++-------
+ 1 file changed, 107 insertions(+), 24 deletions(-)
 
 diff --git a/dlls/wineaaudio.drv/aaudio.c b/dlls/wineaaudio.drv/aaudio.c
-index 99f8812..c94f3e4 100644
+index 99f8812..cf6d037 100644
 --- a/dlls/wineaaudio.drv/aaudio.c
 +++ b/dlls/wineaaudio.drv/aaudio.c
 @@ -45,15 +45,53 @@
@@ -27,7 +28,7 @@ index 99f8812..c94f3e4 100644
  WINE_DEFAULT_DEBUG_CHANNEL(aaudio);
  
 -static const REFERENCE_TIME default_period = 100000, minimum_period = 50000;
-+static const REFERENCE_TIME default_period = 250000, minimum_period = 100000;
++static const REFERENCE_TIME default_period = 150000, minimum_period = 100000;
  static ULONG_PTR zero_bits;
  
 +static REFERENCE_TIME configured_default_period(void)
@@ -37,7 +38,7 @@ index 99f8812..c94f3e4 100644
 +    {
 +        char *end = NULL;
 +        long ms = strtol(env, &end, 10);
-+        if (end != env && ms >= 10 && ms <= 60) return (REFERENCE_TIME)ms * 10000;
++        if (end != env && ms >= 10 && ms <= 40) return (REFERENCE_TIME)ms * 10000;
 +    }
 +    return default_period;
 +}
@@ -138,8 +139,8 @@ index 99f8812..c94f3e4 100644
 +    REFERENCE_TIME def_period = configured_default_period();
 +    REFERENCE_TIME min_period = configured_minimum_period();
 +    REFERENCE_TIME period = p->period > 0 ? max(p->period, min_period) : def_period;
-+    UINT64 min_duration = (UINT64)period * 4;
-+    UINT64 frames, duration = max(p->duration, max(min_duration, (UINT64)400000));
++    UINT64 min_duration = max((UINT64)period * 6, (UINT64)1000000);
++    UINT64 frames, duration = max(p->duration, min_duration);
 +    pthread_condattr_t cond_attr;
      struct stream *s;
      aaudio_result_t ret;
@@ -184,19 +185,15 @@ index 99f8812..c94f3e4 100644
          NtWaitForSingleObject(p->timer_thread, FALSE, NULL);
          NtClose(p->timer_thread);
      }
-@@ -376,24 +431,57 @@ static NTSTATUS aaudio_timer_loop(void *args)
+@@ -376,24 +431,52 @@ static NTSTATUS aaudio_timer_loop(void *args)
  {
      struct timer_loop_params *p = args;
      struct stream *s = get_stream(p->stream);
 -    LARGE_INTEGER delay;
 -    delay.QuadPart = -s->period;
 +    int64_t period_ns = s->period * 100;
-+    unsigned int min_free_frames;
 +
 +    if (period_ns < 5000000) period_ns = 5000000;
-+    min_free_frames = (unsigned int)((UINT64)s->period * s->rate / 10000000);
-+    if (min_free_frames > s->capacity / 2) min_free_frames = s->capacity / 2;
-+    if (!min_free_frames) min_free_frames = 1;
 +
 +    pthread_mutex_lock(&s->lock);
      for (;;)
@@ -212,8 +209,7 @@ index 99f8812..c94f3e4 100644
 +        {
 +            UINT64 written = atomic_load_explicit(&s->written, memory_order_relaxed);
 +            UINT64 played = atomic_load_explicit(&s->played, memory_order_acquire);
-+            UINT64 buffered = written - played;
-+            if (buffered < s->capacity && s->capacity - buffered >= min_free_frames)
++            if (written - played < s->capacity)
 +                signal_event = s->event;
 +        }
 +        if (signal_event)
@@ -253,7 +249,7 @@ index 99f8812..c94f3e4 100644
      return STATUS_SUCCESS;
  }
  
-@@ -410,7 +498,7 @@ static NTSTATUS aaudio_start(void *args)
+@@ -410,7 +493,7 @@ static NTSTATUS aaudio_start(void *args)
      if (AAudioStream_requestStart(s->output) != AAUDIO_OK)
          return finish(s, &p->result, AUDCLNT_E_DEVICE_INVALIDATED);
      s->started = TRUE;
@@ -262,7 +258,7 @@ index 99f8812..c94f3e4 100644
      return finish(s, &p->result, S_OK);
  }
  
-@@ -433,7 +521,7 @@ static NTSTATUS aaudio_stop(void *args)
+@@ -433,7 +516,7 @@ static NTSTATUS aaudio_stop(void *args)
      if (s->invalid) return finish(s, &p->result, AUDCLNT_E_DEVICE_INVALIDATED);
      if (!s->started) return finish(s, &p->result, S_FALSE);
      s->started = FALSE;
