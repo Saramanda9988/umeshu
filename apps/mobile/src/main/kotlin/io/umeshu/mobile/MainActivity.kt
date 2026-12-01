@@ -184,7 +184,7 @@ class MainActivity : Activity() {
             visibility = View.GONE
         }
         val hudParams = FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.RIGHT).apply {
-            setMargins(0, dp(12), dp(12), 0)
+            setMargins(0, dp(14), dp(28), 0)
         }
         root.addView(hudOverlay, hudParams)
 
@@ -289,8 +289,8 @@ class MainActivity : Activity() {
             }
             menuButton.requestLayout()
             (hudOverlay.layoutParams as FrameLayout.LayoutParams).apply {
-                rightMargin = safe.right + dp(12)
-                topMargin = safe.top + dp(12)
+                rightMargin = safe.right + dp(28)
+                topMargin = safe.top + dp(14)
             }
             hudOverlay.requestLayout()
             drawerContent.setPadding(
