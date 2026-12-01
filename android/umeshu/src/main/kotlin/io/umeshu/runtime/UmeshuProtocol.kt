@@ -60,5 +60,6 @@ data class SurfaceSnapshot(
     val surfaceReady: Boolean = false,
     val contentWidth: Int = 0,
     val contentHeight: Int = 0,
-    val peerCount: Int = 0
+    val peerCount: Int = 0,
+    val scalingMode: ScalingMode = ScalingMode.FIT,
 )

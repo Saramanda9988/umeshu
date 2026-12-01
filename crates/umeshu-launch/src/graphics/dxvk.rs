@@ -1,0 +1,206 @@
+//! DXVK Vulkan 图形通路、Turnip 驱动选择与 `dxvk.conf` 生成逻辑。
+
+use super::{GraphicsPlanOutput, effective_fps_cap};
+use crate::{
+    DeviceCaps, LiveControlsPlan, Platform, StageFile, StageMode, SurfaceBackendKind, WriteFile,
+};
+use std::collections::BTreeMap;
+use umeshu_profile::{ExecutableArch, GameSettings, TriState};
+
+const DXVK_CORE_DLLS: &[&str] = &["d3d9.dll", "d3d11.dll", "dxgi.dll"];
+const DXVK_OPTIONAL_DLLS: &[&str] = &["d3d10core.dll"];
+
+/// 生成 DXVK Vulkan 通路的 DLL 暂存、环境变量、`dxvk.conf` 与 Turnip 控制计划。
+pub(crate) fn plan_dxvk(
+    arch: ExecutableArch,
+    settings: &GameSettings,
+    caps: &DeviceCaps,
+) -> GraphicsPlanOutput {
+    let mut stage_files = Vec::new();
+    let mut write_files = Vec::new();
+    let mut backend_dll_overrides = Vec::new();
+    let mut env = BTreeMap::new();
+    let mut prefix_env_paths = BTreeMap::new();
+    let mut warnings = Vec::new();
+
+    if caps.available_components.dxvk_x86 {
+        stage_dxvk_set(
+            "x32",
+            "drive_c/windows/syswow64",
+            arch == ExecutableArch::X86,
+            &mut stage_files,
+        );
+    }
+    if caps.available_components.dxvk_x64 {
+        stage_dxvk_set(
+            "x64",
+            "drive_c/windows/system32",
+            arch == ExecutableArch::X64,
+            &mut stage_files,
+        );
+    }
+
+    let target_dxvk_available = match arch {
+        ExecutableArch::X86 => caps.available_components.dxvk_x86,
+        ExecutableArch::X64 => caps.available_components.dxvk_x64,
+    };
+
+    if target_dxvk_available {
+        for dll in ["d3d9", "d3d11", "dxgi", "d3d10core"] {
+            backend_dll_overrides.push((dll.to_string(), "n,b".to_string()));
+        }
+    } else {
+        warnings.push(format!(
+            "DXVK {:?} DLLs are not staged; Wine builtin Direct3D will be used",
+            arch
+        ));
+    }
+
+    // DXVK 基础环境变量与相对 prefix 路径
+    env.insert("DXVK_LOG_PATH".to_string(), "none".to_string());
+    env.insert("DXVK_LOG_LEVEL".to_string(), "warn".to_string());
+    prefix_env_paths.insert("DXVK_CONFIG_FILE".to_string(), "dxvk.conf".to_string());
+    prefix_env_paths.insert(
+        "DXVK_STATE_CACHE_PATH".to_string(),
+        "dxvk-cache".to_string(),
+    );
+
+    write_files.push(WriteFile {
+        target_in_prefix: "dxvk.conf".to_string(),
+        contents: build_dxvk_conf(&settings.dxvk_conf_overrides),
+        overwrite: true,
+    });
+
+    // Turnip 选择逻辑（仅 Android 平台生效）
+    let use_turnip = resolve_turnip(settings.turnip, caps, &mut warnings);
+    let mut live_controls = LiveControlsPlan::default();
+
+    if use_turnip {
+        let fps = effective_fps_cap(settings.frame_rate_cap);
+        prefix_env_paths.insert(
+            "MESA_SHADER_CACHE_DIR".to_string(),
+            "mesa-cache".to_string(),
+        );
+        prefix_env_paths.insert(
+            "UMESHU_TARGET_FPS_FILE".to_string(),
+            "umeshu-target-fps".to_string(),
+        );
+        env.insert("UMESHU_TARGET_FPS".to_string(), fps.to_string());
+
+        match settings.turnip_debug.as_deref() {
+            Some("") => {
+                // 用户显式留空，表示不注入 TU_DEBUG
+            }
+            Some(custom) => {
+                env.insert("TU_DEBUG".to_string(), custom.to_string());
+            }
+            None => {
+                // Adreno 7xx / Turnip 默认禁用 UBWC 并使用 sysmem，避免线性 AHB 场景切换黑格。
+                env.insert("TU_DEBUG".to_string(), "sysmem,noubwc".to_string());
+            }
+        }
+
+        write_files.push(WriteFile {
+            target_in_prefix: "umeshu-target-fps".to_string(),
+            contents: format!("{fps}\n"),
+            overwrite: true,
+        });
+
+        live_controls = LiveControlsPlan {
+            target_fps_file: Some("umeshu-target-fps".to_string()),
+            initial_target_fps: Some(fps),
+            supports_live_fps: true,
+        };
+    }
+
+    GraphicsPlanOutput {
+        surface_backend: SurfaceBackendKind::Vulkan,
+        use_turnip,
+        backend_dll_overrides,
+        env,
+        prefix_env_paths,
+        stage_files,
+        write_files,
+        live_controls,
+        warnings,
+    }
+}
+
+fn stage_dxvk_set(
+    arch_dir: &str,
+    windows_dir: &str,
+    copy_to_overrides: bool,
+    out: &mut Vec<StageFile>,
+) {
+    let entries = DXVK_CORE_DLLS
+        .iter()
+        .map(|dll| (*dll, false))
+        .chain(DXVK_OPTIONAL_DLLS.iter().map(|dll| (*dll, true)));
+
+    for (dll, optional) in entries {
+        let asset_id = format!("dxvk/{arch_dir}/{dll}");
+        out.push(StageFile {
+            asset_id: asset_id.clone(),
+            target_in_prefix: format!("{windows_dir}/{dll}"),
+            mode: StageMode::Copy,
+            optional,
+        });
+        if copy_to_overrides {
+            out.push(StageFile {
+                asset_id,
+                target_in_prefix: format!("umeshu-overrides/{dll}"),
+                mode: StageMode::Copy,
+                optional,
+            });
+        }
+    }
+}
+
+fn resolve_turnip(pref: TriState, caps: &DeviceCaps, warnings: &mut Vec<String>) -> bool {
+    if caps.platform != Platform::Android {
+        if pref == TriState::On {
+            warnings.push("turnip=on ignored on non-Android platform".to_string());
+        }
+        return false;
+    }
+
+    let turnip_ready = caps.available_components.turnip && caps.available_components.vk_loader;
+    match pref {
+        TriState::On => {
+            if !turnip_ready {
+                warnings.push(
+                    "turnip=on requested, but turnip driver or vk_loader is not staged".to_string(),
+                );
+            }
+            true
+        }
+        TriState::Off => false,
+        TriState::Auto => turnip_ready,
+    }
+}
+
+/// 生成受 Umeshu 管理的 `dxvk.conf` 文本，并合并用户额外覆盖项。
+#[must_use]
+pub fn build_dxvk_conf(overrides: &BTreeMap<String, String>) -> String {
+    let base_defaults = [
+        ("d3d9.maxFrameRate", "0"),
+        ("dxgi.maxFrameRate", "0"),
+        ("dxvk.latencySleep", "False"),
+    ];
+
+    let mut out = String::from("# umeshu-managed-v2\n");
+    for (key, default_val) in base_defaults {
+        let val = overrides
+            .get(key)
+            .map(String::as_str)
+            .unwrap_or(default_val);
+        out.push_str(&format!("{key} = {val}\n"));
+    }
+    for (key, val) in overrides {
+        if base_defaults.iter().any(|(k, _)| k == key) {
+            continue;
+        }
+        out.push_str(&format!("{key} = {val}\n"));
+    }
+    out
+}

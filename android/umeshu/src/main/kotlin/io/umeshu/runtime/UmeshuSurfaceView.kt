@@ -13,11 +13,16 @@ import java.util.concurrent.atomic.AtomicInteger
 
 /** Main-thread viewport. The session owner supplies a connected handle and destroys it after detach. */
 class UmeshuSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
+    internal var onFramePresented: ((SurfaceSnapshot) -> Unit)? = null
     var onSnapshot: (SurfaceSnapshot) -> Unit = {}
     var snapshot = SurfaceSnapshot()
         private set(value) {
+            val previousFrame = field.frame
             field = value
             onSnapshot(value)
+            if (value.frame > 0L && value.frame != previousFrame) {
+                onFramePresented?.invoke(value)
+            }
         }
 
     private var session = 0L
@@ -43,6 +48,7 @@ class UmeshuSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
         detachSession()
         session = handle
         delivery = surfaceDelivery
+        Host.nativeSetScalingMode(session, snapshot.scalingMode.nativeId, viewport)
         snapshot = snapshot.copy(rendererPid = rendererPid, deliveryReason = null)
         sendLifecycle(if (foreground) P.LIFECYCLE_RESUME_FOREGROUND else P.LIFECYCLE_PREPARE_BACKGROUND)
         deliverSurface()
@@ -73,6 +79,14 @@ class UmeshuSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
 
     fun setBackend(backend: SurfaceBackend) = configure(backend, snapshot.useTurnip)
     fun setUseTurnip(useTurnip: Boolean) = configure(snapshot.backend, useTurnip)
+
+    fun setScalingMode(mode: ScalingMode) {
+        if (closed || snapshot.scalingMode == mode) return
+        snapshot = snapshot.copy(scalingMode = mode)
+        if (session != 0L) {
+            Host.nativeSetScalingMode(session, mode.nativeId, viewport)
+        }
+    }
 
     private fun configure(backend: SurfaceBackend, useTurnip: Boolean) {
         if (closed || (snapshot.backend == backend && snapshot.useTurnip == useTurnip)) return

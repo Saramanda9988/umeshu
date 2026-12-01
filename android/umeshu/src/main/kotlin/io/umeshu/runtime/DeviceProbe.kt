@@ -1,12 +1,16 @@
 package io.umeshu.runtime
 
 import android.content.Context
+import android.hardware.display.DisplayManager
 import android.os.Build
 import android.system.Os
 import android.system.OsConstants
+import android.view.Display
+import android.view.WindowManager
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.RandomAccessFile
 
 internal class StagedRuntime(private val context: Context) {
     val nativeDir = File(context.applicationInfo.nativeLibraryDir)
@@ -89,14 +93,36 @@ internal class StagedRuntime(private val context: Context) {
 }
 
 object DeviceProbe {
+    private val systemFontCandidates = listOf(
+        "NotoSansCJK-Regular.ttc",
+        "NotoSerifCJK-Regular.ttc",
+        "DroidSansFallback.ttf",
+        "Roboto-Regular.ttf",
+    )
+    private val fontExtensions = setOf("ttf", "otf", "ttc")
+
+    private fun probeVulkanJson(path: String?): JSONObject = try {
+        JSONObject(UmeshuHostBridge.nativeProbeVulkan(path))
+    } catch (e: Exception) {
+        JSONObject().put("error", e.toString())
+    }
+
+    private fun parseVulkanCaps(raw: JSONObject?): VulkanCaps? {
+        if (raw == null || !raw.optBoolean("available", false)) return null
+        val apiVersion = raw.optLong("apiVersion", 0L).let { if (it < 0L) it and 0xffffffffL else it }
+        val driverVersion = raw.optLong("driverVersion", 0L).let { if (it < 0L) it and 0xffffffffL else it }
+        return VulkanCaps(
+            deviceName = raw.optString("deviceName", ""),
+            apiVersion = apiVersion,
+            driverVersion = driverVersion,
+            shaderInt64 = raw.optBoolean("shaderInt64", false),
+            externalMemoryAhb = raw.optBoolean("hasExternalMemoryAhb", false),
+        )
+    }
+
     fun collect(context: Context): JSONObject {
         val staged = StagedRuntime(context)
-        fun vulkan(path: String?) = try {
-            JSONObject(UmeshuHostBridge.nativeProbeVulkan(path))
-        } catch (e: Exception) {
-            JSONObject().put("error", e.toString())
-        }
-        val system = vulkan(null)
+        val system = probeVulkanJson(null)
         val pageSize = runCatching { Os.sysconf(OsConstants._SC_PAGESIZE) }.getOrDefault(-1L)
         return JSONObject().apply {
             put("manufacturer", Build.MANUFACTURER)
@@ -105,7 +131,7 @@ object DeviceProbe {
             put("socModel", Build.SOC_MODEL)
             put("gpu", system.optString("deviceName"))
             put("vulkan", system)
-            put("turnipVulkan", staged.turnip?.let { vulkan(it.path) } ?: JSONObject.NULL)
+            put("turnipVulkan", staged.turnip?.let { probeVulkanJson(it.path) } ?: JSONObject.NULL)
             put("apiLevel", Build.VERSION.SDK_INT)
             put("pageSize", if (pageSize > 0) pageSize else UmeshuHostBridge.nativeGetPageSize())
             put("abis", JSONArray(Build.SUPPORTED_ABIS.toList()))
@@ -121,4 +147,146 @@ object DeviceProbe {
             put("vkLoaderStaged", staged.vkLoader != null)
         }
     }
+
+    fun collectDeviceCaps(context: Context): DeviceCaps {
+        val staged = StagedRuntime(context)
+        val systemJson = probeVulkanJson(null)
+        val turnipJson = staged.turnip?.let { probeVulkanJson(it.path) }
+        val primaryAbi = Build.SUPPORTED_ABIS.firstOrNull().orEmpty()
+        val hostArch = if (primaryAbi.equals("x86_64", ignoreCase = true)) "x86_64" else "aarch64"
+        val sysPage = runCatching { Os.sysconf(OsConstants._SC_PAGESIZE) }.getOrDefault(-1L)
+        val pageSize = if (sysPage > 0L) sysPage else UmeshuHostBridge.nativeGetPageSize().coerceAtLeast(4096L)
+        val kgslAccessible = File("/dev/kgsl-3d0").let { it.canRead() && it.canWrite() }
+
+        val bounds = runCatching {
+            context.getSystemService(WindowManager::class.java)?.maximumWindowMetrics?.bounds
+        }.getOrNull()
+        val metrics = context.resources.displayMetrics
+        val widthPx = if (bounds != null && bounds.width() > 0) bounds.width() else metrics.widthPixels
+        val heightPx = if (bounds != null && bounds.height() > 0) bounds.height() else metrics.heightPixels
+        val rawRefreshHz = runCatching { context.display?.refreshRate }.getOrNull()
+            ?: runCatching {
+                context.getSystemService(DisplayManager::class.java)
+                    ?.getDisplay(Display.DEFAULT_DISPLAY)
+                    ?.refreshRate
+            }.getOrNull()
+            ?: 60f
+        val validRefreshHz = if (rawRefreshHz.isFinite() && rawRefreshHz > 0f) rawRefreshHz else 60f
+        val refreshMhz = (validRefreshHz * 1000f).toInt().coerceAtLeast(30_000)
+
+        val components = AvailableComponents(
+            wineAndroid = staged.wineAndroidPresent,
+            wineAAudio = staged.wineAAudioPresent,
+            cncDdraw = runCatching { staged.ensureCncDdraw() != null }.getOrDefault(false),
+            dxvkX86 = runCatching { staged.ensureDxvk("x86").keys.containsAll(StagedRuntime.DXVK_CORE_DLLS) }.getOrDefault(false),
+            dxvkX64 = runCatching { staged.ensureDxvk("x64").keys.containsAll(StagedRuntime.DXVK_CORE_DLLS) }.getOrDefault(false),
+            turnip = staged.turnip != null,
+            vkLoader = staged.vkLoader != null,
+            fexWow64 = staged.find("libwow64fex.dll") != null,
+            fexArm64ec = staged.find("libarm64ecfex.dll") != null,
+        )
+
+        return DeviceCaps(
+            schemaVersion = LAUNCH_SCHEMA_VERSION,
+            platform = "android",
+            hostArch = hostArch,
+            socModel = Build.SOC_MODEL.orEmpty(),
+            gpu = systemJson.optString("deviceName", ""),
+            apiLevel = Build.VERSION.SDK_INT,
+            pageSize = pageSize,
+            kgslAccessible = kgslAccessible,
+            display = DisplayCaps(
+                widthPx = widthPx,
+                heightPx = heightPx,
+                refreshMhz = refreshMhz,
+                densityDpi = metrics.densityDpi,
+            ),
+            availableComponents = components,
+            systemVulkan = parseVulkanCaps(systemJson),
+            turnipVulkan = parseVulkanCaps(turnipJson),
+            systemFonts = collectSystemFonts(staged),
+        )
+    }
+
+    private fun collectSystemFonts(staged: StagedRuntime): List<SystemFontInfo> {
+        val seen = linkedSetOf<String>()
+        val result = mutableListOf<SystemFontInfo>()
+        fun addFont(file: File) {
+            if (!file.isFile || !file.canRead()) return
+            if (!seen.add(file.path)) return
+            result.add(
+                SystemFontInfo(
+                    path = file.path,
+                    fileName = file.name,
+                    families = fontFamilies(file),
+                    isLatinFallback = file.name.equals("Roboto-Regular.ttf", ignoreCase = true),
+                )
+            )
+        }
+        val systemFontsDir = File("/system/fonts")
+        for (name in systemFontCandidates) {
+            addFont(File(systemFontsDir, name))
+        }
+        if (staged.fontsDir.isDirectory) {
+            staged.fontsDir.walkTopDown()
+                .filter { it.isFile && it.extension.lowercase() in fontExtensions }
+                .sortedBy { it.path }
+                .forEach(::addFont)
+        }
+        return result
+    }
+
+    // Read Unicode family names of all faces in an OpenType font or TTC collection.
+    private fun fontFamilies(file: File): List<String> = runCatching {
+        val result = linkedSetOf<String>()
+        RandomAccessFile(file, "r").use { font ->
+            val faces = if (font.readInt() == 0x74746366) { // ttcf
+                font.seek(8)
+                val count = font.readInt().coerceIn(0, 64)
+                List(count) { font.readInt().toLong() and 0xffffffffL }
+            } else {
+                listOf(0L)
+            }
+            for (face in faces) {
+                font.seek(face + 4)
+                val tables = font.readUnsignedShort()
+                for (i in 0 until tables) {
+                    font.seek(face + 12 + 16L * i)
+                    if (font.readInt() != 0x6e616d65) continue // name
+                    font.readInt()
+                    val table = font.readInt().toLong() and 0xffffffffL
+                    font.seek(table + 2)
+                    val count = font.readUnsignedShort()
+                    val strings = table + font.readUnsignedShort()
+                    var fallback: String? = null
+                    var english: String? = null
+                    for (j in 0 until count) {
+                        font.seek(table + 6 + 12L * j)
+                        val platform = font.readUnsignedShort()
+                        font.skipBytes(2) // encodingID
+                        val lang = font.readUnsignedShort()
+                        val name = font.readUnsignedShort()
+                        val length = font.readUnsignedShort()
+                        val offset = font.readUnsignedShort()
+                        if (name == 1 && platform in listOf(0, 3) && length in 2..512) {
+                            font.seek(strings + offset)
+                            val bytes = ByteArray(length).also(font::readFully)
+                            val value = String(bytes, Charsets.UTF_16BE)
+                                .takeIf { it.isNotBlank() && it.none(Char::isISOControl) }
+                            if (value != null) {
+                                if (platform == 3 && lang == 0x0409) {
+                                    english = value
+                                    break
+                                }
+                                if (fallback == null) fallback = value
+                            }
+                        }
+                    }
+                    (english ?: fallback)?.let(result::add)
+                    break
+                }
+            }
+        }
+        result.toList()
+    }.getOrDefault(emptyList())
 }

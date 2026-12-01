@@ -25,9 +25,19 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
+import io.umeshu.runtime.DefaultUmeshuRuntime
 import io.umeshu.runtime.DeviceProbe
-import io.umeshu.runtime.GameSession
+import io.umeshu.runtime.GameFacts
+import io.umeshu.runtime.GameHandle
+import io.umeshu.runtime.GameSettings
+import io.umeshu.runtime.GameState
+import io.umeshu.runtime.LaunchPlan
+import io.umeshu.runtime.LiveSettingsPatch
+import io.umeshu.runtime.Resolution
 import io.umeshu.runtime.RuntimeProbeRunner
+import io.umeshu.runtime.ScalingMode
+import io.umeshu.runtime.UmeshuHooks
+import io.umeshu.runtime.UmeshuRuntime
 import io.umeshu.runtime.UmeshuSurfaceView
 import org.json.JSONObject
 import java.io.File
@@ -37,8 +47,8 @@ import kotlin.math.abs
 
 class MainActivity : Activity() {
     private val workers = Executors.newFixedThreadPool(2)
+    private lateinit var runtime: UmeshuRuntime
     private lateinit var library: GameLibraryStore
-    private lateinit var gameSession: GameSession
     private lateinit var surfaceView: UmeshuSurfaceView
     private lateinit var menuButton: Button
     private lateinit var hudOverlay: TextView
@@ -56,10 +66,15 @@ class MainActivity : Activity() {
     private lateinit var refreshButton: Button
     private lateinit var gamesButton: Button
     private lateinit var fpsButton: Button
+    private lateinit var scaleButton: Button
     private lateinit var hudButton: Button
     private lateinit var testButton: Button
+    private var activeHandle: GameHandle? = null
+    private var currentState: GameState = GameState.Idle
+    private var launchToken = 0
     private var batteryManager: BatteryManager? = null
     private var targetFps = 60
+    private var currentScaling = ScalingMode.FIT
     private var hudEnabled = false
     private var drawerOpen = true
     private var gameRunning = false
@@ -76,6 +91,39 @@ class MainActivity : Activity() {
         samplePower()
         scheduleTelemetryIfNeeded()
     }
+    private val sessionHooks = object : UmeshuHooks {
+        override fun beforeLaunch(plan: LaunchPlan): LaunchPlan {
+            val env = LinkedHashMap(plan.env)
+            env["UMESHU_MANAGER"] = "mobile"
+            return plan.copy(env = env)
+        }
+
+        override fun afterLaunch(handle: GameHandle, plan: LaunchPlan) {
+            onUi {
+                activeHandle = handle
+                currentScaling = plan.presentation.scaling
+                scaleButton.text = scaleButtonLabel()
+                val initialFps = plan.liveControls.initialTargetFps
+                if (initialFps != null) {
+                    targetFps = initialFps
+                    fpsButton.text = fpsButtonLabel()
+                }
+            }
+        }
+
+        override fun onLifecycle(state: GameState) {
+            onUi { showState(state) }
+        }
+
+        override fun onExit(title: String, exitCode: Int?, abnormal: Boolean, logDir: File?) {
+            onUi {
+                val handleState = activeHandle?.state()
+                if (handleState !is GameState.Running && handleState !is GameState.Preparing) {
+                    activeHandle = null
+                }
+            }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -83,15 +131,16 @@ class MainActivity : Activity() {
         window.attributes = window.attributes.apply {
             layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
         }
-        library = GameLibraryStore(applicationContext)
+        runtime = DefaultUmeshuRuntime(this)
+        library = GameLibraryStore(applicationContext, runtime)
         batteryManager = getSystemService(BatteryManager::class.java)
         surfaceView = UmeshuSurfaceView(this)
-        gameSession = GameSession(this, surfaceView)
         val prefs = getSharedPreferences("umeshu_prefs", MODE_PRIVATE)
         targetFps = prefs.getInt("target_fps", 60)
             .takeIf { it in FPS_PRESETS } ?: 60
+        currentScaling = ScalingMode.fromWire(prefs.getString("scaling_mode", ScalingMode.FIT.wire))
         hudEnabled = prefs.getBoolean("power_hud_enabled", false)
-        gameSession.setTargetFps(targetFps)
+        surfaceView.setScalingMode(currentScaling)
 
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -184,14 +233,29 @@ class MainActivity : Activity() {
         }
 
         gamesButton = button("Games…") { openGames() }
-        fpsButton = button("FPS: $targetFps") { cycleTargetFps() }
         importButton = button("Import Game") { pickGame() }
-        stopButton = button("Stop") { gameSession.stop() }
-        x86Button = button("GDI x86") { gameSession.launchGdiProbe("x86", 640, 480) }
-        x64Button = button("GDI x64") { gameSession.launchGdiProbe("x64", 640, 480) }
+        fpsButton = button(fpsButtonLabel()) { cycleTargetFps() }
+        scaleButton = button(scaleButtonLabel()) { cycleScalingMode() }
+        stopButton = button("Stop") {
+            launchToken++
+            val handle = activeHandle
+            if (handle != null) {
+                handle.stop()
+            } else if (currentState is GameState.Preparing) {
+                showState(GameState.Idle)
+            }
+        }
+        hudButton = button(hudButtonLabel()) { toggleHud() }
+        x86Button = button("GDI x86") {
+            launchToken++
+            activeHandle = runtime.launchGdiProbe("x86", 640, 480, surfaceView, sessionHooks)
+        }
+        x64Button = button("GDI x64") {
+            launchToken++
+            activeHandle = runtime.launchGdiProbe("x64", 640, 480, surfaceView, sessionHooks)
+        }
         testButton = button("Self-Test") { runSelfTest() }
         refreshButton = button("Refresh") { refreshStatus() }
-        hudButton = button(hudButtonLabel()) { toggleHud() }
 
         drawerContent = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -201,11 +265,11 @@ class MainActivity : Activity() {
             addView(deviceStatus, MATCH_PARENT, WRAP_CONTENT)
             addView(telemetry, MATCH_PARENT, WRAP_CONTENT)
             addView(message, MATCH_PARENT, WRAP_CONTENT)
-            addView(buttonRow(gamesButton, fpsButton), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
-            addView(buttonRow(importButton, stopButton), MATCH_PARENT, WRAP_CONTENT)
+            addView(buttonRow(gamesButton, importButton), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
+            addView(buttonRow(fpsButton, scaleButton), MATCH_PARENT, WRAP_CONTENT)
+            addView(buttonRow(stopButton, hudButton), MATCH_PARENT, WRAP_CONTENT)
             addView(buttonRow(x86Button, x64Button), MATCH_PARENT, WRAP_CONTENT)
             addView(buttonRow(testButton, refreshButton), MATCH_PARENT, WRAP_CONTENT)
-            addView(hudButton, MATCH_PARENT, WRAP_CONTENT)
         }
 
         drawer = ScrollView(this).apply {
@@ -242,9 +306,8 @@ class MainActivity : Activity() {
         window.insetsController?.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         surfaceView.isFocusableInTouchMode = true
         surfaceView.onSnapshot = { if (drawerOpen) updateTelemetry() }
-        gameSession.onStateChanged = { state -> onUi { showState(state) } }
         setDrawerOpen(savedInstanceState?.getBoolean("drawerOpen", true) ?: true)
-        showState(gameSession.currentState)
+        showState(GameState.Idle)
         refreshStatus()
     }
 
@@ -294,31 +357,32 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun showState(state: GameSession.State) {
+    private fun showState(state: GameState) {
+        currentState = state
         sessionStatus.text = when (state) {
-            GameSession.State.Idle -> "Idle"
-            is GameSession.State.Preparing -> "Preparing · ${state.message}"
-            is GameSession.State.Running -> "Running · ${state.title} · Wine PID ${state.winePid}"
-            is GameSession.State.Exited -> "Exited · ${state.title} · ${state.exitCode ?: "unknown code"}"
-            is GameSession.State.Failed -> "Failed · ${state.title}"
+            GameState.Idle -> "Idle"
+            is GameState.Preparing -> "Preparing · ${state.message}"
+            is GameState.Running -> "Running · ${state.title} · Wine PID ${state.winePid}"
+            is GameState.Exited -> "Exited · ${state.title} · ${state.exitCode ?: "unknown code"}"
+            is GameState.Failed -> "Failed · ${state.title}"
         }
-        gameRunning = state is GameSession.State.Running
+        gameRunning = state is GameState.Running
         when (state) {
-            is GameSession.State.Running -> {
+            is GameState.Running -> {
                 setDrawerOpen(false)
                 surfaceView.requestFocus()
             }
-            is GameSession.State.Failed -> {
+            is GameState.Failed -> {
                 notifyUser(listOfNotNull(state.error, state.logDir?.path).joinToString("\n"))
                 setDrawerOpen(true)
             }
-            is GameSession.State.Exited -> {
+            is GameState.Exited -> {
                 notifyUser(listOfNotNull(state.summary, state.logDir?.path).joinToString("\n"))
                 setDrawerOpen(true)
             }
             else -> menuButton.alpha = 0.85f
         }
-        val active = state is GameSession.State.Preparing || state is GameSession.State.Running
+        val active = state is GameState.Preparing || state is GameState.Running
         stopButton.isEnabled = active
         x86Button.isEnabled = !active
         x64Button.isEnabled = !active
@@ -327,7 +391,8 @@ class MainActivity : Activity() {
     private fun updateTelemetry() {
         val s = surfaceView.snapshot
         telemetry.text = "Frame ${s.frame} · Content ${s.contentWidth}×${s.contentHeight} · View ${s.width}×${s.height}" +
-            " · Peers ${s.peerCount} · Renderer PID ${s.rendererPid ?: "—"} · ${s.deliveryReason ?: "Awaiting surface delivery"}" +
+            " · Scale ${s.scalingMode.wire} · Peers ${s.peerCount} · Renderer PID ${s.rendererPid ?: "—"}" +
+            " · ${s.deliveryReason ?: "Awaiting surface delivery"}" +
             "\n$lastPowerDrawerText"
     }
 
@@ -531,9 +596,22 @@ class MainActivity : Activity() {
     }
 
     private fun GameEntry.description(): String {
-        val detected = profile ?: return detectError ?: "Game profile unavailable"
-        val dlls = detected.toJson().optString("winedlloverrides").ifBlank { "none" }
-        return "${detected.summary()}\nDLL overrides · $dlls"
+        val detected = facts ?: return detectError ?: "Game profile unavailable"
+        return "${detected.summary()}\n${settings.summary(detected)}"
+    }
+
+    private fun GameSettings.summary(facts: GameFacts? = null): String {
+        val parts = mutableListOf(
+            "Res: ${formatResolution(virtualDesktop)}",
+            "Scale: ${formatScalingMode(scaling)}",
+            "FPS: ${formatFpsSetting(frameRateCap)}",
+        )
+        if (graphicsOverride != "auto") parts += "Gfx: ${formatGraphicsOverride(graphicsOverride)}"
+        if (textLocale != null) parts += "Locale: ${formatLocale(textLocale)}"
+        if (turnip != "auto") parts += "Turnip: ${formatTriState(turnip)}"
+        if (fexTso != "auto") parts += "TSO: ${formatTriState(fexTso)}"
+        if (executable != null && executable != facts?.primaryExecutable) parts += "Exe: $executable"
+        return parts.joinToString(" · ")
     }
 
     private fun openGames() {
@@ -551,13 +629,208 @@ class MainActivity : Activity() {
                         val labels = games.map { "${it.name}\n${it.description()}" }.toTypedArray()
                         dialog.setItems(labels) { _, index ->
                             val entry = games[index]
-                            val profile = entry.profile
-                            if (profile == null) notifyUser(entry.description())
-                            else gameSession.launchGame(entry.name, profile, entry.id)
+                            if (entry.facts == null) notifyUser(entry.description())
+                            else showGameActions(entry)
                         }
                     }
                     dialog.show()
                 }.onFailure { notifyUser("Library scan failed (${it.localizedMessage})") }
+            }
+        }
+    }
+
+    private fun showGameActions(entry: GameEntry) {
+        val facts = entry.facts ?: run {
+            notifyUser(entry.description())
+            return
+        }
+        val execName = entry.settings.executable ?: facts.primaryExecutable
+        val details = buildString {
+            append(facts.summary())
+            append("\nExecutable: ")
+            append(execName)
+            if (facts.proxyDlls.isNotEmpty()) {
+                append("\nProxy DLLs: ")
+                append(facts.proxyDlls.joinToString(", "))
+            }
+            append("\n")
+            append(entry.settings.summary(facts))
+        }
+        AlertDialog.Builder(this)
+            .setTitle(entry.name)
+            .setMessage(details)
+            .setPositiveButton("Launch") { _, _ -> launchGame(entry) }
+            .setNeutralButton("Settings") { _, _ -> showGameSettings(entry) }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun showGameSettings(entry: GameEntry) {
+        val s = entry.settings
+        val facts = entry.facts
+        val rows = mutableListOf<Pair<String, () -> Unit>>(
+            "Resolution: ${formatResolution(s.virtualDesktop)}" to {
+                val options = listOf<Pair<String, Resolution?>>(
+                    "Auto" to null,
+                    "1280×720" to Resolution(1280, 720),
+                    "1920×1080" to Resolution(1920, 1080),
+                    "800×600" to Resolution(800, 600),
+                )
+                pickOption("Resolution", options, s.virtualDesktop) { value ->
+                    saveGameSettings(entry, s.copy(virtualDesktop = value)) { showGameSettings(it) }
+                }
+            },
+            "Scaling: ${formatScalingMode(s.scaling)}" to {
+                val options = listOf(
+                    "Fit" to ScalingMode.FIT,
+                    "Integer" to ScalingMode.INTEGER,
+                    "Stretch" to ScalingMode.STRETCH,
+                )
+                pickOption("Scaling", options, s.scaling) { value ->
+                    saveGameSettings(entry, s.copy(scaling = value)) { showGameSettings(it) }
+                }
+            },
+            "FPS Cap: ${formatFpsSetting(s.frameRateCap)}" to {
+                val options = listOf<Pair<String, Int?>>(
+                    "Auto (Global: ${formatFpsValue(targetFps)})" to null,
+                    "60" to 60,
+                    "45" to 45,
+                    "30" to 30,
+                    "Unlimited" to 0,
+                )
+                pickOption("FPS Cap", options, s.frameRateCap) { value ->
+                    saveGameSettings(entry, s.copy(frameRateCap = value)) { showGameSettings(it) }
+                }
+            },
+            "Graphics: ${formatGraphicsOverride(s.graphicsOverride)}" to {
+                val options = listOf(
+                    "Auto" to "auto",
+                    "DXVK" to "dxvk",
+                    "cnc-ddraw" to "cnc_ddraw",
+                    "GDI" to "gdi",
+                )
+                pickOption("Graphics", options, s.graphicsOverride) { value ->
+                    saveGameSettings(entry, s.copy(graphicsOverride = value)) { showGameSettings(it) }
+                }
+            },
+            "Locale: ${formatLocale(s.textLocale)}" to {
+                val options = listOf<Pair<String, String?>>(
+                    "Auto" to null,
+                    "SJIS (Japanese)" to "ja_jp_sjis",
+                    "GBK (Simplified Chinese)" to "zh_cn_gbk",
+                    "Big5 (Traditional Chinese)" to "zh_tw_big5",
+                    "UTF-8" to "utf8",
+                )
+                pickOption("Locale", options, s.textLocale) { value ->
+                    saveGameSettings(entry, s.copy(textLocale = value)) { showGameSettings(it) }
+                }
+            },
+            "Turnip: ${formatTriState(s.turnip)}" to {
+                val options = listOf(
+                    "Auto" to "auto",
+                    "On" to "on",
+                    "Off" to "off",
+                )
+                pickOption("Turnip", options, s.turnip) { value ->
+                    saveGameSettings(entry, s.copy(turnip = value)) { showGameSettings(it) }
+                }
+            },
+            "FEX TSO: ${formatTriState(s.fexTso)}" to {
+                val options = listOf(
+                    "Auto" to "auto",
+                    "On" to "on",
+                    "Off" to "off",
+                )
+                pickOption("FEX TSO", options, s.fexTso) { value ->
+                    saveGameSettings(entry, s.copy(fexTso = value)) { showGameSettings(it) }
+                }
+            },
+        )
+        if (facts != null && facts.executables.size > 1) {
+            val currentExe = s.executable ?: "Auto (${facts.primaryExecutable})"
+            rows += "Executable: $currentExe" to {
+                val options = buildList<Pair<String, String?>> {
+                    add("Auto (${facts.primaryExecutable})" to null)
+                    for (candidate in facts.executables) {
+                        val label = candidate.arch?.let { "${candidate.relPath} ($it)" } ?: candidate.relPath
+                        add(label to candidate.relPath)
+                    }
+                }
+                pickOption("Executable", options, s.executable) { value ->
+                    saveGameSettings(entry, s.copy(executable = value)) { showGameSettings(it) }
+                }
+            }
+        }
+        val labels = rows.map { it.first }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("${entry.name} · Settings")
+            .setItems(labels) { _, index -> rows[index].second() }
+            .setPositiveButton("Launch") { _, _ -> launchGame(entry) }
+            .setNeutralButton("Reset") { _, _ ->
+                saveGameSettings(entry, GameSettings()) { showGameSettings(it) }
+            }
+            .setNegativeButton("Back") { _, _ -> showGameActions(entry) }
+            .show()
+    }
+
+    private fun <T> pickOption(
+        title: String,
+        options: List<Pair<String, T>>,
+        current: T,
+        onSelected: (T) -> Unit,
+    ) {
+        val labels = options.map { it.first }.toTypedArray()
+        val checked = options.indexOfFirst { it.second == current }
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setSingleChoiceItems(labels, checked) { dialog, which ->
+                dialog.dismiss()
+                onSelected(options[which].second)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun saveGameSettings(
+        entry: GameEntry,
+        newSettings: GameSettings,
+        onSaved: (GameEntry) -> Unit,
+    ) {
+        val updated = entry.copy(settings = newSettings)
+        workers.execute {
+            val result = runCatching { library.saveSettings(entry.id, newSettings) }
+            onUi {
+                result.onSuccess { onSaved(updated) }
+                    .onFailure { notifyUser("Failed to save settings (${it.localizedMessage ?: it})") }
+            }
+        }
+    }
+
+    private fun launchGame(entry: GameEntry) {
+        val facts = entry.facts
+        if (facts == null) {
+            notifyUser(entry.description())
+            return
+        }
+        val effectiveSettings = entry.settings.copy(
+            prefixId = entry.settings.prefixId ?: entry.id,
+            frameRateCap = entry.settings.frameRateCap ?: targetFps,
+        )
+        val token = ++launchToken
+        showState(GameState.Preparing("Planning ${entry.name}…"))
+        workers.execute {
+            val planResult = runtime.plan(facts, effectiveSettings)
+            onUi {
+                if (token != launchToken) return@onUi
+                planResult.onSuccess { plan ->
+                    if (plan.warnings.isNotEmpty()) {
+                        notifyUser(plan.warnings.joinToString("\n"))
+                    }
+                    activeHandle = runtime.launch(entry.name, entry.dir, plan, surfaceView, sessionHooks)
+                }.onFailure { err ->
+                    showState(GameState.Idle)
+                    notifyUser("Launch plan failed (${err.localizedMessage ?: err})")
+                }
             }
         }
     }
@@ -622,26 +895,100 @@ class MainActivity : Activity() {
         telemetry.removeCallbacks(telemetryTick)
         telemetryScheduled = false
         syncBackCallback(false)
-        gameSession.onStateChanged = {}
         surfaceView.onSnapshot = {}
-        gameSession.close()
+        activeHandle?.stop()
+        activeHandle = null
+        runtime.close()
         surfaceView.close()
         workers.shutdown()
         super.onDestroy()
     }
 
+    private fun fpsButtonLabel() = "FPS: ${formatFpsValue(targetFps)}"
+
+    private fun scaleButtonLabel() = "Scale: ${formatScalingMode(currentScaling)}"
+
     private fun cycleTargetFps() {
         val nextIndex = (FPS_PRESETS.indexOf(targetFps).takeIf { it >= 0 } ?: 0) + 1
         targetFps = FPS_PRESETS[nextIndex % FPS_PRESETS.size]
-        fpsButton.text = "FPS: $targetFps"
+        fpsButton.text = fpsButtonLabel()
         getSharedPreferences("umeshu_prefs", MODE_PRIVATE).edit().putInt("target_fps", targetFps).apply()
-        gameSession.setTargetFps(targetFps)
-        val state = gameSession.currentState
-        if (state is GameSession.State.Running && state.profile.graphics == "cnc_ddraw") {
-            notifyUser("Target FPS set to $targetFps (cnc-ddraw applies on next launch)")
-        } else if (state is GameSession.State.Running && state.profile.graphics == "dxvk_vulkan") {
-            notifyUser("Target FPS switched to $targetFps (live)")
+        val handle = activeHandle
+        if (handle != null && currentState is GameState.Running) {
+            val label = formatFpsValue(targetFps)
+            val result = handle.updateLiveSettings(LiveSettingsPatch(frameRateCap = targetFps))
+            if (result.isSuccess) {
+                notifyUser("Target FPS switched to $label (live)")
+            } else if (handle.plan?.liveControls?.supportsLiveFps != true) {
+                val gfx = handle.plan?.graphics ?: "current backend"
+                notifyUser("Target FPS set to $label ($gfx applies on next launch)")
+            } else {
+                notifyUser("Target FPS update failed (${result.exceptionOrNull()?.localizedMessage ?: "unknown error"})")
+            }
         }
+    }
+
+    private fun cycleScalingMode() {
+        val modes = ScalingMode.entries
+        val nextIndex = (modes.indexOf(currentScaling).takeIf { it >= 0 } ?: 0) + 1
+        currentScaling = modes[nextIndex % modes.size]
+        scaleButton.text = scaleButtonLabel()
+        getSharedPreferences("umeshu_prefs", MODE_PRIVATE).edit()
+            .putString("scaling_mode", currentScaling.wire)
+            .apply()
+        val handle = activeHandle
+        if (handle != null && (currentState is GameState.Running || currentState is GameState.Preparing)) {
+            handle.updateLiveSettings(LiveSettingsPatch(scaling = currentScaling))
+                .onSuccess {
+                    if (drawerOpen) updateTelemetry()
+                    notifyUser("Scaling switched to ${formatScalingMode(currentScaling)} (live)")
+                }
+                .onFailure {
+                    notifyUser("Scaling update failed (${it.localizedMessage ?: it})")
+                }
+        } else {
+            surfaceView.setScalingMode(currentScaling)
+            if (drawerOpen) updateTelemetry()
+        }
+    }
+
+    private fun formatResolution(resolution: Resolution?): String =
+        resolution?.let { "${it.width}×${it.height}" } ?: "Auto"
+
+    private fun formatScalingMode(mode: ScalingMode): String = when (mode) {
+        ScalingMode.FIT -> "Fit"
+        ScalingMode.INTEGER -> "Integer"
+        ScalingMode.STRETCH -> "Stretch"
+    }
+
+    private fun formatFpsValue(fps: Int): String = if (fps == 0) "Unlim" else "$fps"
+
+    private fun formatFpsSetting(fps: Int?): String = when (fps) {
+        null -> "Auto"
+        0 -> "Unlimited"
+        else -> "$fps"
+    }
+
+    private fun formatGraphicsOverride(value: String): String = when (value) {
+        "dxvk" -> "DXVK"
+        "cnc_ddraw" -> "cnc-ddraw"
+        "gdi" -> "GDI"
+        else -> "Auto"
+    }
+
+    private fun formatLocale(value: String?): String = when (value) {
+        "ja_jp_sjis" -> "SJIS"
+        "zh_cn_gbk" -> "GBK"
+        "zh_tw_big5" -> "Big5"
+        "utf8" -> "UTF-8"
+        null -> "Auto"
+        else -> value
+    }
+
+    private fun formatTriState(value: String): String = when (value) {
+        "on" -> "On"
+        "off" -> "Off"
+        else -> "Auto"
     }
 
     private data class PowerSnapshot(
@@ -657,6 +1004,6 @@ class MainActivity : Activity() {
         const val PICK_GAME = 1001
         const val POWER_POLL_INTERVAL_MS = 1000L
         const val POWER_AVG_WINDOW = 5
-        val FPS_PRESETS = intArrayOf(60, 45, 30)
+        val FPS_PRESETS = intArrayOf(60, 45, 30, 0)
     }
 }

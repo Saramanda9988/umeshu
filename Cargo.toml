@@ -1,7 +1,12 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-default-members = ["crates/umeshu-host", "crates/umeshu-profile", "crates/umeshu-protocol"]
+default-members = [
+    "crates/umeshu-host",
+    "crates/umeshu-launch",
+    "crates/umeshu-profile",
+    "crates/umeshu-protocol",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,6 +18,10 @@ publish = false
 # 只用于原始系统调用与 POSIX 接口（futex、memfd、mmap、sendmsg/SCM_RIGHTS、kill），
 # 纯 FFI 声明，没有运行时、不安装信号处理器、不分配内存。
 libc = { version = "0.2", default-features = false }
+# 仅用于宿主侧配置与启动规划 crate（如 umeshu-profile、umeshu-launch、umeshu-host）的跨语言 JSON 序列化，
+# 严禁引入运行在游戏进程内的 umeshu-sync 与 umeshu-wsi。
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

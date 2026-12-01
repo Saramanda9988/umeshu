@@ -22,6 +22,12 @@ int32_t umeshu_host_session_set_content_size(UmeshuHostSession *session, uint32_
 /* 成功写出 [x, y, 宽, 高] 时返回 1，否则返回 0。 */
 int32_t umeshu_host_session_set_view_size(UmeshuHostSession *session, uint32_t view_w,
                                           uint32_t view_h, int32_t *out_rect4);
+/* 更新缩放模式（0=Fit, 1=Integer, 2=Stretch）。
+ * 返回值：1 表示已更新模式并向非空 out_rect4 写出有效视口 [x, y, 宽, 高]；
+ * 0 表示模式已更新但未写出矩形（out_rect4 为 NULL 或视图/内容尺寸尚未就绪）；
+ * -1 表示 session 为空或 mode 无效。 */
+int32_t umeshu_host_session_set_scaling_mode(UmeshuHostSession *session, uint32_t mode,
+                                             int32_t *out_rect4);
 /* 成功写出游戏坐标与色块编号时返回 1，否则返回 0。 */
 int32_t umeshu_host_session_map_touch(const UmeshuHostSession *session, float view_x, float view_y,
                                       int32_t *out_cx, int32_t *out_cy, int32_t *out_tile);
@@ -37,10 +43,30 @@ int32_t umeshu_host_session_handle_ack(UmeshuHostSession *session, const struct 
 /* 返回最近交付的代号，空句柄或未交付时返回 0。 */
 uint32_t umeshu_host_session_current_generation(const UmeshuHostSession *session);
 
-/* 扫描以 NUL 结尾的 UTF-8 路径。成功返回 0 并写出 UTF-8 JSON，由 umeshu_host_free_string 释放。
- * 失败时输出置空。-1 表示参数无效，-2 表示未找到主程序，-3 表示文件系统错误。 */
+/* 扫描以 NUL 结尾的 UTF-8 路径。成功返回 0 并写出 GameFacts v1 UTF-8 JSON，
+ * 由 umeshu_host_free_string 释放。失败时输出置空。
+ * -1 表示参数无效，-2 表示未找到主程序，-3 表示 I/O 或其他错误。 */
 int32_t umeshu_profile_detect_dir_json(const char *game_dir, char **out_json);
-/* 原样交还检测函数返回的字符串，每个字符串仅释放一次。允许传入 NULL。 */
+/* 迁移旧版 LaunchProfile JSON 或解析 v1 组合 JSON 为 MigratedProfile UTF-8 JSON。
+ * 成功返回 0 并写出由 umeshu_host_free_string 释放的字符串；失败时输出置空。
+ * -1 表示参数无效，-2 表示不支持的 schema_version，-3 表示解析或迁移错误。 */
+int32_t umeshu_profile_migrate_legacy_json(const char *legacy_json, char **out_json);
+/* 合并 GameFacts / GameSettings / DeviceCaps JSON 并生成 LaunchPlan。
+ * 当 out_json 非空时总是写出由 umeshu_host_free_string 释放的 UTF-8 JSON：
+ * 成功返回 0 并写出 {"ok": <LaunchPlan>}；
+ * 失败返回负值（-1 表示空指针或非 UTF-8 参数，-2 表示 JSON 解析失败，-3 表示规划或校验失败）
+ * 并写出 {"error": "<message>"}。 */
+int32_t umeshu_launch_plan_json(const char *facts_json, const char *settings_json,
+                                const char *caps_json, char **out_json);
+/* 解析并校验 LaunchPlan JSON。
+ * 有效时返回 0 并将非空 out_error 置为 NULL；
+ * 失败时返回负值（-1 表示参数无效，-2 表示 JSON 解析失败，-3 表示校验失败）
+ * 并向非空 out_error 写出由 umeshu_host_free_string 释放的 UTF-8 错误信息。 */
+int32_t umeshu_launch_validate_plan_json(const char *plan_json, char **out_error);
+/* 序列化设置表单模式清单（SettingsSchema）为 UTF-8 JSON，由 umeshu_host_free_string 释放。
+ * 成功返回 0，out_json 为空时返回 -1。 */
+int32_t umeshu_launch_settings_schema_json(char **out_json);
+/* 原样交还上述函数返回的堆分配字符串，每个字符串仅释放一次。允许传入 NULL。 */
 void umeshu_host_free_string(char *ptr);
 /* 返回 PE 架构位数 32 或 64。空指针、无效或未知的头部返回 0。 */
 int32_t umeshu_profile_parse_pe_arch(const uint8_t *header, size_t len);

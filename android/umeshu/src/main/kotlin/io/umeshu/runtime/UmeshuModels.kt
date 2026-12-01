@@ -1,0 +1,743 @@
+package io.umeshu.runtime
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+
+const val PROFILE_SCHEMA_VERSION: Int = 1
+const val LAUNCH_SCHEMA_VERSION: Int = 1
+
+private fun JSONObject.optNullableString(key: String): String? =
+    if (!has(key) || isNull(key)) null else getString(key)
+
+private fun JSONObject.optStringOrDefault(key: String, default: String): String =
+    optNullableString(key) ?: default
+
+private fun JSONObject.optNullableInt(key: String): Int? =
+    if (!has(key) || isNull(key)) null else getInt(key)
+
+private fun JSONObject.optStringList(key: String): List<String> {
+    val arr = optJSONArray(key) ?: return emptyList()
+    return List(arr.length()) { arr.getString(it) }
+}
+
+private fun JSONObject.optStringMap(key: String): Map<String, String> {
+    val obj = optJSONObject(key) ?: return emptyMap()
+    val out = LinkedHashMap<String, String>(obj.length())
+    val keys = obj.keys()
+    while (keys.hasNext()) {
+        val k = keys.next()
+        if (!obj.isNull(k)) {
+            out[k] = obj.getString(k)
+        }
+    }
+    return out
+}
+
+private fun listToJson(list: List<String>): JSONArray =
+    JSONArray().apply { list.forEach { put(it) } }
+
+private fun mapToJson(map: Map<String, String>): JSONObject =
+    JSONObject().apply { map.forEach { (k, v) -> put(k, v) } }
+
+enum class ScalingMode(val wire: String, val nativeId: Int) {
+    FIT("fit", 0),
+    INTEGER("integer", 1),
+    STRETCH("stretch", 2);
+
+    companion object {
+        fun fromWire(value: String?): ScalingMode =
+            entries.firstOrNull { it.wire.equals(value?.trim(), ignoreCase = true) } ?: FIT
+    }
+}
+
+data class Resolution(
+    val width: Int,
+    val height: Int,
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("width", width)
+        .put("height", height)
+
+    companion object {
+        fun fromJson(obj: JSONObject): Resolution = Resolution(
+            width = obj.getInt("width"),
+            height = obj.getInt("height"),
+        )
+    }
+}
+
+data class ExecutableCandidate(
+    val relPath: String,
+    val arch: String? = null,
+    val score: Int = 0,
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("rel_path", relPath)
+        .put("arch", arch ?: JSONObject.NULL)
+        .put("score", score)
+
+    companion object {
+        fun fromJson(obj: JSONObject): ExecutableCandidate = ExecutableCandidate(
+            relPath = obj.getString("rel_path"),
+            arch = obj.optNullableString("arch"),
+            score = obj.optInt("score", 0),
+        )
+    }
+}
+
+data class BundledConfigs(
+    val hasDdrawIni: Boolean = false,
+    val hasDxvkConf: Boolean = false,
+    val ddrawIniContent: String? = null,
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("has_ddraw_ini", hasDdrawIni)
+        put("has_dxvk_conf", hasDxvkConf)
+        if (ddrawIniContent != null) {
+            put("ddraw_ini_content", ddrawIniContent)
+        }
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject): BundledConfigs = BundledConfigs(
+            hasDdrawIni = obj.optBoolean("has_ddraw_ini", false),
+            hasDxvkConf = obj.optBoolean("has_dxvk_conf", false),
+            ddrawIniContent = obj.optNullableString("ddraw_ini_content"),
+        )
+    }
+}
+
+data class GameFacts(
+    val schemaVersion: Int = PROFILE_SCHEMA_VERSION,
+    val primaryExecutable: String,
+    val executables: List<ExecutableCandidate> = emptyList(),
+    val arch: String,
+    val engine: String,
+    val detectedLocale: String,
+    val recommendedGraphics: String,
+    val proxyDlls: List<String> = emptyList(),
+    val bundledFonts: List<String> = emptyList(),
+    val bundledConfigs: BundledConfigs = BundledConfigs(),
+    val discImages: List<String> = emptyList(),
+) {
+    fun summary(): String = "$arch · $engine · $detectedLocale · $recommendedGraphics"
+
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("schema_version", schemaVersion)
+        put("primary_executable", primaryExecutable)
+        put("executables", JSONArray().apply { executables.forEach { put(it.toJson()) } })
+        put("arch", arch)
+        put("engine", engine)
+        put("detected_locale", detectedLocale)
+        put("recommended_graphics", recommendedGraphics)
+        put("proxy_dlls", listToJson(proxyDlls))
+        put("bundled_fonts", listToJson(bundledFonts))
+        put("bundled_configs", bundledConfigs.toJson())
+        put("disc_images", listToJson(discImages))
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject): GameFacts {
+            val execArr = obj.optJSONArray("executables")
+            val executables = if (execArr == null) {
+                emptyList()
+            } else {
+                List(execArr.length()) { ExecutableCandidate.fromJson(execArr.getJSONObject(it)) }
+            }
+            val bundledConfigs = obj.optJSONObject("bundled_configs")
+                ?.let(BundledConfigs::fromJson)
+                ?: BundledConfigs()
+            return GameFacts(
+                schemaVersion = obj.optInt("schema_version", PROFILE_SCHEMA_VERSION),
+                primaryExecutable = obj.getString("primary_executable"),
+                executables = executables,
+                arch = obj.getString("arch"),
+                engine = obj.getString("engine"),
+                detectedLocale = obj.getString("detected_locale"),
+                recommendedGraphics = obj.getString("recommended_graphics"),
+                proxyDlls = obj.optStringList("proxy_dlls"),
+                bundledFonts = obj.optStringList("bundled_fonts"),
+                bundledConfigs = bundledConfigs,
+                discImages = obj.optStringList("disc_images"),
+            )
+        }
+
+        fun fromJson(json: String): GameFacts = fromJson(JSONObject(json))
+    }
+}
+
+data class GameSettings(
+    val schemaVersion: Int = PROFILE_SCHEMA_VERSION,
+    val executable: String? = null,
+    val workingDir: String? = null,
+    val textLocale: String? = null,
+    val extraArgs: List<String> = emptyList(),
+    val dllOverrides: Map<String, String> = emptyMap(),
+    val envOverrides: Map<String, String> = emptyMap(),
+    val prefixId: String? = null,
+    val discImages: List<String> = emptyList(),
+    val virtualDesktop: Resolution? = null,
+    val gameResolution: Resolution? = null,
+    val windowMode: String = "auto",
+    val scaling: ScalingMode = ScalingMode.FIT,
+    val upscaler: String = "off",
+    val frameRateCap: Int? = null,
+    val graphicsOverride: String = "auto",
+    val fontMap: Map<String, String> = emptyMap(),
+    val fontSmoothing: String = "game",
+    val audioDriver: String = "auto",
+    val touchMode: String = "direct",
+    val orientation: String = "auto",
+    val fastForwardMode: String = "hold",
+    val turnip: String = "auto",
+    val turnipDebug: String? = null,
+    val fexTso: String = "auto",
+    val fexX87ReducedPrecision: String = "auto",
+    val dxvkConfOverrides: Map<String, String> = emptyMap(),
+    val wineDebug: String? = null,
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("schema_version", schemaVersion)
+        put("executable", executable ?: JSONObject.NULL)
+        put("working_dir", workingDir ?: JSONObject.NULL)
+        put("text_locale", textLocale ?: JSONObject.NULL)
+        put("extra_args", listToJson(extraArgs))
+        put("dll_overrides", mapToJson(dllOverrides))
+        put("env_overrides", mapToJson(envOverrides))
+        put("prefix_id", prefixId ?: JSONObject.NULL)
+        put("disc_images", listToJson(discImages))
+        put("virtual_desktop", virtualDesktop?.toJson() ?: JSONObject.NULL)
+        put("game_resolution", gameResolution?.toJson() ?: JSONObject.NULL)
+        put("window_mode", windowMode)
+        put("scaling", scaling.wire)
+        put("upscaler", upscaler)
+        put("frame_rate_cap", frameRateCap ?: JSONObject.NULL)
+        put("graphics_override", graphicsOverride)
+        put("font_map", mapToJson(fontMap))
+        put("font_smoothing", fontSmoothing)
+        put("audio_driver", audioDriver)
+        put("touch_mode", touchMode)
+        put("orientation", orientation)
+        put("fast_forward_mode", fastForwardMode)
+        put("turnip", turnip)
+        put("turnip_debug", turnipDebug ?: JSONObject.NULL)
+        put("fex_tso", fexTso)
+        put("fex_x87_reduced_precision", fexX87ReducedPrecision)
+        put("dxvk_conf_overrides", mapToJson(dxvkConfOverrides))
+        put("wine_debug", wineDebug ?: JSONObject.NULL)
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject): GameSettings = GameSettings(
+            schemaVersion = obj.optInt("schema_version", PROFILE_SCHEMA_VERSION),
+            executable = obj.optNullableString("executable"),
+            workingDir = obj.optNullableString("working_dir"),
+            textLocale = obj.optNullableString("text_locale"),
+            extraArgs = obj.optStringList("extra_args"),
+            dllOverrides = obj.optStringMap("dll_overrides"),
+            envOverrides = obj.optStringMap("env_overrides"),
+            prefixId = obj.optNullableString("prefix_id"),
+            discImages = obj.optStringList("disc_images"),
+            virtualDesktop = obj.optJSONObject("virtual_desktop")?.let(Resolution::fromJson),
+            gameResolution = obj.optJSONObject("game_resolution")?.let(Resolution::fromJson),
+            windowMode = obj.optStringOrDefault("window_mode", "auto"),
+            scaling = ScalingMode.fromWire(obj.optNullableString("scaling")),
+            upscaler = obj.optStringOrDefault("upscaler", "off"),
+            frameRateCap = obj.optNullableInt("frame_rate_cap"),
+            graphicsOverride = obj.optStringOrDefault("graphics_override", "auto"),
+            fontMap = obj.optStringMap("font_map"),
+            fontSmoothing = obj.optStringOrDefault("font_smoothing", "game"),
+            audioDriver = obj.optStringOrDefault("audio_driver", "auto"),
+            touchMode = obj.optStringOrDefault("touch_mode", "direct"),
+            orientation = obj.optStringOrDefault("orientation", "auto"),
+            fastForwardMode = obj.optStringOrDefault("fast_forward_mode", "hold"),
+            turnip = obj.optStringOrDefault("turnip", "auto"),
+            turnipDebug = obj.optNullableString("turnip_debug"),
+            fexTso = obj.optStringOrDefault("fex_tso", "auto"),
+            fexX87ReducedPrecision = obj.optStringOrDefault("fex_x87_reduced_precision", "auto"),
+            dxvkConfOverrides = obj.optStringMap("dxvk_conf_overrides"),
+            wineDebug = obj.optNullableString("wine_debug"),
+        )
+
+        fun fromJson(json: String): GameSettings = fromJson(JSONObject(json))
+    }
+}
+
+data class MigratedProfile(
+    val facts: GameFacts,
+    val settings: GameSettings,
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("facts", facts.toJson())
+        .put("settings", settings.toJson())
+
+    companion object {
+        fun fromJson(obj: JSONObject): MigratedProfile = MigratedProfile(
+            facts = GameFacts.fromJson(obj.getJSONObject("facts")),
+            settings = obj.optJSONObject("settings")?.let(GameSettings::fromJson) ?: GameSettings(),
+        )
+
+        fun fromJson(json: String): MigratedProfile = fromJson(JSONObject(json))
+    }
+}
+
+data class DisplayCaps(
+    val widthPx: Int = 0,
+    val heightPx: Int = 0,
+    val refreshMhz: Int = 60_000,
+    val densityDpi: Int = 0,
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("width_px", widthPx)
+        .put("height_px", heightPx)
+        .put("refresh_mhz", refreshMhz)
+        .put("density_dpi", densityDpi)
+}
+
+data class AvailableComponents(
+    val wineAndroid: Boolean = false,
+    val wineAAudio: Boolean = false,
+    val cncDdraw: Boolean = false,
+    val dxvkX86: Boolean = false,
+    val dxvkX64: Boolean = false,
+    val turnip: Boolean = false,
+    val vkLoader: Boolean = false,
+    val fexWow64: Boolean = false,
+    val fexArm64ec: Boolean = false,
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("wine_android", wineAndroid)
+        .put("wine_aaudio", wineAAudio)
+        .put("cnc_ddraw", cncDdraw)
+        .put("dxvk_x86", dxvkX86)
+        .put("dxvk_x64", dxvkX64)
+        .put("turnip", turnip)
+        .put("vk_loader", vkLoader)
+        .put("fex_wow64", fexWow64)
+        .put("fex_arm64ec", fexArm64ec)
+}
+
+data class VulkanCaps(
+    val deviceName: String = "",
+    val apiVersion: Long = 0L,
+    val driverVersion: Long = 0L,
+    val shaderInt64: Boolean = false,
+    val externalMemoryAhb: Boolean = false,
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("device_name", deviceName)
+        .put("api_version", apiVersion and 0xffffffffL)
+        .put("driver_version", driverVersion and 0xffffffffL)
+        .put("shader_int64", shaderInt64)
+        .put("external_memory_ahb", externalMemoryAhb)
+}
+
+data class SystemFontInfo(
+    val path: String,
+    val fileName: String,
+    val families: List<String> = emptyList(),
+    val isLatinFallback: Boolean = false,
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("path", path)
+        .put("file_name", fileName)
+        .put("families", listToJson(families))
+        .put("is_latin_fallback", isLatinFallback)
+}
+
+data class DeviceCaps(
+    val schemaVersion: Int = LAUNCH_SCHEMA_VERSION,
+    val platform: String = "android",
+    val hostArch: String = "aarch64",
+    val socModel: String = "",
+    val gpu: String = "",
+    val apiLevel: Int = 0,
+    val pageSize: Long = 4096L,
+    val kgslAccessible: Boolean = false,
+    val display: DisplayCaps = DisplayCaps(),
+    val availableComponents: AvailableComponents = AvailableComponents(),
+    val systemVulkan: VulkanCaps? = null,
+    val turnipVulkan: VulkanCaps? = null,
+    val systemFonts: List<SystemFontInfo> = emptyList(),
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("schema_version", schemaVersion)
+        put("platform", platform)
+        put("host_arch", hostArch)
+        put("soc_model", socModel)
+        put("gpu", gpu)
+        put("api_level", apiLevel)
+        put("page_size", pageSize)
+        put("kgsl_accessible", kgslAccessible)
+        put("display", display.toJson())
+        put("available_components", availableComponents.toJson())
+        put("system_vulkan", systemVulkan?.toJson() ?: JSONObject.NULL)
+        put("turnip_vulkan", turnipVulkan?.toJson() ?: JSONObject.NULL)
+        put("system_fonts", JSONArray().apply { systemFonts.forEach { put(it.toJson()) } })
+    }
+}
+
+data class StageFile(
+    val assetId: String,
+    val targetInPrefix: String,
+    val mode: String = MODE_COPY,
+    val optional: Boolean = false,
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("asset_id", assetId)
+        .put("target_in_prefix", targetInPrefix)
+        .put("mode", mode)
+        .put("optional", optional)
+
+    companion object {
+        const val MODE_COPY: String = "copy"
+        const val MODE_SYMLINK_OR_COPY: String = "symlink_or_copy"
+
+        fun fromJson(obj: JSONObject): StageFile = StageFile(
+            assetId = obj.getString("asset_id"),
+            targetInPrefix = obj.getString("target_in_prefix"),
+            mode = obj.optStringOrDefault("mode", MODE_COPY),
+            optional = obj.optBoolean("optional", false),
+        )
+    }
+}
+
+data class WriteFile(
+    val targetInPrefix: String,
+    val contents: String,
+    val overwrite: Boolean = true,
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("target_in_prefix", targetInPrefix)
+        .put("contents", contents)
+        .put("overwrite", overwrite)
+
+    companion object {
+        fun fromJson(obj: JSONObject): WriteFile = WriteFile(
+            targetInPrefix = obj.getString("target_in_prefix"),
+            contents = obj.getString("contents"),
+            overwrite = obj.optBoolean("overwrite", true),
+        )
+    }
+}
+
+sealed class RegistryValue {
+    data class Str(val value: String) : RegistryValue()
+    data class Dword(val value: Long) : RegistryValue()
+    data class MultiSz(val values: List<String>) : RegistryValue()
+
+    fun toJson(): JSONObject = when (this) {
+        is Str -> JSONObject().put("type", "string").put("value", value)
+        is Dword -> JSONObject().put("type", "dword").put("value", value and 0xffffffffL)
+        is MultiSz -> JSONObject().put("type", "multi_sz").put("value", listToJson(values))
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject): RegistryValue = when (val type = obj.getString("type")) {
+            "string" -> Str(obj.getString("value"))
+            "dword" -> Dword(obj.getLong("value") and 0xffffffffL)
+            "multi_sz" -> {
+                val arr = obj.getJSONArray("value")
+                MultiSz(List(arr.length()) { arr.getString(it) })
+            }
+            else -> throw IllegalArgumentException("Unsupported RegistryValue type: $type")
+        }
+    }
+}
+
+data class RegistryEntry(
+    val path: String,
+    val name: String,
+    val value: RegistryValue,
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("path", path)
+        .put("name", name)
+        .put("value", value.toJson())
+
+    companion object {
+        fun fromJson(obj: JSONObject): RegistryEntry = RegistryEntry(
+            path = obj.getString("path"),
+            name = obj.getString("name"),
+            value = RegistryValue.fromJson(obj.getJSONObject("value")),
+        )
+    }
+}
+
+data class DisplayPlan(
+    val virtualWidth: Int,
+    val virtualHeight: Int,
+    val maxRefreshMhz: Int,
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("virtual_width", virtualWidth)
+        .put("virtual_height", virtualHeight)
+        .put("max_refresh_mhz", maxRefreshMhz)
+
+    companion object {
+        fun fromJson(obj: JSONObject): DisplayPlan = DisplayPlan(
+            virtualWidth = obj.getInt("virtual_width"),
+            virtualHeight = obj.getInt("virtual_height"),
+            maxRefreshMhz = obj.getInt("max_refresh_mhz"),
+        )
+    }
+}
+
+data class PresentationPlan(
+    val scaling: ScalingMode = ScalingMode.FIT,
+    val upscaler: String = "off",
+    val orientation: String = "auto",
+    val touchMode: String = "direct",
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("scaling", scaling.wire)
+        .put("upscaler", upscaler)
+        .put("orientation", orientation)
+        .put("touch_mode", touchMode)
+
+    companion object {
+        fun fromJson(obj: JSONObject): PresentationPlan = PresentationPlan(
+            scaling = ScalingMode.fromWire(obj.optNullableString("scaling")),
+            upscaler = obj.optStringOrDefault("upscaler", "off"),
+            orientation = obj.optStringOrDefault("orientation", "auto"),
+            touchMode = obj.optStringOrDefault("touch_mode", "direct"),
+        )
+    }
+}
+
+data class LiveControlsPlan(
+    val targetFpsFile: String? = null,
+    val initialTargetFps: Int? = null,
+    val supportsLiveFps: Boolean = false,
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("target_fps_file", targetFpsFile ?: JSONObject.NULL)
+        .put("initial_target_fps", initialTargetFps ?: JSONObject.NULL)
+        .put("supports_live_fps", supportsLiveFps)
+
+    companion object {
+        fun fromJson(obj: JSONObject): LiveControlsPlan = LiveControlsPlan(
+            targetFpsFile = obj.optNullableString("target_fps_file"),
+            initialTargetFps = obj.optNullableInt("initial_target_fps"),
+            supportsLiveFps = obj.optBoolean("supports_live_fps", false),
+        )
+    }
+}
+
+data class LaunchPlan(
+    val schemaVersion: Int = LAUNCH_SCHEMA_VERSION,
+    val prefixId: String,
+    val arch: String,
+    val graphics: String,
+    val executable: String,
+    val workingDir: String,
+    val args: List<String> = emptyList(),
+    val env: Map<String, String> = emptyMap(),
+    val prefixEnvPaths: Map<String, String> = emptyMap(),
+    val stageFiles: List<StageFile> = emptyList(),
+    val writeFiles: List<WriteFile> = emptyList(),
+    val registry: List<RegistryEntry> = emptyList(),
+    val preCommands: List<List<String>> = emptyList(),
+    val display: DisplayPlan,
+    val presentation: PresentationPlan = PresentationPlan(),
+    val surfaceBackend: SurfaceBackend = SurfaceBackend.CPU,
+    val useTurnip: Boolean = false,
+    val liveControls: LiveControlsPlan = LiveControlsPlan(),
+    val fontStampKey: String = "",
+    val warnings: List<String> = emptyList(),
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("schema_version", schemaVersion)
+        put("prefix_id", prefixId)
+        put("arch", arch)
+        put("graphics", graphics)
+        put("executable", executable)
+        put("working_dir", workingDir)
+        put("args", listToJson(args))
+        put("env", mapToJson(env))
+        put("prefix_env_paths", mapToJson(prefixEnvPaths))
+        put("stage_files", JSONArray().apply { stageFiles.forEach { put(it.toJson()) } })
+        put("write_files", JSONArray().apply { writeFiles.forEach { put(it.toJson()) } })
+        put("registry", JSONArray().apply { registry.forEach { put(it.toJson()) } })
+        put("pre_commands", JSONArray().apply { preCommands.forEach { put(listToJson(it)) } })
+        put("display", display.toJson())
+        put("presentation", presentation.toJson())
+        put("surface_backend", if (surfaceBackend == SurfaceBackend.VULKAN) "vulkan" else "cpu")
+        put("use_turnip", useTurnip)
+        put("live_controls", liveControls.toJson())
+        put("font_stamp_key", fontStampKey)
+        put("warnings", listToJson(warnings))
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject): LaunchPlan {
+            val stageArr = obj.optJSONArray("stage_files")
+            val stageFiles = if (stageArr == null) {
+                emptyList()
+            } else {
+                List(stageArr.length()) { StageFile.fromJson(stageArr.getJSONObject(it)) }
+            }
+            val writeArr = obj.optJSONArray("write_files")
+            val writeFiles = if (writeArr == null) {
+                emptyList()
+            } else {
+                List(writeArr.length()) { WriteFile.fromJson(writeArr.getJSONObject(it)) }
+            }
+            val regArr = obj.optJSONArray("registry")
+            val registry = if (regArr == null) {
+                emptyList()
+            } else {
+                List(regArr.length()) { RegistryEntry.fromJson(regArr.getJSONObject(it)) }
+            }
+            val preCmdArr = obj.optJSONArray("pre_commands")
+            val preCommands = if (preCmdArr == null) {
+                emptyList()
+            } else {
+                List(preCmdArr.length()) { i ->
+                    val cmd = preCmdArr.getJSONArray(i)
+                    List(cmd.length()) { j -> cmd.getString(j) }
+                }
+            }
+            val backendWire = obj.optStringOrDefault("surface_backend", "cpu")
+            val surfaceBackend = when (backendWire) {
+                "vulkan" -> SurfaceBackend.VULKAN
+                "cpu" -> SurfaceBackend.CPU
+                else -> throw IllegalArgumentException("Unsupported surface_backend: $backendWire")
+            }
+            return LaunchPlan(
+                schemaVersion = obj.optInt("schema_version", LAUNCH_SCHEMA_VERSION),
+                prefixId = obj.getString("prefix_id"),
+                arch = obj.getString("arch"),
+                graphics = obj.getString("graphics"),
+                executable = obj.getString("executable"),
+                workingDir = obj.getString("working_dir"),
+                args = obj.optStringList("args"),
+                env = obj.optStringMap("env"),
+                prefixEnvPaths = obj.optStringMap("prefix_env_paths"),
+                stageFiles = stageFiles,
+                writeFiles = writeFiles,
+                registry = registry,
+                preCommands = preCommands,
+                display = DisplayPlan.fromJson(obj.getJSONObject("display")),
+                presentation = obj.optJSONObject("presentation")
+                    ?.let(PresentationPlan::fromJson)
+                    ?: PresentationPlan(),
+                surfaceBackend = surfaceBackend,
+                useTurnip = obj.optBoolean("use_turnip", false),
+                liveControls = obj.optJSONObject("live_controls")
+                    ?.let(LiveControlsPlan::fromJson)
+                    ?: LiveControlsPlan(),
+                fontStampKey = obj.optStringOrDefault("font_stamp_key", ""),
+                warnings = obj.optStringList("warnings"),
+            )
+        }
+
+        fun fromJson(json: String): LaunchPlan = fromJson(JSONObject(json))
+    }
+}
+
+data class SettingOption(
+    val value: String,
+    val label: String,
+) {
+    companion object {
+        fun fromJson(obj: JSONObject): SettingOption = SettingOption(
+            value = obj.getString("value"),
+            label = obj.getString("label"),
+        )
+    }
+}
+
+data class SettingFieldSchema(
+    val key: String,
+    val group: String,
+    val label: String,
+    val fieldType: String,
+    val options: List<SettingOption> = emptyList(),
+    val defaultValue: Any? = null,
+    val requiresRestart: Boolean = true,
+    val description: String = "",
+) {
+    companion object {
+        fun fromJson(obj: JSONObject): SettingFieldSchema {
+            val optArr = obj.optJSONArray("options")
+            val options = if (optArr == null) {
+                emptyList()
+            } else {
+                List(optArr.length()) { SettingOption.fromJson(optArr.getJSONObject(it)) }
+            }
+            val defaultVal = if (!obj.has("default_value") || obj.isNull("default_value")) {
+                null
+            } else {
+                obj.get("default_value")
+            }
+            return SettingFieldSchema(
+                key = obj.getString("key"),
+                group = obj.getString("group"),
+                label = obj.getString("label"),
+                fieldType = obj.getString("field_type"),
+                options = options,
+                defaultValue = defaultVal,
+                requiresRestart = obj.optBoolean("requires_restart", true),
+                description = obj.optStringOrDefault("description", ""),
+            )
+        }
+    }
+}
+
+data class SettingsSchema(
+    val schemaVersion: Int,
+    val fields: List<SettingFieldSchema>,
+) {
+    companion object {
+        fun fromJson(obj: JSONObject): SettingsSchema {
+            val arr = obj.optJSONArray("fields")
+            val fields = if (arr == null) {
+                emptyList()
+            } else {
+                List(arr.length()) { SettingFieldSchema.fromJson(arr.getJSONObject(it)) }
+            }
+            return SettingsSchema(
+                schemaVersion = obj.optInt("schema_version", PROFILE_SCHEMA_VERSION),
+                fields = fields,
+            )
+        }
+
+        fun fromJson(json: String): SettingsSchema = fromJson(JSONObject(json))
+    }
+}
+
+/**
+ * Runtime-adjustable settings applied to an active game session without restarting Wine.
+ *
+ * @property frameRateCap Target FPS limit (`0` for unlimited, `15..120` for a cap, `null` unchanged).
+ * @property scaling Host viewport scaling mode (`null` unchanged).
+ */
+data class LiveSettingsPatch(
+    val frameRateCap: Int? = null,
+    val scaling: ScalingMode? = null,
+)
+
+sealed class GameState {
+    object Idle : GameState()
+    data class Preparing(val message: String) : GameState()
+    data class Running(
+        val title: String,
+        val plan: LaunchPlan,
+        val winePid: Int,
+        val socketPath: String,
+    ) : GameState()
+    data class Exited(
+        val title: String,
+        val exitCode: Int?,
+        val abnormal: Boolean,
+        val summary: String,
+        val logDir: File?,
+    ) : GameState()
+    data class Failed(
+        val title: String,
+        val error: String,
+        val logDir: File?,
+    ) : GameState()
+}

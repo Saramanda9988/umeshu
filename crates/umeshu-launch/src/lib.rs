@@ -1,0 +1,1343 @@
+//! 跨平台 Wine 启动方案规划器、校验器与设置模式清单。
+//!
+//! 给定只读游戏事实（[`GameFacts`]）、用户设置（[`GameSettings`]）与宿主设备能力
+//! （[`DeviceCaps`]），纯计算输出确定性的 [`LaunchPlan`]，供 Android/Linux/macOS
+//! 执行器按声明落地文件、注册表和进程参数。
+
+pub mod fonts;
+pub mod graphics;
+pub mod locale;
+pub mod schema;
+pub mod validate;
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fmt;
+use umeshu_profile::{
+    EngineKind, ExecutableArch, GameFacts, GameSettings, GraphicsPath, Orientation,
+    PROFILE_SCHEMA_VERSION, ScalingMode, TouchMode, TriState, UpscalerMode, WindowMode,
+};
+
+pub use schema::{
+    SettingFieldSchema, SettingFieldType, SettingGroup, SettingOption, SettingsSchema,
+    settings_schema,
+};
+pub use validate::validate_plan;
+
+/// `DeviceCaps` 与 `LaunchPlan` 的模式版本号。
+pub const LAUNCH_SCHEMA_VERSION: u32 = 1;
+
+const fn default_launch_schema_version() -> u32 {
+    LAUNCH_SCHEMA_VERSION
+}
+
+/// 宿主操作系统平台。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Platform {
+    /// Android 平台（Bionic Wine + FEX + Turnip/系统 Vulkan）。
+    Android,
+    /// Linux 桌面平台。
+    Linux,
+    /// macOS 桌面平台。
+    Macos,
+}
+
+/// 宿主 CPU 指令集架构。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostArch {
+    /// ARM64 / AArch64。
+    Aarch64,
+    /// x86-64。
+    #[serde(rename = "x86_64")]
+    X86_64,
+}
+
+/// 宿主显示屏幕能力摘要。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DisplayCaps {
+    /// 屏幕物理宽度（像素）。
+    pub width_px: u32,
+    /// 屏幕物理高度（像素）。
+    pub height_px: u32,
+    /// 屏幕最大刷新率（毫赫兹，例如 `60000` 表示 60 Hz）。
+    pub refresh_mhz: u32,
+    /// 屏幕像素密度（DPI）。
+    pub density_dpi: u32,
+}
+
+/// 宿主运行时已暂存或可用的可选组件清单。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AvailableComponents {
+    /// 是否存在 Wine Android 显示驱动（`wineandroid`）。
+    pub wine_android: bool,
+    /// 是否存在 Wine AAudio 音频驱动（`wineaaudio`）。
+    pub wine_aaudio: bool,
+    /// 是否已暂存 `cnc-ddraw` 的 `ddraw.dll`。
+    pub cnc_ddraw: bool,
+    /// 是否已暂存 32 位 DXVK 核心 DLL。
+    pub dxvk_x86: bool,
+    /// 是否已暂存 64 位 DXVK 核心 DLL。
+    pub dxvk_x64: bool,
+    /// 是否已暂存 Mesa Turnip Vulkan ICD。
+    pub turnip: bool,
+    /// 是否已暂存 `libumeshu_vk_loader.so`。
+    pub vk_loader: bool,
+    /// 是否已暂存 32 位 FEX WoW64 翻译器（`libwow64fex.dll`）。
+    pub fex_wow64: bool,
+    /// 是否已暂存 64 位 FEX ARM64EC 翻译器（`libarm64ecfex.dll`）。
+    pub fex_arm64ec: bool,
+}
+
+/// Vulkan 驱动能力探测摘要。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VulkanCaps {
+    /// Vulkan 物理设备名称。
+    pub device_name: String,
+    /// Vulkan API 版本号（编码同 `VK_MAKE_API_VERSION`）。
+    pub api_version: u32,
+    /// 驱动版本号。
+    pub driver_version: u32,
+    /// 是否支持 `shaderInt64`。
+    pub shader_int64: bool,
+    /// 是否支持 Android Hardware Buffer 外部内存扩展。
+    pub external_memory_ahb: bool,
+}
+
+/// 宿主系统字体探测条目。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SystemFontInfo {
+    /// 字体文件在宿主上的绝对路径（例如 `/system/fonts/NotoSansCJK-Regular.ttc`）。
+    pub path: String,
+    /// 字体文件名（例如 `NotoSansCJK-Regular.ttc`）。
+    pub file_name: String,
+    /// 从字体 `name` 表提取出的族名列表。
+    pub families: Vec<String>,
+    /// 是否作为拉丁辅助字体（如 `Roboto-Regular.ttf`）。
+    pub is_latin_fallback: bool,
+}
+
+/// 宿主运行时探测提供的只读设备能力快照。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeviceCaps {
+    /// 模式版本号，固定为 [`LAUNCH_SCHEMA_VERSION`]。
+    #[serde(default = "default_launch_schema_version")]
+    pub schema_version: u32,
+    /// 宿主操作系统平台。
+    pub platform: Platform,
+    /// 宿主 CPU 架构。
+    pub host_arch: HostArch,
+    /// SoC 型号（例如 `SM8550` / `SM8650`）。
+    pub soc_model: String,
+    /// GPU 名称（例如 `Adreno (TM) 740`）。
+    pub gpu: String,
+    /// Android API 等级（桌面平台通常为 `0`）。
+    pub api_level: u32,
+    /// 系统内存页大小（字节，例如 `4096` 或 `16384`）。
+    pub page_size: u64,
+    /// `/dev/kgsl-3d0` 是否可访问。
+    pub kgsl_accessible: bool,
+    /// 显示屏能力信息。
+    pub display: DisplayCaps,
+    /// 已暂存运行时组件可用性。
+    pub available_components: AvailableComponents,
+    /// 系统默认 Vulkan 驱动能力。
+    pub system_vulkan: Option<VulkanCaps>,
+    /// 随包 Turnip Vulkan 驱动能力。
+    pub turnip_vulkan: Option<VulkanCaps>,
+    /// 宿主系统字体列表。
+    pub system_fonts: Vec<SystemFontInfo>,
+}
+
+impl Default for DeviceCaps {
+    fn default() -> Self {
+        Self {
+            schema_version: LAUNCH_SCHEMA_VERSION,
+            platform: Platform::Linux,
+            host_arch: HostArch::X86_64,
+            soc_model: String::new(),
+            gpu: String::new(),
+            api_level: 0,
+            page_size: 4096,
+            kgsl_accessible: false,
+            display: DisplayCaps::default(),
+            available_components: AvailableComponents::default(),
+            system_vulkan: None,
+            turnip_vulkan: None,
+            system_fonts: Vec::new(),
+        }
+    }
+}
+
+/// 暂存文件到 Wine prefix 时的写入方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StageMode {
+    /// 复制文件内容（适用于需要原子替换的 PE DLL）。
+    Copy,
+    /// 优先创建符号链接，失败时回退到复制（适用于只读字体文件）。
+    SymlinkOrCopy,
+}
+
+/// 需要执行器从运行时资产或游戏/系统目录暂存到 prefix 内的文件声明。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageFile {
+    /// 逻辑资产标识（如 `dxvk/x32/d3d9.dll`、`cnc-ddraw/ddraw.dll`、`game_font:...`、`system_font:...`）。
+    pub asset_id: String,
+    /// 目标文件在 prefix 内的相对路径。
+    pub target_in_prefix: String,
+    /// 暂存方式。
+    pub mode: StageMode,
+    /// 资产缺失时是否允许跳过而不中止启动。
+    #[serde(default)]
+    pub optional: bool,
+}
+
+/// 需要执行器直接生成并写入 prefix 内的文本文件声明。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriteFile {
+    /// 目标文件在 prefix 内的相对路径。
+    pub target_in_prefix: String,
+    /// 完整文件内容。
+    pub contents: String,
+    /// 目标文件已存在时是否允许覆盖。
+    pub overwrite: bool,
+}
+
+/// Windows 注册表值类型。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+pub enum RegistryValue {
+    /// `REG_SZ` 字符串值。
+    String(String),
+    /// `REG_DWORD` 32 位无符号整数。
+    Dword(u32),
+    /// `REG_MULTI_SZ` 多字符串数组。
+    MultiSz(Vec<String>),
+}
+
+/// 需要导入到 Wine 注册表的单个键值声明。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegistryEntry {
+    /// 注册表项完整路径（例如 `HKEY_CURRENT_USER\Software\Wine\Drivers`）。
+    pub path: String,
+    /// 值名称。
+    pub name: String,
+    /// 值内容。
+    pub value: RegistryValue,
+}
+
+/// 虚拟桌面尺寸与最大刷新率规划。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayPlan {
+    /// 虚拟桌面宽度（像素）。
+    pub virtual_width: u32,
+    /// 虚拟桌面高度（像素）。
+    pub virtual_height: u32,
+    /// 目标最大刷新率（毫赫兹）。
+    pub max_refresh_mhz: u32,
+}
+
+/// 宿主画面呈现与交互偏好规划。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresentationPlan {
+    /// 画面缩放模式。
+    pub scaling: ScalingMode,
+    /// 超分辨率滤镜。
+    pub upscaler: UpscalerMode,
+    /// 屏幕方向偏好。
+    pub orientation: Orientation,
+    /// 触控输入模式。
+    pub touch_mode: TouchMode,
+}
+
+/// 宿主 `SurfaceView` / 呈现层后端类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceBackendKind {
+    /// CPU 脏区共享内存呈现（GDI / cnc-ddraw）。
+    Cpu,
+    /// Vulkan 交换链呈现（DXVK）。
+    Vulkan,
+}
+
+/// 运行期可动态调节的控制接口描述。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct LiveControlsPlan {
+    /// prefix 内用于实时更新目标帧率的控制文件相对路径。
+    pub target_fps_file: Option<String>,
+    /// 启动时写入控制文件的初始目标帧率（`0` 表示不限帧）。
+    pub initial_target_fps: Option<u32>,
+    /// 当前图形链路是否支持运行期热更新帧率上限。
+    pub supports_live_fps: bool,
+}
+
+/// 由 [`plan`] 生成的完整、确定性、平台无关启动方案。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchPlan {
+    /// 模式版本号，固定为 [`LAUNCH_SCHEMA_VERSION`]。
+    #[serde(default = "default_launch_schema_version")]
+    pub schema_version: u32,
+    /// 目标 Wine prefix 标识符。
+    pub prefix_id: String,
+    /// 最终选定的可执行文件 CPU 架构。
+    pub arch: ExecutableArch,
+    /// 最终选定的图形呈现通路。
+    pub graphics: GraphicsPath,
+    /// 相对游戏根目录的目标主程序路径。
+    pub executable: String,
+    /// 相对游戏根目录的工作目录路径（根目录为 `"."`）。
+    pub working_dir: String,
+    /// 传递给游戏主程序的完整命令行参数列表。
+    pub args: Vec<String>,
+    /// 传给 Wine 进程的字面环境变量映射。
+    pub env: BTreeMap<String, String>,
+    /// 值需要由执行器按 prefix 根目录拼接为绝对路径的环境变量映射。
+    pub prefix_env_paths: BTreeMap<String, String>,
+    /// 需要暂存到 prefix 中的二进制或字体文件列表。
+    pub stage_files: Vec<StageFile>,
+    /// 需要直接写入 prefix 中的配置文件列表。
+    pub write_files: Vec<WriteFile>,
+    /// 需要导入 Wine 注册表的键值列表。
+    pub registry: Vec<RegistryEntry>,
+    /// 启动主程序之前在 Wine prefix 内执行的预处理命令列表。
+    pub pre_commands: Vec<Vec<String>>,
+    /// 虚拟桌面与刷新率规划。
+    pub display: DisplayPlan,
+    /// 宿主呈现与触控规划。
+    pub presentation: PresentationPlan,
+    /// 宿主呈现后端类型。
+    pub surface_backend: SurfaceBackendKind,
+    /// 是否启用 Turnip Vulkan 驱动。
+    pub use_turnip: bool,
+    /// 运行期实时控制通道描述。
+    pub live_controls: LiveControlsPlan,
+    /// 用于判断字体与驱动注册表是否需要重新导入的确定性摘要键。
+    pub font_stamp_key: String,
+    /// 规划过程中产生的非致命告警信息。
+    pub warnings: Vec<String>,
+}
+
+/// 启动方案规划或校验失败错误。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchError {
+    /// 输入对象或启动方案声明了不支持的 `schema_version`。
+    UnsupportedSchemaVersion {
+        /// 出错的组件名称（如 `"game_facts"`、`"game_settings"`、`"device_caps"`、`"launch_plan"`）。
+        component: &'static str,
+        /// 实际传入的版本号。
+        version: u32,
+    },
+    /// 路径字段违反相对路径或边界约束。
+    InvalidPath {
+        /// 字段名。
+        field: String,
+        /// 非法路径值。
+        value: String,
+        /// 拒绝原因。
+        reason: &'static str,
+    },
+    /// 虚拟桌面分辨率无效（宽或高为 0）。
+    InvalidDisplaySize {
+        /// 宽度。
+        width: u32,
+        /// 高度。
+        height: u32,
+    },
+    /// `WINEDLLOVERRIDES` 语法非法。
+    InvalidDllOverrides(String),
+    /// 环境变量键或值非法。
+    InvalidEnvEntry {
+        /// 环境变量名。
+        key: String,
+        /// 拒绝原因。
+        reason: &'static str,
+    },
+    /// 命令行参数非法。
+    InvalidArgument(String),
+    /// prefix 标识非法。
+    InvalidPrefixId(String),
+}
+
+impl fmt::Display for LaunchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedSchemaVersion { component, version } => {
+                write!(f, "unsupported {component} schema_version {version}")
+            }
+            Self::InvalidPath {
+                field,
+                value,
+                reason,
+            } => write!(f, "invalid path for {field} ('{value}'): {reason}"),
+            Self::InvalidDisplaySize { width, height } => {
+                write!(f, "invalid virtual display size {width}x{height}")
+            }
+            Self::InvalidDllOverrides(msg) => write!(f, "invalid WINEDLLOVERRIDES: {msg}"),
+            Self::InvalidEnvEntry { key, reason } => {
+                write!(f, "invalid environment entry '{key}': {reason}")
+            }
+            Self::InvalidArgument(msg) => write!(f, "invalid argument: {msg}"),
+            Self::InvalidPrefixId(id) => write!(f, "invalid prefix_id '{id}'"),
+        }
+    }
+}
+
+impl std::error::Error for LaunchError {}
+
+const DEFAULT_DISABLED_DLLS: &[&str] = &["mscoree", "mshtml", "winemenubuilder.exe"];
+
+/// 合并只读识别事实、用户设置与宿主设备能力，生成并校验确定性的 [`LaunchPlan`]。
+pub fn plan(
+    facts: &GameFacts,
+    settings: &GameSettings,
+    caps: &DeviceCaps,
+) -> Result<LaunchPlan, LaunchError> {
+    if facts.schema_version != PROFILE_SCHEMA_VERSION {
+        return Err(LaunchError::UnsupportedSchemaVersion {
+            component: "game_facts",
+            version: facts.schema_version,
+        });
+    }
+    if settings.schema_version != PROFILE_SCHEMA_VERSION {
+        return Err(LaunchError::UnsupportedSchemaVersion {
+            component: "game_settings",
+            version: settings.schema_version,
+        });
+    }
+    if caps.schema_version != LAUNCH_SCHEMA_VERSION {
+        return Err(LaunchError::UnsupportedSchemaVersion {
+            component: "device_caps",
+            version: caps.schema_version,
+        });
+    }
+
+    let executable = settings
+        .executable
+        .as_deref()
+        .unwrap_or(&facts.primary_executable)
+        .to_string();
+    let working_dir = settings
+        .working_dir
+        .as_deref()
+        .unwrap_or(".")
+        .to_string();
+    let prefix_id = settings
+        .prefix_id
+        .as_deref()
+        .unwrap_or("default")
+        .to_string();
+
+    let arch = resolve_arch(facts, settings);
+    let effective_locale = locale::resolve_locale(facts, settings);
+    let graphics_path = graphics::resolve_graphics_path(facts, settings);
+
+    let mut env = BTreeMap::new();
+    let mut prefix_env_paths = BTreeMap::new();
+    let mut stage_files = Vec::new();
+    let mut write_files = Vec::new();
+    let mut warnings = Vec::new();
+
+    // 1. 区域与代码页环境变量
+    locale::apply_locale_env(effective_locale, &mut env);
+
+    // 2. WINEDEBUG
+    env.insert(
+        "WINEDEBUG".to_string(),
+        settings
+            .wine_debug
+            .clone()
+            .unwrap_or_else(|| "-all,err+all".to_string()),
+    );
+
+    // 3. FEX 翻译器暂存与环境变量（仅 Android ARM64）
+    if caps.platform == Platform::Android && caps.host_arch == HostArch::Aarch64 {
+        apply_android_fex(facts, settings, caps, arch, &mut env, &mut stage_files, &mut warnings);
+    }
+
+    // 4. 图形通路规划（GDI / cnc-ddraw / DXVK）
+    let gfx = graphics::plan_graphics(graphics_path, arch, facts, settings, caps);
+    env.extend(gfx.env);
+    prefix_env_paths.extend(gfx.prefix_env_paths);
+    stage_files.extend(gfx.stage_files);
+    write_files.extend(gfx.write_files);
+    warnings.extend(gfx.warnings);
+
+    // 5. 合并 WINEDLLOVERRIDES：代理 Hook DLL -> 图形后端 DLL -> 用户覆盖 -> 默认禁用项
+    let winedlloverrides = build_winedlloverrides(
+        &facts.proxy_dlls,
+        &gfx.backend_dll_overrides,
+        &settings.dll_overrides,
+    );
+    env.insert("WINEDLLOVERRIDES".to_string(), winedlloverrides);
+
+    // 6. 字体与 Wine 驱动注册表规划
+    let font_plan = fonts::plan_fonts_and_drivers(facts, settings, caps, effective_locale);
+    stage_files.extend(font_plan.stage_files);
+
+    // 7. 组装命令行参数（Unity 专用参数 + 用户附加参数）
+    let args = build_args(facts, settings);
+
+    // 8. 虚拟桌面尺寸与呈现偏好
+    let display = resolve_display_plan(settings, caps);
+    let presentation = PresentationPlan {
+        scaling: settings.scaling,
+        upscaler: settings.upscaler,
+        orientation: settings.orientation,
+        touch_mode: settings.touch_mode,
+    };
+
+    // 9. 用户自定义环境变量覆盖（最后生效）
+    for (key, value) in &settings.env_overrides {
+        prefix_env_paths.remove(key);
+        env.insert(key.clone(), value.clone());
+    }
+
+    let plan = LaunchPlan {
+        schema_version: LAUNCH_SCHEMA_VERSION,
+        prefix_id,
+        arch,
+        graphics: graphics_path,
+        executable,
+        working_dir,
+        args,
+        env,
+        prefix_env_paths,
+        stage_files,
+        write_files,
+        registry: font_plan.registry,
+        pre_commands: Vec::new(),
+        display,
+        presentation,
+        surface_backend: gfx.surface_backend,
+        use_turnip: gfx.use_turnip,
+        live_controls: gfx.live_controls,
+        font_stamp_key: font_plan.font_stamp_key,
+        warnings,
+    };
+
+    validate_plan(&plan)?;
+    Ok(plan)
+}
+
+fn resolve_arch(facts: &GameFacts, settings: &GameSettings) -> ExecutableArch {
+    if let Some(ref custom_exe) = settings.executable
+        && let Some(candidate) = facts
+            .executables
+            .iter()
+            .find(|c| c.rel_path.eq_ignore_ascii_case(custom_exe))
+        && let Some(arch) = candidate.arch
+    {
+        return arch;
+    }
+    facts.arch
+}
+
+fn apply_android_fex(
+    facts: &GameFacts,
+    settings: &GameSettings,
+    caps: &DeviceCaps,
+    arch: ExecutableArch,
+    env: &mut BTreeMap<String, String>,
+    stage_files: &mut Vec<StageFile>,
+    warnings: &mut Vec<String>,
+) {
+    let tso_enabled = match settings.fex_tso {
+        TriState::On => true,
+        TriState::Off => false,
+        TriState::Auto => !matches!(
+            facts.engine,
+            EngineKind::Artemis | EngineKind::Kirikiri | EngineKind::Bgi | EngineKind::CatSystem2
+        ),
+    };
+    env.insert(
+        "FEX_TSOENABLED".to_string(),
+        if tso_enabled { "1" } else { "0" }.to_string(),
+    );
+
+    match settings.fex_x87_reduced_precision {
+        TriState::On => {
+            env.insert("FEX_X87REDUCEDPRECISION".to_string(), "1".to_string());
+        }
+        TriState::Off => {
+            env.insert("FEX_X87REDUCEDPRECISION".to_string(), "0".to_string());
+        }
+        TriState::Auto => {
+            if arch == ExecutableArch::X86 {
+                env.insert("FEX_X87REDUCEDPRECISION".to_string(), "1".to_string());
+            }
+        }
+    }
+
+    if caps.available_components.fex_wow64 {
+        stage_files.push(StageFile {
+            asset_id: "fex/libwow64fex.dll".to_string(),
+            target_in_prefix: "drive_c/windows/system32/xtajit.dll".to_string(),
+            mode: StageMode::Copy,
+            optional: arch != ExecutableArch::X86,
+        });
+    } else if arch == ExecutableArch::X86 {
+        warnings.push("FEX WoW64 translator (libwow64fex.dll) is not staged".to_string());
+    }
+
+    if caps.available_components.fex_arm64ec {
+        stage_files.push(StageFile {
+            asset_id: "fex/libarm64ecfex.dll".to_string(),
+            target_in_prefix: "drive_c/windows/system32/xtajit64.dll".to_string(),
+            mode: StageMode::Copy,
+            optional: arch != ExecutableArch::X64,
+        });
+    } else if arch == ExecutableArch::X64 {
+        warnings.push("FEX ARM64EC translator (libarm64ecfex.dll) is not staged".to_string());
+    }
+}
+
+fn build_winedlloverrides(
+    proxy_dlls: &[String],
+    backend_overrides: &[(String, String)],
+    user_overrides: &BTreeMap<String, String>,
+) -> String {
+    let mut ordered: Vec<(String, String)> = Vec::new();
+    let upsert = |list: &mut Vec<(String, String)>, raw_name: &str, raw_mode: &str| {
+        let name = raw_name.trim().to_ascii_lowercase();
+        let mode = raw_mode.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        if let Some((_, existing)) = list.iter_mut().find(|(n, _)| n == &name) {
+            *existing = mode;
+        } else {
+            list.push((name, mode));
+        }
+    };
+
+    for proxy in proxy_dlls {
+        upsert(&mut ordered, proxy, "n,b");
+    }
+    for (dll, mode) in backend_overrides {
+        upsert(&mut ordered, dll, mode);
+    }
+    for (dll, mode) in user_overrides {
+        upsert(&mut ordered, dll, mode);
+    }
+
+    let user_lower_keys: Vec<String> = user_overrides
+        .keys()
+        .map(|k| k.trim().to_ascii_lowercase())
+        .collect();
+
+    let mut disabled = Vec::new();
+    for &default_disabled in DEFAULT_DISABLED_DLLS {
+        if !user_lower_keys.iter().any(|k| k == default_disabled) {
+            ordered.retain(|(n, _)| n != default_disabled);
+            disabled.push(default_disabled);
+        }
+    }
+
+    let mut parts: Vec<String> = ordered
+        .into_iter()
+        .map(|(name, mode)| format!("{name}={mode}"))
+        .collect();
+    if !disabled.is_empty() {
+        parts.push(format!("{}=d", disabled.join(",")));
+    }
+    parts.join(";")
+}
+
+fn build_args(facts: &GameFacts, settings: &GameSettings) -> Vec<String> {
+    let mut args = Vec::new();
+
+    if matches!(
+        facts.engine,
+        EngineKind::UnityMono | EngineKind::UnityIl2Cpp
+    ) {
+        if !settings
+            .extra_args
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case("-force-d3d11"))
+        {
+            args.push("-force-d3d11".to_string());
+        }
+
+        if let Some(res) = settings.game_resolution
+            && res.width > 0
+            && res.height > 0
+            && !settings.extra_args.iter().any(|a| {
+                a.eq_ignore_ascii_case("-screen-width") || a.eq_ignore_ascii_case("-screen-height")
+            })
+        {
+            args.push("-screen-width".to_string());
+            args.push(res.width.to_string());
+            args.push("-screen-height".to_string());
+            args.push(res.height.to_string());
+        }
+
+        if !settings
+            .extra_args
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case("-screen-fullscreen"))
+        {
+            match settings.window_mode {
+                WindowMode::Auto => {}
+                WindowMode::Windowed => {
+                    args.push("-screen-fullscreen".to_string());
+                    args.push("0".to_string());
+                }
+                WindowMode::Fullscreen => {
+                    args.push("-screen-fullscreen".to_string());
+                    args.push("1".to_string());
+                }
+            }
+        }
+    }
+
+    args.extend(settings.extra_args.iter().cloned());
+    args
+}
+
+fn resolve_display_plan(settings: &GameSettings, caps: &DeviceCaps) -> DisplayPlan {
+    let (virtual_width, virtual_height) = if let Some(res) = settings.virtual_desktop {
+        (res.width, res.height)
+    } else if caps.display.width_px > 0 && caps.display.height_px > 0 {
+        let land_w = caps.display.width_px.max(caps.display.height_px);
+        let land_h = caps.display.width_px.min(caps.display.height_px);
+        (land_w.max(1920), land_h.max(1080))
+    } else {
+        (1920, 1080)
+    };
+
+    let max_refresh_mhz = if caps.display.refresh_mhz > 0 {
+        caps.display.refresh_mhz
+    } else {
+        60_000
+    };
+
+    DisplayPlan {
+        virtual_width,
+        virtual_height,
+        max_refresh_mhz,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    use umeshu_profile::{
+        AudioDriver, BundledConfigs, ExecutableCandidate, FontSmoothing, GraphicsOverride,
+        Resolution, TextLocale,
+    };
+
+    fn android_caps() -> DeviceCaps {
+        DeviceCaps {
+            schema_version: LAUNCH_SCHEMA_VERSION,
+            platform: Platform::Android,
+            host_arch: HostArch::Aarch64,
+            soc_model: "SM8550".to_string(),
+            gpu: "Adreno (TM) 740".to_string(),
+            api_level: 34,
+            page_size: 4096,
+            kgsl_accessible: true,
+            display: DisplayCaps {
+                width_px: 1080,
+                height_px: 2400,
+                refresh_mhz: 120_000,
+                density_dpi: 440,
+            },
+            available_components: AvailableComponents {
+                wine_android: true,
+                wine_aaudio: true,
+                cnc_ddraw: true,
+                dxvk_x86: true,
+                dxvk_x64: true,
+                turnip: true,
+                vk_loader: true,
+                fex_wow64: true,
+                fex_arm64ec: true,
+            },
+            system_vulkan: Some(VulkanCaps {
+                device_name: "Adreno (TM) 740".to_string(),
+                api_version: 0x0040_3000,
+                driver_version: 1,
+                shader_int64: false,
+                external_memory_ahb: true,
+            }),
+            turnip_vulkan: Some(VulkanCaps {
+                device_name: "Turnip Adreno (TM) 740".to_string(),
+                api_version: 0x0040_3000,
+                driver_version: 2,
+                shader_int64: true,
+                external_memory_ahb: true,
+            }),
+            system_fonts: vec![
+                SystemFontInfo {
+                    path: "/system/fonts/Roboto-Regular.ttf".to_string(),
+                    file_name: "Roboto-Regular.ttf".to_string(),
+                    families: vec!["Roboto".to_string()],
+                    is_latin_fallback: true,
+                },
+                SystemFontInfo {
+                    path: "/system/fonts/NotoSansCJK-Regular.ttc".to_string(),
+                    file_name: "NotoSansCJK-Regular.ttc".to_string(),
+                    families: vec![
+                        "Noto Sans CJK JP".to_string(),
+                        "Noto Sans CJK SC".to_string(),
+                        "Noto Sans CJK TC".to_string(),
+                    ],
+                    is_latin_fallback: false,
+                },
+            ],
+        }
+    }
+
+    fn base_facts(engine: EngineKind, arch: ExecutableArch, graphics: GraphicsPath) -> GameFacts {
+        GameFacts {
+            schema_version: PROFILE_SCHEMA_VERSION,
+            primary_executable: "game.exe".to_string(),
+            executables: vec![
+                ExecutableCandidate {
+                    rel_path: "game.exe".to_string(),
+                    arch: Some(arch),
+                    score: 60,
+                },
+                ExecutableCandidate {
+                    rel_path: "bin/alt64.exe".to_string(),
+                    arch: Some(ExecutableArch::X64),
+                    score: 10,
+                },
+            ],
+            arch,
+            engine,
+            detected_locale: TextLocale::JapaneseShiftJis,
+            recommended_graphics: graphics,
+            proxy_dlls: vec!["version".to_string()],
+            bundled_fonts: vec!["fonts/My Custom Font.ttf".to_string()],
+            bundled_configs: BundledConfigs::default(),
+            disc_images: vec![],
+        }
+    }
+
+    #[test]
+    fn plans_gdi_dirty_surface() {
+        let facts = base_facts(
+            EngineKind::GenericWindows,
+            ExecutableArch::X86,
+            GraphicsPath::GdiDirtySurface,
+        );
+        let plan = plan(&facts, &GameSettings::default(), &android_caps()).unwrap();
+        assert_eq!(plan.graphics, GraphicsPath::GdiDirtySurface);
+        assert_eq!(plan.surface_backend, SurfaceBackendKind::Cpu);
+        assert!(!plan.use_turnip);
+        assert!(!plan.live_controls.supports_live_fps);
+        assert_eq!(
+            plan.env.get("WINEDLLOVERRIDES").map(String::as_str),
+            Some("version=n,b;mscoree,mshtml,winemenubuilder.exe=d")
+        );
+        assert_eq!(plan.env.get("FEX_TSOENABLED").map(String::as_str), Some("1"));
+        assert_eq!(
+            plan.env.get("FEX_X87REDUCEDPRECISION").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(plan.display.virtual_width, 2400);
+        assert_eq!(plan.display.virtual_height, 1080);
+        assert_eq!(plan.display.max_refresh_mhz, 120_000);
+    }
+
+    #[test]
+    fn plans_cnc_ddraw_without_and_with_bundled_ini_and_overrides() {
+        // 1. 无随包 ddraw.ini
+        let facts = base_facts(
+            EngineKind::Kirikiri,
+            ExecutableArch::X86,
+            GraphicsPath::CncDdraw,
+        );
+        let settings = GameSettings {
+            frame_rate_cap: Some(45),
+            window_mode: WindowMode::Fullscreen,
+            game_resolution: Some(Resolution {
+                width: 1280,
+                height: 720,
+            }),
+            ..GameSettings::default()
+        };
+        let p = plan(&facts, &settings, &android_caps()).unwrap();
+        assert_eq!(p.graphics, GraphicsPath::CncDdraw);
+        assert_eq!(p.surface_backend, SurfaceBackendKind::Cpu);
+        assert_eq!(p.env.get("FEX_TSOENABLED").map(String::as_str), Some("0"));
+        assert_eq!(
+            p.env.get("WINEDLLOVERRIDES").map(String::as_str),
+            Some("version=n,b;ddraw=n,b;mscoree,mshtml,winemenubuilder.exe=d")
+        );
+        assert!(
+            p.stage_files
+                .iter()
+                .any(|s| s.asset_id == "cnc-ddraw/ddraw.dll"
+                    && s.target_in_prefix == "umeshu-overrides/ddraw.dll")
+        );
+        assert!(
+            p.stage_files
+                .iter()
+                .any(|s| s.asset_id == "cnc-ddraw/ddraw.dll"
+                    && s.target_in_prefix == "drive_c/windows/syswow64/ddraw.dll")
+        );
+        let ini = p
+            .write_files
+            .iter()
+            .find(|w| w.target_in_prefix == "umeshu-overrides/ddraw.ini")
+            .expect("ddraw.ini must be written");
+        assert!(ini.contents.contains("maxfps=45"));
+        assert!(ini.contents.contains("singlecpu=false"));
+        assert!(ini.contents.contains("windowed=false"));
+        assert!(ini.contents.contains("fullscreen=true"));
+        assert!(ini.contents.contains("width=1280"));
+        assert!(ini.contents.contains("height=720"));
+        assert!(
+            p.write_files
+                .iter()
+                .any(|w| w.target_in_prefix == "drive_c/windows/syswow64/ddraw.ini")
+        );
+
+        // 2. 带随包 ddraw.ini，且不限帧 (0)，确保补全 singlecpu=false 并更新 maxfps=0
+        let mut facts_with_ini = facts;
+        facts_with_ini.bundled_configs = BundledConfigs {
+            has_ddraw_ini: true,
+            has_dxvk_conf: false,
+            ddraw_ini_content: Some("[ddraw]\nrenderer=gdi\nmaxfps=60\n".to_string()),
+        };
+        let settings_unlim = GameSettings {
+            frame_rate_cap: Some(0),
+            ..GameSettings::default()
+        };
+        let p2 = plan(&facts_with_ini, &settings_unlim, &android_caps()).unwrap();
+        let ini2 = p2
+            .write_files
+            .iter()
+            .find(|w| w.target_in_prefix == "umeshu-overrides/ddraw.ini")
+            .unwrap();
+        assert!(ini2.contents.contains("singlecpu=false"));
+        assert!(ini2.contents.contains("maxfps=0"));
+        assert!(ini2.contents.contains("renderer=gdi"));
+    }
+
+    #[test]
+    fn plans_dxvk_turnip_modes_fps_and_conf_overrides() {
+        let facts = base_facts(
+            EngineKind::UnityIl2Cpp,
+            ExecutableArch::X64,
+            GraphicsPath::DxvkVulkan,
+        );
+        let mut dxvk_overrides = BTreeMap::new();
+        dxvk_overrides.insert("dxgi.syncInterval".to_string(), "0".to_string());
+        dxvk_overrides.insert("dxvk.latencySleep".to_string(), "True".to_string());
+
+        let settings = GameSettings {
+            frame_rate_cap: Some(30),
+            dxvk_conf_overrides: dxvk_overrides,
+            game_resolution: Some(Resolution {
+                width: 1920,
+                height: 1080,
+            }),
+            window_mode: WindowMode::Windowed,
+            ..GameSettings::default()
+        };
+
+        let p = plan(&facts, &settings, &android_caps()).unwrap();
+        assert_eq!(p.surface_backend, SurfaceBackendKind::Vulkan);
+        assert!(p.use_turnip);
+        assert_eq!(p.env.get("TU_DEBUG").map(String::as_str), Some("sysmem,noubwc"));
+        assert_eq!(p.env.get("UMESHU_TARGET_FPS").map(String::as_str), Some("30"));
+        assert_eq!(p.env.get("DXVK_LOG_PATH").map(String::as_str), Some("none"));
+        assert_eq!(p.env.get("DXVK_LOG_LEVEL").map(String::as_str), Some("warn"));
+        assert_eq!(
+            p.prefix_env_paths.get("DXVK_CONFIG_FILE").map(String::as_str),
+            Some("dxvk.conf")
+        );
+        assert_eq!(
+            p.prefix_env_paths
+                .get("DXVK_STATE_CACHE_PATH")
+                .map(String::as_str),
+            Some("dxvk-cache")
+        );
+        assert_eq!(
+            p.prefix_env_paths
+                .get("MESA_SHADER_CACHE_DIR")
+                .map(String::as_str),
+            Some("mesa-cache")
+        );
+        assert_eq!(
+            p.prefix_env_paths
+                .get("UMESHU_TARGET_FPS_FILE")
+                .map(String::as_str),
+            Some("umeshu-target-fps")
+        );
+        assert!(p.live_controls.supports_live_fps);
+        assert_eq!(p.live_controls.initial_target_fps, Some(30));
+        assert_eq!(
+            p.args,
+            vec![
+                "-force-d3d11",
+                "-screen-width",
+                "1920",
+                "-screen-height",
+                "1080",
+                "-screen-fullscreen",
+                "0"
+            ]
+        );
+        // X64 自动模式下不设置 FEX_X87REDUCEDPRECISION
+        assert!(!p.env.contains_key("FEX_X87REDUCEDPRECISION"));
+
+        let conf = p
+            .write_files
+            .iter()
+            .find(|w| w.target_in_prefix == "dxvk.conf")
+            .unwrap();
+        assert!(conf.contents.starts_with("# umeshu-managed-v2\n"));
+        assert!(conf.contents.contains("d3d9.maxFrameRate = 0\n"));
+        assert!(conf.contents.contains("dxvk.latencySleep = True\n"));
+        assert!(conf.contents.contains("dxgi.syncInterval = 0\n"));
+
+        let fps_file = p
+            .write_files
+            .iter()
+            .find(|w| w.target_in_prefix == "umeshu-target-fps")
+            .unwrap();
+        assert_eq!(fps_file.contents, "30\n");
+
+        // Turnip Off 关闭 Turnip 与 live_controls
+        let p_off = plan(
+            &facts,
+            &GameSettings {
+                turnip: TriState::Off,
+                ..GameSettings::default()
+            },
+            &android_caps(),
+        )
+        .unwrap();
+        assert!(!p_off.use_turnip);
+        assert!(!p_off.live_controls.supports_live_fps);
+        assert!(!p_off.env.contains_key("TU_DEBUG"));
+
+        // Turnip On 在组件缺失时强制开启并发出告警
+        let mut no_turnip_caps = android_caps();
+        no_turnip_caps.available_components.turnip = false;
+        let p_forced = plan(
+            &facts,
+            &GameSettings {
+                turnip: TriState::On,
+                turnip_debug: Some("sysmem".to_string()),
+                frame_rate_cap: Some(0),
+                ..GameSettings::default()
+            },
+            &no_turnip_caps,
+        )
+        .unwrap();
+        assert!(p_forced.use_turnip);
+        assert_eq!(
+            p_forced.env.get("TU_DEBUG").map(String::as_str),
+            Some("sysmem")
+        );
+        assert_eq!(
+            p_forced.env.get("UMESHU_TARGET_FPS").map(String::as_str),
+            Some("0")
+        );
+        assert!(p_forced.warnings.iter().any(|w| w.contains("turnip=on")));
+    }
+
+    #[test]
+    fn resolves_virtual_desktop_auto_and_fixed() {
+        let facts = base_facts(
+            EngineKind::Kirikiri,
+            ExecutableArch::X86,
+            GraphicsPath::CncDdraw,
+        );
+        // 小屏幕自动钳位到最小 1920x1080
+        let mut small_caps = android_caps();
+        small_caps.display = DisplayCaps {
+            width_px: 720,
+            height_px: 1280,
+            refresh_mhz: 0,
+            density_dpi: 320,
+        };
+        let auto_plan = plan(&facts, &GameSettings::default(), &small_caps).unwrap();
+        assert_eq!(auto_plan.display.virtual_width, 1920);
+        assert_eq!(auto_plan.display.virtual_height, 1080);
+        assert_eq!(auto_plan.display.max_refresh_mhz, 60_000);
+
+        // 显式指定 1280x720
+        let fixed_plan = plan(
+            &facts,
+            &GameSettings {
+                virtual_desktop: Some(Resolution {
+                    width: 1280,
+                    height: 720,
+                }),
+                ..GameSettings::default()
+            },
+            &android_caps(),
+        )
+        .unwrap();
+        assert_eq!(fixed_plan.display.virtual_width, 1280);
+        assert_eq!(fixed_plan.display.virtual_height, 720);
+    }
+
+    #[test]
+    fn generates_font_registry_for_all_locales_and_smoothing() {
+        let facts = base_facts(
+            EngineKind::Kirikiri,
+            ExecutableArch::X86,
+            GraphicsPath::CncDdraw,
+        );
+        for (locale, expected_lc, expected_ui_family) in [
+            (
+                TextLocale::JapaneseShiftJis,
+                "ja_JP.UTF-8",
+                "Noto Sans CJK JP",
+            ),
+            (
+                TextLocale::SimplifiedChineseGbk,
+                "zh_CN.UTF-8",
+                "Noto Sans CJK SC",
+            ),
+            (
+                TextLocale::TraditionalChineseBig5,
+                "zh_TW.UTF-8",
+                "Noto Sans CJK TC",
+            ),
+            (TextLocale::Utf8, "en_US.UTF-8", "Noto Sans CJK SC"),
+        ] {
+            let mut font_map = BTreeMap::new();
+            font_map.insert("MS Gothic".to_string(), "Custom Gothic".to_string());
+            let settings = GameSettings {
+                text_locale: Some(locale),
+                font_map,
+                font_smoothing: FontSmoothing::On,
+                audio_driver: AudioDriver::Disabled,
+                ..GameSettings::default()
+            };
+            let p = plan(&facts, &settings, &android_caps()).unwrap();
+            assert_eq!(p.env.get("LC_ALL").map(String::as_str), Some(expected_lc));
+            assert_eq!(p.env.get("LANG").map(String::as_str), Some(expected_lc));
+
+            // 验证 MS Shell Dlg 使用对应区域的 UI 族名
+            let ui_sub = p
+                .registry
+                .iter()
+                .find(|r| r.path.ends_with("FontSubstitutes") && r.name == "MS Shell Dlg")
+                .expect("MS Shell Dlg substitute");
+            assert_eq!(ui_sub.value, RegistryValue::String(expected_ui_family.to_string()));
+
+            // 验证用户 font_map 生效
+            let ms_gothic = p
+                .registry
+                .iter()
+                .find(|r| r.path.ends_with("FontSubstitutes") && r.name == "MS Gothic")
+                .expect("MS Gothic substitute");
+            assert_eq!(ms_gothic.value, RegistryValue::String("Custom Gothic".to_string()));
+
+            // 验证 FontLink\SystemLink 为 MultiSz
+            let link = p
+                .registry
+                .iter()
+                .find(|r| r.path.ends_with("SystemLink") && r.name == "Roboto")
+                .expect("Roboto system link");
+            assert!(matches!(link.value, RegistryValue::MultiSz(ref v) if !v.is_empty()));
+
+            // 验证字形平滑与音频禁用注册表项
+            assert!(p.registry.iter().any(|r| {
+                r.path.ends_with("Desktop")
+                    && r.name == "FontSmoothingType"
+                    && r.value == RegistryValue::Dword(2)
+            }));
+            assert!(p.registry.iter().any(|r| {
+                r.path.ends_with("Drivers")
+                    && r.name == "Audio"
+                    && r.value == RegistryValue::String(String::new())
+            }));
+            assert!(p.registry.iter().any(|r| {
+                r.path.ends_with("Drivers")
+                    && r.name == "Graphics"
+                    && r.value == RegistryValue::String("android".to_string())
+            }));
+        }
+    }
+
+    #[test]
+    fn desktop_linux_skips_fex_turnip_and_android_driver() {
+        let facts = base_facts(
+            EngineKind::Artemis,
+            ExecutableArch::X86,
+            GraphicsPath::DxvkVulkan,
+        );
+        let linux_caps = DeviceCaps {
+            platform: Platform::Linux,
+            host_arch: HostArch::X86_64,
+            available_components: AvailableComponents {
+                dxvk_x86: true,
+                turnip: true,
+                vk_loader: true,
+                ..AvailableComponents::default()
+            },
+            ..DeviceCaps::default()
+        };
+        let p = plan(&facts, &GameSettings::default(), &linux_caps).unwrap();
+        assert!(!p.env.contains_key("FEX_TSOENABLED"));
+        assert!(!p.env.contains_key("FEX_X87REDUCEDPRECISION"));
+        assert!(!p.use_turnip);
+        assert!(!p.env.contains_key("TU_DEBUG"));
+        assert!(
+            !p.registry
+                .iter()
+                .any(|r| r.path.ends_with("Drivers") && r.name == "Graphics")
+        );
+    }
+
+    #[test]
+    fn selects_custom_executable_arch_and_respects_user_disabled_override() {
+        let facts = base_facts(
+            EngineKind::GenericWindows,
+            ExecutableArch::X86,
+            GraphicsPath::CncDdraw,
+        );
+        let mut dll_overrides = BTreeMap::new();
+        dll_overrides.insert("mscoree".to_string(), "n,b".to_string());
+        let settings = GameSettings {
+            executable: Some("bin/alt64.exe".to_string()),
+            graphics_override: GraphicsOverride::Dxvk,
+            dll_overrides,
+            ..GameSettings::default()
+        };
+        let p = plan(&facts, &settings, &android_caps()).unwrap();
+        assert_eq!(p.executable, "bin/alt64.exe");
+        assert_eq!(p.arch, ExecutableArch::X64);
+        assert_eq!(p.graphics, GraphicsPath::DxvkVulkan);
+        let overrides = p.env.get("WINEDLLOVERRIDES").unwrap();
+        assert!(overrides.contains("mscoree=n,b"));
+        assert!(overrides.ends_with("mshtml,winemenubuilder.exe=d"));
+    }
+
+    #[test]
+    fn validate_plan_rejects_traversal_bad_overrides_zero_resolution_and_nul() {
+        let facts = base_facts(
+            EngineKind::Kirikiri,
+            ExecutableArch::X86,
+            GraphicsPath::CncDdraw,
+        );
+        let valid = plan(&facts, &GameSettings::default(), &android_caps()).unwrap();
+
+        // 1. 路径穿越
+        let mut bad_exe = valid.clone();
+        bad_exe.executable = "../escape.exe".to_string();
+        assert!(matches!(
+            validate_plan(&bad_exe),
+            Err(LaunchError::InvalidPath { .. })
+        ));
+
+        let mut abs_stage = valid.clone();
+        abs_stage.stage_files.push(StageFile {
+            asset_id: "x".to_string(),
+            target_in_prefix: "/etc/passwd".to_string(),
+            mode: StageMode::Copy,
+            optional: false,
+        });
+        assert!(matches!(
+            validate_plan(&abs_stage),
+            Err(LaunchError::InvalidPath { .. })
+        ));
+
+        let mut bad_prefix_env = valid.clone();
+        bad_prefix_env
+            .prefix_env_paths
+            .insert("DXVK_CONFIG_FILE".to_string(), "../dxvk.conf".to_string());
+        assert!(matches!(
+            validate_plan(&bad_prefix_env),
+            Err(LaunchError::InvalidPath { .. })
+        ));
+
+        // 2. 零分辨率
+        let mut zero_res = valid.clone();
+        zero_res.display.virtual_width = 0;
+        assert!(matches!(
+            validate_plan(&zero_res),
+            Err(LaunchError::InvalidDisplaySize { .. })
+        ));
+
+        // 3. 非法 WINEDLLOVERRIDES
+        let mut bad_dll = valid.clone();
+        bad_dll
+            .env
+            .insert("WINEDLLOVERRIDES".to_string(), "ddraw=invalid_mode".to_string());
+        assert!(matches!(
+            validate_plan(&bad_dll),
+            Err(LaunchError::InvalidDllOverrides(_))
+        ));
+
+        // 4. 空环境变量键与 NUL 字节
+        let mut empty_key = valid.clone();
+        empty_key.env.insert(String::new(), "val".to_string());
+        assert!(matches!(
+            validate_plan(&empty_key),
+            Err(LaunchError::InvalidEnvEntry { .. })
+        ));
+
+        let mut nul_arg = valid.clone();
+        nul_arg.args.push("bad\0arg".to_string());
+        assert!(matches!(
+            validate_plan(&nul_arg),
+            Err(LaunchError::InvalidArgument(_))
+        ));
+
+        // 5. 未知 schema_version
+        let mut bad_ver = valid;
+        bad_ver.schema_version = 99;
+        assert!(matches!(
+            validate_plan(&bad_ver),
+            Err(LaunchError::UnsupportedSchemaVersion { version: 99, .. })
+        ));
+    }
+
+    #[test]
+    fn settings_schema_matches_every_game_settings_field() {
+        let schema = settings_schema();
+        assert_eq!(schema.schema_version, PROFILE_SCHEMA_VERSION);
+
+        let schema_keys: BTreeSet<String> = schema.fields.iter().map(|f| f.key.clone()).collect();
+        assert_eq!(
+            schema_keys.len(),
+            schema.fields.len(),
+            "duplicate keys in settings_schema()"
+        );
+
+        let serialized = serde_json::to_value(GameSettings::default()).unwrap();
+        let settings_keys: BTreeSet<String> = serialized
+            .as_object()
+            .unwrap()
+            .keys()
+            .filter(|k| k.as_str() != "schema_version")
+            .cloned()
+            .collect();
+
+        assert_eq!(schema_keys, settings_keys);
+
+        // 验证默认值与 GameSettings::default() 一致
+        let obj = serialized.as_object().unwrap();
+        for field in &schema.fields {
+            assert_eq!(
+                &field.default_value,
+                obj.get(&field.key).unwrap(),
+                "default_value mismatch for {}",
+                field.key
+            );
+        }
+
+        // 确保整体可序列化为 JSON
+        let json = serde_json::to_string(&schema).unwrap();
+        assert!(json.contains("\"frame_rate_cap\""));
+    }
+}

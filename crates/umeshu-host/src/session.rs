@@ -1,6 +1,6 @@
 //! 主窗口的 Surface 生命周期、输入映射与控制消息。
 
-use crate::geometry::{Letterbox, Rect, Size};
+use crate::geometry::{Letterbox, Rect, ScalingMode, Size};
 use crate::transport::PeerInfo;
 use umeshu_protocol::{
     InputEventKind, InputEventPayload, LifecycleCmdPayload, LifecycleCommand,
@@ -87,6 +87,7 @@ pub enum AckDisposition {
 pub struct HostSession {
     content_size: Size,
     view_size: Size,
+    scaling_mode: ScalingMode,
     letterbox: Option<Letterbox>,
     current_generation: u32,
     lifecycle_epoch: u32,
@@ -102,6 +103,7 @@ impl HostSession {
         Self {
             content_size,
             view_size: Size::default(),
+            scaling_mode: ScalingMode::Fit,
             letterbox: None,
             current_generation: 0,
             lifecycle_epoch: 0,
@@ -115,14 +117,32 @@ impl HostSession {
     /// 更新视图尺寸，返回内容在视图中的目标矩形。
     pub fn set_view_size(&mut self, view_size: Size) -> Option<Rect> {
         self.view_size = view_size;
-        self.letterbox = Letterbox::fit(self.content_size, view_size);
+        self.letterbox = Letterbox::layout(self.content_size, self.view_size, self.scaling_mode);
         self.letterbox.map(|lb| lb.dst_rect())
     }
 
-    /// 更新游戏内容尺寸，并按当前视图重新计算目标矩形。
+    /// 更新游戏内容尺寸，并按当前视图与缩放模式重新计算目标矩形。
     pub fn set_content_size(&mut self, content_size: Size) -> Option<Rect> {
         self.content_size = content_size;
-        self.set_view_size(self.view_size)
+        self.letterbox = Letterbox::layout(self.content_size, self.view_size, self.scaling_mode);
+        self.letterbox.map(|lb| lb.dst_rect())
+    }
+
+    /// 更新视口缩放模式；当视图尺寸非空时按新模式重算目标矩形。
+    pub fn set_scaling_mode(&mut self, mode: ScalingMode) -> Option<Rect> {
+        self.scaling_mode = mode;
+        if self.view_size.is_empty() {
+            self.letterbox = None;
+            return None;
+        }
+        self.letterbox = Letterbox::layout(self.content_size, self.view_size, self.scaling_mode);
+        self.letterbox.map(|lb| lb.dst_rect())
+    }
+
+    /// 返回当前使用的视口缩放模式。
+    #[must_use]
+    pub const fn scaling_mode(&self) -> ScalingMode {
+        self.scaling_mode
     }
 
     /// 将视图触点映射为内容像素坐标和色块编号；黑边上的点钳制到内容边缘。
@@ -637,6 +657,87 @@ mod tests {
                 generation: 2,
                 producer: GDI,
                 delivery_mode: MODE
+            }
+        );
+    }
+
+    #[test]
+    fn live_scaling_mode_switching_updates_rect_and_touch_mapping() {
+        let mut session = HostSession::new(Size::new(640, 480));
+        assert_eq!(session.scaling_mode(), ScalingMode::Fit);
+        // 视图尚未就绪时切换模式仅记录设置，不产出矩形
+        assert_eq!(session.set_scaling_mode(ScalingMode::Integer), None);
+        assert_eq!(session.scaling_mode(), ScalingMode::Integer);
+
+        // 首次设置视图即按 Integer 生效（2x 居中）
+        let int_rect = session.set_view_size(Size::new(2400, 1080)).unwrap();
+        assert_eq!(
+            int_rect,
+            Rect {
+                x: 560,
+                y: 60,
+                width: 1280,
+                height: 960,
+            }
+        );
+        assert_eq!(
+            session.map_touch(560.0 + 640.0, 60.0 + 480.0),
+            Some((320, 240, 10))
+        );
+
+        // 运行期切换到 Stretch，铺满整屏并按非对称倍率映射触控
+        let stretch_rect = session.set_scaling_mode(ScalingMode::Stretch).unwrap();
+        assert_eq!(session.scaling_mode(), ScalingMode::Stretch);
+        assert_eq!(
+            stretch_rect,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 2400,
+                height: 1080,
+            }
+        );
+        assert_eq!(session.map_touch(600.0, 270.0), Some((160, 120, 5)));
+        assert_eq!(session.map_touch(2399.0, 1079.0), Some((639, 479, 15)));
+
+        // 运行期切回 Fit，保持 4:3 等比适配
+        let fit_rect = session.set_scaling_mode(ScalingMode::Fit).unwrap();
+        assert_eq!(session.scaling_mode(), ScalingMode::Fit);
+        assert_eq!(
+            fit_rect,
+            Rect {
+                x: 480,
+                y: 0,
+                width: 1440,
+                height: 1080,
+            }
+        );
+        assert_eq!(session.map_touch(480.0, 0.0), Some((0, 0, 0)));
+
+        // Integer 模式下更新内容尺寸按 1x 整数倍重算；视图小于内容时自动回退到 Fit
+        assert_eq!(
+            session.set_scaling_mode(ScalingMode::Integer),
+            Some(int_rect)
+        );
+        let one_x_rect = session.set_content_size(Size::new(1920, 1080)).unwrap();
+        assert_eq!(
+            one_x_rect,
+            Rect {
+                x: 240,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            }
+        );
+        // 缩小视图使宽和高小于内容，确认回退 Fit 不裁剪
+        let fallback_rect = session.set_view_size(Size::new(1280, 720)).unwrap();
+        assert_eq!(
+            fallback_rect,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
             }
         );
     }

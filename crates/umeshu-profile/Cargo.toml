@@ -1,6 +1,6 @@
 [package]
 name = "umeshu-profile"
-description = "Game fingerprinting and zero-configuration launch profiles"
+description = "Game fingerprinting, versioned facts, and user launch settings"
 version.workspace = true
 edition.workspace = true
 license-file.workspace = true
@@ -8,6 +8,10 @@ publish.workspace = true
 
 [lib]
 crate-type = ["rlib"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

@@ -1,413 +1,29 @@
-//! 游戏指纹识别与零配置启动参数。
+//! 游戏指纹识别、版本化事实对象与用户启动设置。
 //!
-//! 输入是游戏目录，输出是一份启动配置：主程序、32/64 位、代码页、DLL Override、
-//! 启动参数、字体替换、FEX 选项等。规则尽量以数据形式维护，便于按游戏积累。
+//! 本 crate 将目录扫描得到的只读事实（[`GameFacts`]）与用户可编辑设置（[`GameSettings`]）
+//! 明确拆分，并提供旧版 `LaunchProfile` JSON 的无损迁移能力（[`migrate_legacy_profile_json`]）。
 //!
-//! 只做纯计算与文件读取，不依赖 Android，可以在桌面上直接测试。
+//! 只做纯计算与文件读取，不依赖 Android，可在桌面环境直接运行单元测试。
 
-use std::fs;
-use std::io::Read;
-use std::path::{Path, PathBuf};
+mod detect;
+mod migrate;
+mod types;
 
-/// 目标可执行文件的 CPU 架构。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExecutableArch {
-    /// 32 位 x86（PE Machine `0x014c`，在 Wine 11 新式 WoW64 + `libwow64fex.dll` 下运行）。
-    X86,
-    /// 64 位 x86_64（PE Machine `0x8664`，在 Wine 11 ARM64EC + `libarm64ecfex.dll` 下运行）。
-    X64,
-}
-
-/// 非 Unicode 32 位程序所需的系统区域与多字节代码页。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TextLocale {
-    /// 日文原版视觉小说（Shift-JIS / CP932）。
-    JapaneseShiftJis,
-    /// 简体中文汉化补丁或国产作品（GBK / CP936）。
-    SimplifiedChineseGbk,
-    /// 现代引擎（如 Unity）默认 UTF-8。
-    Utf8,
-}
-
-impl TextLocale {
-    /// 返回传递给 Wine 进程的 `LC_ALL` 环境变量值。
-    #[must_use]
-    pub const fn wine_lc_all(self) -> &'static str {
-        match self {
-            Self::JapaneseShiftJis => "ja_JP.UTF-8",
-            Self::SimplifiedChineseGbk => "zh_CN.UTF-8",
-            Self::Utf8 => "en_US.UTF-8",
-        }
-    }
-
-    /// 返回对应的 Windows ANSI 代码页编号。
-    #[must_use]
-    pub const fn codepage(self) -> u32 {
-        match self {
-            Self::JapaneseShiftJis => 932,
-            Self::SimplifiedChineseGbk => 936,
-            Self::Utf8 => 65001,
-        }
-    }
-}
-
-/// 识别出的游戏引擎家族。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EngineKind {
-    /// 吉里吉里 2 / 吉里吉里 Z（`.xp3` 封包）。
-    Kirikiri,
-    /// VisualArts SiglusEngine。
-    SiglusEngine,
-    /// BGI / Ethornell（`BGI.*` / `.arc`）。
-    Bgi,
-    /// Artemis Engine（`.pfs`）。
-    Artemis,
-    /// CatSystem2（`.int` + `cs2.exe`）。
-    CatSystem2,
-    /// Unity（Mono 脚本后端）。
-    UnityMono,
-    /// Unity（IL2CPP 原生编译后端）。
-    UnityIl2Cpp,
-    /// 未命中特定规则的通用 Windows 程序。
-    GenericWindows,
-}
-
-/// 推荐使用的图形呈现通路。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GraphicsPath {
-    /// 纯 GDI / 窗口表面脏区直通。
-    GdiDirtySurface,
-    /// 预装 `cnc-ddraw`（GDI 渲染器 + 脏区补丁）。
-    CncDdraw,
-    /// 启用 DXVK，通过 Wine 显示驱动创建 Vulkan 表面。
-    DxvkVulkan,
-}
-
-/// 单个 Wine DLL Override 项。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DllOverride {
-    /// 不含 `.dll` 后缀的小写模块名（如 `"version"`、`"ddraw"`）。
-    pub dll_name: String,
-    /// 加载顺序策略（如 `"native,builtin"`）。
-    pub mode: &'static str,
-}
-
-/// 零配置启动参数结果。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LaunchProfile {
-    /// 相对于游戏根目录的主程序路径。
-    pub executable: PathBuf,
-    /// 主程序架构（32/64 位）。
-    pub arch: ExecutableArch,
-    /// 识别出的引擎类型。
-    pub engine: EngineKind,
-    /// 区域与代码页配置。
-    pub locale: TextLocale,
-    /// 图形栈路径。
-    pub graphics: GraphicsPath,
-    /// 自动推导的 `WINEDLLOVERRIDES` 列表。
-    pub dll_overrides: Vec<DllOverride>,
-    /// 传给主程序的附加命令行参数。
-    pub extra_args: Vec<String>,
-    /// 是否启用 FEX 严格内存序（TSO）。
-    pub fex_tso_enabled: bool,
-    /// 是否启用 Wine/FEX 忙等调控。
-    pub busy_wait_throttle: bool,
-    /// 是否优先加载随包分发的 Mesa Turnip 驱动。
-    pub prefer_turnip_driver: bool,
-}
-
-impl LaunchProfile {
-    /// 组装 `WINEDLLOVERRIDES` 环境变量字符串。
-    #[must_use]
-    pub fn format_winedlloverrides(&self) -> String {
-        let mut parts = Vec::with_capacity(self.dll_overrides.len());
-        for item in &self.dll_overrides {
-            parts.push(format!("{}={}", item.dll_name, item.mode));
-        }
-        parts.join(";")
-    }
-}
-
-/// 目录扫描与指纹识别错误。
-#[derive(Debug)]
-pub enum ProfileError {
-    /// 文件系统读取失败。
-    Io(std::io::Error),
-    /// 目录内未找到任何可启动的 `.exe` 主程序。
-    NoExecutableFound,
-}
-
-impl From<std::io::Error> for ProfileError {
-    fn from(err: std::io::Error) -> Self {
-        Self::Io(err)
-    }
-}
-
-/// 供纯内存规则引擎匹配的目录项摘要（便于无磁盘单元测试）。
-#[derive(Debug, Clone)]
-pub struct ScannedEntry {
-    /// 相对游戏根目录的路径（使用 `/` 分隔）。
-    pub rel_path: String,
-    /// 若为 `.exe` 文件，解析出的 PE 架构。
-    pub pe_arch: Option<ExecutableArch>,
-}
-
-/// 常见汉化补丁用于注入 Hook 的系统代理 DLL 名称列表。
-const COMMON_HOOK_PROXY_DLLS: &[&str] = &[
-    "version", "winmm", "dsound", "dinput8", "ddraw", "d3d9", "dxgi", "msimg32", "usp10",
-];
-
-/// 需要自动排除的安装器、卸载器与崩溃收集器关键字。
-const EXCLUDED_EXE_KEYWORDS: &[&str] = &[
-    "unins",
-    "uninstall",
-    "setup",
-    "config",
-    "unitycrashhandler",
-    "vcredist",
-    "dxsetup",
-];
-
-/// 解析 PE 头部的 `Machine` 字段判断 32/64 位架构。
-#[must_use]
-pub fn parse_pe_arch(header_bytes: &[u8]) -> Option<ExecutableArch> {
-    if header_bytes.len() < 0x40 || &header_bytes[0..2] != b"MZ" {
-        return None;
-    }
-    let pe_offset = u32::from_le_bytes(header_bytes[0x3c..0x40].try_into().ok()?) as usize;
-    if pe_offset.saturating_add(6) > header_bytes.len() {
-        return None;
-    }
-    if &header_bytes[pe_offset..pe_offset + 4] != b"PE\0\0" {
-        return None;
-    }
-    let machine = u16::from_le_bytes(header_bytes[pe_offset + 4..pe_offset + 6].try_into().ok()?);
-    match machine {
-        0x014c => Some(ExecutableArch::X86),
-        0x8664 => Some(ExecutableArch::X64),
-        _ => None,
-    }
-}
-
-/// 基于扫描摘要推导启动配置（纯函数，无文件系统副作用）。
-pub fn build_profile_from_entries(entries: &[ScannedEntry]) -> Result<LaunchProfile, ProfileError> {
-    let lower_names: Vec<String> = entries
-        .iter()
-        .map(|e| e.rel_path.to_ascii_lowercase())
-        .collect();
-
-    let has_unity_player = lower_names.iter().any(|p| p.ends_with("unityplayer.dll"));
-    let has_game_assembly = lower_names.iter().any(|p| p.ends_with("gameassembly.dll"));
-    let has_xp3 = lower_names.iter().any(|p| p.ends_with(".xp3"));
-    let has_pfs = lower_names.iter().any(|p| p.ends_with(".pfs"));
-    let has_siglus = lower_names.iter().any(|p| p.ends_with("siglusengine.exe"));
-    let has_bgi = lower_names
-        .iter()
-        .any(|p| p.ends_with("bgi.exe") || p.ends_with("sysgrp.arc"));
-    let has_cs2 = lower_names.iter().any(|p| p.ends_with("cs2.exe"));
-
-    let engine = if has_unity_player && has_game_assembly {
-        EngineKind::UnityIl2Cpp
-    } else if has_unity_player {
-        EngineKind::UnityMono
-    } else if has_siglus {
-        EngineKind::SiglusEngine
-    } else if has_xp3 {
-        EngineKind::Kirikiri
-    } else if has_pfs {
-        EngineKind::Artemis
-    } else if has_cs2 {
-        EngineKind::CatSystem2
-    } else if has_bgi {
-        EngineKind::Bgi
-    } else {
-        EngineKind::GenericWindows
-    };
-
-    // 挑选最佳主程序：优先带汉化标记（_cn / _chs / chs）的根级 exe，排除安装/卸载/崩溃收集器
-    let chosen = select_primary_executable(entries)?;
-    let arch = chosen.pe_arch.unwrap_or(ExecutableArch::X86);
-
-    let chosen_lower = chosen.rel_path.to_ascii_lowercase();
-    let looks_chinese_patched = chosen_lower.contains("chs")
-        || chosen_lower.contains("_cn")
-        || chosen_lower.contains("schinese")
-        || lower_names
-            .iter()
-            .any(|p| p.ends_with("_chs.xp3") || p.ends_with("cn.xp3") || p.contains("chs_patch"));
-
-    let locale = match engine {
-        EngineKind::UnityIl2Cpp | EngineKind::UnityMono => TextLocale::Utf8,
-        _ if looks_chinese_patched => TextLocale::SimplifiedChineseGbk,
-        _ => TextLocale::JapaneseShiftJis,
-    };
-
-    let graphics = match engine {
-        EngineKind::UnityIl2Cpp
-        | EngineKind::UnityMono
-        | EngineKind::SiglusEngine
-        | EngineKind::Artemis => GraphicsPath::DxvkVulkan,
-        EngineKind::Kirikiri | EngineKind::Bgi | EngineKind::CatSystem2 => GraphicsPath::CncDdraw,
-        EngineKind::GenericWindows => match arch {
-            ExecutableArch::X64 => GraphicsPath::DxvkVulkan,
-            ExecutableArch::X86 => GraphicsPath::CncDdraw,
-        },
-    };
-
-    // 检测游戏根目录放置的代理 Hook DLL 并自动注册 native,builtin
-    let mut dll_overrides = Vec::new();
-    for proxy in COMMON_HOOK_PROXY_DLLS {
-        let target_file = format!("{proxy}.dll");
-        if lower_names.iter().any(|p| p == &target_file) {
-            dll_overrides.push(DllOverride {
-                dll_name: (*proxy).to_string(),
-                mode: "native,builtin",
-            });
-        }
-    }
-
-    match graphics {
-        GraphicsPath::CncDdraw => {
-            if !dll_overrides.iter().any(|d| d.dll_name == "ddraw") {
-                dll_overrides.push(DllOverride {
-                    dll_name: "ddraw".to_string(),
-                    mode: "native,builtin",
-                });
-            }
-        }
-        GraphicsPath::DxvkVulkan => {
-            for dxvk_dll in ["d3d9", "d3d11", "dxgi"] {
-                if !dll_overrides.iter().any(|d| d.dll_name == dxvk_dll) {
-                    dll_overrides.push(DllOverride {
-                        dll_name: dxvk_dll.to_string(),
-                        mode: "native,builtin",
-                    });
-                }
-            }
-        }
-        GraphicsPath::GdiDirtySurface => {}
-    }
-
-    let mut extra_args = Vec::new();
-    if matches!(engine, EngineKind::UnityIl2Cpp | EngineKind::UnityMono) {
-        // 避免 Unity 默认请求 D3D12（当前架构明确只走 D3D11 -> DXVK）
-        extra_args.push("-force-d3d11".to_string());
-    }
-
-    // Single-threaded 32-bit visual novel engines synchronize helper threads via Win32
-    // primitives rather than lock-free x86 TSO ordering; disabling FEX software TSO cuts
-    // memory-barrier overhead across both game logic and 32-bit DXVK by ~25-40%.
-    let fex_tso_enabled = !matches!(
-        engine,
-        EngineKind::Artemis | EngineKind::Kirikiri | EngineKind::Bgi | EngineKind::CatSystem2
-    );
-
-    Ok(LaunchProfile {
-        executable: PathBuf::from(&chosen.rel_path),
-        arch,
-        engine,
-        locale,
-        graphics,
-        dll_overrides,
-        extra_args,
-        fex_tso_enabled,
-        busy_wait_throttle: false,
-        prefer_turnip_driver: false,
-    })
-}
-
-fn select_primary_executable(entries: &[ScannedEntry]) -> Result<&ScannedEntry, ProfileError> {
-    let mut best: Option<(i32, &ScannedEntry)> = None;
-    for entry in entries {
-        let lower = entry.rel_path.to_ascii_lowercase();
-        if !lower.ends_with(".exe") {
-            continue;
-        }
-        let file_name = lower.rsplit('/').next().unwrap_or(&lower);
-        if EXCLUDED_EXE_KEYWORDS.iter().any(|kw| file_name.contains(kw)) {
-            continue;
-        }
-
-        let mut score = 0i32;
-        // 优先根目录可执行文件
-        if !entry.rel_path.contains('/') {
-            score += 50;
-        }
-        // 优先常见汉化启动器命名
-        if file_name.contains("chs") || file_name.contains("_cn") {
-            score += 30;
-        }
-        if file_name == "siglusengine.exe" || file_name == "bgi.exe" || file_name == "cs2.exe" {
-            score += 20;
-        }
-        if entry.pe_arch.is_some() {
-            score += 10;
-        }
-
-        if best.is_none_or(|(best_score, _)| score > best_score) {
-            best = Some((score, entry));
-        }
-    }
-    best.map(|(_, e)| e).ok_or(ProfileError::NoExecutableFound)
-}
-
-/// 扫描本地游戏目录（最多两层深度）并生成零配置 [`LaunchProfile`]。
-pub fn detect_directory(game_dir: &Path) -> Result<LaunchProfile, ProfileError> {
-    let mut scanned = Vec::new();
-    scan_dir_bounded(game_dir, game_dir, 0, 2, &mut scanned)?;
-    build_profile_from_entries(&scanned)
-}
-
-fn scan_dir_bounded(
-    root: &Path,
-    current: &Path,
-    depth: usize,
-    max_depth: usize,
-    out: &mut Vec<ScannedEntry>,
-) -> std::io::Result<()> {
-    for dir_entry in fs::read_dir(current)? {
-        let dir_entry = dir_entry?;
-        let path = dir_entry.path();
-        let file_type = dir_entry.file_type()?;
-        if file_type.is_dir() {
-            if depth < max_depth {
-                scan_dir_bounded(root, &path, depth + 1, max_depth, out)?;
-            }
-            continue;
-        }
-        if !file_type.is_file() {
-            continue;
-        }
-        let Ok(rel) = path.strip_prefix(root) else {
-            continue;
-        };
-        let rel_path = rel
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy())
-            .collect::<Vec<_>>()
-            .join("/");
-
-        let pe_arch = if rel_path.to_ascii_lowercase().ends_with(".exe") {
-            read_exe_arch(&path)
-        } else {
-            None
-        };
-        out.push(ScannedEntry { rel_path, pe_arch });
-    }
-    Ok(())
-}
-
-fn read_exe_arch(path: &Path) -> Option<ExecutableArch> {
-    let mut file = fs::File::open(path).ok()?;
-    let mut buf = [0u8; 1024];
-    let n = file.read(&mut buf).ok()?;
-    parse_pe_arch(&buf[..n])
-}
+pub use detect::{build_facts_from_entries, detect_facts, parse_pe_arch};
+pub use migrate::migrate_legacy_profile_json;
+pub use types::{
+    AudioDriver, BundledConfigs, EngineKind, ExecutableArch, ExecutableCandidate, FastForwardMode,
+    FontSmoothing, GameFacts, GameSettings, GraphicsOverride, GraphicsPath, MigratedProfile,
+    Orientation, PROFILE_SCHEMA_VERSION, ProfileError, Resolution, ScalingMode, ScannedEntry,
+    TextLocale, TouchMode, TriState, UpscalerMode, WindowMode,
+};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn fake_pe_header(machine: u16) -> Vec<u8> {
         let mut buf = vec![0u8; 0x100];
@@ -418,15 +34,70 @@ mod tests {
         buf
     }
 
-    #[test]
-    fn parses_pe32_and_pe64_headers() {
-        assert_eq!(parse_pe_arch(&fake_pe_header(0x014c)), Some(ExecutableArch::X86));
-        assert_eq!(parse_pe_arch(&fake_pe_header(0x8664)), Some(ExecutableArch::X64));
-        assert_eq!(parse_pe_arch(b"not a pe"), None);
+    fn temp_test_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "umeshu-profile-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
     }
 
     #[test]
-    fn detects_kirikiri_with_cn_patch_and_proxy_dll() {
+    fn parses_pe32_and_pe64_headers() {
+        assert_eq!(
+            parse_pe_arch(&fake_pe_header(0x014c)),
+            Some(ExecutableArch::X86)
+        );
+        assert_eq!(
+            parse_pe_arch(&fake_pe_header(0x8664)),
+            Some(ExecutableArch::X64)
+        );
+        assert_eq!(parse_pe_arch(&fake_pe_header(0xaa64)), None);
+        assert_eq!(parse_pe_arch(b"not a pe"), None);
+        assert_eq!(parse_pe_arch(&fake_pe_header(0x014c)[..0x20]), None);
+    }
+
+    #[test]
+    fn text_locale_wire_names_and_codepages() {
+        assert_eq!(TextLocale::JapaneseShiftJis.wine_lc_all(), "ja_JP.UTF-8");
+        assert_eq!(TextLocale::JapaneseShiftJis.codepage(), 932);
+        assert_eq!(
+            serde_json::to_string(&TextLocale::JapaneseShiftJis).unwrap(),
+            "\"ja_jp_sjis\""
+        );
+
+        assert_eq!(
+            TextLocale::SimplifiedChineseGbk.wine_lc_all(),
+            "zh_CN.UTF-8"
+        );
+        assert_eq!(TextLocale::SimplifiedChineseGbk.codepage(), 936);
+        assert_eq!(
+            serde_json::to_string(&TextLocale::SimplifiedChineseGbk).unwrap(),
+            "\"zh_cn_gbk\""
+        );
+
+        assert_eq!(
+            TextLocale::TraditionalChineseBig5.wine_lc_all(),
+            "zh_TW.UTF-8"
+        );
+        assert_eq!(TextLocale::TraditionalChineseBig5.codepage(), 950);
+        assert_eq!(
+            serde_json::to_string(&TextLocale::TraditionalChineseBig5).unwrap(),
+            "\"zh_tw_big5\""
+        );
+
+        assert_eq!(TextLocale::Utf8.wine_lc_all(), "en_US.UTF-8");
+        assert_eq!(TextLocale::Utf8.codepage(), 65001);
+        assert_eq!(serde_json::to_string(&TextLocale::Utf8).unwrap(), "\"utf8\"");
+    }
+
+    #[test]
+    fn detects_kirikiri_cn_patch_and_separates_proxy_from_backend() {
         let entries = vec![
             ScannedEntry {
                 rel_path: "game.exe".to_string(),
@@ -450,24 +121,51 @@ mod tests {
             },
         ];
 
-        let profile = build_profile_from_entries(&entries).expect("profile should resolve");
-        assert_eq!(profile.executable, PathBuf::from("game_chs.exe"));
-        assert_eq!(profile.arch, ExecutableArch::X86);
-        assert_eq!(profile.engine, EngineKind::Kirikiri);
-        assert_eq!(profile.locale, TextLocale::SimplifiedChineseGbk);
-        assert_eq!(profile.graphics, GraphicsPath::CncDdraw);
-        assert!(!profile.fex_tso_enabled);
-        assert!(!profile.busy_wait_throttle);
-        assert!(!profile.prefer_turnip_driver);
-        assert_eq!(
-            profile.format_winedlloverrides(),
-            "version=native,builtin;ddraw=native,builtin"
-        );
+        let facts = build_facts_from_entries(&entries).expect("facts should resolve");
+        assert_eq!(facts.schema_version, PROFILE_SCHEMA_VERSION);
+        assert_eq!(facts.primary_executable, "game_chs.exe");
+        assert_eq!(facts.executables.len(), 2);
+        assert_eq!(facts.executables[0].rel_path, "game_chs.exe");
+        assert_eq!(facts.executables[1].rel_path, "game.exe");
+        assert_eq!(facts.arch, ExecutableArch::X86);
+        assert_eq!(facts.engine, EngineKind::Kirikiri);
+        assert_eq!(facts.detected_locale, TextLocale::SimplifiedChineseGbk);
+        assert_eq!(facts.recommended_graphics, GraphicsPath::CncDdraw);
+        // 仅包含根目录真实存在的代理 DLL，绝不自动注入 ddraw
+        assert_eq!(facts.proxy_dlls, vec!["version"]);
     }
 
     #[test]
-    fn detects_64bit_unity_il2cpp_game() {
-        let entries = vec![
+    fn detects_traditional_chinese_cues() {
+        for (exe, extra) in [
+            ("Game_CHT.exe", "data.xp3"),
+            ("Game_TW.exe", "data.xp3"),
+            ("Game_big5.exe", "data.xp3"),
+            ("Game.exe", "patch_tchinese.xp3"),
+        ] {
+            let entries = vec![
+                ScannedEntry {
+                    rel_path: exe.to_string(),
+                    pe_arch: Some(ExecutableArch::X86),
+                },
+                ScannedEntry {
+                    rel_path: extra.to_string(),
+                    pe_arch: None,
+                },
+            ];
+            let facts = build_facts_from_entries(&entries).expect("facts should resolve");
+            assert_eq!(
+                facts.detected_locale,
+                TextLocale::TraditionalChineseBig5,
+                "failed for ({exe}, {extra})"
+            );
+        }
+    }
+
+    #[test]
+    fn detects_all_supported_engines_and_graphics_paths() {
+        // Unity IL2CPP
+        let unity_il2cpp = build_facts_from_entries(&[
             ScannedEntry {
                 rel_path: "WitchTrial.exe".to_string(),
                 pe_arch: Some(ExecutableArch::X64),
@@ -484,22 +182,41 @@ mod tests {
                 rel_path: "GameAssembly.dll".to_string(),
                 pe_arch: None,
             },
-        ];
+        ])
+        .unwrap();
+        assert_eq!(unity_il2cpp.engine, EngineKind::UnityIl2Cpp);
+        assert_eq!(unity_il2cpp.detected_locale, TextLocale::Utf8);
+        assert_eq!(unity_il2cpp.recommended_graphics, GraphicsPath::DxvkVulkan);
+        assert!(unity_il2cpp.proxy_dlls.is_empty());
 
-        let profile = build_profile_from_entries(&entries).expect("profile should resolve");
-        assert_eq!(profile.executable, PathBuf::from("WitchTrial.exe"));
-        assert_eq!(profile.arch, ExecutableArch::X64);
-        assert_eq!(profile.engine, EngineKind::UnityIl2Cpp);
-        assert_eq!(profile.locale, TextLocale::Utf8);
-        assert_eq!(profile.graphics, GraphicsPath::DxvkVulkan);
-        assert_eq!(profile.extra_args, vec!["-force-d3d11"]);
-        assert!(profile.fex_tso_enabled);
-        assert!(!profile.busy_wait_throttle);
-    }
+        // Unity Mono
+        let unity_mono = build_facts_from_entries(&[
+            ScannedEntry {
+                rel_path: "MonoGame.exe".to_string(),
+                pe_arch: Some(ExecutableArch::X64),
+            },
+            ScannedEntry {
+                rel_path: "UnityPlayer.dll".to_string(),
+                pe_arch: None,
+            },
+        ])
+        .unwrap();
+        assert_eq!(unity_mono.engine, EngineKind::UnityMono);
+        assert_eq!(unity_mono.detected_locale, TextLocale::Utf8);
+        assert_eq!(unity_mono.recommended_graphics, GraphicsPath::DxvkVulkan);
 
-    #[test]
-    fn detects_32bit_artemis_pfs_game_uses_dxvk() {
-        let entries = vec![
+        // SiglusEngine
+        let siglus = build_facts_from_entries(&[ScannedEntry {
+            rel_path: "SiglusEngine.exe".to_string(),
+            pe_arch: Some(ExecutableArch::X86),
+        }])
+        .unwrap();
+        assert_eq!(siglus.engine, EngineKind::SiglusEngine);
+        assert_eq!(siglus.detected_locale, TextLocale::JapaneseShiftJis);
+        assert_eq!(siglus.recommended_graphics, GraphicsPath::DxvkVulkan);
+
+        // Artemis
+        let artemis = build_facts_from_entries(&[
             ScannedEntry {
                 rel_path: "Game.exe".to_string(),
                 pe_arch: Some(ExecutableArch::X86),
@@ -508,17 +225,213 @@ mod tests {
                 rel_path: "root.pfs".to_string(),
                 pe_arch: None,
             },
-        ];
+        ])
+        .unwrap();
+        assert_eq!(artemis.engine, EngineKind::Artemis);
+        assert_eq!(artemis.recommended_graphics, GraphicsPath::DxvkVulkan);
+        assert!(artemis.proxy_dlls.is_empty());
 
-        let profile = build_profile_from_entries(&entries).expect("profile should resolve");
-        assert_eq!(profile.executable, PathBuf::from("Game.exe"));
-        assert_eq!(profile.engine, EngineKind::Artemis);
-        assert_eq!(profile.arch, ExecutableArch::X86);
-        assert_eq!(profile.graphics, GraphicsPath::DxvkVulkan);
-        assert!(!profile.fex_tso_enabled);
+        // BGI
+        let bgi = build_facts_from_entries(&[
+            ScannedEntry {
+                rel_path: "BGI.exe".to_string(),
+                pe_arch: Some(ExecutableArch::X86),
+            },
+            ScannedEntry {
+                rel_path: "sysgrp.arc".to_string(),
+                pe_arch: None,
+            },
+        ])
+        .unwrap();
+        assert_eq!(bgi.engine, EngineKind::Bgi);
+        assert_eq!(bgi.recommended_graphics, GraphicsPath::CncDdraw);
+
+        // CatSystem2
+        let cs2 = build_facts_from_entries(&[ScannedEntry {
+            rel_path: "cs2.exe".to_string(),
+            pe_arch: Some(ExecutableArch::X86),
+        }])
+        .unwrap();
+        assert_eq!(cs2.engine, EngineKind::CatSystem2);
+        assert_eq!(cs2.recommended_graphics, GraphicsPath::CncDdraw);
+    }
+
+    #[test]
+    fn falls_back_to_excluded_exe_if_no_other_exists() {
+        let facts = build_facts_from_entries(&[ScannedEntry {
+            rel_path: "setup.exe".to_string(),
+            pe_arch: Some(ExecutableArch::X86),
+        }])
+        .unwrap();
+        assert_eq!(facts.primary_executable, "setup.exe");
+        assert_eq!(facts.executables.len(), 1);
+    }
+
+    #[test]
+    fn discovers_bundled_fonts_configs_and_disc_images_on_disk() {
+        let dir = temp_test_dir("assets");
+        fs::write(dir.join("game.exe"), fake_pe_header(0x014c)).unwrap();
+        fs::write(dir.join("data.xp3"), b"").unwrap();
+        fs::write(dir.join("ddraw.ini"), b"[ddraw]\nwindowed=true\n").unwrap();
+        fs::write(dir.join("dxvk.conf"), b"dxgi.syncInterval = 0\n").unwrap();
+        fs::write(dir.join("root.ttf"), b"").unwrap();
+        fs::create_dir_all(dir.join("fonts")).unwrap();
+        fs::write(dir.join("fonts/custom.otf"), b"").unwrap();
+        fs::write(dir.join("fonts/collection.ttc"), b"").unwrap();
+        fs::create_dir_all(dir.join("disc")).unwrap();
+        fs::write(dir.join("disc/disk1.iso"), b"").unwrap();
+        fs::write(dir.join("disc/disk1.cue"), b"").unwrap();
+
+        let facts = detect_facts(&dir).expect("detect_facts should succeed");
+        fs::remove_dir_all(&dir).unwrap();
+
         assert_eq!(
-            profile.format_winedlloverrides(),
-            "d3d9=native,builtin;d3d11=native,builtin;dxgi=native,builtin"
+            facts.bundled_fonts,
+            vec!["root.ttf", "fonts/collection.ttc", "fonts/custom.otf"]
+        );
+        assert!(facts.bundled_configs.has_ddraw_ini);
+        assert!(facts.bundled_configs.has_dxvk_conf);
+        assert_eq!(
+            facts.bundled_configs.ddraw_ini_content.as_deref(),
+            Some("[ddraw]\nwindowed=true\n")
+        );
+        assert_eq!(facts.disc_images, vec!["disc/disk1.cue", "disc/disk1.iso"]);
+    }
+
+    #[test]
+    fn skips_oversized_ddraw_ini() {
+        let dir = temp_test_dir("big-ini");
+        fs::write(dir.join("game.exe"), fake_pe_header(0x014c)).unwrap();
+        fs::write(dir.join("ddraw.ini"), vec![b'a'; 65 * 1024]).unwrap();
+
+        let facts = detect_facts(&dir).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert!(facts.bundled_configs.has_ddraw_ini);
+        assert!(facts.bundled_configs.ddraw_ini_content.is_none());
+    }
+
+    #[test]
+    fn migrates_legacy_launch_profile_json() {
+        let legacy = r#"{
+            "executable": "custom_chs.exe",
+            "arch": "x86",
+            "engine": "siglus",
+            "locale": "zh_cn_gbk",
+            "graphics": "dxvk_vulkan",
+            "dll_overrides": [
+                {"dll": "version", "mode": "native,builtin"},
+                {"dll": "d3d9", "mode": "native,builtin"},
+                {"dll": "d3d11", "mode": "native,builtin"},
+                {"dll": "dxgi", "mode": "native,builtin"},
+                {"dll": "ole32", "mode": "n"}
+            ],
+            "winedlloverrides": "version=n,b;d3d9=n,b;d3d11=n,b;dxgi=n,b;ole32=n;mscoree,mshtml,winemenubuilder.exe=d",
+            "extra_args": ["--windowed"],
+            "fex_tso_enabled": false,
+            "busy_wait_throttle": false,
+            "prefer_turnip_driver": true
+        }"#;
+
+        let migrated = migrate_legacy_profile_json(legacy).expect("migration should succeed");
+        assert_eq!(migrated.facts.schema_version, PROFILE_SCHEMA_VERSION);
+        assert_eq!(migrated.settings.schema_version, PROFILE_SCHEMA_VERSION);
+        assert_eq!(migrated.facts.primary_executable, "custom_chs.exe");
+        assert_eq!(migrated.facts.engine, EngineKind::SiglusEngine);
+        assert_eq!(migrated.facts.detected_locale, TextLocale::SimplifiedChineseGbk);
+        assert_eq!(migrated.facts.recommended_graphics, GraphicsPath::DxvkVulkan);
+        assert_eq!(migrated.facts.proxy_dlls, vec!["version"]);
+
+        assert_eq!(
+            migrated.settings.executable.as_deref(),
+            Some("custom_chs.exe")
+        );
+        assert_eq!(
+            migrated.settings.text_locale,
+            Some(TextLocale::SimplifiedChineseGbk)
+        );
+        assert_eq!(migrated.settings.extra_args, vec!["--windowed"]);
+        assert_eq!(migrated.settings.fex_tso, TriState::Off);
+        assert_eq!(migrated.settings.turnip, TriState::On);
+        assert_eq!(migrated.settings.graphics_override, GraphicsOverride::Auto);
+        // 仅保留非图形后端 DLL 覆盖
+        assert_eq!(
+            migrated.settings.dll_overrides.get("version").map(String::as_str),
+            Some("n,b")
+        );
+        assert_eq!(
+            migrated.settings.dll_overrides.get("ole32").map(String::as_str),
+            Some("n")
+        );
+        assert!(!migrated.settings.dll_overrides.contains_key("d3d9"));
+        assert!(!migrated.settings.dll_overrides.contains_key("d3d11"));
+        assert!(!migrated.settings.dll_overrides.contains_key("dxgi"));
+        assert!(!migrated.settings.dll_overrides.contains_key("mscoree"));
+    }
+
+    #[test]
+    fn legacy_prefer_turnip_false_maps_to_auto() {
+        let legacy = r#"{
+            "executable": "game.exe",
+            "arch": "x86",
+            "engine": "artemis",
+            "locale": "ja_jp_sjis",
+            "graphics": "dxvk_vulkan",
+            "fex_tso_enabled": false,
+            "prefer_turnip_driver": false
+        }"#;
+        let migrated = migrate_legacy_profile_json(legacy).unwrap();
+        assert_eq!(migrated.settings.turnip, TriState::Auto);
+        assert_eq!(migrated.settings.fex_tso, TriState::Auto);
+    }
+
+    #[test]
+    fn accepts_v1_migrated_and_rejects_future_schema_version() {
+        let v1_json = serde_json::to_string(&MigratedProfile {
+            facts: GameFacts {
+                schema_version: PROFILE_SCHEMA_VERSION,
+                primary_executable: "game.exe".to_string(),
+                executables: vec![],
+                arch: ExecutableArch::X86,
+                engine: EngineKind::Kirikiri,
+                detected_locale: TextLocale::JapaneseShiftJis,
+                recommended_graphics: GraphicsPath::CncDdraw,
+                proxy_dlls: vec![],
+                bundled_fonts: vec![],
+                bundled_configs: BundledConfigs::default(),
+                disc_images: vec![],
+            },
+            settings: GameSettings::default(),
+        })
+        .unwrap();
+        let parsed = migrate_legacy_profile_json(&v1_json).unwrap();
+        assert_eq!(parsed.facts.primary_executable, "game.exe");
+
+        let future = r#"{"schema_version": 99, "primary_executable": "game.exe"}"#;
+        let err = migrate_legacy_profile_json(future).unwrap_err();
+        assert!(matches!(err, ProfileError::UnsupportedSchemaVersion(99)));
+
+        let nested_future = r#"{"facts": {"schema_version": 2, "primary_executable": "game.exe"}}"#;
+        let err = migrate_legacy_profile_json(nested_future).unwrap_err();
+        assert!(matches!(err, ProfileError::UnsupportedSchemaVersion(2)));
+
+        let zero = r#"{"schema_version": 0, "primary_executable": "game.exe"}"#;
+        let err = migrate_legacy_profile_json(zero).unwrap_err();
+        assert!(matches!(err, ProfileError::UnsupportedSchemaVersion(0)));
+    }
+
+    #[test]
+    fn settings_default_and_empty_json_roundtrip() {
+        let empty: GameSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty, GameSettings::default());
+        assert_eq!(empty.schema_version, PROFILE_SCHEMA_VERSION);
+        assert_eq!(
+            serde_json::to_string(&AudioDriver::AAudio).unwrap(),
+            "\"aaudio\""
+        );
+        assert_eq!(
+            serde_json::to_string(&EngineKind::UnityIl2Cpp).unwrap(),
+            "\"unity_il2cpp\""
         );
     }
 }

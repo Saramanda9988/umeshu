@@ -138,6 +138,7 @@ struct Session {
     uint32_t surface_gen = 0, surface_producer = 0, surface_flags = 0;
     jint view_w = 0, view_h = 0, width = 0, height = 0;
     jint buf_w = 0, buf_h = 0;
+    int32_t scaling_mode = 0;
     int32_t vp_rect[4]{};
     int32_t buf_vp[4]{};
     bool surface_active = false, needs_full_clear = true;
@@ -153,7 +154,7 @@ struct Session {
     UmeshuHostSession *geometry = nullptr;
 #else
     jint left = 0, top = 0;
-    double scale = 0;
+    double scale_x = 0, scale_y = 0;
 #endif
 };
 
@@ -204,11 +205,13 @@ int transmit(jlong handle, uint16_t kind, const P &payload, uint32_t delivered =
 }
 
 void compute_buf_geometry(const Session &s, jint &target_w, jint &target_h, int32_t (&target_vp)[4]) {
-    if (s.width > 0 && s.height > 0 && s.view_w > 0 && s.view_h > 0) {
+    if (s.scaling_mode == 0 && s.width > 0 && s.height > 0 && s.view_w > 0 && s.view_h > 0) {
         double scale = std::min(double(s.view_w) / s.width, double(s.view_h) / s.height);
         if (scale > 1.0) {
             // Keep the buffer at 1:1 content resolution with the view's aspect ratio so
             // SurfaceFlinger/HWC handles upscaling in hardware and host blits stay pure memcpy.
+            // Integer and Stretch modes fall through to full view dimensions so centering and
+            // stretching match s.vp_rect pixel-accurately.
             target_w = std::clamp(jint(std::lround(double(s.view_w) / scale)), s.width, s.view_w);
             target_h = std::clamp(jint(std::lround(double(s.view_h) / scale)), s.height, s.view_h);
             target_vp[0] = (target_w - s.width) / 2;
@@ -273,6 +276,22 @@ void release_vk_surface(Session &s) {
     s.vk_geom_dirty = true;
 }
 
+void update_vk_surface_geometry(Session &s) {
+    if (s.vk_surface && s.vk_visible && s.width > 0 && s.height > 0 &&
+        s.vp_rect[2] > 0 && s.vp_rect[3] > 0) {
+        if (ASurfaceTransaction *tx = ASurfaceTransaction_create()) {
+            ARect src{0, 0, s.width, s.height};
+            ARect dst{s.vp_rect[0], s.vp_rect[1], s.vp_rect[0] + s.vp_rect[2], s.vp_rect[1] + s.vp_rect[3]};
+            ASurfaceTransaction_setGeometry(tx, s.vk_surface, src, dst, 0);
+            ASurfaceTransaction_apply(tx);
+            ASurfaceTransaction_delete(tx);
+            s.vk_geom_dirty = false;
+            return;
+        }
+    }
+    s.vk_geom_dirty = true;
+}
+
 bool set_view_size(Session &s, jint w, jint h) {
     if (s.view_w == w && s.view_h == h && !s.needs_full_clear && s.vp_rect[2] > 0 && s.vp_rect[3] > 0) return true;
     s.view_w = w;
@@ -283,26 +302,33 @@ bool set_view_size(Session &s, jint w, jint h) {
     if (!umeshu_host_session_set_view_size(s.geometry, std::max(0, w), std::max(0, h), s.vp_rect))
         return false;
 #else
-    if (w <= 0 || h <= 0) { s.scale = 0; return false; }
-    s.scale = std::min(double(w) / s.width, double(h) / s.height);
-    s.vp_rect[2] = std::clamp(jint(std::round(s.width * s.scale)), 1, w);
-    s.vp_rect[3] = std::clamp(jint(std::round(s.height * s.scale)), 1, h);
-    s.vp_rect[0] = s.left = (w - s.vp_rect[2]) / 2;
-    s.vp_rect[1] = s.top = (h - s.vp_rect[3]) / 2;
-#endif
-    if (s.vk_surface && s.vk_visible && s.width > 0 && s.height > 0 &&
-        s.vp_rect[2] > 0 && s.vp_rect[3] > 0) {
-        if (ASurfaceTransaction *tx = ASurfaceTransaction_create()) {
-            ARect src{0, 0, s.width, s.height};
-            ARect dst{s.vp_rect[0], s.vp_rect[1], s.vp_rect[0] + s.vp_rect[2], s.vp_rect[1] + s.vp_rect[3]};
-            ASurfaceTransaction_setGeometry(tx, s.vk_surface, src, dst, 0);
-            ASurfaceTransaction_apply(tx);
-            ASurfaceTransaction_delete(tx);
-            s.vk_geom_dirty = false;
-        }
-    } else {
-        s.vk_geom_dirty = true;
+    if (w <= 0 || h <= 0 || s.width <= 0 || s.height <= 0) {
+        s.scale_x = s.scale_y = 0;
+        return false;
     }
+    if (s.scaling_mode == 2) {
+        s.scale_x = double(w) / s.width;
+        s.scale_y = double(h) / s.height;
+        s.vp_rect[0] = s.left = 0;
+        s.vp_rect[1] = s.top = 0;
+        s.vp_rect[2] = w;
+        s.vp_rect[3] = h;
+    } else if (s.scaling_mode == 1 && w >= s.width && h >= s.height) {
+        jint factor = std::min(w / s.width, h / s.height);
+        s.scale_x = s.scale_y = double(factor);
+        s.vp_rect[2] = s.width * factor;
+        s.vp_rect[3] = s.height * factor;
+        s.vp_rect[0] = s.left = (w - s.vp_rect[2]) / 2;
+        s.vp_rect[1] = s.top = (h - s.vp_rect[3]) / 2;
+    } else {
+        s.scale_x = s.scale_y = std::min(double(w) / s.width, double(h) / s.height);
+        s.vp_rect[2] = std::clamp(jint(std::round(s.width * s.scale_x)), 1, w);
+        s.vp_rect[3] = std::clamp(jint(std::round(s.height * s.scale_y)), 1, h);
+        s.vp_rect[0] = s.left = (w - s.vp_rect[2]) / 2;
+        s.vp_rect[1] = s.top = (h - s.vp_rect[3]) / 2;
+    }
+#endif
+    update_vk_surface_geometry(s);
     return true;
 }
 
@@ -712,6 +738,58 @@ const AIBinder_Class *receiver_proxy() {
         });
     return clazz;
 }
+
+#ifdef UMESHU_HAS_RUST_HOST
+// Rust paths and JSON are standard UTF-8. JNI's modified UTF-8 splits supplementary characters,
+// so encode/decode through Java's String.getBytes("UTF-8") / new String(bytes, "UTF-8").
+bool jstring_to_utf8(JNIEnv *env, jstring str, std::string &out) {
+    if (!str) return false;
+    jclass string_class = env->FindClass("java/lang/String");
+    if (!string_class) return false;
+    jmethodID encode = env->GetMethodID(string_class, "getBytes", "(Ljava/lang/String;)[B");
+    jstring utf8 = encode ? env->NewStringUTF("UTF-8") : nullptr;
+    jbyteArray bytes = utf8 ? static_cast<jbyteArray>(env->CallObjectMethod(str, encode, utf8)) : nullptr;
+    bool ok = !env->ExceptionCheck() && bytes != nullptr;
+    if (ok) {
+        jsize len = env->GetArrayLength(bytes);
+        out.assign(size_t(len), '\0');
+        if (len > 0) {
+            env->GetByteArrayRegion(bytes, 0, len, reinterpret_cast<jbyte *>(out.data()));
+            ok = !env->ExceptionCheck();
+        }
+        if (ok && out.find('\0') != std::string::npos) ok = false;
+    }
+    if (bytes) env->DeleteLocalRef(bytes);
+    if (utf8) env->DeleteLocalRef(utf8);
+    env->DeleteLocalRef(string_class);
+    return ok;
+}
+#endif
+
+jstring utf8_to_jstring(JNIEnv *env, const char *text) {
+    if (!text) return nullptr;
+    size_t size = strlen(text);
+    if (size > INT_MAX) return nullptr;
+    jclass string_class = env->FindClass("java/lang/String");
+    if (!string_class) return nullptr;
+    jmethodID decode = env->GetMethodID(string_class, "<init>", "([BLjava/lang/String;)V");
+    jstring utf8 = decode ? env->NewStringUTF("UTF-8") : nullptr;
+    jbyteArray bytes = utf8 ? env->NewByteArray(jsize(size)) : nullptr;
+    jstring result = nullptr;
+    if (bytes) {
+        if (size > 0) {
+            env->SetByteArrayRegion(bytes, 0, jsize(size), reinterpret_cast<const jbyte *>(text));
+        }
+        if (!env->ExceptionCheck()) {
+            result = static_cast<jstring>(env->NewObject(string_class, decode, bytes, utf8));
+            if (env->ExceptionCheck()) result = nullptr;
+        }
+    }
+    if (bytes) env->DeleteLocalRef(bytes);
+    if (utf8) env->DeleteLocalRef(utf8);
+    env->DeleteLocalRef(string_class);
+    return result;
+}
 }
 
 #define HOST(method) Java_io_umeshu_runtime_UmeshuHostBridge_##method
@@ -869,6 +947,43 @@ extern "C" JNIEXPORT jboolean JNICALL HOST(nativeSetViewSize)(JNIEnv *env, jobje
     return !env->ExceptionCheck();
 }
 
+extern "C" JNIEXPORT jboolean JNICALL HOST(nativeSetScalingMode)(JNIEnv *env, jobject, jlong handle,
+        jint mode, jintArray out) {
+    auto s = lookup(handle);
+    if (!s || mode < 0 || mode > 2 || (out && env->GetArrayLength(out) < 4)) return false;
+    std::lock_guard render(s->render_mutex);
+#ifdef UMESHU_HAS_RUST_HOST
+    int32_t rc = umeshu_host_session_set_scaling_mode(s->geometry, uint32_t(mode), s->vp_rect);
+    if (rc < 0) return false;
+    s->scaling_mode = mode;
+    s->needs_full_clear = true;
+    s->cleared_buffers = 4;
+    if (rc == 1) {
+        update_vk_surface_geometry(*s);
+        sync_buffer_geometry(*s);
+    } else {
+        memset(s->vp_rect, 0, sizeof(s->vp_rect));
+        s->vk_geom_dirty = true;
+    }
+#else
+    s->scaling_mode = mode;
+    s->needs_full_clear = true;
+    s->cleared_buffers = 4;
+    if (s->view_w > 0 && s->view_h > 0 && s->width > 0 && s->height > 0) {
+        if (!set_view_size(*s, s->view_w, s->view_h)) return false;
+        sync_buffer_geometry(*s);
+    } else {
+        memset(s->vp_rect, 0, sizeof(s->vp_rect));
+        s->vk_geom_dirty = true;
+    }
+#endif
+    if (out) {
+        env->SetIntArrayRegion(out, 0, 4, s->vp_rect);
+        return !env->ExceptionCheck();
+    }
+    return true;
+}
+
 extern "C" JNIEXPORT jboolean JNICALL HOST(nativeMapTouch)(JNIEnv *env, jobject, jlong handle,
         jfloat x, jfloat y, jintArray out) {
     auto s = lookup(handle);
@@ -878,9 +993,9 @@ extern "C" JNIEXPORT jboolean JNICALL HOST(nativeMapTouch)(JNIEnv *env, jobject,
 #ifdef UMESHU_HAS_RUST_HOST
     if (!umeshu_host_session_map_touch(s->geometry, x, y, p, p + 1, p + 2)) return false;
 #else
-    if (!s->scale || !std::isfinite(x) || !std::isfinite(y)) return false;
-    p[0] = jint(std::clamp(std::floor((double(x) - s->left) / s->scale), 0., double(s->width - 1)));
-    p[1] = jint(std::clamp(std::floor((double(y) - s->top) / s->scale), 0., double(s->height - 1)));
+    if (s->scale_x <= 0 || s->scale_y <= 0 || !std::isfinite(x) || !std::isfinite(y)) return false;
+    p[0] = jint(std::clamp(std::floor((double(x) - s->left) / s->scale_x), 0., double(s->width - 1)));
+    p[1] = jint(std::clamp(std::floor((double(y) - s->top) / s->scale_y), 0., double(s->height - 1)));
     p[2] = jint(4 * (int64_t(p[1]) * 4 / s->height) + int64_t(p[0]) * 4 / s->width);
 #endif
     env->SetIntArrayRegion(out, 0, 3, p);
@@ -1045,34 +1160,86 @@ extern "C" JNIEXPORT jint JNICALL HOST(nativeDeliverWindowViaAParcel)(JNIEnv *en
 }
 extern "C" JNIEXPORT jstring JNICALL HOST(nativeDetectGameDir)(JNIEnv *env, jobject, jstring dir) {
 #ifdef UMESHU_HAS_RUST_HOST
-    if (!dir) return nullptr;
-    // Rust paths and JSON are standard UTF-8. JNI's modified UTF-8 splits supplementary characters.
-    auto string_class = env->GetObjectClass(dir);
-    if (!string_class) return nullptr;
-    auto encode = env->GetMethodID(string_class, "getBytes", "(Ljava/lang/String;)[B");
-    if (!encode) return nullptr;
-    auto decode = env->GetMethodID(string_class, "<init>", "([BLjava/lang/String;)V");
-    if (!decode) return nullptr;
-    auto utf8 = env->NewStringUTF("UTF-8");
-    if (!utf8) return nullptr;
-    auto bytes = static_cast<jbyteArray>(env->CallObjectMethod(dir, encode, utf8));
-    if (env->ExceptionCheck() || !bytes) return nullptr;
-    std::string path(env->GetArrayLength(bytes), '\0');
-    env->GetByteArrayRegion(bytes, 0, path.size(), reinterpret_cast<jbyte *>(path.data()));
-    if (env->ExceptionCheck() || path.find('\0') != std::string::npos) return nullptr;
+    std::string path;
+    if (!jstring_to_utf8(env, dir, path)) return nullptr;
     char *json = nullptr;
-    if (umeshu_profile_detect_dir_json(path.c_str(), &json) || !json) return nullptr;
+    int32_t rc = umeshu_profile_detect_dir_json(path.c_str(), &json);
     std::unique_ptr<char, decltype(&umeshu_host_free_string)> owned(json, umeshu_host_free_string);
-    size_t size = strlen(json);
-    if (size > INT_MAX) return nullptr;
-    auto result = env->NewByteArray(jsize(size));
-    if (!result) return nullptr;
-    env->SetByteArrayRegion(result, 0, jsize(size), reinterpret_cast<const jbyte *>(json));
-    if (env->ExceptionCheck()) return nullptr;
-    return static_cast<jstring>(env->NewObject(string_class, decode, result, utf8));
+    if (rc != 0 || !json) return nullptr;
+    return utf8_to_jstring(env, json);
 #else
     (void)env;
     (void)dir;
+    return nullptr;
+#endif
+}
+
+extern "C" JNIEXPORT jstring JNICALL HOST(nativeMigrateLegacyProfile)(JNIEnv *env, jobject, jstring legacy_json) {
+#ifdef UMESHU_HAS_RUST_HOST
+    std::string input;
+    if (!jstring_to_utf8(env, legacy_json, input)) return nullptr;
+    char *json = nullptr;
+    int32_t rc = umeshu_profile_migrate_legacy_json(input.c_str(), &json);
+    std::unique_ptr<char, decltype(&umeshu_host_free_string)> owned(json, umeshu_host_free_string);
+    if (rc != 0 || !json) return nullptr;
+    return utf8_to_jstring(env, json);
+#else
+    (void)env;
+    (void)legacy_json;
+    return nullptr;
+#endif
+}
+
+extern "C" JNIEXPORT jstring JNICALL HOST(nativePlanLaunch)(JNIEnv *env, jobject,
+        jstring facts_json, jstring settings_json, jstring caps_json) {
+#ifdef UMESHU_HAS_RUST_HOST
+    std::string facts, settings, caps;
+    if (!jstring_to_utf8(env, facts_json, facts) ||
+        !jstring_to_utf8(env, settings_json, settings) ||
+        !jstring_to_utf8(env, caps_json, caps)) {
+        if (env->ExceptionCheck()) return nullptr;
+        return utf8_to_jstring(env, R"({"error":"Invalid UTF-8 or null JSON argument"})");
+    }
+    char *json = nullptr;
+    umeshu_launch_plan_json(facts.c_str(), settings.c_str(), caps.c_str(), &json);
+    std::unique_ptr<char, decltype(&umeshu_host_free_string)> owned(json, umeshu_host_free_string);
+    if (json) return utf8_to_jstring(env, json);
+    return utf8_to_jstring(env, R"({"error":"Launch planner returned no output"})");
+#else
+    (void)facts_json;
+    (void)settings_json;
+    (void)caps_json;
+    return utf8_to_jstring(env, R"({"error":"Rust host library unavailable"})");
+#endif
+}
+
+extern "C" JNIEXPORT jstring JNICALL HOST(nativeValidateLaunchPlan)(JNIEnv *env, jobject, jstring plan_json) {
+#ifdef UMESHU_HAS_RUST_HOST
+    std::string plan;
+    if (!jstring_to_utf8(env, plan_json, plan)) {
+        if (env->ExceptionCheck()) return nullptr;
+        return utf8_to_jstring(env, "plan_json must be non-null valid UTF-8 without NUL bytes");
+    }
+    char *err = nullptr;
+    int32_t rc = umeshu_launch_validate_plan_json(plan.c_str(), &err);
+    std::unique_ptr<char, decltype(&umeshu_host_free_string)> owned(err, umeshu_host_free_string);
+    if (rc == 0) return nullptr;
+    return utf8_to_jstring(env, err ? err : "Invalid launch plan");
+#else
+    (void)plan_json;
+    return utf8_to_jstring(env, "Rust host library unavailable");
+#endif
+}
+
+extern "C" JNIEXPORT jstring JNICALL HOST(nativeSettingsSchema)(JNIEnv *env, jobject) {
+#ifdef UMESHU_HAS_RUST_HOST
+    char *json = nullptr;
+    int32_t rc = umeshu_launch_settings_schema_json(&json);
+    std::unique_ptr<char, decltype(&umeshu_host_free_string)> owned(json, umeshu_host_free_string);
+    if (rc != 0 || !json) return nullptr;
+    return utf8_to_jstring(env, json);
+#else
+    (void)env;
     return nullptr;
 #endif
 }

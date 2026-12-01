@@ -1,13 +1,11 @@
 //! 供 C 与 Android 原生调用方使用的宿主会话接口。
 
-use crate::geometry::Size;
+use crate::geometry::{ScalingMode, Size};
 use crate::session::{AckDisposition, HostSession};
 use std::ffi::{CStr, CString, c_char};
-use std::fmt::Write;
 use std::path::Path;
-use umeshu_profile::{
-    EngineKind, ExecutableArch, GraphicsPath, LaunchProfile, ProfileError, TextLocale,
-};
+use umeshu_launch::{DeviceCaps, LaunchPlan};
+use umeshu_profile::{ExecutableArch, GameFacts, GameSettings, ProfileError};
 use umeshu_protocol::{
     SURFACE_FLAG_USE_TURNIP, SurfaceAckPayload, SurfaceBackend, SurfaceDeliveredPayload,
     SurfaceDeliveryMode, SurfaceReleasePayload, SurfaceReleaseReason,
@@ -86,6 +84,46 @@ pub unsafe extern "C" fn umeshu_host_session_set_view_size(
         return 0;
     };
     // SAFETY: 输出区域可容纳完整的四元素数组且满足 i32 对齐。
+    unsafe {
+        out_rect4
+            .cast::<[i32; 4]>()
+            .write([rect.x, rect.y, width, height])
+    };
+    1
+}
+
+/// 更新视口缩放模式（`0 = Fit`、`1 = Integer`、`2 = Stretch`）。
+///
+/// 返回值：
+/// - `1`：模式已更新且向非空 `out_rect4` 写出有效目标矩形 `[x, y, 宽, 高]`；
+/// - `0`：模式已更新，但未写出目标矩形（`out_rect4` 为空，或视图/内容尺寸尚未就绪）；
+/// - `-1`：`session` 为空指针或 `mode` 不是有效的缩放模式值。
+///
+/// # Safety
+/// 非空句柄须有效且由本次调用独占。非空输出须指向独立、对齐、可写的四个连续整数。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_host_session_set_scaling_mode(
+    session: *mut UmeshuHostSession,
+    mode: u32,
+    out_rect4: *mut i32,
+) -> i32 {
+    // SAFETY: 调用方保证非空句柄有效且独占。
+    let Some(session) = (unsafe { session.as_mut() }) else {
+        return -1;
+    };
+    let Some(mode) = ScalingMode::from_raw(mode) else {
+        return -1;
+    };
+    let Some(rect) = session.0.set_scaling_mode(mode) else {
+        return 0;
+    };
+    if out_rect4.is_null() {
+        return 0;
+    }
+    let (Ok(width), Ok(height)) = (i32::try_from(rect.width), i32::try_from(rect.height)) else {
+        return 0;
+    };
+    // SAFETY: 已检查输出非空，调用方保证其可容纳完整的四元素数组且满足 i32 对齐。
     unsafe {
         out_rect4
             .cast::<[i32; 4]>()
@@ -224,88 +262,50 @@ pub unsafe extern "C" fn umeshu_host_session_current_generation(
     unsafe { session.as_ref() }.map_or(0, |session| session.0.current_generation())
 }
 
-fn json_string(text: &str) -> String {
-    let mut out = String::from("\"");
-    for ch in text.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\0'..='\u{1f}' => write!(out, "\\u{:04x}", u32::from(ch)).unwrap(),
-            _ => out.push(ch),
-        }
+fn into_c_string(text: &str) -> CString {
+    if text.as_bytes().contains(&0) {
+        CString::new(text.replace('\0', "\\u0000")).expect("NUL bytes escaped")
+    } else {
+        CString::new(text).expect("no interior NUL bytes")
     }
-    out.push('"');
-    out
 }
 
-fn profile_json(profile: &LaunchProfile) -> CString {
-    let arch = match profile.arch {
-        ExecutableArch::X86 => "x86",
-        ExecutableArch::X64 => "x64",
-    };
-    let engine = match profile.engine {
-        EngineKind::Kirikiri => "kirikiri",
-        EngineKind::SiglusEngine => "siglus",
-        EngineKind::Bgi => "bgi",
-        EngineKind::Artemis => "artemis",
-        EngineKind::CatSystem2 => "cat_system2",
-        EngineKind::UnityMono => "unity_mono",
-        EngineKind::UnityIl2Cpp => "unity_il2cpp",
-        EngineKind::GenericWindows => "generic_windows",
-    };
-    let locale = match profile.locale {
-        TextLocale::JapaneseShiftJis => "ja_jp_sjis",
-        TextLocale::SimplifiedChineseGbk => "zh_cn_gbk",
-        TextLocale::Utf8 => "utf8",
-    };
-    let graphics = match profile.graphics {
-        GraphicsPath::GdiDirtySurface => "gdi_dirty_surface",
-        GraphicsPath::CncDdraw => "cnc_ddraw",
-        GraphicsPath::DxvkVulkan => "dxvk_vulkan",
-    };
-    let mut overrides = Vec::new();
-    let mut wine_overrides = Vec::new();
-    for item in &profile.dll_overrides {
-        overrides.push(format!(
-            r#"{{"dll":{},"mode":{}}}"#,
-            json_string(&item.dll_name),
-            json_string(item.mode)
-        ));
-        let mode = match item.mode {
-            "native,builtin" => "n,b",
-            mode => mode,
-        };
-        wine_overrides.push(format!("{}={mode}", item.dll_name));
+/// # Safety
+/// 若 `ptr` 非空，须指向以 NUL 结尾的有效可读 C 字符串，生命周期覆盖返回的切片。
+unsafe fn read_utf8_cstr<'a>(ptr: *const c_char) -> Option<&'a str> {
+    if ptr.is_null() {
+        return None;
     }
-    let args = profile
-        .extra_args
-        .iter()
-        .map(|s| json_string(s))
-        .collect::<Vec<_>>();
-    let json = format!(
-        concat!(
-            r#"{{"executable":{},"arch":"{}","engine":"{}","locale":"{}","wine_lc_all":{},"codepage":{},"#,
-            r#""graphics":"{}","dll_overrides":[{}],"winedlloverrides":{},"extra_args":[{}],"#,
-            r#""fex_tso_enabled":{},"busy_wait_throttle":{},"prefer_turnip_driver":{}}}"#
-        ),
-        json_string(&profile.executable.to_string_lossy()),
-        arch,
-        engine,
-        locale,
-        json_string(profile.locale.wine_lc_all()),
-        profile.locale.codepage(),
-        graphics,
-        overrides.join(","),
-        json_string(&wine_overrides.join(";")),
-        args.join(","),
-        profile.fex_tso_enabled,
-        profile.busy_wait_throttle,
-        profile.prefer_turnip_driver,
-    );
-    CString::new(json).expect("JSON string literals escape NUL")
+    // SAFETY: 已检查指针非空，调用方保证字符串以 NUL 结尾且在 `'a` 期间有效可读。
+    unsafe { CStr::from_ptr(ptr) }.to_str().ok()
 }
 
-/// 扫描游戏目录。成功返回 0，参数无效、未找到主程序或 I/O 失败分别返回 -1、-2、-3。
+/// # Safety
+/// `out_json` 须指向独立、对齐且可写的 `*mut c_char`。
+unsafe fn write_plan_error(out_json: *mut *mut c_char, message: &str) {
+    let payload = serde_json::json!({ "error": message }).to_string();
+    // SAFETY: 调用方保证 `out_json` 有效可写，并负责用 `umeshu_host_free_string` 释放结果。
+    unsafe { out_json.write(into_c_string(&payload).into_raw()) };
+}
+
+/// # Safety
+/// 若 `out_error` 非空，须指向独立、对齐且可写的 `*mut c_char`。
+unsafe fn write_optional_error(out_error: *mut *mut c_char, message: &str) {
+    if !out_error.is_null() {
+        // SAFETY: 已检查指针非空，调用方保证其有效可写并负责释放结果。
+        unsafe { out_error.write(into_c_string(message).into_raw()) };
+    }
+}
+
+/// 扫描游戏目录并输出 `GameFacts` v1 UTF-8 JSON。
+///
+/// 返回值：
+/// - `0`：成功，将堆分配的 UTF-8 JSON 指针写入 `*out_json`（由 [`umeshu_host_free_string`] 释放）；
+/// - `-1`：参数无效（空指针、非 UTF-8 或空路径）；
+/// - `-2`：目录内未找到任何 Windows 可执行文件；
+/// - `-3`：I/O、序列化或其他错误。
+///
+/// 任何失败路径均在 `out_json` 非空时将 `*out_json` 置空。
 ///
 /// # Safety
 /// 非空路径须指向以 NUL 结尾的可读字符串，非空输出须指向独立、对齐且可写的指针空间。
@@ -319,31 +319,228 @@ pub unsafe extern "C" fn umeshu_profile_detect_dir_json(
     }
     // SAFETY: 输出可写，初始值可以未初始化。
     unsafe { out_json.write(std::ptr::null_mut()) };
-    if game_dir.is_null() {
-        return -1;
-    }
-    // SAFETY: 调用方保证路径字符串有效且以 NUL 结尾。
-    let Ok(dir) = (unsafe { CStr::from_ptr(game_dir) }).to_str() else {
+    // SAFETY: 调用方保证非空路径有效且以 NUL 结尾。
+    let Some(dir) = (unsafe { read_utf8_cstr(game_dir) }) else {
         return -1;
     };
     if dir.is_empty() {
         return -1;
     }
-    match umeshu_profile::detect_directory(Path::new(dir)) {
-        Ok(profile) => {
-            // SAFETY: 输出指针有效，调用方取得字符串所有权。
-            unsafe { out_json.write(profile_json(&profile).into_raw()) };
-            0
-        }
+    match umeshu_profile::detect_facts(Path::new(dir)) {
+        Ok(facts) => match serde_json::to_string(&facts) {
+            Ok(json) => {
+                // SAFETY: 输出指针有效，调用方取得字符串所有权。
+                unsafe { out_json.write(into_c_string(&json).into_raw()) };
+                0
+            }
+            Err(_) => -3,
+        },
         Err(ProfileError::NoExecutableFound) => -2,
-        Err(ProfileError::Io(_)) => -3,
+        Err(_) => -3,
     }
 }
 
-/// 释放检测函数分配的字符串，允许传入空指针。
+/// 迁移旧版 `LaunchProfile` JSON（或解析 v1 组合配置 JSON）为 `MigratedProfile` UTF-8 JSON。
+///
+/// 返回值：
+/// - `0`：成功，将堆分配的 UTF-8 JSON 指针写入 `*out_json`（由 [`umeshu_host_free_string`] 释放）；
+/// - `-1`：参数无效（空指针或非 UTF-8 字符串）；
+/// - `-2`：不支持的 `schema_version`；
+/// - `-3`：JSON 解析、迁移或序列化错误。
+///
+/// 失败时若 `out_json` 非空则将其置为 `NULL`。
 ///
 /// # Safety
-/// 非空指针须原样来自检测函数，字符串长度须保持不变，每个字符串只能释放一次。
+/// 非空 `legacy_json` 须指向以 NUL 结尾的可读字符串，非空 `out_json` 须指向独立、对齐且可写的指针空间。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_profile_migrate_legacy_json(
+    legacy_json: *const c_char,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    if out_json.is_null() {
+        return -1;
+    }
+    // SAFETY: 输出可写，初始值可以未初始化。
+    unsafe { out_json.write(std::ptr::null_mut()) };
+    // SAFETY: 调用方保证非空输入字符串有效且以 NUL 结尾。
+    let Some(raw) = (unsafe { read_utf8_cstr(legacy_json) }) else {
+        return -1;
+    };
+    match umeshu_profile::migrate_legacy_profile_json(raw) {
+        Ok(migrated) => match serde_json::to_string(&migrated) {
+            Ok(json) => {
+                // SAFETY: 输出指针有效，调用方取得字符串所有权。
+                unsafe { out_json.write(into_c_string(&json).into_raw()) };
+                0
+            }
+            Err(_) => -3,
+        },
+        Err(ProfileError::UnsupportedSchemaVersion(_)) => -2,
+        Err(_) => -3,
+    }
+}
+
+/// 解析 `GameFacts`、`GameSettings` 与 `DeviceCaps` JSON 并计算启动方案。
+///
+/// 当 `out_json` 非空时，无论成功或失败均写出由 [`umeshu_host_free_string`] 释放的 UTF-8 JSON：
+/// - 返回 `0`：`{"ok": <LaunchPlan>}`；
+/// - 返回 `-1`：参数为空或非法 UTF-8，写出 `{"error": "<message>"}`（`out_json` 为空时直接返回 `-1`）；
+/// - 返回 `-2`：JSON 反序列化失败，写出 `{"error": "<message>"}`；
+/// - 返回 `-3`：启动方案规划或校验失败，写出 `{"error": "<message>"}`。
+///
+/// # Safety
+/// 非空输入指针须分别指向以 NUL 结尾的可读字符串；非空 `out_json` 须指向独立、对齐且可写的指针空间。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_launch_plan_json(
+    facts_json: *const c_char,
+    settings_json: *const c_char,
+    caps_json: *const c_char,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    if out_json.is_null() {
+        return -1;
+    }
+    // SAFETY: 输出可写，先置空以防异常路径留下未初始化值。
+    unsafe { out_json.write(std::ptr::null_mut()) };
+
+    // SAFETY: 调用方保证非空输入字符串有效且以 NUL 结尾。
+    let Some(facts_str) = (unsafe { read_utf8_cstr(facts_json) }) else {
+        // SAFETY: `out_json` 已判空，调用方保证其有效可写。
+        unsafe { write_plan_error(out_json, "facts_json must be non-null valid UTF-8") };
+        return -1;
+    };
+    // SAFETY: 调用方保证非空输入字符串有效且以 NUL 结尾。
+    let Some(settings_str) = (unsafe { read_utf8_cstr(settings_json) }) else {
+        // SAFETY: `out_json` 已判空，调用方保证其有效可写。
+        unsafe { write_plan_error(out_json, "settings_json must be non-null valid UTF-8") };
+        return -1;
+    };
+    // SAFETY: 调用方保证非空输入字符串有效且以 NUL 结尾。
+    let Some(caps_str) = (unsafe { read_utf8_cstr(caps_json) }) else {
+        // SAFETY: `out_json` 已判空，调用方保证其有效可写。
+        unsafe { write_plan_error(out_json, "caps_json must be non-null valid UTF-8") };
+        return -1;
+    };
+
+    let facts: GameFacts = match serde_json::from_str(facts_str) {
+        Ok(v) => v,
+        Err(err) => {
+            // SAFETY: `out_json` 已判空，调用方保证其有效可写。
+            unsafe { write_plan_error(out_json, &format!("invalid facts_json: {err}")) };
+            return -2;
+        }
+    };
+    let settings: GameSettings = match serde_json::from_str(settings_str) {
+        Ok(v) => v,
+        Err(err) => {
+            // SAFETY: `out_json` 已判空，调用方保证其有效可写。
+            unsafe { write_plan_error(out_json, &format!("invalid settings_json: {err}")) };
+            return -2;
+        }
+    };
+    let caps: DeviceCaps = match serde_json::from_str(caps_str) {
+        Ok(v) => v,
+        Err(err) => {
+            // SAFETY: `out_json` 已判空，调用方保证其有效可写。
+            unsafe { write_plan_error(out_json, &format!("invalid caps_json: {err}")) };
+            return -2;
+        }
+    };
+
+    match umeshu_launch::plan(&facts, &settings, &caps) {
+        Ok(plan) => match serde_json::to_string(&serde_json::json!({ "ok": plan })) {
+            Ok(json) => {
+                // SAFETY: `out_json` 已判空，调用方取得字符串所有权。
+                unsafe { out_json.write(into_c_string(&json).into_raw()) };
+                0
+            }
+            Err(err) => {
+                // SAFETY: `out_json` 已判空，调用方保证其有效可写。
+                unsafe { write_plan_error(out_json, &format!("failed to serialize plan: {err}")) };
+                -3
+            }
+        },
+        Err(err) => {
+            // SAFETY: `out_json` 已判空，调用方保证其有效可写。
+            unsafe { write_plan_error(out_json, &err.to_string()) };
+            -3
+        }
+    }
+}
+
+/// 解析并校验 `LaunchPlan` JSON。
+///
+/// 返回值：
+/// - `0`：校验通过，若 `out_error` 非空则写入 `NULL`；
+/// - `-1`：`plan_json` 为空或非 UTF-8；
+/// - `-2`：`plan_json` JSON 反序列化失败；
+/// - `-3`：`LaunchPlan` 校验失败。
+///
+/// 失败且 `out_error` 非空时，写出由 [`umeshu_host_free_string`] 释放的 UTF-8 错误描述。
+///
+/// # Safety
+/// 非空 `plan_json` 须指向以 NUL 结尾的可读字符串；非空 `out_error` 须指向独立、对齐且可写的指针空间。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_launch_validate_plan_json(
+    plan_json: *const c_char,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    if !out_error.is_null() {
+        // SAFETY: 已检查指针非空，调用方保证其可写。
+        unsafe { out_error.write(std::ptr::null_mut()) };
+    }
+    // SAFETY: 调用方保证非空输入字符串有效且以 NUL 结尾。
+    let Some(raw) = (unsafe { read_utf8_cstr(plan_json) }) else {
+        // SAFETY: `out_error` 非空时由调用方保证有效可写。
+        unsafe { write_optional_error(out_error, "plan_json must be non-null valid UTF-8") };
+        return -1;
+    };
+    let plan: LaunchPlan = match serde_json::from_str(raw) {
+        Ok(v) => v,
+        Err(err) => {
+            // SAFETY: `out_error` 非空时由调用方保证有效可写。
+            unsafe { write_optional_error(out_error, &format!("invalid plan_json: {err}")) };
+            return -2;
+        }
+    };
+    match umeshu_launch::validate_plan(&plan) {
+        Ok(()) => 0,
+        Err(err) => {
+            // SAFETY: `out_error` 非空时由调用方保证有效可写。
+            unsafe { write_optional_error(out_error, &err.to_string()) };
+            -3
+        }
+    }
+}
+
+/// 将静态设置表单模式清单（`SettingsSchema`）序列化为 UTF-8 JSON。
+///
+/// 成功返回 `0` 并将结果写入 `*out_json`（由 [`umeshu_host_free_string`] 释放）；
+/// `out_json` 为空或序列化失败时返回 `-1`。
+///
+/// # Safety
+/// 非空 `out_json` 须指向独立、对齐且可写的指针空间。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_launch_settings_schema_json(out_json: *mut *mut c_char) -> i32 {
+    if out_json.is_null() {
+        return -1;
+    }
+    // SAFETY: 输出可写，初始值可以未初始化。
+    unsafe { out_json.write(std::ptr::null_mut()) };
+    match serde_json::to_string(&umeshu_launch::settings_schema()) {
+        Ok(json) => {
+            // SAFETY: 输出指针有效，调用方取得字符串所有权。
+            unsafe { out_json.write(into_c_string(&json).into_raw()) };
+            0
+        }
+        Err(_) => -1,
+    }
+}
+
+/// 释放上述 FFI 函数分配的堆字符串，允许传入空指针。
+///
+/// # Safety
+/// 非空指针须原样来自本模块的字符串输出函数，字符串长度须保持不变，每个字符串只能释放一次。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn umeshu_host_free_string(ptr: *mut c_char) {
     if !ptr.is_null() {
@@ -497,16 +694,28 @@ mod tests {
             for name in ["data.xp3", "version.dll"] {
                 std::fs::write(dir.join(name), []).unwrap();
             }
+            let raw = detect(dir).unwrap();
+            let facts: GameFacts = serde_json::from_str(&raw).unwrap();
+            assert_eq!(facts.schema_version, umeshu_profile::PROFILE_SCHEMA_VERSION);
+            assert_eq!(facts.primary_executable, "chs.exe");
+            assert_eq!(facts.executables.len(), 2);
+            assert_eq!(facts.executables[0].rel_path, "chs.exe");
+            assert_eq!(facts.executables[1].rel_path, "game.exe");
+            assert_eq!(facts.arch, ExecutableArch::X86);
+            assert_eq!(facts.engine, umeshu_profile::EngineKind::Kirikiri);
             assert_eq!(
-                detect(dir).unwrap(),
-                concat!(
-                    r#"{"executable":"chs.exe","arch":"x86","engine":"kirikiri","locale":"zh_cn_gbk","#,
-                    r#""wine_lc_all":"zh_CN.UTF-8","codepage":936,"graphics":"cnc_ddraw","#,
-                    r#""dll_overrides":[{"dll":"version","mode":"native,builtin"},{"dll":"ddraw","mode":"native,builtin"}],"#,
-                    r#""winedlloverrides":"version=n,b;ddraw=n,b","extra_args":[],"#,
-                    r#""fex_tso_enabled":false,"busy_wait_throttle":false,"prefer_turnip_driver":false}"#
-                )
+                facts.detected_locale,
+                umeshu_profile::TextLocale::SimplifiedChineseGbk
             );
+            assert_eq!(
+                facts.recommended_graphics,
+                umeshu_profile::GraphicsPath::CncDdraw
+            );
+            assert_eq!(facts.proxy_dlls, vec!["version"]);
+            assert!(facts.bundled_fonts.is_empty());
+            assert!(!facts.bundled_configs.has_ddraw_ini);
+            assert!(!facts.bundled_configs.has_dxvk_conf);
+            assert!(facts.disc_images.is_empty());
         });
     }
 
@@ -514,20 +723,24 @@ mod tests {
     fn c_profile_detects_unity_and_escapes_executable() {
         with_game_dir(|dir| {
             std::fs::create_dir(dir.join("bin")).unwrap();
-            std::fs::write(dir.join("bin/星\"\\\n\t\u{1f}.exe"), pe(0x8664)).unwrap();
+            let exe_rel = "bin/星\"\\\n\t\u{1f}.exe";
+            std::fs::write(dir.join(exe_rel), pe(0x8664)).unwrap();
             for name in ["UnityPlayer.dll", "GameAssembly.dll"] {
                 std::fs::write(dir.join(name), []).unwrap();
             }
+            let raw = detect(dir).unwrap();
+            assert!(raw.contains(r#""primary_executable":"bin/星\"\\\n\t\u001f.exe""#));
+            let facts: GameFacts = serde_json::from_str(&raw).unwrap();
+            assert_eq!(facts.schema_version, umeshu_profile::PROFILE_SCHEMA_VERSION);
+            assert_eq!(facts.primary_executable, exe_rel);
+            assert_eq!(facts.arch, ExecutableArch::X64);
+            assert_eq!(facts.engine, umeshu_profile::EngineKind::UnityIl2Cpp);
+            assert_eq!(facts.detected_locale, umeshu_profile::TextLocale::Utf8);
             assert_eq!(
-                detect(dir).unwrap(),
-                concat!(
-                    r#"{"executable":"bin/星\"\\\u000a\u0009\u001f.exe","arch":"x64","engine":"unity_il2cpp","#,
-                    r#""locale":"utf8","wine_lc_all":"en_US.UTF-8","codepage":65001,"graphics":"dxvk_vulkan","#,
-                    r#""dll_overrides":[{"dll":"d3d9","mode":"native,builtin"},{"dll":"d3d11","mode":"native,builtin"},{"dll":"dxgi","mode":"native,builtin"}],"#,
-                    r#""winedlloverrides":"d3d9=n,b;d3d11=n,b;dxgi=n,b","extra_args":["-force-d3d11"],"#,
-                    r#""fex_tso_enabled":true,"busy_wait_throttle":false,"prefer_turnip_driver":false}"#
-                )
+                facts.recommended_graphics,
+                umeshu_profile::GraphicsPath::DxvkVulkan
             );
+            assert!(facts.proxy_dlls.is_empty());
         });
     }
 
@@ -549,6 +762,343 @@ mod tests {
                 -1
             );
             umeshu_host_free_string(ptr::null_mut());
+        }
+    }
+
+    #[test]
+    fn c_session_set_scaling_mode_updates_viewport_and_validates_args() {
+        let session = umeshu_host_session_new(640, 480);
+        let mut rect = [-1; 4];
+        let (mut x, mut y, mut tile) = (0, 0, 0);
+        // SAFETY: 句柄独占使用并最终释放一次；输出缓冲区独立对齐可写。
+        unsafe {
+            assert_eq!(
+                umeshu_host_session_set_scaling_mode(ptr::null_mut(), 0, rect.as_mut_ptr()),
+                -1
+            );
+            assert_eq!(
+                umeshu_host_session_set_scaling_mode(session, 3, rect.as_mut_ptr()),
+                -1
+            );
+            assert_eq!(
+                umeshu_host_session_set_scaling_mode(session, u32::MAX, ptr::null_mut()),
+                -1
+            );
+            // 视图尚未设置时切换为 Integer 返回 0，且不修改 rect
+            assert_eq!(
+                umeshu_host_session_set_scaling_mode(session, 1, rect.as_mut_ptr()),
+                0
+            );
+            assert_eq!(rect, [-1; 4]);
+            assert_eq!(
+                umeshu_host_session_set_view_size(session, 2400, 1080, rect.as_mut_ptr()),
+                1
+            );
+            assert_eq!(rect, [560, 60, 1280, 960]);
+
+            // Stretch
+            assert_eq!(
+                umeshu_host_session_set_scaling_mode(session, 2, rect.as_mut_ptr()),
+                1
+            );
+            assert_eq!(rect, [0, 0, 2400, 1080]);
+            assert_eq!(
+                umeshu_host_session_map_touch(session, 600.0, 270.0, &mut x, &mut y, &mut tile),
+                1
+            );
+            assert_eq!((x, y, tile), (160, 120, 5));
+
+            // Fit
+            assert_eq!(
+                umeshu_host_session_set_scaling_mode(session, 0, rect.as_mut_ptr()),
+                1
+            );
+            assert_eq!(rect, [480, 0, 1440, 1080]);
+
+            // 允许 out_rect4 为 NULL（仅更新模式，返回 0）
+            assert_eq!(
+                umeshu_host_session_set_scaling_mode(session, 1, ptr::null_mut()),
+                0
+            );
+            assert_eq!(
+                umeshu_host_session_map_touch(
+                    session,
+                    560.0 + 640.0,
+                    60.0 + 480.0,
+                    &mut x,
+                    &mut y,
+                    &mut tile
+                ),
+                1
+            );
+            assert_eq!((x, y, tile), (320, 240, 10));
+
+            umeshu_host_session_free(session);
+        }
+    }
+
+    #[test]
+    fn c_profile_migrate_legacy_json_handles_legacy_v1_and_errors() {
+        let legacy = CString::new(
+            r#"{
+                "executable": "chs.exe",
+                "arch": "x86",
+                "engine": "siglus",
+                "locale": "zh_cn_gbk",
+                "graphics": "dxvk_vulkan",
+                "dll_overrides": [{"dll": "version", "mode": "native,builtin"}],
+                "extra_args": ["--windowed"],
+                "fex_tso_enabled": false,
+                "prefer_turnip_driver": true
+            }"#,
+        )
+        .unwrap();
+        let future = CString::new(r#"{"schema_version": 99, "primary_executable": "game.exe"}"#)
+            .unwrap();
+        let malformed = CString::new("{not valid json").unwrap();
+
+        // SAFETY: 所有输入字符串均以 NUL 结尾，输出指针可写，返回字符串仅释放一次。
+        unsafe {
+            let mut out = ptr::dangling_mut();
+            assert_eq!(
+                umeshu_profile_migrate_legacy_json(legacy.as_ptr(), &mut out),
+                0
+            );
+            assert!(!out.is_null());
+            let json = CStr::from_ptr(out).to_str().unwrap().to_owned();
+            umeshu_host_free_string(out);
+            let migrated: umeshu_profile::MigratedProfile = serde_json::from_str(&json).unwrap();
+            assert_eq!(migrated.facts.primary_executable, "chs.exe");
+            assert_eq!(
+                migrated.facts.engine,
+                umeshu_profile::EngineKind::SiglusEngine
+            );
+            assert_eq!(migrated.settings.turnip, umeshu_profile::TriState::On);
+            assert_eq!(migrated.settings.extra_args, vec!["--windowed"]);
+
+            // 不支持的 schema_version -> -2
+            let mut out = ptr::dangling_mut();
+            assert_eq!(
+                umeshu_profile_migrate_legacy_json(future.as_ptr(), &mut out),
+                -2
+            );
+            assert!(out.is_null());
+
+            // 解析失败 -> -3
+            let mut out = ptr::dangling_mut();
+            assert_eq!(
+                umeshu_profile_migrate_legacy_json(malformed.as_ptr(), &mut out),
+                -3
+            );
+            assert!(out.is_null());
+
+            // 无效参数 -> -1
+            for bad in [ptr::null(), c"\xff".as_ptr()] {
+                let mut out = ptr::dangling_mut();
+                assert_eq!(umeshu_profile_migrate_legacy_json(bad, &mut out), -1);
+                assert!(out.is_null());
+            }
+            assert_eq!(
+                umeshu_profile_migrate_legacy_json(legacy.as_ptr(), ptr::null_mut()),
+                -1
+            );
+        }
+    }
+
+    fn take_c_string(ptr: *mut c_char) -> String {
+        assert!(!ptr.is_null());
+        // SAFETY: 指针由 FFI 字符串输出函数分配且非空，复制后立即交还释放。
+        unsafe {
+            let text = CStr::from_ptr(ptr).to_str().unwrap().to_owned();
+            umeshu_host_free_string(ptr);
+            text
+        }
+    }
+
+    #[test]
+    fn c_launch_plan_json_returns_ok_and_error_envelopes() {
+        let facts = GameFacts {
+            schema_version: umeshu_profile::PROFILE_SCHEMA_VERSION,
+            primary_executable: "game.exe".to_string(),
+            executables: vec![],
+            arch: ExecutableArch::X86,
+            engine: umeshu_profile::EngineKind::Kirikiri,
+            detected_locale: umeshu_profile::TextLocale::JapaneseShiftJis,
+            recommended_graphics: umeshu_profile::GraphicsPath::CncDdraw,
+            proxy_dlls: vec!["version".to_string()],
+            bundled_fonts: vec![],
+            bundled_configs: umeshu_profile::BundledConfigs::default(),
+            disc_images: vec![],
+        };
+        let facts_c = CString::new(serde_json::to_string(&facts).unwrap()).unwrap();
+        let settings_c = CString::new("{}").unwrap();
+        let caps_c = CString::new(serde_json::to_string(&DeviceCaps::default()).unwrap()).unwrap();
+
+        // SAFETY: 所有 C 字符串有效，输出指针独立可写。
+        unsafe {
+            // 成功路径：{"ok": <LaunchPlan>}
+            let mut out = ptr::dangling_mut();
+            assert_eq!(
+                umeshu_launch_plan_json(
+                    facts_c.as_ptr(),
+                    settings_c.as_ptr(),
+                    caps_c.as_ptr(),
+                    &mut out
+                ),
+                0
+            );
+            let env_val: serde_json::Value = serde_json::from_str(&take_c_string(out)).unwrap();
+            let plan: LaunchPlan = serde_json::from_value(env_val["ok"].clone()).unwrap();
+            assert_eq!(plan.executable, "game.exe");
+            assert!(plan.env.contains_key("WINEDLLOVERRIDES"));
+
+            // 空指针 / 非 UTF-8 参数 -> -1 且写出 {"error": ...}
+            let mut out = ptr::dangling_mut();
+            assert_eq!(
+                umeshu_launch_plan_json(
+                    ptr::null(),
+                    settings_c.as_ptr(),
+                    caps_c.as_ptr(),
+                    &mut out
+                ),
+                -1
+            );
+            let err_val: serde_json::Value = serde_json::from_str(&take_c_string(out)).unwrap();
+            assert!(err_val["error"].as_str().unwrap().contains("facts_json"));
+
+            // JSON 解析错误 -> -2 且写出 {"error": ...}
+            let bad_json = CString::new("{bad").unwrap();
+            let mut out = ptr::dangling_mut();
+            assert_eq!(
+                umeshu_launch_plan_json(
+                    facts_c.as_ptr(),
+                    bad_json.as_ptr(),
+                    caps_c.as_ptr(),
+                    &mut out
+                ),
+                -2
+            );
+            let err_val: serde_json::Value = serde_json::from_str(&take_c_string(out)).unwrap();
+            assert!(err_val["error"].as_str().unwrap().contains("settings_json"));
+
+            // 规划校验错误（路径穿越）-> -3 且写出 {"error": ...}
+            let evil_settings = CString::new(r#"{"executable": "../escape.exe"}"#).unwrap();
+            let mut out = ptr::dangling_mut();
+            assert_eq!(
+                umeshu_launch_plan_json(
+                    facts_c.as_ptr(),
+                    evil_settings.as_ptr(),
+                    caps_c.as_ptr(),
+                    &mut out
+                ),
+                -3
+            );
+            let err_val: serde_json::Value = serde_json::from_str(&take_c_string(out)).unwrap();
+            assert!(err_val["error"].as_str().unwrap().contains(".."));
+
+            // out_json 为空 -> -1
+            assert_eq!(
+                umeshu_launch_plan_json(
+                    facts_c.as_ptr(),
+                    settings_c.as_ptr(),
+                    caps_c.as_ptr(),
+                    ptr::null_mut()
+                ),
+                -1
+            );
+        }
+    }
+
+    #[test]
+    fn c_launch_validate_plan_json_accepts_valid_and_rejects_tampered() {
+        let facts = GameFacts {
+            schema_version: umeshu_profile::PROFILE_SCHEMA_VERSION,
+            primary_executable: "game.exe".to_string(),
+            executables: vec![],
+            arch: ExecutableArch::X86,
+            engine: umeshu_profile::EngineKind::Kirikiri,
+            detected_locale: umeshu_profile::TextLocale::JapaneseShiftJis,
+            recommended_graphics: umeshu_profile::GraphicsPath::CncDdraw,
+            proxy_dlls: vec![],
+            bundled_fonts: vec![],
+            bundled_configs: umeshu_profile::BundledConfigs::default(),
+            disc_images: vec![],
+        };
+        let valid_plan =
+            umeshu_launch::plan(&facts, &GameSettings::default(), &DeviceCaps::default()).unwrap();
+        let valid_c = CString::new(serde_json::to_string(&valid_plan).unwrap()).unwrap();
+
+        let mut tampered_traversal = valid_plan.clone();
+        tampered_traversal.executable = "../../etc/passwd".to_string();
+        let traversal_c =
+            CString::new(serde_json::to_string(&tampered_traversal).unwrap()).unwrap();
+
+        let mut tampered_nul = valid_plan;
+        tampered_nul.executable = "bad\0name.exe".to_string();
+        let nul_c = CString::new(serde_json::to_string(&tampered_nul).unwrap()).unwrap();
+
+        let bad_json = CString::new("not json").unwrap();
+
+        // SAFETY: 输入指针指向以 NUL 结尾的 C 字符串，输出指针可写或为空。
+        unsafe {
+            // 合法方案返回 0 且 *out_error == NULL
+            let mut err = ptr::dangling_mut();
+            assert_eq!(
+                umeshu_launch_validate_plan_json(valid_c.as_ptr(), &mut err),
+                0
+            );
+            assert!(err.is_null());
+            assert_eq!(
+                umeshu_launch_validate_plan_json(valid_c.as_ptr(), ptr::null_mut()),
+                0
+            );
+
+            // 路径穿越被拒绝 -> -3 且返回具体错误信息
+            let mut err = ptr::dangling_mut();
+            assert_eq!(
+                umeshu_launch_validate_plan_json(traversal_c.as_ptr(), &mut err),
+                -3
+            );
+            assert!(take_c_string(err).contains(".."));
+
+            // 含 NUL 字节的非法路径不发生 panic，返回 -3
+            let mut err = ptr::dangling_mut();
+            assert_eq!(
+                umeshu_launch_validate_plan_json(nul_c.as_ptr(), &mut err),
+                -3
+            );
+            assert!(take_c_string(err).contains("NUL"));
+
+            // JSON 解析错误 -> -2
+            let mut err = ptr::dangling_mut();
+            assert_eq!(
+                umeshu_launch_validate_plan_json(bad_json.as_ptr(), &mut err),
+                -2
+            );
+            assert!(take_c_string(err).contains("invalid plan_json"));
+
+            // 空指针 -> -1（同时支持 out_error 为 NULL）
+            let mut err = ptr::dangling_mut();
+            assert_eq!(umeshu_launch_validate_plan_json(ptr::null(), &mut err), -1);
+            assert!(take_c_string(err).contains("plan_json"));
+            assert_eq!(
+                umeshu_launch_validate_plan_json(ptr::null(), ptr::null_mut()),
+                -1
+            );
+        }
+    }
+
+    #[test]
+    fn c_launch_settings_schema_json_exports_schema() {
+        // SAFETY: 输出指针可写，返回字符串由 umeshu_host_free_string 释放。
+        unsafe {
+            assert_eq!(umeshu_launch_settings_schema_json(ptr::null_mut()), -1);
+            let mut out = ptr::dangling_mut();
+            assert_eq!(umeshu_launch_settings_schema_json(&mut out), 0);
+            let json = take_c_string(out);
+            let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+            let expected = serde_json::to_value(umeshu_launch::settings_schema()).unwrap();
+            assert_eq!(parsed, expected);
         }
     }
 
