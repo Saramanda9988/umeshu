@@ -621,8 +621,22 @@ else
     cc="$ndk_bin/aarch64-linux-android33-clang"
     cxx="$ndk_bin/aarch64-linux-android33-clang++"
 fi
+# Size trimming. Android loads every PE image with pread() into anonymous
+# memory (see patch 0002), so page-sized file alignment buys no mmap sharing;
+# winegcc otherwise pads ARM64/ARM64EC sections to 64 KiB on disk. Section
+# alignment stays at the winegcc default.
+# Desktop programs with no use in a game session are not built; wine.inf
+# skips missing fake DLLs. winemenubuilder would otherwise start on every
+# prefix boot through RunServices.
+wine_disabled="light.msstyles winemenubuilder clock oleview progman taskmgr uninstaller view
+    winefile winemine winver wmplayer wordpad write"
+disable_flags=""
+for module in $wine_disabled; do
+    disable_flags="$disable_flags --disable-$module"
+done
 CC="$cc" CXX="$cxx" \
     CFLAGS="${WINE_CFLAGS:--O2}" CXXFLAGS="${WINE_CXXFLAGS:--O2}" CROSSCFLAGS="${WINE_CROSSCFLAGS:--O2}" \
+    CROSSLDFLAGS="${WINE_CROSSLDFLAGS:--Wl,--file-alignment,0x200}" \
     FREETYPE_CFLAGS="-I$ft_prefix/include/freetype2" \
     FREETYPE_LIBS="-L$ft_prefix/lib -lfreetype" \
     FFMPEG_CFLAGS="-I$ff_prefix/include" \
@@ -632,8 +646,12 @@ CC="$cc" CXX="$cxx" \
     --with-wine-tools="$work/host" --with-mingw=clang --with-aaudio --with-freetype \
     --with-ffmpeg --without-gstreamer --with-umeshu-media \
     --enable-archs="${WINE_ARCHS:-i386,aarch64,arm64ec}" --disable-tests --without-x \
-    ${target_fonts:+"$target_fonts"} \
+    ${target_fonts:+"$target_fonts"} $disable_flags \
     --prefix="$work/install" --exec-prefix="$work/install"
+disabled_dirs=$(sed -n 's/^DISABLED_SUBDIRS = //p' Makefile | tr ' ' '\n')
+for module in $wine_disabled; do
+    printf '%s\n' "$disabled_dirs" | grep -Fqx -e "dlls/$module" -e "programs/$module"
+done
 grep -q 'SONAME_LIBFREETYPE.*"libfreetype\.so"' include/config.h
 grep -q 'SONAME_LIBVULKAN.*"libvulkan\.so"' include/config.h
 grep -q '#define HAVE_FFMPEG 1' include/config.h
@@ -644,6 +662,16 @@ test -s dlls/wineaaudio.drv/wineaaudio.so
 test -s dlls/dsound/dsound.so
 test -s dlls/winedmo/winedmo.so
 test -s dlls/winegstreamer/winegstreamer.so
+pe_file_alignment() {
+    lfanew=$(od -An -t u4 -j 60 -N 4 "$1" | tr -d ' ')
+    od -An -t u4 -j $((lfanew + 60)) -N 4 "$1" | tr -d ' '
+}
+for arch in aarch64 i386; do
+    pe="dlls/user32/$arch-windows/user32.dll"
+    test -s "$pe"
+    alignment=$(pe_file_alignment "$pe")
+    test "$alignment" = 512 || { printf '%s FileAlignment is %s, expected 512\n' "$pe" "$alignment" >&2; exit 1; }
+done
 '''
 
 FEX_COMMANDS = r'''

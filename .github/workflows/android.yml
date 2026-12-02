@@ -368,14 +368,12 @@ jobs:
           WINE_WORK="$(ls -d target/android-build/wine.* | head -n 1)"
           export PATH="/tmp/llvm-mingw/bin:${PATH}"
           make -s -C "${WINE_WORK}/android" install
-          mkdir -p target/android-artifacts/wine/jniLibs/arm64-v8a "${WINE_WORK}/install/lib"
+          mkdir -p target/android-artifacts/wine/jniLibs/arm64-v8a
           cp "${WINE_WORK}/android/loader/wine" target/android-artifacts/wine/jniLibs/arm64-v8a/libwine_unix.so
           cp "${WINE_WORK}/android/server/wineserver" target/android-artifacts/wine/jniLibs/arm64-v8a/libwineserver.so
           cp "${WINE_WORK}/freetype-install/lib/libfreetype.so" target/android-artifacts/wine/jniLibs/arm64-v8a/libfreetype.so
-          cp "${WINE_WORK}/freetype-install/lib/libfreetype.so" "${WINE_WORK}/install/lib/libfreetype.so"
           for lib in libavutil.so libavcodec.so libavformat.so; do
             cp "${WINE_WORK}/ffmpeg-install/lib/${lib}" target/android-artifacts/wine/jniLibs/arm64-v8a/
-            cp "${WINE_WORK}/ffmpeg-install/lib/${lib}" "${WINE_WORK}/install/lib/"
           done
           for so in "${WINE_WORK}/install/lib/wine/aarch64-unix/"*.so; do
             [ -f "${so}" ] || continue
@@ -383,14 +381,7 @@ jobs:
           done
           NDK_STRIP="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
           PE_STRIP="/tmp/llvm-mingw/bin/llvm-strip"
-          "${NDK_STRIP}" --strip-unneeded \
-            target/android-artifacts/wine/jniLibs/arm64-v8a/*.so \
-            "${WINE_WORK}/install/lib/libfreetype.so" \
-            "${WINE_WORK}/install/lib/libavutil.so" \
-            "${WINE_WORK}/install/lib/libavcodec.so" \
-            "${WINE_WORK}/install/lib/libavformat.so" \
-            "${WINE_WORK}/install/lib/wine/aarch64-unix/"*.so \
-            "${WINE_WORK}/install/bin/wineserver"
+          "${NDK_STRIP}" --strip-unneeded target/android-artifacts/wine/jniLibs/arm64-v8a/*.so
           test -s target/android-artifacts/wine/jniLibs/arm64-v8a/libwine_ntdll.so
           test -s target/android-artifacts/wine/jniLibs/arm64-v8a/libwine_wineandroid.so
           test -s target/android-artifacts/wine/jniLibs/arm64-v8a/libwine_wineaaudio.so
@@ -401,7 +392,12 @@ jobs:
           test -s target/android-artifacts/wine/jniLibs/arm64-v8a/libavutil.so
           test -s target/android-artifacts/wine/jniLibs/arm64-v8a/libavcodec.so
           test -s target/android-artifacts/wine/jniLibs/arm64-v8a/libavformat.so
-          rm -rf "${WINE_WORK}/install/include" "${WINE_WORK}/install/share/man" "${WINE_WORK}/install/lib/pkgconfig"
+          # The APK installs the loader, wineserver and every Unix library into
+          # nativeLibraryDir (WINEUNIXLIBDIR); filesDir is not executable under
+          # W^X. The archive only carries PE modules and data files.
+          rm -rf "${WINE_WORK}/install/include" "${WINE_WORK}/install/share/man" "${WINE_WORK}/install/share/applications" \
+            "${WINE_WORK}/install/lib/pkgconfig" "${WINE_WORK}/install/bin" "${WINE_WORK}/install/lib/wine/aarch64-unix"
+          find "${WINE_WORK}/install/lib" -maxdepth 1 -type f -delete
           find "${WINE_WORK}/install" -type f -name '*.a' -delete
           find "${WINE_WORK}/install/lib/wine/aarch64-windows" "${WINE_WORK}/install/lib/wine/i386-windows" -type f \( \
             -iname '*.dll' -o -iname '*.exe' -o -iname '*.drv' -o -iname '*.ocx' -o \
@@ -417,8 +413,13 @@ jobs:
           ' _ "${PE_STRIP}"
           test -s "${WINE_WORK}/install/lib/wine/aarch64-windows/ntdll.dll"
           test -s "${WINE_WORK}/install/lib/wine/i386-windows/kernel32.dll"
-          du -sh "${WINE_WORK}/install"
-          tar -C "${WINE_WORK}/install" -cf - . | xz -T0 -6 > target/android-artifacts/wine/wine-android-arm64-v8a.tar.xz
+          for pe in "${WINE_WORK}/install/lib/wine/aarch64-windows/user32.dll" "${WINE_WORK}/install/lib/wine/i386-windows/user32.dll"; do
+            lfanew="$(od -An -t u4 -j 60 -N 4 "${pe}" | tr -d ' ')"
+            alignment="$(od -An -t u4 -j $((lfanew + 60)) -N 4 "${pe}" | tr -d ' ')"
+            test "${alignment}" = 512 || { echo "::error::${pe} FileAlignment is ${alignment} after strip, expected 512"; exit 1; }
+          done
+          du -sh "${WINE_WORK}/install" "${WINE_WORK}/install/lib/wine/"*
+          tar -C "${WINE_WORK}/install" -cf - . | xz -T0 -9 > target/android-artifacts/wine/wine-android-arm64-v8a.tar.xz
           ls -lh target/android-artifacts/wine/ target/android-artifacts/wine/jniLibs/arm64-v8a/
 
       - name: Report Wine ccache and disk usage

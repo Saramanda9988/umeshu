@@ -21,7 +21,7 @@ Gradle 将 `target/pe-probe/` 中的 `pe_probe_x86.exe` 和 `pe_probe_x64.exe` �
 
 运行 x86 和 x64 探针需要面向 Bionic 构建的 ARM64 Wine 和对应的 FEX 翻译模块。GitHub Actions 的 `Android (arm64-v8a)` 工作流可选构建这两个组件。启用 `build_wine` 时，工作流将 Wine 加载器、wineserver 和全部 `aarch64-unix/*.so` 复制到 `apps/mobile/src/main/jniLibs/arm64-v8a/` 后再构建 APK。加载器名为 `libwine_unix.so`，服务端名为 `libwineserver.so`，其余库在原文件名前加 `libwine_`（例如 `libwine_ntdll.so`）。
 
-将匹配的 Wine PE 和数据模块按安装目录结构放在应用私有的 `files/wine/` 下。将 `libwow64fex.dll` 和 `libarm64ecfex.dll` 放入 `files/fex/`，分别用于运行 x86 和 x64 程序。
+将匹配的 Wine PE 和数据模块按安装目录结构放在应用私有的 `files/wine/` 下。工作流产出的 `wine-android-arm64-v8a.tar.xz` 只包含 `lib/wine/*-windows/` 和 `share/wine/`；加载器、wineserver、Unix 库、FreeType 与 FFmpeg 只随 APK 的 jniLibs 分发。将 `libwow64fex.dll` 和 `libarm64ecfex.dll` 放入 `files/fex/`，分别用于运行 x86 和 x64 程序。
 
 ## 真机验证与导出
 
