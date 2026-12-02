@@ -6,6 +6,7 @@ default-members = [
     "crates/umeshu-host",
     "crates/umeshu-launch",
     "crates/umeshu-media",
+    "crates/umeshu-midi",
     "crates/umeshu-profile",
     "crates/umeshu-protocol",
 ]
@@ -35,4 +36,6 @@ undocumented_unsafe_blocks = "warn"
 [profile.release]
 lto = "thin"
 codegen-units = 1
-panic = "abort"
+# MIDI catches bank parser panics. Other cdylibs retain their C-boundary behavior:
+# Rust aborts if an uncaught panic attempts to unwind out of an extern "C" function.
+panic = "unwind"

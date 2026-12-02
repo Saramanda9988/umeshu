@@ -34,6 +34,7 @@ flowchart LR
 | `crates/umeshu-protocol` | Messages between the game process and the host, with matching C headers |
 | `crates/umeshu-sync` | User-space ntsync implementation |
 | `crates/umeshu-audio` | Native DirectSound mixing, resampling and normalization |
+| `crates/umeshu-midi` | Native SoundFont MIDI synthesis for winmm and DirectMusic |
 | `crates/umeshu-media` | Native ARM64 video decoding and color conversion |
 | `crates/umeshu-wsi` | Early shared-buffer presentation experiment, no longer in the production path |
 | `android/umeshu/` | Android runtime library `:umeshu`: Kotlin AAR, hook interfaces, JNI bridge and Vulkan presentation |

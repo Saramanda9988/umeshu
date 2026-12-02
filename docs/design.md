@@ -71,4 +71,6 @@ Kotlin 外壳负责 SurfaceView、系统回调、SAF 与输入。Rust 宿主负�
 
 `umeshu-profile` 根据 PE 位数、引擎文件和汉化特征生成配置。保留编码、字体替代、启动参数及代理 DLL 加载顺序。后续支持按游戏和补丁版本覆盖引擎通用规则，优先处理实际样本中的冲突。音频首版要求语音、音乐与音频焦点恢复正确；评估现有后端，按需接入 AAudio。视频按样本区分 DirectShow、Media Foundation 和游戏自带解码器，先验证 Wine 可复用的媒体实现，再判断是否需要 FFmpeg 或 MediaCodec。
 
+Android 的 winmm 与 DirectMusic 在 Wine Unix 侧通过 `dlopen` 使用 `libumeshu_midi.so`。`python3 tools/upstream.py fetch --component fluidr3mono` 校验 FluidR3Mono GM 音色库与 MIT 声明，Gradle 将两者打入 APK。运行时提取音色库并通过 `UMESHU_MIDI_SOUNDFONT` 传递路径。每个句柄在创建时独立解码一份 SF2/SF3，所有通道组复用这份音色库，句柄销毁时释放。crates.io 的 OxiSynth 0.1.0 在处理 note-on 时可能在音频回调中分配内存。每个通道组有独立的 16 个 MIDI 通道和主音量，消息经有界队列进入音频回调。
+
 Umeshu 采用 AGPL-3.0。上游组件按各自许可分发，修改以补丁存放于 `upstream/<名称>/patches/`。三端优先验证视觉小说和轻量 Unity 游戏。实施顺序与验收方法见[阶段计划](stage.md)。

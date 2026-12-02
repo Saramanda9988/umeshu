@@ -64,6 +64,15 @@ internal class StagedRuntime(private val context: Context) {
             ?: extractAsset("runtime/ddraw.dll", target)
     }
 
+    fun ensureMidiSoundfont(): File? {
+        val name = "FluidR3Mono_GM.sf3"
+        val target = File(runtimeDir, "midi/2.312/$name")
+        // A smaller APK may omit MIDI after an update. Only reuse the file
+        // when the current package still supplies the bank.
+        if (target.isFile) return target.takeIf { name in context.assets.list("runtime/midi").orEmpty() }
+        return extractAsset("runtime/midi/$name", target)
+    }
+
     fun ensureDxvk(arch: String): Map<String, File> {
         val dir = when (arch) {
             "x86", "x32" -> "x32"

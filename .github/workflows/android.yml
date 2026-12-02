@@ -198,10 +198,10 @@ jobs:
           "${SDKMANAGER}" "ndk;${ANDROID_NDK_VERSION}"
           echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}" >> "${GITHUB_ENV}"
 
-      - name: Cross-compile libumeshu_host/audio/media.so for arm64-v8a
+      - name: Cross-compile libumeshu_host/audio/midi/media.so for arm64-v8a
         run: |
           python3 tools/build_android.py rust-android
-          for name in libumeshu_host.so libumeshu_audio.so libumeshu_media.so; do
+          for name in libumeshu_host.so libumeshu_audio.so libumeshu_midi.so libumeshu_media.so; do
             SO="android/umeshu/src/main/jniLibs/arm64-v8a/${name}"
             echo "=== ${SO} ==="
             readelf -h "${SO}" | grep -E "Class:|Machine:"
@@ -215,6 +215,7 @@ jobs:
           path: |
             android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_host.so
             android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_audio.so
+            android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_midi.so
             android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_media.so
           if-no-files-found: error
 
@@ -552,6 +553,9 @@ jobs:
             echo "::warning::Wine jniLibs were neither built nor found in cache; APK will omit libwine_*.so"
           fi
 
+      - name: Fetch verified MIDI bank and license
+        run: python3 tools/upstream.py fetch --component fluidr3mono
+
       - name: Build :umeshu AAR and :mobile APK (arm64-v8a only)
         working-directory: android
         run: |
@@ -570,6 +574,7 @@ jobs:
           fi
           for entry in \
             "lib/arm64-v8a/libumeshu_host.so" \
+            "lib/arm64-v8a/libumeshu_midi.so" \
             "lib/arm64-v8a/libumeshu_audio.so" \
             "lib/arm64-v8a/libumeshu_media.so" \
             "lib/arm64-v8a/libumeshu_android_jni.so" \
@@ -580,6 +585,8 @@ jobs:
             "assets/probes/pe_probe_x64.exe" \
             "assets/probes/gdi_probe_x86.exe" \
             "assets/probes/gdi_probe_x64.exe" \
+            "assets/runtime/midi/FluidR3Mono_GM.sf3" \
+            "assets/runtime/midi/FluidR3Mono_License.md" \
             "assets/runtime/ddraw.dll" \
             "assets/runtime/dxvk/x32/d3d9.dll" \
             "assets/runtime/dxvk/x32/d3d11.dll" \

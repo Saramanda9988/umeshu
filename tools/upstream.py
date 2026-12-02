@@ -1,10 +1,13 @@
 """Inspect pinned upstream checkouts and prepare clean or patched sources."""
 import argparse
+import hashlib
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import tomllib
+from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 UPSTREAM = ROOT / "upstream"
@@ -28,12 +31,56 @@ def patches(name):
     return sorted((UPSTREAM / name / "patches").glob("*.patch"))
 
 
+def pinned_files(component):
+    yield component["url"], component["sha256"]
+    if "notice_url" in component:
+        yield component["notice_url"], component["notice_sha256"]
+
+
+def files_match(directory, component):
+    for url, digest in pinned_files(component):
+        path = directory / url.rsplit("/", 1)[1]
+        if path.is_symlink() or not path.is_file():
+            return False
+        with path.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                return False
+    return True
+
+
+def fetch_files(name, component):
+    destination = UPSTREAM / "src" / name
+    if destination.is_symlink() or destination.exists():
+        if destination.is_symlink() or not files_match(destination, component):
+            raise RuntimeError(f"{name}: existing files differ from pin in {destination}")
+    else:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".fetch-", dir=destination.parent) as scratch:
+            staged = Path(scratch) / name
+            staged.mkdir()
+            for url, _ in pinned_files(component):
+                with urlopen(url, timeout=90) as response, (staged / url.rsplit("/", 1)[1]).open("xb") as output:
+                    shutil.copyfileobj(response, output)
+            if not files_match(staged, component):
+                raise RuntimeError(f"{name}: SHA-256 mismatch")
+            try:
+                staged.rename(destination)
+            except OSError:
+                if destination.is_symlink() or not files_match(destination, component):
+                    raise
+    print(f"{name}: {destination} @ {component['sha256']}")
+
+
 def inspect(name, component):
     repo = UPSTREAM / "src" / name
     rev = component.get("rev")
     row = dict(name=name, version=component.get("version"), rev=rev, state="missing",
                head=None, matches_pin=None, dirty=None, patches=len(patches(name)))
     if not repo.exists() and not repo.is_symlink():
+        return row
+    if "sha256" in component:
+        matches = not repo.is_symlink() and files_match(repo, component)
+        row.update(state="files", matches_pin=matches, dirty=not matches)
         return row
     # Without this guard git would silently inspect the enclosing Umeshu checkout.
     if repo.is_symlink() or not (repo / ".git").exists():
@@ -103,6 +150,8 @@ def prepare_tree(destination, remote, rev, series=()):
 
 
 def fetch(name, component, apply_patches):
+    if "sha256" in component:
+        return fetch_files(name, component)
     rev = component.get("rev")
     if not rev or len(rev) != 40 or any(c not in "0123456789abcdef" for c in rev):
         raise RuntimeError(f"{name}: expected a pinned full commit ID")
@@ -142,7 +191,7 @@ def main():
             if args.component and args.component not in versions:
                 parser.error(f"unknown component: {args.component}")
             for name in [args.component] if args.component else versions:
-                if not args.component and not versions[name].get("rev"):
+                if not args.component and not (versions[name].get("rev") or versions[name].get("sha256")):
                     print(f"{name}: skipped (not pinned)")
                     continue
                 fetch(name, versions[name], args.apply_patches)

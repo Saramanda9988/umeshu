@@ -464,6 +464,7 @@ def rust_android(args):
             "cargo", "build", "--locked", "--release",
             "-p", "umeshu-host",
             "-p", "umeshu-audio",
+            "-p", "umeshu-midi",
             "-p", "umeshu-media",
             "--target", ANDROID_TARGET,
             "--target-dir", TARGET,
@@ -473,7 +474,7 @@ def rust_android(args):
         check=True,
     )
     jni_dir = ROOT / "android/umeshu/src/main/jniLibs/arm64-v8a"
-    for library in ("libumeshu_host.so", "libumeshu_audio.so", "libumeshu_media.so"):
+    for library in ("libumeshu_host.so", "libumeshu_audio.so", "libumeshu_midi.so", "libumeshu_media.so"):
         stage_file(TARGET / ANDROID_TARGET / "release" / library, jni_dir / library)
     return 0
 

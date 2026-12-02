@@ -58,3 +58,12 @@ url = "https://gitlab.freedesktop.org/gstreamer/gstreamer.git"
 version = ""
 license = "LGPL-2.1-or-later"
 role = "winegstreamer 的视频解码，使用 Android 构建"
+
+[fluidr3mono]
+version = "v2.3.2"
+url = "https://raw.githubusercontent.com/musescore/MuseScore/v2.3.2/share/sound/FluidR3Mono_GM.sf3"
+sha256 = "cfcd66d89e8386823400eca64934b14fbea7bf48ba1f00d21189af1262794ec2"
+notice_url = "https://raw.githubusercontent.com/musescore/MuseScore/v2.3.2/share/sound/FluidR3Mono_License.md"
+notice_sha256 = "09926f9451f751408abd65162c99343f840234d2a708584808fd46427633063f"
+license = "MIT"
+role = "General MIDI sound bank for winmm and DirectMusic (FluidR3Mono 2.312)"

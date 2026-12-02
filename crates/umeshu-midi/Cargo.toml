@@ -1,0 +1,19 @@
+[package]
+name = "umeshu-midi"
+description = "Native SoundFont MIDI synthesis for Wine"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+# SF2 synthesis and SF3 Vorbis decoding for Wine. Float output needs only sf3.
+oxisynth = { version = "=0.1.0", default-features = false, features = ["sf3"] }
+# Preallocated bounded queue transfers MIDI events to the audio thread without locks.
+rtrb = "0.4"
+
+[lints]
+workspace = true

@@ -43,6 +43,7 @@ internal class PrefixManager(
             put("WINELOADER", checkNotNull(runtime.wine) { "Stage the Wine loader before launch" }.path)
             put("WINEUNIXLIBDIR", runtime.nativeDir.path)
             put("WINE_DLL_DIR", modules.path)
+            runtime.ensureMidiSoundfont()?.let { put("UMESHU_MIDI_SOUNDFONT", it.path) }
             put("WINE_DATA_DIR", File(runtime.wineDir, "share/wine").path)
             put("LD_LIBRARY_PATH", "${runtime.nativeDir}:${File(runtime.wineDir, "lib")}")
             put("WINEDLLPATH", dllPath.joinToString(":"))
