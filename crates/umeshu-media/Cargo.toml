@@ -12,5 +12,5 @@ crate-type = ["rlib", "cdylib"]
 [lints]
 workspace = true
 
-[dependencies]
+[target.'cfg(target_os = "android")'.dependencies]
 libc.workspace = true

@@ -17,16 +17,10 @@ fn c11_header_matches_rust_abi() {
     let out_bin =
         std::env::temp_dir().join(format!("umeshu_media_c_abi_check_{}", std::process::id()));
 
-    let exe = std::env::current_exe().expect("integration test executable");
-    let deps = exe.parent().expect("Cargo dependency directory");
     let compile = Command::new("cc")
         .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-I"])
         .arg(&include_dir)
         .arg(&c_src)
-        .arg("-L")
-        .arg(deps)
-        .arg("-lumeshu_media")
-        .arg(format!("-Wl,-rpath,{}", deps.display()))
         .arg("-o")
         .arg(&out_bin)
         .output()

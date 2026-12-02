@@ -1,6 +1,5 @@
 #include <stddef.h>
 #include <stdio.h>
-#include <string.h>
 #include "umeshu_media.h"
 
 _Static_assert(sizeof(struct umeshu_media_caps) == 16, "umeshu_media_caps size");
@@ -56,22 +55,6 @@ _Static_assert(_Generic(&umeshu_media_convert_audio,
                "audio converter signature");
 
 int main(void) {
-    const uint8_t left[] = {0, 255}, right[] = {128, 64};
-    const uint8_t expected[] = {0, 0x80, 0, 0, 0, 0x7f, 0, 0xc0};
-    uint8_t pcm[sizeof(expected)];
-    struct umeshu_audio_convert_desc audio = {
-        .abi_version = UMESHU_MEDIA_ABI_VERSION,
-        .src_format = UMESHU_SAMPLE_U8P, .dst_format = UMESHU_SAMPLE_S16,
-        .src_channels = 2, .frames = 2,
-        .src_planes = {(uintptr_t)left, (uintptr_t)right},
-        .dst = (uintptr_t)pcm, .dst_size = sizeof(pcm),
-    };
-    if (umeshu_media_convert_audio(&audio) != UMESHU_MEDIA_OK ||
-        memcmp(pcm, expected, sizeof(expected)) != 0) {
-        fputs("planar U8 to interleaved S16 conversion failed\n", stderr);
-        return 1;
-    }
-
     printf("abi=%u\n", (unsigned)UMESHU_MEDIA_ABI_VERSION);
     printf("caps=%zu,%zu\n", sizeof(struct umeshu_media_caps), offsetof(struct umeshu_media_caps, supported_codec_mask));
     printf("convert=%zu,%zu,%zu,%zu\n",

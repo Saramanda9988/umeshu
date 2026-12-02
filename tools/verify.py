@@ -37,6 +37,11 @@ class Run:
             proc = subprocess.run(args, cwd=ROOT, env=env, stdout=out, stderr=err, timeout=timeout)
         entry["exit_code"] = proc.returncode
         if proc.returncode:
+            for label, path in (("stdout", stdout), ("stderr", stderr)):
+                lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+                if lines:
+                    print(f"--- {name}.{label} (last {min(len(lines), 80)} lines) ---", file=sys.stderr)
+                    print("\n".join(lines[-80:]), file=sys.stderr)
             raise RuntimeError(f"{name} exited with {proc.returncode}. See {stderr} and {stdout}")
         if expected is not None:
             entry["expected_stdout"] = expected
