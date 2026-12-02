@@ -12,6 +12,7 @@ use core::mem::{align_of, size_of};
 mod mix;
 mod norm;
 mod resample;
+mod resample_tables;
 
 /// Current C ABI version exposed by [`umeshu_audio_abi_version`].
 pub const UMESHU_AUDIO_ABI_VERSION: u32 = 1;

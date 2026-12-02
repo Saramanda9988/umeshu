@@ -1,92 +1,37 @@
 //! Zero-allocation 8-tap Lanczos-4 polyphase resampler for DirectSound buffers.
 //!
-//! Uses a `const` 65x8 polyphase table (2,080 bytes, L1-cache resident) with
-//! unity DC gain on every phase row and exact integer sample-position tracking
-//! (`i64` / `u64` / `i128`) so there is zero floating-point phase drift over
-//! arbitrarily long buffers.
+//! Combines two complementary L1-cache-resident polyphase paths with exact integer
+//! sample-position tracking (`i64` / `u64`) so there is zero floating-point phase
+//! drift over arbitrarily long buffers:
+//! - Exact 160-phase table ([`LANCZOS4_160`], 5,120 bytes) for all rational rate
+//!   pairs whose reduced denominator divides `160` (including `44100 -> 48000 Hz`
+//!   at `147/160`, `24000 -> 48000 Hz`, `22050 -> 44100 Hz`, and `11025 -> 44100 Hz`),
+//!   eliminating per-frame float phase math and weight interpolation.
+//! - General 65-phase linearly interpolated table ([`LANCZOS4_64`], 2,080 bytes)
+//!   for arbitrary pitch shifts and uncommon sample rates.
+//!
+//! On AArch64 hosts (Android ARM64, Apple Silicon, Linux ARM64), the dominant
+//! contiguous interior paths (`S16` stereo/mono and `F32` stereo -> `F32` stereo)
+//! execute with explicit NEON 8-tap FMA vector kernels (`vld2q_s16` / `vld1q_s16`
+//! / `vld2q_f32` + `vfmaq_f32`).
 
-use crate::{MixParams, decode_frame};
+use crate::resample_tables::{
+    EXACT_POLYPHASE_PHASES, LANCZOS4_64, LANCZOS4_160, POLYPHASE_PHASES, POLYPHASE_TAPS,
+};
+use crate::{ChannelMap, MixParams, SampleFormat, decode_frame};
 
-/// Number of sub-phase intervals in [`LANCZOS4_TABLE`].
-const POLYPHASE_PHASES: usize = 64;
+const S16_SCALE: f32 = 1.0 / 32_768.0;
 
-/// Number of filter taps per phase (Lanczos-4 support `[-4, 4]`).
-const POLYPHASE_TAPS: usize = 8;
-
-/// Precomputed 65-phase x 8-tap Lanczos-4 kernel normalized to exact unity DC gain.
-///
-/// Row `p` corresponds to fractional offset `alpha = p / 64.0`, with tap `k`
-/// sampling `ipos + k - 3` (distance `(k - 3) - alpha`). Including phase `64`
-/// allows branchless linear interpolation between `LANCZOS4_TABLE[p]` and
-/// `LANCZOS4_TABLE[p + 1]` for any `p in 0..64`.
-#[allow(clippy::excessive_precision)]
-const LANCZOS4_TABLE: [[f32; POLYPHASE_TAPS]; POLYPHASE_PHASES + 1] = [
-    [ 0.0_f32,  0.0_f32,  0.0_f32,  1.00000000e+00_f32,  0.0_f32,  0.0_f32,  0.0_f32,  0.0_f32],
-    [-1.52716972e-03_f32,  4.89440979e-03_f32, -1.37986140e-02_f32,  9.99566019e-01_f32,  1.43324630e-02_f32, -5.04977861e-03_f32,  1.59806875e-03_f32, -1.53720266e-05_f32],
-    [-2.98102759e-03_f32,  9.62480903e-03_f32, -2.70525701e-02_f32,  9.98265207e-01_f32,  2.91867722e-02_f32, -1.02456072e-02_f32,  3.26429331e-03_f32, -6.18925696e-05_f32],
-    [-4.35949396e-03_f32,  1.41832493e-02_f32, -3.97522934e-02_f32,  9.96100724e-01_f32,  4.45497856e-02_f32, -1.55775193e-02_f32,  4.99560591e-03_f32, -1.40056974e-04_f32],
-    [-5.66082122e-03_f32,  1.85624864e-02_f32, -5.18894643e-02_f32,  9.93077040e-01_f32,  6.04072548e-02_f32, -2.10349094e-02_f32,  6.78861700e-03_f32, -2.50208366e-04_f32],
-    [-6.88359141e-03_f32,  2.27559786e-02_f32, -6.34570047e-02_f32,  9.89200234e-01_f32,  7.67438337e-02_f32, -2.66065504e-02_f32,  8.63961782e-03_f32, -3.92533548e-04_f32],
-    [-8.02670885e-03_f32,  2.67578904e-02_f32, -7.44490921e-02_f32,  9.84477878e-01_f32,  9.35431346e-02_f32, -3.22806127e-02_f32,  1.05445869e-02_f32, -5.67059265e-04_f32],
-    [-9.08939913e-03_f32,  3.05630844e-02_f32, -8.48611221e-02_f32,  9.78918850e-01_f32,  1.10787719e-01_f32, -3.80446836e-02_f32,  1.24991946e-02_f32, -7.73649197e-04_f32],
-    [-1.00711985e-02_f32,  3.41671258e-02_f32, -9.46897417e-02_f32,  9.72533643e-01_f32,  1.28459170e-01_f32, -4.38857749e-02_f32,  1.44988075e-02_f32, -1.01200165e-03_f32],
-    [-1.09719476e-02_f32,  3.75662707e-02_f32, -1.03932805e-01_f32,  9.65333939e-01_f32,  1.46538064e-01_f32, -4.97903638e-02_f32,  1.65385026e-02_f32, -1.28164771e-03_f32],
-    [-1.17917852e-02_f32,  4.07574549e-02_f32, -1.12589352e-01_f32,  9.57332850e-01_f32,  1.65004119e-01_f32, -5.57443947e-02_f32,  1.86130702e-02_f32, -1.58195000e-03_f32],
-    [-1.25311343e-02_f32,  4.37382907e-02_f32, -1.20659620e-01_f32,  9.48544800e-01_f32,  1.83836073e-01_f32, -6.17333241e-02_f32,  2.07170229e-02_f32, -1.91210199e-03_f32],
-    [-1.31906979e-02_f32,  4.65070456e-02_f32, -1.28144979e-01_f32,  9.38985407e-01_f32,  2.03011870e-01_f32, -6.77421242e-02_f32,  2.28446107e-02_f32, -2.27112835e-03_f32],
-    [-1.37714418e-02_f32,  4.90626395e-02_f32, -1.35047942e-01_f32,  9.28671539e-01_f32,  2.22508594e-01_f32, -7.37553388e-02_f32,  2.49898341e-02_f32, -2.65788566e-03_f32],
-    [-1.42745888e-02_f32,  5.14046177e-02_f32, -1.41372129e-01_f32,  9.17621195e-01_f32,  2.42302582e-01_f32, -7.97570571e-02_f32,  2.71464474e-02_f32, -3.07106343e-03_f32],
-    [-1.47016011e-02_f32,  5.35331480e-02_f32, -1.47122219e-01_f32,  9.05853510e-01_f32,  2.62369394e-01_f32, -8.57310146e-02_f32,  2.93079820e-02_f32, -3.50918598e-03_f32],
-    [-1.50541747e-02_f32,  5.54489829e-02_f32, -1.52303904e-01_f32,  8.93388569e-01_f32,  2.82683939e-01_f32, -9.16605666e-02_f32,  3.14677507e-02_f32, -3.97061603e-03_f32],
-    [-1.53342169e-02_f32,  5.71534596e-02_f32, -1.56923935e-01_f32,  8.80247712e-01_f32,  3.03220421e-01_f32, -9.75287333e-02_f32,  3.36188711e-02_f32, -4.45355615e-03_f32],
-    [-1.55438427e-02_f32,  5.86484671e-02_f32, -1.60989985e-01_f32,  8.66452873e-01_f32,  3.23952496e-01_f32, -1.03318244e-01_f32,  3.57542820e-02_f32, -4.95605404e-03_f32],
-    [-1.56853534e-02_f32,  5.99364266e-02_f32, -1.64510667e-01_f32,  8.52027237e-01_f32,  3.44853163e-01_f32, -1.09011553e-01_f32,  3.78667526e-02_f32, -5.47600724e-03_f32],
-    [-1.57612264e-02_f32,  6.10202700e-02_f32, -1.67495504e-01_f32,  8.36994648e-01_f32,  3.65894943e-01_f32, -1.14590876e-01_f32,  3.99488993e-02_f32, -6.01116521e-03_f32],
-    [-1.57741029e-02_f32,  6.19034208e-02_f32, -1.69954836e-01_f32,  8.21379781e-01_f32,  3.87049884e-01_f32, -1.20038241e-01_f32,  4.19932194e-02_f32, -6.55913958e-03_f32],
-    [-1.57267638e-02_f32,  6.25897646e-02_f32, -1.71899825e-01_f32,  8.05208027e-01_f32,  4.08289611e-01_f32, -1.25335500e-01_f32,  4.39920798e-02_f32, -7.11740647e-03_f32],
-    [-1.56221278e-02_f32,  6.30836189e-02_f32, -1.73342422e-01_f32,  7.88505554e-01_f32,  4.29585278e-01_f32, -1.30464360e-01_f32,  4.59377766e-02_f32, -7.68331392e-03_f32],
-    [-1.54632302e-02_f32,  6.33897185e-02_f32, -1.74295276e-01_f32,  7.71299005e-01_f32,  4.50907797e-01_f32, -1.35406449e-01_f32,  4.78225127e-02_f32, -8.25409219e-03_f32],
-    [-1.52532076e-02_f32,  6.35131970e-02_f32, -1.74771726e-01_f32,  7.53615797e-01_f32,  4.72227663e-01_f32, -1.40143320e-01_f32,  4.96384539e-02_f32, -8.82685557e-03_f32],
-    [-1.49952862e-02_f32,  6.34595379e-02_f32, -1.74785748e-01_f32,  7.35483706e-01_f32,  4.93515223e-01_f32, -1.44656524e-01_f32,  5.13777249e-02_f32, -9.39861964e-03_f32],
-    [-1.46927666e-02_f32,  6.32345676e-02_f32, -1.74351916e-01_f32,  7.16931045e-01_f32,  5.14740527e-01_f32, -1.48927599e-01_f32,  5.30324429e-02_f32, -9.96629987e-03_f32],
-    [-1.43490098e-02_f32,  6.28444105e-02_f32, -1.73485368e-01_f32,  6.97986603e-01_f32,  5.35873532e-01_f32, -1.52938157e-01_f32,  5.45947403e-02_f32, -1.05267288e-02_f32],
-    [-1.39674228e-02_f32,  6.22954965e-02_f32, -1.72201723e-01_f32,  6.78679466e-01_f32,  5.56883991e-01_f32, -1.56669900e-01_f32,  5.60567863e-02_f32, -1.10766636e-02_f32],
-    [-1.35514438e-02_f32,  6.15944974e-02_f32, -1.70517102e-01_f32,  6.59039080e-01_f32,  5.77741623e-01_f32, -1.60104647e-01_f32,  5.74108027e-02_f32, -1.16127953e-02_f32],
-    [-1.31045319e-02_f32,  6.07483238e-02_f32, -1.68448016e-01_f32,  6.39095068e-01_f32,  5.98416209e-01_f32, -1.63224399e-01_f32,  5.86491004e-02_f32, -1.21317599e-02_f32],
-    [-1.26301516e-02_f32,  5.97640909e-02_f32, -1.66011363e-01_f32,  6.18877411e-01_f32,  6.18877411e-01_f32, -1.66011363e-01_f32,  5.97640909e-02_f32, -1.26301516e-02_f32],
-    [-1.21317599e-02_f32,  5.86491004e-02_f32, -1.63224399e-01_f32,  5.98416209e-01_f32,  6.39095068e-01_f32, -1.68448016e-01_f32,  6.07483238e-02_f32, -1.31045319e-02_f32],
-    [-1.16127953e-02_f32,  5.74108027e-02_f32, -1.60104647e-01_f32,  5.77741623e-01_f32,  6.59039080e-01_f32, -1.70517102e-01_f32,  6.15944974e-02_f32, -1.35514438e-02_f32],
-    [-1.10766636e-02_f32,  5.60567863e-02_f32, -1.56669900e-01_f32,  5.56883991e-01_f32,  6.78679466e-01_f32, -1.72201723e-01_f32,  6.22954965e-02_f32, -1.39674228e-02_f32],
-    [-1.05267288e-02_f32,  5.45947403e-02_f32, -1.52938157e-01_f32,  5.35873532e-01_f32,  6.97986603e-01_f32, -1.73485368e-01_f32,  6.28444105e-02_f32, -1.43490098e-02_f32],
-    [-9.96629987e-03_f32,  5.30324429e-02_f32, -1.48927599e-01_f32,  5.14740527e-01_f32,  7.16931045e-01_f32, -1.74351916e-01_f32,  6.32345676e-02_f32, -1.46927666e-02_f32],
-    [-9.39861964e-03_f32,  5.13777249e-02_f32, -1.44656524e-01_f32,  4.93515223e-01_f32,  7.35483706e-01_f32, -1.74785748e-01_f32,  6.34595379e-02_f32, -1.49952862e-02_f32],
-    [-8.82685557e-03_f32,  4.96384539e-02_f32, -1.40143320e-01_f32,  4.72227663e-01_f32,  7.53615797e-01_f32, -1.74771726e-01_f32,  6.35131970e-02_f32, -1.52532076e-02_f32],
-    [-8.25409219e-03_f32,  4.78225127e-02_f32, -1.35406449e-01_f32,  4.50907797e-01_f32,  7.71299005e-01_f32, -1.74295276e-01_f32,  6.33897185e-02_f32, -1.54632302e-02_f32],
-    [-7.68331392e-03_f32,  4.59377766e-02_f32, -1.30464360e-01_f32,  4.29585278e-01_f32,  7.88505554e-01_f32, -1.73342422e-01_f32,  6.30836189e-02_f32, -1.56221278e-02_f32],
-    [-7.11740647e-03_f32,  4.39920798e-02_f32, -1.25335500e-01_f32,  4.08289611e-01_f32,  8.05208027e-01_f32, -1.71899825e-01_f32,  6.25897646e-02_f32, -1.57267638e-02_f32],
-    [-6.55913958e-03_f32,  4.19932194e-02_f32, -1.20038241e-01_f32,  3.87049884e-01_f32,  8.21379781e-01_f32, -1.69954836e-01_f32,  6.19034208e-02_f32, -1.57741029e-02_f32],
-    [-6.01116521e-03_f32,  3.99488993e-02_f32, -1.14590876e-01_f32,  3.65894943e-01_f32,  8.36994648e-01_f32, -1.67495504e-01_f32,  6.10202700e-02_f32, -1.57612264e-02_f32],
-    [-5.47600724e-03_f32,  3.78667526e-02_f32, -1.09011553e-01_f32,  3.44853163e-01_f32,  8.52027237e-01_f32, -1.64510667e-01_f32,  5.99364266e-02_f32, -1.56853534e-02_f32],
-    [-4.95605404e-03_f32,  3.57542820e-02_f32, -1.03318244e-01_f32,  3.23952496e-01_f32,  8.66452873e-01_f32, -1.60989985e-01_f32,  5.86484671e-02_f32, -1.55438427e-02_f32],
-    [-4.45355615e-03_f32,  3.36188711e-02_f32, -9.75287333e-02_f32,  3.03220421e-01_f32,  8.80247712e-01_f32, -1.56923935e-01_f32,  5.71534596e-02_f32, -1.53342169e-02_f32],
-    [-3.97061603e-03_f32,  3.14677507e-02_f32, -9.16605666e-02_f32,  2.82683939e-01_f32,  8.93388569e-01_f32, -1.52303904e-01_f32,  5.54489829e-02_f32, -1.50541747e-02_f32],
-    [-3.50918598e-03_f32,  2.93079820e-02_f32, -8.57310146e-02_f32,  2.62369394e-01_f32,  9.05853510e-01_f32, -1.47122219e-01_f32,  5.35331480e-02_f32, -1.47016011e-02_f32],
-    [-3.07106343e-03_f32,  2.71464474e-02_f32, -7.97570571e-02_f32,  2.42302582e-01_f32,  9.17621195e-01_f32, -1.41372129e-01_f32,  5.14046177e-02_f32, -1.42745888e-02_f32],
-    [-2.65788566e-03_f32,  2.49898341e-02_f32, -7.37553388e-02_f32,  2.22508594e-01_f32,  9.28671539e-01_f32, -1.35047942e-01_f32,  4.90626395e-02_f32, -1.37714418e-02_f32],
-    [-2.27112835e-03_f32,  2.28446107e-02_f32, -6.77421242e-02_f32,  2.03011870e-01_f32,  9.38985407e-01_f32, -1.28144979e-01_f32,  4.65070456e-02_f32, -1.31906979e-02_f32],
-    [-1.91210199e-03_f32,  2.07170229e-02_f32, -6.17333241e-02_f32,  1.83836073e-01_f32,  9.48544800e-01_f32, -1.20659620e-01_f32,  4.37382907e-02_f32, -1.25311343e-02_f32],
-    [-1.58195000e-03_f32,  1.86130702e-02_f32, -5.57443947e-02_f32,  1.65004119e-01_f32,  9.57332850e-01_f32, -1.12589352e-01_f32,  4.07574549e-02_f32, -1.17917852e-02_f32],
-    [-1.28164771e-03_f32,  1.65385026e-02_f32, -4.97903638e-02_f32,  1.46538064e-01_f32,  9.65333939e-01_f32, -1.03932805e-01_f32,  3.75662707e-02_f32, -1.09719476e-02_f32],
-    [-1.01200165e-03_f32,  1.44988075e-02_f32, -4.38857749e-02_f32,  1.28459170e-01_f32,  9.72533643e-01_f32, -9.46897417e-02_f32,  3.41671258e-02_f32, -1.00711985e-02_f32],
-    [-7.73649197e-04_f32,  1.24991946e-02_f32, -3.80446836e-02_f32,  1.10787719e-01_f32,  9.78918850e-01_f32, -8.48611221e-02_f32,  3.05630844e-02_f32, -9.08939913e-03_f32],
-    [-5.67059265e-04_f32,  1.05445869e-02_f32, -3.22806127e-02_f32,  9.35431346e-02_f32,  9.84477878e-01_f32, -7.44490921e-02_f32,  2.67578904e-02_f32, -8.02670885e-03_f32],
-    [-3.92533548e-04_f32,  8.63961782e-03_f32, -2.66065504e-02_f32,  7.67438337e-02_f32,  9.89200234e-01_f32, -6.34570047e-02_f32,  2.27559786e-02_f32, -6.88359141e-03_f32],
-    [-2.50208366e-04_f32,  6.78861700e-03_f32, -2.10349094e-02_f32,  6.04072548e-02_f32,  9.93077040e-01_f32, -5.18894643e-02_f32,  1.85624864e-02_f32, -5.66082122e-03_f32],
-    [-1.40056974e-04_f32,  4.99560591e-03_f32, -1.55775193e-02_f32,  4.45497856e-02_f32,  9.96100724e-01_f32, -3.97522934e-02_f32,  1.41832493e-02_f32, -4.35949396e-03_f32],
-    [-6.18925696e-05_f32,  3.26429331e-03_f32, -1.02456072e-02_f32,  2.91867722e-02_f32,  9.98265207e-01_f32, -2.70525701e-02_f32,  9.62480903e-03_f32, -2.98102759e-03_f32],
-    [-1.53720266e-05_f32,  1.59806875e-03_f32, -5.04977861e-03_f32,  1.43324630e-02_f32,  9.99566019e-01_f32, -1.37986140e-02_f32,  4.89440979e-03_f32, -1.52716972e-03_f32],
-    [ 0.0_f32,  0.0_f32,  0.0_f32,  0.0_f32,  1.00000000e+00_f32,  0.0_f32,  0.0_f32,  0.0_f32],
-];
+/// Compute the greatest common divisor of two positive integers.
+#[inline]
+const fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
 
 /// Resample and mix `params.frames` output frames into `params.dst`.
 ///
@@ -106,6 +51,86 @@ pub(crate) fn mix_resample(
     }
 }
 
+/// Phase-weight generator for the 8-tap Lanczos-4 resampler.
+trait PhaseStepper {
+    fn current_ipos(&self) -> i64;
+    fn current_weights(&self) -> [f32; POLYPHASE_TAPS];
+    fn advance(&mut self);
+}
+
+/// Exact integer phase stepper backed by [`LANCZOS4_160`] (zero float phase math).
+struct Exact160Stepper {
+    ipos: i64,
+    phase: usize,
+    step_int: i64,
+    phase_step: usize,
+}
+
+impl PhaseStepper for Exact160Stepper {
+    #[inline(always)]
+    fn current_ipos(&self) -> i64 {
+        self.ipos
+    }
+
+    #[inline(always)]
+    fn current_weights(&self) -> [f32; POLYPHASE_TAPS] {
+        LANCZOS4_160[self.phase]
+    }
+
+    #[inline(always)]
+    fn advance(&mut self) {
+        self.ipos += self.step_int;
+        self.phase += self.phase_step;
+        if self.phase >= EXACT_POLYPHASE_PHASES {
+            self.phase -= EXACT_POLYPHASE_PHASES;
+            self.ipos += 1;
+        }
+    }
+}
+
+/// General rational phase stepper with linear weight interpolation over [`LANCZOS4_64`].
+struct Interp64Stepper {
+    ipos: i64,
+    rem_u: u64,
+    den_u: u64,
+    step_int: i64,
+    step_rem_u: u64,
+    inv_den_64: f64,
+}
+
+impl PhaseStepper for Interp64Stepper {
+    #[inline(always)]
+    fn current_ipos(&self) -> i64 {
+        self.ipos
+    }
+
+    #[inline(always)]
+    fn current_weights(&self) -> [f32; POLYPHASE_TAPS] {
+        let phase_f = (self.rem_u as f64) * self.inv_den_64;
+        let phase_idx = (phase_f as usize).min(POLYPHASE_PHASES - 1);
+        let phase_rem = (phase_f - phase_idx as f64).clamp(0.0, 1.0) as f32;
+        let one_minus = 1.0 - phase_rem;
+
+        let row0 = &LANCZOS4_64[phase_idx];
+        let row1 = &LANCZOS4_64[phase_idx + 1];
+        let mut weights = [0.0_f32; POLYPHASE_TAPS];
+        for k in 0..POLYPHASE_TAPS {
+            weights[k] = row0[k] * one_minus + row1[k] * phase_rem;
+        }
+        weights
+    }
+
+    #[inline(always)]
+    fn advance(&mut self) {
+        self.ipos += self.step_int;
+        self.rem_u += self.step_rem_u;
+        if self.rem_u >= self.den_u {
+            self.rem_u -= self.den_u;
+            self.ipos += 1;
+        }
+    }
+}
+
 /// 8-tap Lanczos-4 polyphase resampler for upsampling and mild downsampling (`num <= 2 * den`).
 fn mix_resample_lanczos4(
     params: &mut MixParams<'_>,
@@ -113,12 +138,45 @@ fn mix_resample_lanczos4(
     freq_adjust_den: i64,
     freq_acc_start: i64,
 ) {
+    let num_u = freq_adjust_num as u64;
+    let den_u = freq_adjust_den as u64;
+    let acc_u = freq_acc_start as u64;
+    let g = gcd_u64(num_u, den_u);
+    let red_den = den_u / g;
+
+    if (EXACT_POLYPHASE_PHASES as u64).is_multiple_of(red_den) && acc_u.is_multiple_of(g) {
+        let red_num = num_u / g;
+        let scale = EXACT_POLYPHASE_PHASES / (red_den as usize);
+        let stepper = Exact160Stepper {
+            ipos: freq_acc_start / freq_adjust_den,
+            phase: (((acc_u % den_u) / g) as usize) * scale,
+            step_int: (red_num / red_den) as i64,
+            phase_step: ((red_num % red_den) as usize) * scale,
+        };
+        mix_resample_lanczos4_with_stepper(params, stepper);
+    } else {
+        let stepper = Interp64Stepper {
+            ipos: freq_acc_start / freq_adjust_den,
+            rem_u: (freq_acc_start % freq_adjust_den) as u64,
+            den_u,
+            step_int: freq_adjust_num / freq_adjust_den,
+            step_rem_u: (freq_adjust_num % freq_adjust_den) as u64,
+            inv_den_64: (POLYPHASE_PHASES as f64) / (freq_adjust_den as f64),
+        };
+        mix_resample_lanczos4_with_stepper(params, stepper);
+    }
+}
+
+/// Core 3-phase (leading boundary, hoisted interior fast path, trailing boundary)
+/// Lanczos-4 loop monomorphized over the phase stepper.
+fn mix_resample_lanczos4_with_stepper<S: PhaseStepper>(params: &mut MixParams<'_>, mut stepper: S) {
     let frames = params.frames;
     let src_channels = params.src_channels;
     let dst_channels = params.dst_channels;
     let block_align = params.src_block_align;
     let frame_bytes = src_channels * params.format.bytes_per_sample();
     let main_len = params.main.len();
+    let sec_mixpos = params.sec_mixpos;
 
     let committed_samples: i64 = match params.committed {
         Some(c) if params.committed_mixpos < c.len() => {
@@ -127,99 +185,342 @@ fn mix_resample_lanczos4(
         _ => 0,
     };
 
-    let den_u = freq_adjust_den as u64;
-    let step_int = freq_adjust_num / freq_adjust_den;
-    let step_rem_u = (freq_adjust_num % freq_adjust_den) as u64;
-    let mut ipos = freq_acc_start / freq_adjust_den;
-    let mut rem_u = (freq_acc_start % freq_adjust_den) as u64;
-    let inv_den_64 = (POLYPHASE_PHASES as f64) / (freq_adjust_den as f64);
-
     let span_bytes = 7 * block_align + frame_bytes;
-
-    for i in 0..frames {
-        let phase_f = (rem_u as f64) * inv_den_64;
-        let phase_idx = (phase_f as usize).min(POLYPHASE_PHASES - 1);
-        let phase_rem = (phase_f - phase_idx as f64).clamp(0.0, 1.0) as f32;
-        let one_minus = 1.0 - phase_rem;
-
-        let row0 = &LANCZOS4_TABLE[phase_idx];
-        let row1 = &LANCZOS4_TABLE[phase_idx + 1];
-        let mut weights = [0.0_f32; POLYPHASE_TAPS];
-        for k in 0..POLYPHASE_TAPS {
-            weights[k] = row0[k] * one_minus + row1[k] * phase_rem;
+    let min_interior_ipos = committed_samples.saturating_add(3);
+    let max_interior_ipos = match sec_mixpos.checked_add(span_bytes) {
+        Some(min_end) if min_end <= main_len => {
+            let max_first_idx = ((main_len - min_end) / block_align) as i64;
+            max_first_idx.saturating_add(3)
         }
+        _ => i64::MIN,
+    };
 
-        let first_idx = ipos - 3;
-        let base_byte = (params.sec_mixpos as i128) + (first_idx as i128) * (block_align as i128);
+    let mut i = 0usize;
 
-        let mut accum = [0.0_f32; 8];
+    // Phase A: leading boundary frames before all 8 taps lie contiguously in `main`.
+    while i < frames && stepper.current_ipos() < min_interior_ipos {
+        let weights = stepper.current_weights();
+        mix_boundary_frame(
+            params,
+            committed_samples,
+            stepper.current_ipos() - 3,
+            &weights,
+            i,
+        );
+        stepper.advance();
+        i += 1;
+    }
 
-        // Fast interior path: all 8 tap frames lie contiguously in `main`.
-        if first_idx >= committed_samples
-            && base_byte >= 0
-            && (base_byte as u128) + (span_bytes as u128) <= (main_len as u128)
-        {
-            let base = base_byte as usize;
-            let main = params.main;
-            match src_channels {
-                1 => {
-                    let mut sum0 = 0.0_f32;
-                    for (k, &w) in weights.iter().enumerate() {
-                        let off = base + k * block_align;
-                        let s = decode_frame(params.format, 1, &main[off..off + frame_bytes]);
-                        sum0 += s[0] * w;
+    // Phase B: contiguous interior fast path with hoisted format/channel dispatch.
+    if i < frames && stepper.current_ipos() <= max_interior_ipos {
+        let main = params.main;
+        let dst = &mut params.dst;
+
+        if block_align == frame_bytes {
+            match (params.format, params.channel_map) {
+                (SampleFormat::S16, ChannelMap::Identity(2)) => {
+                    let (vl, vr) = if params.apply_volume {
+                        (params.vols[0] * S16_SCALE, params.vols[1] * S16_SCALE)
+                    } else {
+                        (S16_SCALE, S16_SCALE)
+                    };
+                    while i < frames && stepper.current_ipos() <= max_interior_ipos {
+                        let weights = stepper.current_weights();
+                        let base = sec_mixpos + ((stepper.current_ipos() - 3) as usize) * 4;
+                        let (sum_l, sum_r) = dot8_s16_stereo(&main[base..base + 32], &weights);
+                        let d = i * 2;
+                        dst[d] += sum_l * vl;
+                        dst[d + 1] += sum_r * vr;
+                        stepper.advance();
+                        i += 1;
                     }
-                    accum[0] = sum0;
                 }
-                2 => {
-                    let mut sum0 = 0.0_f32;
-                    let mut sum1 = 0.0_f32;
-                    for (k, &w) in weights.iter().enumerate() {
-                        let off = base + k * block_align;
-                        let s = decode_frame(params.format, 2, &main[off..off + frame_bytes]);
-                        sum0 += s[0] * w;
-                        sum1 += s[1] * w;
+                (SampleFormat::S16, ChannelMap::MonoToStereo) => {
+                    let (vl, vr) = if params.apply_volume {
+                        (params.vols[0] * S16_SCALE, params.vols[1] * S16_SCALE)
+                    } else {
+                        (S16_SCALE, S16_SCALE)
+                    };
+                    while i < frames && stepper.current_ipos() <= max_interior_ipos {
+                        let weights = stepper.current_weights();
+                        let base = sec_mixpos + ((stepper.current_ipos() - 3) as usize) * 2;
+                        let sum_m = dot8_s16_mono(&main[base..base + 16], &weights);
+                        let d = i * 2;
+                        dst[d] += sum_m * vl;
+                        dst[d + 1] += sum_m * vr;
+                        stepper.advance();
+                        i += 1;
                     }
-                    accum[0] = sum0;
-                    accum[1] = sum1;
+                }
+                (SampleFormat::F32, ChannelMap::Identity(2)) => {
+                    let (vl, vr) = if params.apply_volume {
+                        (params.vols[0], params.vols[1])
+                    } else {
+                        (1.0_f32, 1.0_f32)
+                    };
+                    while i < frames && stepper.current_ipos() <= max_interior_ipos {
+                        let weights = stepper.current_weights();
+                        let base = sec_mixpos + ((stepper.current_ipos() - 3) as usize) * 8;
+                        let (sum_l, sum_r) = dot8_f32_stereo(&main[base..base + 64], &weights);
+                        let d = i * 2;
+                        dst[d] += sum_l * vl;
+                        dst[d + 1] += sum_r * vr;
+                        stepper.advance();
+                        i += 1;
+                    }
                 }
                 _ => {
-                    for (k, &w) in weights.iter().enumerate() {
-                        let off = base + k * block_align;
-                        let s = decode_frame(
-                            params.format,
-                            src_channels,
-                            &main[off..off + frame_bytes],
-                        );
-                        for ch in 0..src_channels {
-                            accum[ch] += s[ch] * w;
-                        }
-                    }
+                    mix_interior_generic(
+                        params,
+                        &mut stepper,
+                        &mut i,
+                        max_interior_ipos,
+                        frame_bytes,
+                    );
                 }
             }
         } else {
-            // General boundary path: handles committed prefix, negative indices,
-            // wraparound for looping buffers, and zero-padding for non-looping tails.
-            for (k, &w) in weights.iter().enumerate() {
-                let s = read_source_frame(params, committed_samples, first_idx + k as i64);
-                for ch in 0..src_channels {
-                    accum[ch] += s[ch] * w;
-                }
+            mix_interior_generic(
+                params,
+                &mut stepper,
+                &mut i,
+                max_interior_ipos,
+                frame_bytes,
+            );
+        }
+    }
+
+    // Phase C: trailing boundary frames (wraparound for looping, zero-pad for non-looping).
+    while i < frames {
+        let weights = stepper.current_weights();
+        mix_boundary_frame(
+            params,
+            committed_samples,
+            stepper.current_ipos() - 3,
+            &weights,
+            i,
+        );
+        stepper.advance();
+        i += 1;
+    }
+
+    let _ = dst_channels;
+}
+
+/// Generic contiguous interior fallback for uncommon formats, channel topologies, or padded strides.
+fn mix_interior_generic<S: PhaseStepper>(
+    params: &mut MixParams<'_>,
+    stepper: &mut S,
+    i: &mut usize,
+    max_interior_ipos: i64,
+    frame_bytes: usize,
+) {
+    let frames = params.frames;
+    let src_channels = params.src_channels;
+    let dst_channels = params.dst_channels;
+    let block_align = params.src_block_align;
+    let sec_mixpos = params.sec_mixpos;
+    let main = params.main;
+
+    while *i < frames && stepper.current_ipos() <= max_interior_ipos {
+        let weights = stepper.current_weights();
+        let base = sec_mixpos + ((stepper.current_ipos() - 3) as usize) * block_align;
+        let mut accum = [0.0_f32; 8];
+        for (k, &w) in weights.iter().enumerate() {
+            let off = base + k * block_align;
+            let s = decode_frame(params.format, src_channels, &main[off..off + frame_bytes]);
+            for ch in 0..src_channels {
+                accum[ch] += s[ch] * w;
             }
         }
-
-        let dst_frame = &mut params.dst[i * dst_channels..(i + 1) * dst_channels];
+        let dst_frame = &mut params.dst[*i * dst_channels..(*i + 1) * dst_channels];
         params
             .channel_map
             .mix_frame(&accum, dst_frame, params.apply_volume, &params.vols);
+        stepper.advance();
+        *i += 1;
+    }
+}
 
-        ipos += step_int;
-        rem_u += step_rem_u;
-        if rem_u >= den_u {
-            rem_u -= den_u;
-            ipos += 1;
+/// General boundary path for a single output frame (committed prefix, negative indices,
+/// looping wraparound, and non-looping zero-padding).
+#[inline]
+fn mix_boundary_frame(
+    params: &mut MixParams<'_>,
+    committed_samples: i64,
+    first_idx: i64,
+    weights: &[f32; POLYPHASE_TAPS],
+    out_frame: usize,
+) {
+    let src_channels = params.src_channels;
+    let dst_channels = params.dst_channels;
+    let mut accum = [0.0_f32; 8];
+    for (k, &w) in weights.iter().enumerate() {
+        let s = read_source_frame(params, committed_samples, first_idx + k as i64);
+        for ch in 0..src_channels {
+            accum[ch] += s[ch] * w;
         }
     }
+    let dst_frame = &mut params.dst[out_frame * dst_channels..(out_frame + 1) * dst_channels];
+    params
+        .channel_map
+        .mix_frame(&accum, dst_frame, params.apply_volume, &params.vols);
+}
+
+/// Compute the 8-tap unscaled dot product `(sum_l, sum_r)` over 8 interleaved stereo `i16` frames.
+#[inline(always)]
+fn dot8_s16_stereo(src: &[u8], weights: &[f32; POLYPHASE_TAPS]) -> (f32, f32) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        dot8_s16_stereo_neon(src, weights)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        dot8_s16_stereo_scalar(src, weights)
+    }
+}
+
+/// Compute the 8-tap unscaled dot product `sum_m` over 8 mono `i16` frames.
+#[inline(always)]
+fn dot8_s16_mono(src: &[u8], weights: &[f32; POLYPHASE_TAPS]) -> f32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        dot8_s16_mono_neon(src, weights)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        dot8_s16_mono_scalar(src, weights)
+    }
+}
+
+/// Compute the 8-tap dot product `(sum_l, sum_r)` over 8 interleaved stereo `f32` frames.
+#[inline(always)]
+fn dot8_f32_stereo(src: &[u8], weights: &[f32; POLYPHASE_TAPS]) -> (f32, f32) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        dot8_f32_stereo_neon(src, weights)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        dot8_f32_stereo_scalar(src, weights)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn dot8_s16_stereo_neon(src: &[u8], weights: &[f32; POLYPHASE_TAPS]) -> (f32, f32) {
+    debug_assert!(src.len() >= 32);
+    // Copy into an aligned stack array so `vld2q_s16` has guaranteed 2-byte alignment
+    // even if the caller passed an unaligned buffer; LLVM folds this into a single `ld2`.
+    let mut tmp = [0i16; 16];
+    // SAFETY: `src` has at least 32 readable bytes and `tmp` is 32 writable non-overlapping bytes.
+    unsafe {
+        core::ptr::copy_nonoverlapping(src.as_ptr(), tmp.as_mut_ptr().cast::<u8>(), 32);
+        use core::arch::aarch64::{
+            vaddvq_f32, vcvtq_f32_s32, vfmaq_f32, vget_low_s16, vld1q_f32, vld2q_s16,
+            vmovl_high_s16, vmovl_s16, vmulq_f32,
+        };
+        let lr = vld2q_s16(tmp.as_ptr());
+        let w_lo = vld1q_f32(weights.as_ptr());
+        let w_hi = vld1q_f32(weights.as_ptr().add(4));
+
+        let l_lo = vcvtq_f32_s32(vmovl_s16(vget_low_s16(lr.0)));
+        let l_hi = vcvtq_f32_s32(vmovl_high_s16(lr.0));
+        let r_lo = vcvtq_f32_s32(vmovl_s16(vget_low_s16(lr.1)));
+        let r_hi = vcvtq_f32_s32(vmovl_high_s16(lr.1));
+
+        let acc_l = vfmaq_f32(vmulq_f32(l_lo, w_lo), l_hi, w_hi);
+        let acc_r = vfmaq_f32(vmulq_f32(r_lo, w_lo), r_hi, w_hi);
+
+        (vaddvq_f32(acc_l), vaddvq_f32(acc_r))
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn dot8_s16_mono_neon(src: &[u8], weights: &[f32; POLYPHASE_TAPS]) -> f32 {
+    debug_assert!(src.len() >= 16);
+    let mut tmp = [0i16; 8];
+    // SAFETY: `src` has at least 16 readable bytes and `tmp` is 16 writable non-overlapping bytes.
+    unsafe {
+        core::ptr::copy_nonoverlapping(src.as_ptr(), tmp.as_mut_ptr().cast::<u8>(), 16);
+        use core::arch::aarch64::{
+            vaddvq_f32, vcvtq_f32_s32, vfmaq_f32, vget_low_s16, vld1q_f32, vld1q_s16,
+            vmovl_high_s16, vmovl_s16, vmulq_f32,
+        };
+        let m = vld1q_s16(tmp.as_ptr());
+        let w_lo = vld1q_f32(weights.as_ptr());
+        let w_hi = vld1q_f32(weights.as_ptr().add(4));
+
+        let m_lo = vcvtq_f32_s32(vmovl_s16(vget_low_s16(m)));
+        let m_hi = vcvtq_f32_s32(vmovl_high_s16(m));
+
+        let acc = vfmaq_f32(vmulq_f32(m_lo, w_lo), m_hi, w_hi);
+        vaddvq_f32(acc)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn dot8_f32_stereo_neon(src: &[u8], weights: &[f32; POLYPHASE_TAPS]) -> (f32, f32) {
+    debug_assert!(src.len() >= 64);
+    let mut tmp = [0.0_f32; 16];
+    // SAFETY: `src` has at least 64 readable bytes and `tmp` is 64 writable non-overlapping bytes.
+    unsafe {
+        core::ptr::copy_nonoverlapping(src.as_ptr(), tmp.as_mut_ptr().cast::<u8>(), 64);
+        use core::arch::aarch64::{vaddvq_f32, vfmaq_f32, vld1q_f32, vld2q_f32, vmulq_f32};
+        let lr_lo = vld2q_f32(tmp.as_ptr());
+        let lr_hi = vld2q_f32(tmp.as_ptr().add(8));
+        let w_lo = vld1q_f32(weights.as_ptr());
+        let w_hi = vld1q_f32(weights.as_ptr().add(4));
+
+        let acc_l = vfmaq_f32(vmulq_f32(lr_lo.0, w_lo), lr_hi.0, w_hi);
+        let acc_r = vfmaq_f32(vmulq_f32(lr_lo.1, w_lo), lr_hi.1, w_hi);
+
+        (vaddvq_f32(acc_l), vaddvq_f32(acc_r))
+    }
+}
+
+#[cfg(any(not(target_arch = "aarch64"), test))]
+#[inline(always)]
+fn dot8_s16_stereo_scalar(src: &[u8], weights: &[f32; POLYPHASE_TAPS]) -> (f32, f32) {
+    let mut sum_l = 0.0_f32;
+    let mut sum_r = 0.0_f32;
+    for (k, &w) in weights.iter().enumerate() {
+        let off = k * 4;
+        let l = i16::from_le_bytes([src[off], src[off + 1]]) as f32;
+        let r = i16::from_le_bytes([src[off + 2], src[off + 3]]) as f32;
+        sum_l += l * w;
+        sum_r += r * w;
+    }
+    (sum_l, sum_r)
+}
+
+#[cfg(any(not(target_arch = "aarch64"), test))]
+#[inline(always)]
+fn dot8_s16_mono_scalar(src: &[u8], weights: &[f32; POLYPHASE_TAPS]) -> f32 {
+    let mut sum = 0.0_f32;
+    for (k, &w) in weights.iter().enumerate() {
+        let off = k * 2;
+        let m = i16::from_le_bytes([src[off], src[off + 1]]) as f32;
+        sum += m * w;
+    }
+    sum
+}
+
+#[cfg(any(not(target_arch = "aarch64"), test))]
+#[inline(always)]
+fn dot8_f32_stereo_scalar(src: &[u8], weights: &[f32; POLYPHASE_TAPS]) -> (f32, f32) {
+    let mut sum_l = 0.0_f32;
+    let mut sum_r = 0.0_f32;
+    for (k, &w) in weights.iter().enumerate() {
+        let off = k * 8;
+        let l = f32::from_le_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]]);
+        let r = f32::from_le_bytes([src[off + 4], src[off + 5], src[off + 6], src[off + 7]]);
+        sum_l += l * w;
+        sum_r += r * w;
+    }
+    (sum_l, sum_r)
 }
 
 /// Clean 2-tap linear interpolation fallback for steep downsampling (`num > 2 * den`).
@@ -369,8 +670,13 @@ fn read_main_frame(params: &MixParams<'_>, byte_pos: i128, frame_bytes: usize) -
 mod tests {
     use super::*;
 
-    #[test]
-    fn lanczos4_table_matches_exact_formula_and_unity_dc() {
+    fn exact_lanczos4_row(phase: usize, phases: usize) -> [f32; POLYPHASE_TAPS] {
+        if phase == 0 {
+            return [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
+        }
+        if phase == phases {
+            return [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
+        }
         let sinc = |x: f64| -> f64 {
             if x == 0.0 {
                 1.0
@@ -386,33 +692,161 @@ mod tests {
                 sinc(x) * sinc(x / 4.0)
             }
         };
+        let alpha = (phase as f64) / (phases as f64);
+        let mut raw = [0.0_f64; POLYPHASE_TAPS];
+        for (k, slot) in raw.iter_mut().enumerate() {
+            *slot = lanczos4((k as f64 - 3.0) - alpha);
+        }
+        let raw_sum: f64 = raw.iter().sum();
+        let mut out = [0.0_f32; POLYPHASE_TAPS];
+        for k in 0..POLYPHASE_TAPS {
+            out[k] = (raw[k] / raw_sum) as f32;
+        }
+        out
+    }
 
-        for (p, row) in LANCZOS4_TABLE.iter().enumerate() {
+    #[test]
+    fn lanczos4_tables_match_exact_formula_and_unity_dc() {
+        for (p, row) in LANCZOS4_64.iter().enumerate() {
             let sum: f32 = row.iter().copied().sum();
             assert!(
                 (sum - 1.0).abs() < 1e-6,
-                "phase {p} DC sum = {sum}, expected 1.0"
+                "64-phase {p} DC sum = {sum}, expected 1.0"
             );
-
-            if p == 0 {
-                assert_eq!(*row, [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
-            } else if p == POLYPHASE_PHASES {
-                assert_eq!(*row, [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
-            } else {
-                let alpha = (p as f64) / (POLYPHASE_PHASES as f64);
-                let mut raw = [0.0_f64; POLYPHASE_TAPS];
-                for (k, slot) in raw.iter_mut().enumerate() {
-                    *slot = lanczos4((k as f64 - 3.0) - alpha);
-                }
-                let raw_sum: f64 = raw.iter().sum();
-                for (k, &actual) in row.iter().enumerate() {
-                    let expected = (raw[k] / raw_sum) as f32;
-                    assert!(
-                        (actual - expected).abs() < 1e-6,
-                        "phase {p} tap {k}: actual={actual}, expected={expected}"
-                    );
-                }
+            let expected = exact_lanczos4_row(p, POLYPHASE_PHASES);
+            for (k, (&actual, &exp)) in row.iter().zip(expected.iter()).enumerate() {
+                assert!(
+                    (actual - exp).abs() < 1e-6,
+                    "64-phase {p} tap {k}: actual={actual}, expected={exp}"
+                );
             }
         }
+
+        for (p, row) in LANCZOS4_160.iter().enumerate() {
+            let sum: f32 = row.iter().copied().sum();
+            assert!(
+                (sum - 1.0).abs() < 1e-6,
+                "160-phase {p} DC sum = {sum}, expected 1.0"
+            );
+            let expected = exact_lanczos4_row(p, EXACT_POLYPHASE_PHASES);
+            for (k, (&actual, &exp)) in row.iter().zip(expected.iter()).enumerate() {
+                assert!(
+                    (actual - exp).abs() < 1e-6,
+                    "160-phase {p} tap {k}: actual={actual}, expected={exp}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn simd_kernels_match_scalar_reference_including_unaligned_slices() {
+        // Allocate with +1 byte leading padding so slice starts at an odd address.
+        let mut s16_stereo = vec![0u8; 33];
+        for tap in 0..8 {
+            let l = (((tap as i32) * 4123 - 15000) as i16).to_le_bytes();
+            let r = ((19000 - (tap as i32) * 3711) as i16).to_le_bytes();
+            s16_stereo[1 + tap * 4] = l[0];
+            s16_stereo[1 + tap * 4 + 1] = l[1];
+            s16_stereo[1 + tap * 4 + 2] = r[0];
+            s16_stereo[1 + tap * 4 + 3] = r[1];
+        }
+        let mut s16_mono = vec![0u8; 17];
+        for tap in 0..8 {
+            let m = (((tap as i32) * 5101 - 20000) as i16).to_le_bytes();
+            s16_mono[1 + tap * 2] = m[0];
+            s16_mono[1 + tap * 2 + 1] = m[1];
+        }
+        let mut f32_stereo = vec![0u8; 65];
+        for tap in 0..8 {
+            let l = (((tap as f32) * 0.23) - 0.85).to_le_bytes();
+            let r = (0.77 - ((tap as f32) * 0.19)).to_le_bytes();
+            f32_stereo[1 + tap * 8..1 + tap * 8 + 4].copy_from_slice(&l);
+            f32_stereo[1 + tap * 8 + 4..1 + tap * 8 + 8].copy_from_slice(&r);
+        }
+
+        for row in [LANCZOS4_160[0], LANCZOS4_160[37], LANCZOS4_160[80], LANCZOS4_160[147]] {
+            let (al, ar) = dot8_s16_stereo(&s16_stereo[1..], &row);
+            let (el, er) = dot8_s16_stereo_scalar(&s16_stereo[1..], &row);
+            assert!((al - el).abs() < 1e-2, "s16 stereo L: {al} vs {el}");
+            assert!((ar - er).abs() < 1e-2, "s16 stereo R: {ar} vs {er}");
+
+            let am = dot8_s16_mono(&s16_mono[1..], &row);
+            let em = dot8_s16_mono_scalar(&s16_mono[1..], &row);
+            assert!((am - em).abs() < 1e-2, "s16 mono: {am} vs {em}");
+
+            let (fl, fr) = dot8_f32_stereo(&f32_stereo[1..], &row);
+            let (efl, efr) = dot8_f32_stereo_scalar(&f32_stereo[1..], &row);
+            assert!((fl - efl).abs() < 1e-5, "f32 stereo L: {fl} vs {efl}");
+            assert!((fr - efr).abs() < 1e-5, "f32 stereo R: {fr} vs {efr}");
+        }
+    }
+
+    #[test]
+    fn exact_160_phase_matches_general_64_phase_on_44100_to_48000_sine() {
+        let src_frames = 512usize;
+        let out_frames = 480usize;
+        let mut src = Vec::with_capacity(src_frames * 4);
+        for n in 0..src_frames {
+            let t = (n as f64) / 44_100.0;
+            let l = ((2.0 * std::f64::consts::PI * 440.0 * t).sin() * 24_000.0) as i16;
+            let r = ((2.0 * std::f64::consts::PI * 880.0 * t).sin() * 20_000.0) as i16;
+            src.extend_from_slice(&l.to_le_bytes());
+            src.extend_from_slice(&r.to_le_bytes());
+        }
+
+        let mut dst_exact = vec![0.0_f32; out_frames * 2];
+        let mut params_exact = MixParams {
+            committed: None,
+            committed_mixpos: 0,
+            main: &src,
+            sec_mixpos: 0,
+            dst: &mut dst_exact,
+            frames: out_frames,
+            format: SampleFormat::S16,
+            channel_map: ChannelMap::Identity(2),
+            src_channels: 2,
+            dst_channels: 2,
+            src_block_align: 4,
+            looping: false,
+            apply_volume: true,
+            vols: [0.8, 0.6, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+        };
+        mix_resample(&mut params_exact, 44_100, 48_000, 0);
+
+        let mut dst_interp = vec![0.0_f32; out_frames * 2];
+        let mut params_interp = MixParams {
+            committed: None,
+            committed_mixpos: 0,
+            main: &src,
+            sec_mixpos: 0,
+            dst: &mut dst_interp,
+            frames: out_frames,
+            format: SampleFormat::S16,
+            channel_map: ChannelMap::Identity(2),
+            src_channels: 2,
+            dst_channels: 2,
+            src_block_align: 4,
+            looping: false,
+            apply_volume: true,
+            vols: [0.8, 0.6, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+        };
+        let interp_stepper = Interp64Stepper {
+            ipos: 0,
+            rem_u: 0,
+            den_u: 48_000,
+            step_int: 0,
+            step_rem_u: 44_100,
+            inv_den_64: (POLYPHASE_PHASES as f64) / 48_000.0,
+        };
+        mix_resample_lanczos4_with_stepper(&mut params_interp, interp_stepper);
+
+        let mut max_diff = 0.0_f32;
+        for (&a, &b) in dst_exact.iter().zip(dst_interp.iter()) {
+            max_diff = max_diff.max((a - b).abs());
+        }
+        assert!(
+            max_diff < 5e-4,
+            "exact 160-phase diverged from 64-phase interp: max_diff={max_diff}"
+        );
     }
 }

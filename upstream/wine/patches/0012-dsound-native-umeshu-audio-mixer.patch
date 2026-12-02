@@ -1,28 +1,20 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 4b02122b46a932459f790e81fe5d99bac688e465 Mon Sep 17 00:00:00 2001
 From: Umeshu Contributors <umeshu@local>
-Date: Wed, 2 Dec 2026 01:18:13 +0800
+Date: Wed, 2 Dec 2026 22:12:40 +0800
 Subject: [PATCH] dsound: bridge mixing and normalization to native
  libumeshu_audio.so
 
-Add a Wine Unix library (dsound.so) for dsound.dll that lazily dlopens
-libumeshu_audio.so via WINEUNIXLIBDIR / standard search paths and exports
-both __wine_unix_call_funcs and __wine_unix_call_wow64_funcs using
-100% fixed-width 136-byte mix and 24-byte norm parameter structs.
+Add a Wine Unix library (dsound.so) for dsound.dll that lazily dlopens libumeshu_audio.so via WINEUNIXLIBDIR / standard search paths and exports both __wine_unix_call_funcs and __wine_unix_call_wow64_funcs using 100% fixed-width 136-byte mix and 24-byte norm parameter structs.
 
-Route DSOUND_MixInBuffer (when no DMO filters are attached) and
-DSOUND_PerformMix float-to-PCM normalization through the native Umeshu
-audio mixer/resampler/normalizer, preserving exact cursor/committed
-buffer advancement and event notifications, with automatic fallback to
-Wine's C implementation when unavailable or disabled via
-UMESHU_AUDIO_NATIVE=0.
+Route DSOUND_MixInBuffer (when no DMO filters are attached) and DSOUND_PerformMix float-to-PCM normalization through the native Umeshu audio mixer/resampler/normalizer using dsound_pwfx_to_umeshu_format (preserving IEEE_FLOAT vs S32 distinction), preserving exact cursor/committed buffer advancement and event notifications, with automatic fallback to Wine's C implementation when unavailable or disabled via UMESHU_AUDIO_NATIVE=0.
 ---
  dlls/dsound/Makefile.in      |   3 +
  dlls/dsound/dsound_main.c    |   4 +
  dlls/dsound/dsound_private.h |   1 +
- dlls/dsound/mixer.c          | 178 ++++++++++++++++++++++++++++++++--
+ dlls/dsound/mixer.c          | 173 +++++++++++++++++++++++++++++++--
  dlls/dsound/unixlib.c        | 183 +++++++++++++++++++++++++++++++++++
  dlls/dsound/unixlib.h        |  99 +++++++++++++++++++
- 6 files changed, 460 insertions(+), 8 deletions(-)
+ 6 files changed, 455 insertions(+), 8 deletions(-)
  create mode 100644 dlls/dsound/unixlib.c
  create mode 100644 dlls/dsound/unixlib.h
 
@@ -83,7 +75,7 @@ index 647f227..7c57edf 100644
  void setup_dsound_options(void);
  
 diff --git a/dlls/dsound/mixer.c b/dlls/dsound/mixer.c
-index dbc84cb..5d3aafb 100644
+index dbc84cb..386e6a0 100644
 --- a/dlls/dsound/mixer.c
 +++ b/dlls/dsound/mixer.c
 @@ -28,6 +28,8 @@
@@ -103,7 +95,7 @@ index dbc84cb..5d3aafb 100644
  #include "fir.h"
  
  WINE_DEFAULT_DEBUG_CHANNEL(dsound);
-@@ -510,6 +513,161 @@ static void DSOUND_MixerVol(const IDirectSoundBufferImpl *dsb, INT frames)
+@@ -510,6 +513,156 @@ static void DSOUND_MixerVol(const IDirectSoundBufferImpl *dsb, INT frames)
  	}
  }
  
@@ -243,13 +235,8 @@ index dbc84cb..5d3aafb 100644
 +	if (!dsound_unix_ready || !device || !device->pwfx || !src || !dst)
 +		return FALSE;
 +
-+	switch (device->pwfx->wBitsPerSample) {
-+	case 8:  dst_format = DSOUND_UMESHU_FMT_U8;  break;
-+	case 16: dst_format = DSOUND_UMESHU_FMT_S16; break;
-+	case 24: dst_format = DSOUND_UMESHU_FMT_S24; break;
-+	case 32: dst_format = DSOUND_UMESHU_FMT_S32; break;
-+	default: return FALSE;
-+	}
++	if (!dsound_pwfx_to_umeshu_format(device->pwfx, &dst_format))
++		return FALSE;
 +
 +	params.src = (UINT64)(UINT_PTR)src;
 +	params.dst = (UINT64)(UINT_PTR)dst;
@@ -265,7 +252,7 @@ index dbc84cb..5d3aafb 100644
  /**
   * Mix (at most) the given number of bytes into the given position of the
   * device buffer, from the secondary buffer "dsb" (starting at the current
-@@ -530,16 +688,18 @@ static DWORD DSOUND_MixInBuffer(IDirectSoundBufferImpl *dsb, float *mix_buffer,
+@@ -530,16 +683,18 @@ static DWORD DSOUND_MixInBuffer(IDirectSoundBufferImpl *dsb, float *mix_buffer,
  	TRACE("sec_mixpos=%ld/%ld\n", dsb->sec_mixpos, dsb->buflen);
  	TRACE("(%p, frames=%ld)\n",dsb,frames);
  
@@ -291,7 +278,7 @@ index dbc84cb..5d3aafb 100644
  	}
  
  	/* check for notification positions */
-@@ -732,7 +892,9 @@ static void DSOUND_PerformMix(DirectSoundDevice *device)
+@@ -732,7 +887,9 @@ static void DSOUND_PerformMix(DirectSoundDevice *device)
  			/* do the mixing */
  			DSOUND_MixToPrimary(device, (float*)device->buffer, frames, &all_stopped);
  
