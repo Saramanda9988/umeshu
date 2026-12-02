@@ -93,6 +93,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "umeshu-audio"
+version = "0.1.0"
+
+[[package]]
 name = "umeshu-host"
 version = "0.1.0"
 dependencies = [
@@ -110,6 +114,13 @@ dependencies = [
  "serde",
  "serde_json",
  "umeshu-profile",
+]
+
+[[package]]
+name = "umeshu-media"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

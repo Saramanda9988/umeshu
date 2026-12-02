@@ -1,0 +1,167 @@
+/*
+ * Native ARM64 media decoding and video color-conversion C11 ABI for Umeshu.
+ *
+ * Loaded via `dlopen` inside the Wine game process (`winegstreamer.so` Unix library).
+ * Must stay strictly synchronized with `crates/umeshu-media/src/abi.rs`.
+ *
+ * Constraints:
+ * - Fixed-width integer fields only for identical 32-bit/64-bit struct layouts.
+ * - Zero async runtime, zero signal handlers, no direct link dependency on `libmediandk.so`.
+ */
+
+#ifndef UMESHU_MEDIA_H
+#define UMESHU_MEDIA_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define UMESHU_MEDIA_ABI_VERSION 1u
+
+/* Codec capability mask bit helpers for `umeshu_media_caps.supported_codec_mask`. */
+#define UMESHU_CODEC_MASK_RAW_VIDEO (1u << 1)
+#define UMESHU_CODEC_MASK_H264      (1u << 2)
+#define UMESHU_CODEC_MASK_HEVC      (1u << 3)
+#define UMESHU_CODEC_MASK_VP8       (1u << 4)
+#define UMESHU_CODEC_MASK_VP9       (1u << 5)
+#define UMESHU_CODEC_MASK_MPEG4     (1u << 6)
+#define UMESHU_CODEC_MASK_RAW_AUDIO (1u << 16)
+#define UMESHU_CODEC_MASK_AAC       (1u << 17)
+#define UMESHU_CODEC_MASK_MP3       (1u << 18)
+#define UMESHU_CODEC_MASK_VORBIS    (1u << 19)
+
+enum umeshu_media_codec {
+    UMESHU_CODEC_UNKNOWN = 0,
+    UMESHU_CODEC_RAW_VIDEO = 1,
+    UMESHU_CODEC_H264    = 2,
+    UMESHU_CODEC_HEVC    = 3,
+    UMESHU_CODEC_VP8     = 4,
+    UMESHU_CODEC_VP9     = 5,
+    UMESHU_CODEC_MPEG4   = 6,
+    UMESHU_CODEC_RAW_AUDIO = 100,
+    UMESHU_CODEC_AAC     = 101,
+    UMESHU_CODEC_MP3     = 102,
+    UMESHU_CODEC_VORBIS  = 103,
+};
+
+enum umeshu_pixel_format {
+    UMESHU_PIXFMT_UNKNOWN = 0,
+    UMESHU_PIXFMT_BGRA    = 1,
+    UMESHU_PIXFMT_BGRX    = 2,
+    UMESHU_PIXFMT_RGBA    = 3,
+    UMESHU_PIXFMT_NV12    = 4,
+    UMESHU_PIXFMT_I420    = 5,
+    UMESHU_PIXFMT_YV12    = 6,
+    UMESHU_PIXFMT_YUY2    = 7,
+    UMESHU_PIXFMT_UYVY    = 8,
+};
+
+enum umeshu_color_matrix {
+    UMESHU_COLOR_BT601_LIMITED = 0,
+    UMESHU_COLOR_BT709_LIMITED = 1,
+    UMESHU_COLOR_BT601_FULL    = 2,
+};
+
+enum umeshu_media_status {
+    UMESHU_MEDIA_OK             = 0,
+    UMESHU_MEDIA_TRY_AGAIN      = 1,
+    UMESHU_MEDIA_EOS            = 2,
+    UMESHU_MEDIA_FORMAT_CHANGED = 3,
+    UMESHU_MEDIA_ERR_INVALID    = -1,
+    UMESHU_MEDIA_ERR_UNSUPPORTED = -2,
+    UMESHU_MEDIA_ERR_NO_BACKEND = -3,
+    UMESHU_MEDIA_ERR_BUFFER_TOO_SMALL = -4,
+    UMESHU_MEDIA_ERR_BACKEND    = -5,
+};
+
+enum umeshu_packet_flags {
+    UMESHU_PKT_KEYFRAME    = 1u << 0,
+    UMESHU_PKT_CONFIG_DATA = 1u << 1,
+    UMESHU_PKT_EOS         = 1u << 2,
+};
+
+struct umeshu_media_caps {
+    uint32_t abi_version;
+    uint32_t has_mediacodec;
+    uint32_t supported_codec_mask; /* bit (1u << codec_index) for supported decoders */
+    uint32_t flags;
+};
+
+struct umeshu_video_convert_desc {
+    uint32_t abi_version;
+    uint32_t src_format;     /* umeshu_pixel_format */
+    uint32_t dst_format;     /* umeshu_pixel_format */
+    uint32_t color_matrix;   /* umeshu_color_matrix */
+    uint32_t width;
+    int32_t  height;         /* positive = top-down, negative = bottom-up (Windows DIB) */
+    uint32_t src_stride_y;   /* 0 = tight width */
+    uint32_t src_stride_uv;  /* 0 = default for format */
+    uint32_t dst_stride;     /* 0 = tight width * 4 (or tight plane stride) */
+    uint32_t _pad0;
+    uint64_t src_y;          /* const uint8_t* (or packed buffer for YUY2/UYVY) */
+    uint64_t src_u;          /* const uint8_t* (or interleaved UV for NV12; 0 = contiguous after Y) */
+    uint64_t src_v;          /* const uint8_t* (0 = contiguous after U) */
+    uint64_t dst;            /* uint8_t* */
+    uint32_t dst_size;       /* capacity of dst in bytes */
+    uint32_t _pad1;
+};
+
+struct umeshu_media_format {
+    uint32_t codec;          /* umeshu_media_codec */
+    uint32_t pixel_format;   /* umeshu_pixel_format for video, or 0 for audio */
+    uint32_t width;
+    int32_t  height;         /* negative = bottom-up output requested */
+    uint32_t sample_rate;    /* audio Hz */
+    uint32_t channels;       /* audio channels */
+    uint32_t bits_per_sample;/* audio PCM bits (16 or 32) */
+    uint32_t stride;         /* row stride in bytes if known */
+};
+
+struct umeshu_decoder_create_desc {
+    uint32_t abi_version;
+    uint32_t color_matrix;
+    struct umeshu_media_format input_format;
+    struct umeshu_media_format output_format;
+    uint64_t codec_data;     /* optional const uint8_t* (avcC, hvcC, AudioSpecificConfig, etc.) */
+    uint32_t codec_data_len;
+    uint32_t _pad0;
+};
+
+struct umeshu_media_packet {
+    uint64_t data;           /* const uint8_t* */
+    uint32_t size;
+    uint32_t flags;          /* umeshu_packet_flags */
+    int64_t  pts_100ns;      /* 100-nanosecond Wine timestamps */
+    uint64_t duration_100ns;
+};
+
+struct umeshu_media_frame {
+    uint64_t data;           /* uint8_t* caller-provided output buffer */
+    uint32_t capacity;       /* IN: buffer size in bytes */
+    uint32_t size;           /* OUT: bytes written (or required size on BUFFER_TOO_SMALL) */
+    int64_t  pts_100ns;      /* OUT */
+    uint64_t duration_100ns; /* OUT */
+    uint32_t flags;          /* OUT */
+    uint32_t _pad0;
+};
+
+typedef struct UmeshuMediaDecoder UmeshuMediaDecoder;
+
+uint32_t umeshu_media_abi_version(void);
+int32_t umeshu_media_probe_caps(struct umeshu_media_caps *out_caps);
+int32_t umeshu_media_convert_video(const struct umeshu_video_convert_desc *desc);
+int32_t umeshu_media_decoder_create(const struct umeshu_decoder_create_desc *desc, UmeshuMediaDecoder **out_decoder);
+void    umeshu_media_decoder_destroy(UmeshuMediaDecoder *decoder);
+int32_t umeshu_media_decoder_push_packet(UmeshuMediaDecoder *decoder, const struct umeshu_media_packet *packet);
+int32_t umeshu_media_decoder_read_frame(UmeshuMediaDecoder *decoder, struct umeshu_media_frame *out_frame);
+int32_t umeshu_media_decoder_flush(UmeshuMediaDecoder *decoder);
+int32_t umeshu_media_decoder_drain(UmeshuMediaDecoder *decoder);
+int32_t umeshu_media_decoder_get_output_format(const UmeshuMediaDecoder *decoder, struct umeshu_media_format *out_format);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* UMESHU_MEDIA_H */

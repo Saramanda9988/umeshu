@@ -198,18 +198,24 @@ jobs:
           "${SDKMANAGER}" "ndk;${ANDROID_NDK_VERSION}"
           echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}" >> "${GITHUB_ENV}"
 
-      - name: Cross-compile libumeshu_host.so for arm64-v8a
+      - name: Cross-compile libumeshu_host/audio/media.so for arm64-v8a
         run: |
           python3 tools/build_android.py rust-android
-          SO="android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_host.so"
-          readelf -h "${SO}" | grep -E "Class:|Machine:"
-          readelf -h "${SO}" | grep -q "AArch64"
+          for name in libumeshu_host.so libumeshu_audio.so libumeshu_media.so; do
+            SO="android/umeshu/src/main/jniLibs/arm64-v8a/${name}"
+            echo "=== ${SO} ==="
+            readelf -h "${SO}" | grep -E "Class:|Machine:"
+            readelf -h "${SO}" | grep -q "AArch64"
+          done
 
-      - name: Upload libumeshu_host.so (arm64-v8a)
+      - name: Upload native Rust libraries (arm64-v8a)
         uses: actions/upload-artifact@v4
         with:
           name: umeshu-host-arm64-v8a
-          path: android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_host.so
+          path: |
+            android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_host.so
+            android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_audio.so
+            android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_media.so
           if-no-files-found: error
 
   fex-pe-arm64:
@@ -380,6 +386,8 @@ jobs:
           test -s target/android-artifacts/wine/jniLibs/arm64-v8a/libwine_ntdll.so
           test -s target/android-artifacts/wine/jniLibs/arm64-v8a/libwine_wineandroid.so
           test -s target/android-artifacts/wine/jniLibs/arm64-v8a/libwine_wineaaudio.so
+          test -s target/android-artifacts/wine/jniLibs/arm64-v8a/libwine_dsound.so
+          test -s target/android-artifacts/wine/jniLibs/arm64-v8a/libwine_winegstreamer.so
           test -s target/android-artifacts/wine/jniLibs/arm64-v8a/libfreetype.so
           rm -rf "${WINE_WORK}/install/include" "${WINE_WORK}/install/share/man" "${WINE_WORK}/install/lib/pkgconfig"
           find "${WINE_WORK}/install" -type f -name '*.a' -delete
@@ -549,6 +557,8 @@ jobs:
           fi
           for entry in \
             "lib/arm64-v8a/libumeshu_host.so" \
+            "lib/arm64-v8a/libumeshu_audio.so" \
+            "lib/arm64-v8a/libumeshu_media.so" \
             "lib/arm64-v8a/libumeshu_android_jni.so" \
             "lib/arm64-v8a/libumeshu_exec_probe.so" \
             "lib/arm64-v8a/libumeshu_vk_loader.so" \
@@ -574,6 +584,13 @@ jobs:
               "lib/arm64-v8a/libwine_wineandroid.so" \
               "lib/arm64-v8a/libwine_wineaaudio.so" \
               "lib/arm64-v8a/libfreetype.so"; do
+              grep -Fxq "${entry}" target/apk-contents.txt || { echo "Missing ${entry} in APK" >&2; exit 1; }
+            done
+          fi
+          if [ "${{ needs.wine-android-arm64.result }}" = "success" ]; then
+            for entry in \
+              "lib/arm64-v8a/libwine_dsound.so" \
+              "lib/arm64-v8a/libwine_winegstreamer.so"; do
               grep -Fxq "${entry}" target/apk-contents.txt || { echo "Missing ${entry} in APK" >&2; exit 1; }
             done
           fi

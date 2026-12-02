@@ -1,0 +1,16 @@
+[package]
+name = "umeshu-media"
+description = "Native ARM64 media decoding and video color-conversion library for Wine on Android"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+libc.workspace = true

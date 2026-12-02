@@ -547,7 +547,9 @@ class MainActivity : Activity() {
             "wineandroid ${staged(device.optBoolean("wineAndroidPresent"))} · " +
             "wineaaudio ${staged(device.optBoolean("wineAAudioPresent"))} · cnc-ddraw ${staged(device.optBoolean("cncDdrawStaged"))}\n" +
             "DXVK x86 ${staged(device.optBoolean("dxvkX86Staged"))} · DXVK x64 ${staged(device.optBoolean("dxvkX64Staged"))} · " +
-            "Turnip ${staged(device.optBoolean("turnipStaged") && device.optBoolean("vkLoaderStaged"))}"
+            "Turnip ${staged(device.optBoolean("turnipStaged") && device.optBoolean("vkLoaderStaged"))}\n" +
+            "Native audio ${staged(device.optBoolean("umeshuAudioStaged"))} · " +
+            "Native media ${staged(device.optBoolean("umeshuMediaStaged"))}"
     }
 
     @Suppress("DEPRECATION")

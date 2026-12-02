@@ -2,8 +2,10 @@
 resolver = "3"
 members = ["crates/*"]
 default-members = [
+    "crates/umeshu-audio",
     "crates/umeshu-host",
     "crates/umeshu-launch",
+    "crates/umeshu-media",
     "crates/umeshu-profile",
     "crates/umeshu-protocol",
 ]

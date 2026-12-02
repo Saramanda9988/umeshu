@@ -459,11 +459,22 @@ def rust_android(args):
     if not linker or ndk_version(ndk) < (26,):
         raise RuntimeError(f"NDK r26+ with {NDK_CC} required. See check-env")
     env = dict(os.environ, CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=str(linker))
-    subprocess.run(["cargo", "build", "--locked", "--release", "-p", "umeshu-host", "--target", ANDROID_TARGET,
-                    "--target-dir", TARGET], cwd=ROOT, env=env, check=True)
-    library = "libumeshu_host.so"
-    stage_file(TARGET / ANDROID_TARGET / "release" / library,
-               ROOT / "android/umeshu/src/main/jniLibs/arm64-v8a" / library)
+    subprocess.run(
+        [
+            "cargo", "build", "--locked", "--release",
+            "-p", "umeshu-host",
+            "-p", "umeshu-audio",
+            "-p", "umeshu-media",
+            "--target", ANDROID_TARGET,
+            "--target-dir", TARGET,
+        ],
+        cwd=ROOT,
+        env=env,
+        check=True,
+    )
+    jni_dir = ROOT / "android/umeshu/src/main/jniLibs/arm64-v8a"
+    for library in ("libumeshu_host.so", "libumeshu_audio.so", "libumeshu_media.so"):
+        stage_file(TARGET / ANDROID_TARGET / "release" / library, jni_dir / library)
     return 0
 
 
@@ -581,6 +592,7 @@ CC="$cc" CXX="$cxx" \
     LD="$ndk_bin/ld.lld" STRIP="$ndk_bin/llvm-strip" READELF="$ndk_bin/llvm-readelf" \
     "$src/configure" --build="$(sh "$src/tools/config.guess")" --host=aarch64-linux-android \
     --with-wine-tools="$work/host" --with-mingw=clang --with-aaudio --with-freetype \
+    --without-gstreamer --with-umeshu-media \
     --enable-archs="${WINE_ARCHS:-i386,aarch64,arm64ec}" --disable-tests --without-x \
     ${target_fonts:+"$target_fonts"} \
     --prefix="$work/install" --exec-prefix="$work/install"
@@ -590,6 +602,8 @@ make -s -j"${JOBS:-2}" loader/wine server/wineserver
 make -s -j"${JOBS:-2}" all
 test -s dlls/wineandroid.drv/wineandroid.so
 test -s dlls/wineaaudio.drv/wineaaudio.so
+test -s dlls/dsound/dsound.so
+test -s dlls/winegstreamer/winegstreamer.so
 '''
 
 FEX_COMMANDS = r'''

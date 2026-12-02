@@ -1,0 +1,1459 @@
+From 32747acd9b77f5bbdb2ea312c883f74ca434b69d Mon Sep 17 00:00:00 2001
+From: Umeshu contributors <devnull@localhost>
+Date: Wed, 2 Dec 2026 01:57:58 +0800
+Subject: [PATCH] winegstreamer: Add native Umeshu media Unix library backend
+ for Android.
+
+Add --with-umeshu-media to configure so winegstreamer.dll and
+winegstreamer.so can be built on Android without GStreamer/GLib.
+When HAVE_UMESHU_MEDIA is enabled, winegstreamer.so dynamically loads
+libumeshu_media.so via dlopen (opt-out via UMESHU_MEDIA_NATIVE=0) and
+routes wg_transform (hardware video/audio decode and YUV/RGB color
+conversion) for both native ARM64 and 32-bit WoW64 callers, while
+returning STATUS_NOT_SUPPORTED cleanly for parser/muxer entrypoints.
+---
+ configure                              |   17 +
+ configure.ac                           |    8 +
+ dlls/winegstreamer/Makefile.in         |    1 +
+ dlls/winegstreamer/umeshu_media_unix.c | 1174 ++++++++++++++++++++++++
+ dlls/winegstreamer/unixlib.c           |    8 +
+ dlls/winegstreamer/wg_allocator.c      |    8 +
+ dlls/winegstreamer/wg_format.c         |    8 +
+ dlls/winegstreamer/wg_media_type.c     |    8 +
+ dlls/winegstreamer/wg_muxer.c          |    8 +
+ dlls/winegstreamer/wg_parser.c         |    8 +
+ dlls/winegstreamer/wg_transform.c      |    8 +
+ 11 files changed, 1256 insertions(+)
+ create mode 100644 dlls/winegstreamer/umeshu_media_unix.c
+
+diff --git a/configure b/configure
+index fe4c447..09bbe3a 100755
+--- a/configure
++++ b/configure
+@@ -955,6 +955,7 @@ with_pulse
+ with_sane
+ with_sdl
+ with_udev
++with_umeshu_media
+ with_unwind
+ with_usb
+ with_v4l2
+@@ -2585,6 +2586,8 @@ Optional Packages:
+   --without-sane          do not use SANE (scanner support)
+   --without-sdl           do not use SDL
+   --without-udev          do not use udev (plug and play support)
++  --with-umeshu-media     use native Umeshu media backend for winegstreamer
++                          without GStreamer
+   --without-unwind        do not use the libunwind library (exception
+                           handling)
+   --without-usb           do not use the libusb library
+@@ -4525,6 +4528,13 @@ then :
+ fi
+ 
+ 
++# Check whether --with-umeshu-media was given.
++if test ${with_umeshu_media+y}
++then :
++  withval=$with_umeshu_media;
++fi
++
++
+ # Check whether --with-unwind was given.
+ if test ${with_unwind+y}
+ then :
+@@ -18476,6 +18486,13 @@ esac
+ enable_winegstreamer=${enable_winegstreamer:-no}
+ fi
+ 
++if test "x$with_umeshu_media" = "xyes" -a "x$ac_cv_lib_gstreamer_1_0_gst_pad_new" != "xyes"
++then
++    GSTREAMER_CFLAGS="-DHAVE_UMESHU_MEDIA=1"
++    GSTREAMER_LIBS=""
++    enable_winegstreamer=yes
++fi
++
+ AAUDIO_LIBS=""
+ 
+ case $host_os in
+diff --git a/configure.ac b/configure.ac
+index 0dc6fb5..42d0f12 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -59,6 +59,7 @@ AC_ARG_WITH(pulse,     AS_HELP_STRING([--without-pulse],[do not use PulseAudio s
+ AC_ARG_WITH(sane,      AS_HELP_STRING([--without-sane],[do not use SANE (scanner support)]))
+ AC_ARG_WITH(sdl,       AS_HELP_STRING([--without-sdl],[do not use SDL]))
+ AC_ARG_WITH(udev,      AS_HELP_STRING([--without-udev],[do not use udev (plug and play support)]))
++AC_ARG_WITH(umeshu-media,AS_HELP_STRING([--with-umeshu-media],[use native Umeshu media backend for winegstreamer without GStreamer]))
+ AC_ARG_WITH(unwind,    AS_HELP_STRING([--without-unwind],[do not use the libunwind library (exception handling)]))
+ AC_ARG_WITH(usb,       AS_HELP_STRING([--without-usb],[do not use the libusb library]))
+ AC_ARG_WITH(v4l2,      AS_HELP_STRING([--without-v4l2],[do not use v4l2 (video capture)]))
+@@ -1725,6 +1726,13 @@ WINE_NOTICE_WITH(gstreamer,[test "x$ac_glib2_broken" != xyes -a "x$ac_cv_lib_gst
+                  [gstreamer-1.0 base plugins ${notice_platform}development files not found, GStreamer won't be supported.],
+                  [enable_winegstreamer])
+ 
++if test "x$with_umeshu_media" = "xyes" -a "x$ac_cv_lib_gstreamer_1_0_gst_pad_new" != "xyes"
++then
++    GSTREAMER_CFLAGS="-DHAVE_UMESHU_MEDIA=1"
++    GSTREAMER_LIBS=""
++    enable_winegstreamer=yes
++fi
++
+ dnl **** Check for Android AAudio ****
+ AC_SUBST(AAUDIO_LIBS,"")
+ case $host_os in
+diff --git a/dlls/winegstreamer/Makefile.in b/dlls/winegstreamer/Makefile.in
+index 63ca3f6..5b23505 100644
+--- a/dlls/winegstreamer/Makefile.in
++++ b/dlls/winegstreamer/Makefile.in
+@@ -17,6 +17,7 @@ SOURCES = \
+ 	quartz_transform.c \
+ 	resampler.c \
+ 	rsrc.rc \
++	umeshu_media_unix.c \
+ 	unixlib.c \
+ 	video_decoder.c \
+ 	video_encoder.c \
+diff --git a/dlls/winegstreamer/umeshu_media_unix.c b/dlls/winegstreamer/umeshu_media_unix.c
+new file mode 100644
+index 0000000..53a26c3
+--- /dev/null
++++ b/dlls/winegstreamer/umeshu_media_unix.c
+@@ -0,0 +1,1174 @@
++/*
++ * Native Umeshu media Unix library backend for winegstreamer (Android / no-GStreamer)
++ *
++ * Copyright 2026 Umeshu contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++
++#ifdef HAVE_UMESHU_MEDIA
++
++#include <dlfcn.h>
++#include <pthread.h>
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "winternl.h"
++#include "windef.h"
++#include "winbase.h"
++
++#include "initguid.h"
++#include "d3d9types.h"
++#include "mferror.h"
++#include "mfapi.h"
++#include "wmcodecdsp.h"
++
++#include "unixlib.h"
++
++/* ------------------------------------------------------------------------- */
++/* libumeshu_media.so C11 ABI (synchronized with crates/umeshu-media/include/umeshu_media.h) */
++/* ------------------------------------------------------------------------- */
++
++#define UMESHU_MEDIA_ABI_VERSION 1u
++
++enum umeshu_media_codec
++{
++    UMESHU_CODEC_UNKNOWN   = 0,
++    UMESHU_CODEC_RAW_VIDEO = 1,
++    UMESHU_CODEC_H264      = 2,
++    UMESHU_CODEC_HEVC      = 3,
++    UMESHU_CODEC_VP8       = 4,
++    UMESHU_CODEC_VP9       = 5,
++    UMESHU_CODEC_MPEG4     = 6,
++    UMESHU_CODEC_RAW_AUDIO = 100,
++    UMESHU_CODEC_AAC       = 101,
++    UMESHU_CODEC_MP3       = 102,
++    UMESHU_CODEC_VORBIS    = 103,
++};
++
++enum umeshu_pixel_format
++{
++    UMESHU_PIXFMT_UNKNOWN = 0,
++    UMESHU_PIXFMT_BGRA    = 1,
++    UMESHU_PIXFMT_BGRX    = 2,
++    UMESHU_PIXFMT_RGBA    = 3,
++    UMESHU_PIXFMT_NV12    = 4,
++    UMESHU_PIXFMT_I420    = 5,
++    UMESHU_PIXFMT_YV12    = 6,
++    UMESHU_PIXFMT_YUY2    = 7,
++    UMESHU_PIXFMT_UYVY    = 8,
++};
++
++enum umeshu_color_matrix
++{
++    UMESHU_COLOR_BT601_LIMITED = 0,
++    UMESHU_COLOR_BT709_LIMITED = 1,
++    UMESHU_COLOR_BT601_FULL    = 2,
++};
++
++enum umeshu_media_status
++{
++    UMESHU_MEDIA_OK                   = 0,
++    UMESHU_MEDIA_TRY_AGAIN            = 1,
++    UMESHU_MEDIA_EOS                  = 2,
++    UMESHU_MEDIA_FORMAT_CHANGED       = 3,
++    UMESHU_MEDIA_ERR_INVALID          = -1,
++    UMESHU_MEDIA_ERR_UNSUPPORTED      = -2,
++    UMESHU_MEDIA_ERR_NO_BACKEND       = -3,
++    UMESHU_MEDIA_ERR_BUFFER_TOO_SMALL = -4,
++    UMESHU_MEDIA_ERR_BACKEND          = -5,
++};
++
++enum umeshu_packet_flags
++{
++    UMESHU_PKT_KEYFRAME    = 1u << 0,
++    UMESHU_PKT_CONFIG_DATA = 1u << 1,
++    UMESHU_PKT_EOS         = 1u << 2,
++};
++
++struct umeshu_media_caps
++{
++    uint32_t abi_version;
++    uint32_t has_mediacodec;
++    uint32_t supported_codec_mask;
++    uint32_t flags;
++};
++C_ASSERT(sizeof(struct umeshu_media_caps) == 16);
++
++struct umeshu_media_format
++{
++    uint32_t codec;
++    uint32_t pixel_format;
++    uint32_t width;
++    int32_t  height;
++    uint32_t sample_rate;
++    uint32_t channels;
++    uint32_t bits_per_sample;
++    uint32_t stride;
++};
++C_ASSERT(sizeof(struct umeshu_media_format) == 32);
++
++struct umeshu_decoder_create_desc
++{
++    uint32_t abi_version;
++    uint32_t color_matrix;
++    struct umeshu_media_format input_format;
++    struct umeshu_media_format output_format;
++    uint64_t codec_data;
++    uint32_t codec_data_len;
++    uint32_t _pad0;
++};
++C_ASSERT(sizeof(struct umeshu_decoder_create_desc) == 88);
++
++struct umeshu_media_packet
++{
++    uint64_t data;
++    uint32_t size;
++    uint32_t flags;
++    int64_t  pts_100ns;
++    uint64_t duration_100ns;
++};
++C_ASSERT(sizeof(struct umeshu_media_packet) == 32);
++
++struct umeshu_media_frame
++{
++    uint64_t data;
++    uint32_t capacity;
++    uint32_t size;
++    int64_t  pts_100ns;
++    uint64_t duration_100ns;
++    uint32_t flags;
++    uint32_t _pad0;
++};
++C_ASSERT(sizeof(struct umeshu_media_frame) == 40);
++
++typedef struct UmeshuMediaDecoder UmeshuMediaDecoder;
++
++typedef uint32_t (*pfn_umeshu_media_abi_version)(void);
++typedef int32_t  (*pfn_umeshu_media_probe_caps)(struct umeshu_media_caps *);
++typedef int32_t  (*pfn_umeshu_media_decoder_create)(const struct umeshu_decoder_create_desc *, UmeshuMediaDecoder **);
++typedef void     (*pfn_umeshu_media_decoder_destroy)(UmeshuMediaDecoder *);
++typedef int32_t  (*pfn_umeshu_media_decoder_push_packet)(UmeshuMediaDecoder *, const struct umeshu_media_packet *);
++typedef int32_t  (*pfn_umeshu_media_decoder_read_frame)(UmeshuMediaDecoder *, struct umeshu_media_frame *);
++typedef int32_t  (*pfn_umeshu_media_decoder_flush)(UmeshuMediaDecoder *);
++typedef int32_t  (*pfn_umeshu_media_decoder_drain)(UmeshuMediaDecoder *);
++typedef int32_t  (*pfn_umeshu_media_decoder_get_output_format)(const UmeshuMediaDecoder *, struct umeshu_media_format *);
++
++struct umeshu_media_api
++{
++    void *dl_handle;
++    bool loaded;
++    struct umeshu_media_caps caps;
++    pfn_umeshu_media_abi_version abi_version;
++    pfn_umeshu_media_probe_caps probe_caps;
++    pfn_umeshu_media_decoder_create decoder_create;
++    pfn_umeshu_media_decoder_destroy decoder_destroy;
++    pfn_umeshu_media_decoder_push_packet decoder_push_packet;
++    pfn_umeshu_media_decoder_read_frame decoder_read_frame;
++    pfn_umeshu_media_decoder_flush decoder_flush;
++    pfn_umeshu_media_decoder_drain decoder_drain;
++    pfn_umeshu_media_decoder_get_output_format decoder_get_output_format;
++};
++
++static struct umeshu_media_api g_media_api;
++static pthread_once_t g_media_once = PTHREAD_ONCE_INIT;
++
++static void *try_dlopen_media(void)
++{
++    const char *unix_dir = getenv("WINEUNIXLIBDIR");
++    char path[1024];
++    void *handle = NULL;
++
++    if (unix_dir && unix_dir[0])
++    {
++        int n = snprintf(path, sizeof(path), "%s/libumeshu_media.so", unix_dir);
++        if (n > 0 && (size_t)n < sizeof(path))
++            handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
++    }
++    if (!handle)
++        handle = dlopen("libumeshu_media.so", RTLD_NOW | RTLD_LOCAL);
++    return handle;
++}
++
++static void init_umeshu_media_api_once(void)
++{
++    const char *env = getenv("UMESHU_MEDIA_NATIVE");
++    void *h;
++
++    if (env && !strcmp(env, "0"))
++        return;
++
++    h = try_dlopen_media();
++    if (!h)
++        return;
++
++    g_media_api.abi_version = (pfn_umeshu_media_abi_version)dlsym(h, "umeshu_media_abi_version");
++    g_media_api.probe_caps = (pfn_umeshu_media_probe_caps)dlsym(h, "umeshu_media_probe_caps");
++    g_media_api.decoder_create = (pfn_umeshu_media_decoder_create)dlsym(h, "umeshu_media_decoder_create");
++    g_media_api.decoder_destroy = (pfn_umeshu_media_decoder_destroy)dlsym(h, "umeshu_media_decoder_destroy");
++    g_media_api.decoder_push_packet = (pfn_umeshu_media_decoder_push_packet)dlsym(h, "umeshu_media_decoder_push_packet");
++    g_media_api.decoder_read_frame = (pfn_umeshu_media_decoder_read_frame)dlsym(h, "umeshu_media_decoder_read_frame");
++    g_media_api.decoder_flush = (pfn_umeshu_media_decoder_flush)dlsym(h, "umeshu_media_decoder_flush");
++    g_media_api.decoder_drain = (pfn_umeshu_media_decoder_drain)dlsym(h, "umeshu_media_decoder_drain");
++    g_media_api.decoder_get_output_format =
++        (pfn_umeshu_media_decoder_get_output_format)dlsym(h, "umeshu_media_decoder_get_output_format");
++
++    if (!g_media_api.abi_version || !g_media_api.probe_caps ||
++        !g_media_api.decoder_create || !g_media_api.decoder_destroy ||
++        !g_media_api.decoder_push_packet || !g_media_api.decoder_read_frame ||
++        !g_media_api.decoder_flush || !g_media_api.decoder_drain ||
++        !g_media_api.decoder_get_output_format)
++    {
++        dlclose(h);
++        memset(&g_media_api, 0, sizeof(g_media_api));
++        return;
++    }
++
++    if (g_media_api.abi_version() != UMESHU_MEDIA_ABI_VERSION)
++    {
++        dlclose(h);
++        memset(&g_media_api, 0, sizeof(g_media_api));
++        return;
++    }
++
++    g_media_api.probe_caps(&g_media_api.caps);
++    g_media_api.dl_handle = h;
++    g_media_api.loaded = true;
++}
++
++static bool ensure_media_api(void)
++{
++    pthread_once(&g_media_once, init_umeshu_media_api_once);
++    return g_media_api.loaded;
++}
++
++/* ------------------------------------------------------------------------- */
++/* Media Foundation / WAVEFORMATEX <-> umeshu_media_format translation       */
++/* ------------------------------------------------------------------------- */
++
++static const GUID UMESHU_GUID_NULL = {0};
++static const GUID UMESHU_MFVideoFormat_ABGR32 =
++    {D3DFMT_A8B8G8R8, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
++static const GUID UMESHU_MFAudioFormat_RAW_AAC =
++    {WAVE_FORMAT_RAW_AAC1, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
++
++static inline BOOL umeshu_is_video_area_empty(const MFVideoArea *area)
++{
++    return !area->OffsetX.value && !area->OffsetY.value && !area->Area.cx && !area->Area.cy;
++}
++
++static bool parse_video_media_type(const MFVIDEOFORMAT *vf, UINT32 format_size,
++        struct umeshu_media_format *out_fmt, uint32_t *out_color_matrix,
++        const uint8_t **out_codec_data, uint32_t *out_codec_data_len)
++{
++    GUID base;
++    uint32_t width, height;
++
++    if (!vf || format_size < sizeof(*vf))
++        return false;
++
++    memset(out_fmt, 0, sizeof(*out_fmt));
++    if (out_color_matrix)
++    {
++        if (vf->videoInfo.TransferMatrix == MFVideoTransferMatrix_BT709)
++            *out_color_matrix = UMESHU_COLOR_BT709_LIMITED;
++        else if (vf->videoInfo.NominalRange == MFNominalRange_0_255)
++            *out_color_matrix = UMESHU_COLOR_BT601_FULL;
++        else
++            *out_color_matrix = UMESHU_COLOR_BT601_LIMITED;
++    }
++    if (out_codec_data)
++        *out_codec_data = NULL;
++    if (out_codec_data_len)
++        *out_codec_data_len = 0;
++
++    width = vf->videoInfo.dwWidth;
++    height = vf->videoInfo.dwHeight;
++    if (!umeshu_is_video_area_empty(&vf->videoInfo.MinimumDisplayAperture))
++    {
++        width = (uint32_t)vf->videoInfo.MinimumDisplayAperture.Area.cx;
++        height = (uint32_t)vf->videoInfo.MinimumDisplayAperture.Area.cy;
++    }
++
++    out_fmt->width = width;
++    out_fmt->height = (vf->videoInfo.VideoFlags & MFVideoFlag_BottomUpLinearRep)
++        ? -(int32_t)height : (int32_t)height;
++
++    base = vf->guidFormat;
++    base.Data1 = 0;
++    if (!IsEqualGUID(&base, &MFVideoFormat_Base))
++        return false;
++
++    switch (vf->guidFormat.Data1)
++    {
++    case D3DFMT_A8R8G8B8:
++        out_fmt->codec = UMESHU_CODEC_RAW_VIDEO;
++        out_fmt->pixel_format = UMESHU_PIXFMT_BGRA;
++        return true;
++    case D3DFMT_X8R8G8B8:
++        out_fmt->codec = UMESHU_CODEC_RAW_VIDEO;
++        out_fmt->pixel_format = UMESHU_PIXFMT_BGRX;
++        return true;
++    case D3DFMT_A8B8G8R8:
++        out_fmt->codec = UMESHU_CODEC_RAW_VIDEO;
++        out_fmt->pixel_format = UMESHU_PIXFMT_RGBA;
++        return true;
++    case MAKEFOURCC('N','V','1','2'):
++        out_fmt->codec = UMESHU_CODEC_RAW_VIDEO;
++        out_fmt->pixel_format = UMESHU_PIXFMT_NV12;
++        return true;
++    case MAKEFOURCC('I','Y','U','V'):
++    case MAKEFOURCC('I','4','2','0'):
++        out_fmt->codec = UMESHU_CODEC_RAW_VIDEO;
++        out_fmt->pixel_format = UMESHU_PIXFMT_I420;
++        return true;
++    case MAKEFOURCC('Y','V','1','2'):
++        out_fmt->codec = UMESHU_CODEC_RAW_VIDEO;
++        out_fmt->pixel_format = UMESHU_PIXFMT_YV12;
++        return true;
++    case MAKEFOURCC('Y','U','Y','2'):
++        out_fmt->codec = UMESHU_CODEC_RAW_VIDEO;
++        out_fmt->pixel_format = UMESHU_PIXFMT_YUY2;
++        return true;
++    case MAKEFOURCC('U','Y','V','Y'):
++        out_fmt->codec = UMESHU_CODEC_RAW_VIDEO;
++        out_fmt->pixel_format = UMESHU_PIXFMT_UYVY;
++        return true;
++    case MAKEFOURCC('H','2','6','4'):
++    case MAKEFOURCC('h','2','6','4'):
++    case MAKEFOURCC('A','V','C','1'):
++    case MAKEFOURCC('a','v','c','1'):
++    case MAKEFOURCC('X','2','6','4'):
++    case MAKEFOURCC('x','2','6','4'):
++        out_fmt->codec = UMESHU_CODEC_H264;
++        break;
++    case MAKEFOURCC('H','E','V','C'):
++    case MAKEFOURCC('h','e','v','c'):
++    case MAKEFOURCC('H','V','C','1'):
++    case MAKEFOURCC('h','v','c','1'):
++    case MAKEFOURCC('H','2','6','5'):
++        out_fmt->codec = UMESHU_CODEC_HEVC;
++        break;
++    case MAKEFOURCC('V','P','8','0'):
++        out_fmt->codec = UMESHU_CODEC_VP8;
++        break;
++    case MAKEFOURCC('V','P','9','0'):
++        out_fmt->codec = UMESHU_CODEC_VP9;
++        break;
++    case MAKEFOURCC('M','P','4','V'):
++    case MAKEFOURCC('m','p','4','v'):
++    case MAKEFOURCC('M','P','4','S'):
++    case MAKEFOURCC('M','4','S','2'):
++        out_fmt->codec = UMESHU_CODEC_MPEG4;
++        break;
++    default:
++        return false;
++    }
++
++    if (format_size > sizeof(*vf) && out_codec_data && out_codec_data_len)
++    {
++        *out_codec_data = (const uint8_t *)(vf + 1);
++        *out_codec_data_len = format_size - (uint32_t)sizeof(*vf);
++    }
++    return true;
++}
++
++static bool parse_audio_media_type(const WAVEFORMATEX *wfx, UINT32 format_size,
++        struct umeshu_media_format *out_fmt,
++        const uint8_t **out_codec_data, uint32_t *out_codec_data_len)
++{
++    GUID subtype = MFAudioFormat_Base;
++    uint32_t extra_offset = (uint32_t)sizeof(WAVEFORMATEX);
++
++    if (!wfx || format_size < sizeof(*wfx))
++        return false;
++
++    memset(out_fmt, 0, sizeof(*out_fmt));
++    if (out_codec_data)
++        *out_codec_data = NULL;
++    if (out_codec_data_len)
++        *out_codec_data_len = 0;
++
++    out_fmt->sample_rate = wfx->nSamplesPerSec;
++    out_fmt->channels = wfx->nChannels;
++    out_fmt->bits_per_sample = wfx->wBitsPerSample;
++
++    if (wfx->wFormatTag == WAVE_FORMAT_EXTENSIBLE && format_size >= sizeof(WAVEFORMATEXTENSIBLE))
++    {
++        const WAVEFORMATEXTENSIBLE *ext = (const WAVEFORMATEXTENSIBLE *)wfx;
++        subtype = ext->SubFormat;
++        extra_offset = (uint32_t)sizeof(WAVEFORMATEXTENSIBLE);
++    }
++    else
++    {
++        subtype.Data1 = wfx->wFormatTag;
++    }
++
++    if (IsEqualGUID(&subtype, &MFAudioFormat_PCM) || subtype.Data1 == WAVE_FORMAT_PCM)
++    {
++        if (wfx->wBitsPerSample != 16 && wfx->wBitsPerSample != 32)
++            return false;
++        out_fmt->codec = UMESHU_CODEC_RAW_AUDIO;
++        return true;
++    }
++    if (IsEqualGUID(&subtype, &MFAudioFormat_Float) || subtype.Data1 == WAVE_FORMAT_IEEE_FLOAT)
++    {
++        if (wfx->wBitsPerSample != 32)
++            return false;
++        out_fmt->codec = UMESHU_CODEC_RAW_AUDIO;
++        return true;
++    }
++    if (IsEqualGUID(&subtype, &MFAudioFormat_AAC))
++    {
++        out_fmt->codec = UMESHU_CODEC_AAC;
++        if (format_size > sizeof(HEAACWAVEINFO) && out_codec_data && out_codec_data_len)
++        {
++            const HEAACWAVEFORMAT *aac = (const HEAACWAVEFORMAT *)wfx;
++            *out_codec_data = aac->pbAudioSpecificConfig;
++            *out_codec_data_len = format_size - (uint32_t)sizeof(aac->wfInfo);
++        }
++        return true;
++    }
++    if (IsEqualGUID(&subtype, &UMESHU_MFAudioFormat_RAW_AAC))
++    {
++        out_fmt->codec = UMESHU_CODEC_AAC;
++        if (format_size > extra_offset && out_codec_data && out_codec_data_len)
++        {
++            *out_codec_data = (const uint8_t *)wfx + extra_offset;
++            *out_codec_data_len = format_size - extra_offset;
++        }
++        return true;
++    }
++    if (IsEqualGUID(&subtype, &MFAudioFormat_MP3) || subtype.Data1 == WAVE_FORMAT_MPEGLAYER3)
++    {
++        out_fmt->codec = UMESHU_CODEC_MP3;
++        return true;
++    }
++
++    return false;
++}
++
++static bool parse_wg_media_type(const struct wg_media_type *mt,
++        struct umeshu_media_format *out_fmt, uint32_t *out_color_matrix,
++        const uint8_t **out_codec_data, uint32_t *out_codec_data_len)
++{
++    if (!mt || !mt->u.format)
++        return false;
++
++    if (IsEqualGUID(&mt->major, &MFMediaType_Video))
++        return parse_video_media_type(mt->u.video, mt->format_size, out_fmt,
++                out_color_matrix, out_codec_data, out_codec_data_len);
++    if (IsEqualGUID(&mt->major, &MFMediaType_Audio))
++        return parse_audio_media_type(mt->u.audio, mt->format_size, out_fmt,
++                out_codec_data, out_codec_data_len);
++    return false;
++}
++
++static GUID subtype_from_pixel_format(uint32_t pixel_format)
++{
++    switch (pixel_format)
++    {
++    case UMESHU_PIXFMT_BGRA: return MFVideoFormat_ARGB32;
++    case UMESHU_PIXFMT_BGRX: return MFVideoFormat_RGB32;
++    case UMESHU_PIXFMT_RGBA: return UMESHU_MFVideoFormat_ABGR32;
++    case UMESHU_PIXFMT_NV12: return MFVideoFormat_NV12;
++    case UMESHU_PIXFMT_I420: return MFVideoFormat_I420;
++    case UMESHU_PIXFMT_YV12: return MFVideoFormat_YV12;
++    case UMESHU_PIXFMT_YUY2: return MFVideoFormat_YUY2;
++    case UMESHU_PIXFMT_UYVY: return MFVideoFormat_UYVY;
++    default:                 return UMESHU_GUID_NULL;
++    }
++}
++
++/* ------------------------------------------------------------------------- */
++/* wg_transform implementation                                               */
++/* ------------------------------------------------------------------------- */
++
++struct umeshu_wg_transform
++{
++    UmeshuMediaDecoder *decoder;
++    struct wg_transform_attrs attrs;
++    struct umeshu_decoder_create_desc create_desc;
++    uint8_t *codec_data_copy;
++    GUID major;
++    struct umeshu_media_format output_fmt;
++    MFRatio fps;
++    MFRatio par;
++    UINT64 output_video_flags;
++    bool draining;
++};
++
++static struct umeshu_wg_transform *get_transform(wg_transform_t handle)
++{
++    return (struct umeshu_wg_transform *)(ULONG_PTR)handle;
++}
++
++static NTSTATUS wg_init_gstreamer(void *args)
++{
++    (void)args;
++    return ensure_media_api() ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
++}
++
++static NTSTATUS wg_transform_create(void *args)
++{
++    struct wg_transform_create_params *params = args;
++    struct umeshu_decoder_create_desc desc;
++    const uint8_t *codec_data = NULL;
++    uint32_t codec_data_len = 0;
++    uint32_t color_matrix = UMESHU_COLOR_BT601_LIMITED;
++    struct umeshu_wg_transform *t;
++    UmeshuMediaDecoder *decoder = NULL;
++    int32_t rc;
++
++    if (!ensure_media_api())
++        return STATUS_UNSUCCESSFUL;
++
++    memset(&desc, 0, sizeof(desc));
++    desc.abi_version = UMESHU_MEDIA_ABI_VERSION;
++
++    if (!parse_wg_media_type(&params->input_type, &desc.input_format, &color_matrix,
++            &codec_data, &codec_data_len))
++        return STATUS_UNSUCCESSFUL;
++
++    if (!parse_wg_media_type(&params->output_type, &desc.output_format, NULL, NULL, NULL))
++        return STATUS_UNSUCCESSFUL;
++
++    desc.color_matrix = color_matrix;
++    desc.codec_data = (uint64_t)(uintptr_t)codec_data;
++    desc.codec_data_len = codec_data_len;
++
++    rc = g_media_api.decoder_create(&desc, &decoder);
++    if (rc != UMESHU_MEDIA_OK || !decoder)
++        return STATUS_UNSUCCESSFUL;
++
++    t = calloc(1, sizeof(*t));
++    if (!t)
++    {
++        g_media_api.decoder_destroy(decoder);
++        return STATUS_NO_MEMORY;
++    }
++
++    t->decoder = decoder;
++    t->attrs = params->attrs;
++    t->create_desc = desc;
++    t->major = params->output_type.major;
++    if (codec_data && codec_data_len)
++    {
++        t->codec_data_copy = malloc(codec_data_len);
++        if (t->codec_data_copy)
++        {
++            memcpy(t->codec_data_copy, codec_data, codec_data_len);
++            t->create_desc.codec_data = (uint64_t)(uintptr_t)t->codec_data_copy;
++        }
++        else
++        {
++            t->create_desc.codec_data = 0;
++            t->create_desc.codec_data_len = 0;
++        }
++    }
++
++    if (IsEqualGUID(&params->output_type.major, &MFMediaType_Video) && params->output_type.u.video)
++    {
++        t->fps = params->output_type.u.video->videoInfo.FramesPerSecond;
++        t->par = params->output_type.u.video->videoInfo.PixelAspectRatio;
++        t->output_video_flags = params->output_type.u.video->videoInfo.VideoFlags;
++    }
++    if (!t->fps.Denominator && IsEqualGUID(&params->input_type.major, &MFMediaType_Video) &&
++        params->input_type.u.video)
++    {
++        t->fps = params->input_type.u.video->videoInfo.FramesPerSecond;
++        t->par = params->input_type.u.video->videoInfo.PixelAspectRatio;
++    }
++
++    if (g_media_api.decoder_get_output_format(t->decoder, &t->output_fmt) != UMESHU_MEDIA_OK)
++        t->output_fmt = desc.output_format;
++
++    params->transform = (wg_transform_t)(ULONG_PTR)t;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS wg_transform_destroy(void *args)
++{
++    wg_transform_t handle;
++    struct umeshu_wg_transform *t;
++
++    memcpy(&handle, args, sizeof(handle));
++    t = get_transform(handle);
++    if (t)
++    {
++        if (t->decoder && g_media_api.decoder_destroy)
++            g_media_api.decoder_destroy(t->decoder);
++        free(t->codec_data_copy);
++        free(t);
++    }
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS wg_transform_get_output_type(void *args)
++{
++    struct wg_transform_get_output_type_params *params = args;
++    struct umeshu_wg_transform *t = get_transform(params->transform);
++    struct umeshu_media_format fmt;
++
++    if (!t || !g_media_api.loaded)
++        return STATUS_INVALID_PARAMETER;
++
++    if (g_media_api.decoder_get_output_format(t->decoder, &fmt) == UMESHU_MEDIA_OK)
++        t->output_fmt = fmt;
++    else
++        fmt = t->output_fmt;
++
++    if (IsEqualGUID(&t->major, &MFMediaType_Video))
++    {
++        MFVIDEOFORMAT *vf;
++        uint32_t align = t->attrs.output_plane_align;
++        uint32_t abs_h = fmt.height < 0 ? (uint32_t)(-fmt.height) : (uint32_t)fmt.height;
++        uint32_t aligned_w = align ? ((fmt.width + align) & ~align) : fmt.width;
++        uint32_t aligned_h = align ? ((abs_h + align) & ~align) : abs_h;
++
++        params->media_type.major = MFMediaType_Video;
++        if (params->media_type.format_size < sizeof(MFVIDEOFORMAT) || !params->media_type.u.video)
++        {
++            params->media_type.format_size = (UINT32)sizeof(MFVIDEOFORMAT);
++            return STATUS_BUFFER_TOO_SMALL;
++        }
++
++        vf = params->media_type.u.video;
++        memset(vf, 0, sizeof(*vf));
++        vf->dwSize = (DWORD)sizeof(*vf);
++        vf->guidFormat = subtype_from_pixel_format(fmt.pixel_format);
++        vf->videoInfo.dwWidth = aligned_w;
++        vf->videoInfo.dwHeight = aligned_h;
++        if (aligned_w != fmt.width || aligned_h != abs_h)
++        {
++            vf->videoInfo.MinimumDisplayAperture.Area.cx = (LONG)fmt.width;
++            vf->videoInfo.MinimumDisplayAperture.Area.cy = (LONG)abs_h;
++            vf->videoInfo.GeometricAperture = vf->videoInfo.MinimumDisplayAperture;
++            vf->videoInfo.PanScanAperture = vf->videoInfo.MinimumDisplayAperture;
++        }
++        vf->videoInfo.FramesPerSecond = t->fps;
++        vf->videoInfo.PixelAspectRatio = t->par;
++        vf->videoInfo.VideoFlags = t->output_video_flags;
++        params->media_type.format_size = (UINT32)sizeof(MFVIDEOFORMAT);
++        return STATUS_SUCCESS;
++    }
++
++    if (IsEqualGUID(&t->major, &MFMediaType_Audio))
++    {
++        WAVEFORMATEX *wfx;
++        uint32_t bps = fmt.bits_per_sample ? fmt.bits_per_sample : 16;
++
++        params->media_type.major = MFMediaType_Audio;
++        if (params->media_type.format_size < sizeof(WAVEFORMATEX) || !params->media_type.u.audio)
++        {
++            params->media_type.format_size = (UINT32)sizeof(WAVEFORMATEX);
++            return STATUS_BUFFER_TOO_SMALL;
++        }
++
++        wfx = params->media_type.u.audio;
++        memset(wfx, 0, sizeof(*wfx));
++        wfx->wFormatTag = (bps == 32) ? WAVE_FORMAT_IEEE_FLOAT : WAVE_FORMAT_PCM;
++        wfx->nChannels = (WORD)fmt.channels;
++        wfx->nSamplesPerSec = fmt.sample_rate;
++        wfx->wBitsPerSample = (WORD)bps;
++        wfx->nBlockAlign = (WORD)((bps * fmt.channels) / 8);
++        wfx->nAvgBytesPerSec = wfx->nSamplesPerSec * wfx->nBlockAlign;
++        wfx->cbSize = 0;
++        params->media_type.format_size = (UINT32)sizeof(WAVEFORMATEX);
++        return STATUS_SUCCESS;
++    }
++
++    return STATUS_UNSUCCESSFUL;
++}
++
++static NTSTATUS wg_transform_set_output_type(void *args)
++{
++    struct wg_transform_set_output_type_params *params = args;
++    struct umeshu_wg_transform *t = get_transform(params->transform);
++    struct umeshu_media_format requested;
++
++    if (!t || !g_media_api.loaded)
++        return STATUS_INVALID_PARAMETER;
++
++    if (!parse_wg_media_type(&params->media_type, &requested, NULL, NULL, NULL))
++        return STATUS_UNSUCCESSFUL;
++
++    if (IsEqualGUID(&params->media_type.major, &MFMediaType_Video) && params->media_type.u.video)
++        t->output_video_flags = params->media_type.u.video->videoInfo.VideoFlags;
++
++    if (requested.codec == t->output_fmt.codec &&
++        requested.pixel_format == t->output_fmt.pixel_format &&
++        (requested.width == 0 || requested.width == t->output_fmt.width) &&
++        (requested.height == 0 || requested.height == t->output_fmt.height))
++    {
++        return STATUS_SUCCESS;
++    }
++
++    /* Reconfigure native decoder with the new requested output format. */
++    {
++        struct umeshu_decoder_create_desc next_desc = t->create_desc;
++        UmeshuMediaDecoder *next_decoder = NULL;
++        next_desc.output_format = requested;
++        if (g_media_api.decoder_create(&next_desc, &next_decoder) != UMESHU_MEDIA_OK || !next_decoder)
++            return STATUS_UNSUCCESSFUL;
++
++        g_media_api.decoder_destroy(t->decoder);
++        t->decoder = next_decoder;
++        t->create_desc = next_desc;
++        t->major = params->media_type.major;
++        t->draining = false;
++        if (g_media_api.decoder_get_output_format(t->decoder, &t->output_fmt) != UMESHU_MEDIA_OK)
++            t->output_fmt = requested;
++    }
++
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS wg_transform_push_data(void *args)
++{
++    struct wg_transform_push_data_params *params = args;
++    struct umeshu_wg_transform *t = get_transform(params->transform);
++    struct wg_sample *sample = params->sample;
++    struct umeshu_media_packet pkt;
++    int32_t rc;
++
++    if (!t || !sample || !g_media_api.loaded)
++        return STATUS_INVALID_PARAMETER;
++
++    if (t->draining)
++    {
++        params->result = MF_E_NOTACCEPTING;
++        return STATUS_SUCCESS;
++    }
++
++    memset(&pkt, 0, sizeof(pkt));
++    pkt.data = sample->data;
++    pkt.size = sample->size;
++    if (sample->flags & WG_SAMPLE_FLAG_SYNC_POINT)
++        pkt.flags |= UMESHU_PKT_KEYFRAME;
++    if (sample->flags & WG_SAMPLE_FLAG_HAS_PTS)
++        pkt.pts_100ns = sample->pts;
++    if (sample->flags & WG_SAMPLE_FLAG_HAS_DURATION)
++        pkt.duration_100ns = sample->duration;
++
++    rc = g_media_api.decoder_push_packet(t->decoder, &pkt);
++    if (rc == UMESHU_MEDIA_OK)
++    {
++        params->result = S_OK;
++        return STATUS_SUCCESS;
++    }
++    if (rc == UMESHU_MEDIA_TRY_AGAIN)
++    {
++        params->result = MF_E_NOTACCEPTING;
++        return STATUS_SUCCESS;
++    }
++    return STATUS_UNSUCCESSFUL;
++}
++
++static NTSTATUS wg_transform_read_data(void *args)
++{
++    struct wg_transform_read_data_params *params = args;
++    struct umeshu_wg_transform *t = get_transform(params->transform);
++    struct wg_sample *sample = params->sample;
++    struct umeshu_media_frame frame;
++    int32_t rc;
++
++    if (!t || !sample || !g_media_api.loaded)
++        return STATUS_INVALID_PARAMETER;
++
++    memset(&frame, 0, sizeof(frame));
++    frame.data = sample->data;
++    frame.capacity = sample->max_size;
++
++    rc = g_media_api.decoder_read_frame(t->decoder, &frame);
++    if (rc == UMESHU_MEDIA_FORMAT_CHANGED)
++    {
++        struct umeshu_media_format fmt;
++        if (g_media_api.decoder_get_output_format(t->decoder, &fmt) == UMESHU_MEDIA_OK)
++            t->output_fmt = fmt;
++
++        if (t->attrs.allow_format_change)
++        {
++            sample->size = 0;
++            params->result = MF_E_TRANSFORM_STREAM_CHANGE;
++            return STATUS_SUCCESS;
++        }
++
++        /* Caller does not expect dynamic format changes; try reading the frame directly. */
++        memset(&frame, 0, sizeof(frame));
++        frame.data = sample->data;
++        frame.capacity = sample->max_size;
++        rc = g_media_api.decoder_read_frame(t->decoder, &frame);
++    }
++
++    if (rc == UMESHU_MEDIA_OK)
++    {
++        sample->size = frame.size;
++        sample->pts = frame.pts_100ns;
++        sample->duration = frame.duration_100ns;
++        sample->flags = WG_SAMPLE_FLAG_HAS_PTS;
++        if (frame.duration_100ns)
++            sample->flags |= WG_SAMPLE_FLAG_HAS_DURATION;
++        if (frame.flags & UMESHU_PKT_KEYFRAME)
++            sample->flags |= WG_SAMPLE_FLAG_SYNC_POINT;
++        params->result = S_OK;
++        return STATUS_SUCCESS;
++    }
++
++    if (rc == UMESHU_MEDIA_TRY_AGAIN || rc == UMESHU_MEDIA_EOS)
++    {
++        if (rc == UMESHU_MEDIA_EOS)
++            t->draining = false;
++        sample->size = 0;
++        params->result = MF_E_TRANSFORM_NEED_MORE_INPUT;
++        return STATUS_SUCCESS;
++    }
++
++    if (rc == UMESHU_MEDIA_ERR_BUFFER_TOO_SMALL)
++    {
++        sample->size = frame.size;
++        return STATUS_BUFFER_TOO_SMALL;
++    }
++
++    sample->size = 0;
++    return STATUS_UNSUCCESSFUL;
++}
++
++static NTSTATUS wg_transform_get_status(void *args)
++{
++    struct wg_transform_get_status_params *params = args;
++    struct umeshu_wg_transform *t = get_transform(params->transform);
++
++    if (!t)
++        return STATUS_INVALID_PARAMETER;
++
++    params->accepts_input = !t->draining;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS wg_transform_drain(void *args)
++{
++    wg_transform_t handle;
++    struct umeshu_wg_transform *t;
++
++    memcpy(&handle, args, sizeof(handle));
++    t = get_transform(handle);
++    if (!t || !g_media_api.loaded)
++        return STATUS_INVALID_PARAMETER;
++
++    t->draining = true;
++    g_media_api.decoder_drain(t->decoder);
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS wg_transform_flush(void *args)
++{
++    wg_transform_t handle;
++    struct umeshu_wg_transform *t;
++
++    memcpy(&handle, args, sizeof(handle));
++    t = get_transform(handle);
++    if (!t || !g_media_api.loaded)
++        return STATUS_INVALID_PARAMETER;
++
++    t->draining = false;
++    g_media_api.decoder_flush(t->decoder);
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS wg_transform_notify_qos(void *args)
++{
++    (void)args;
++    return STATUS_SUCCESS;
++}
++
++/* ------------------------------------------------------------------------- */
++/* Unimplemented parser & muxer entrypoints (fail cleanly without GStreamer) */
++/* ------------------------------------------------------------------------- */
++
++static NTSTATUS wg_unsupported_stub(void *args)
++{
++    (void)args;
++    return STATUS_NOT_SUPPORTED;
++}
++
++static NTSTATUS wg_noop_stub(void *args)
++{
++    (void)args;
++    return STATUS_SUCCESS;
++}
++
++const unixlib_entry_t __wine_unix_call_funcs[] =
++{
++    [unix_wg_init_gstreamer]                    = wg_init_gstreamer,
++
++    [unix_wg_parser_create]                     = wg_unsupported_stub,
++    [unix_wg_parser_destroy]                    = wg_noop_stub,
++
++    [unix_wg_parser_connect]                    = wg_unsupported_stub,
++    [unix_wg_parser_disconnect]                 = wg_noop_stub,
++
++    [unix_wg_parser_get_next_read_offset]       = wg_unsupported_stub,
++    [unix_wg_parser_push_data]                  = wg_unsupported_stub,
++
++    [unix_wg_parser_get_stream_count]           = wg_unsupported_stub,
++    [unix_wg_parser_get_stream]                 = wg_unsupported_stub,
++
++    [unix_wg_parser_stream_get_current_format]  = wg_unsupported_stub,
++    [unix_wg_parser_stream_get_codec_format]    = wg_unsupported_stub,
++    [unix_wg_parser_stream_enable]              = wg_unsupported_stub,
++    [unix_wg_parser_stream_disable]             = wg_unsupported_stub,
++
++    [unix_wg_parser_stream_get_buffer]          = wg_unsupported_stub,
++    [unix_wg_parser_stream_copy_buffer]         = wg_unsupported_stub,
++    [unix_wg_parser_stream_release_buffer]      = wg_noop_stub,
++    [unix_wg_parser_stream_notify_qos]          = wg_noop_stub,
++
++    [unix_wg_parser_stream_get_duration]        = wg_unsupported_stub,
++    [unix_wg_parser_stream_get_tag]             = wg_unsupported_stub,
++    [unix_wg_parser_stream_seek]                = wg_unsupported_stub,
++
++    [unix_wg_transform_create]                  = wg_transform_create,
++    [unix_wg_transform_destroy]                 = wg_transform_destroy,
++    [unix_wg_transform_get_output_type]         = wg_transform_get_output_type,
++    [unix_wg_transform_set_output_type]         = wg_transform_set_output_type,
++
++    [unix_wg_transform_push_data]               = wg_transform_push_data,
++    [unix_wg_transform_read_data]               = wg_transform_read_data,
++    [unix_wg_transform_get_status]              = wg_transform_get_status,
++    [unix_wg_transform_drain]                   = wg_transform_drain,
++    [unix_wg_transform_flush]                   = wg_transform_flush,
++    [unix_wg_transform_notify_qos]              = wg_transform_notify_qos,
++
++    [unix_wg_muxer_create]                      = wg_unsupported_stub,
++    [unix_wg_muxer_destroy]                     = wg_noop_stub,
++    [unix_wg_muxer_add_stream]                  = wg_unsupported_stub,
++    [unix_wg_muxer_start]                       = wg_unsupported_stub,
++    [unix_wg_muxer_push_sample]                 = wg_unsupported_stub,
++    [unix_wg_muxer_read_data]                   = wg_unsupported_stub,
++    [unix_wg_muxer_finalize]                    = wg_unsupported_stub,
++};
++
++C_ASSERT(ARRAYSIZE(__wine_unix_call_funcs) == unix_wg_funcs_count);
++
++#ifdef _WIN64
++
++typedef ULONG PTR32;
++
++struct wg_media_type32
++{
++    GUID major;
++    UINT32 format_size;
++    PTR32 format;
++};
++
++static NTSTATUS wow64_wg_transform_create(void *args)
++{
++    struct
++    {
++        wg_transform_t transform;
++        struct wg_media_type32 input_type;
++        struct wg_media_type32 output_type;
++        struct wg_transform_attrs attrs;
++    } params32;
++    struct wg_transform_create_params params;
++    NTSTATUS ret;
++
++    memcpy(&params32, args, sizeof(params32));
++    memset(&params, 0, sizeof(params));
++    params.input_type.major = params32.input_type.major;
++    params.input_type.format_size = params32.input_type.format_size;
++    params.input_type.u.format = ULongToPtr(params32.input_type.format);
++    params.output_type.major = params32.output_type.major;
++    params.output_type.format_size = params32.output_type.format_size;
++    params.output_type.u.format = ULongToPtr(params32.output_type.format);
++    params.attrs = params32.attrs;
++
++    ret = wg_transform_create(&params);
++    params32.transform = params.transform;
++    memcpy(args, &params32.transform, sizeof(params32.transform));
++    return ret;
++}
++
++static NTSTATUS wow64_wg_transform_get_output_type(void *args)
++{
++    struct
++    {
++        wg_transform_t transform;
++        struct wg_media_type32 media_type;
++    } params32;
++    struct wg_transform_get_output_type_params params;
++    NTSTATUS status;
++
++    memcpy(&params32, args, sizeof(params32));
++    memset(&params, 0, sizeof(params));
++    params.transform = params32.transform;
++    params.media_type.major = params32.media_type.major;
++    params.media_type.format_size = params32.media_type.format_size;
++    params.media_type.u.format = ULongToPtr(params32.media_type.format);
++
++    status = wg_transform_get_output_type(&params);
++    params32.media_type.major = params.media_type.major;
++    params32.media_type.format_size = params.media_type.format_size;
++    memcpy(args, &params32, sizeof(params32));
++    return status;
++}
++
++static NTSTATUS wow64_wg_transform_set_output_type(void *args)
++{
++    struct
++    {
++        wg_transform_t transform;
++        struct wg_media_type32 media_type;
++    } params32;
++    struct wg_transform_set_output_type_params params;
++
++    memcpy(&params32, args, sizeof(params32));
++    memset(&params, 0, sizeof(params));
++    params.transform = params32.transform;
++    params.media_type.major = params32.media_type.major;
++    params.media_type.format_size = params32.media_type.format_size;
++    params.media_type.u.format = ULongToPtr(params32.media_type.format);
++
++    return wg_transform_set_output_type(&params);
++}
++
++static NTSTATUS wow64_wg_transform_push_data(void *args)
++{
++    struct
++    {
++        wg_transform_t transform;
++        PTR32 sample;
++        HRESULT result;
++    } params32;
++    struct wg_transform_push_data_params params;
++    NTSTATUS ret;
++
++    memcpy(&params32, args, sizeof(params32));
++    memset(&params, 0, sizeof(params));
++    params.transform = params32.transform;
++    params.sample = ULongToPtr(params32.sample);
++
++    ret = wg_transform_push_data(&params);
++    params32.result = params.result;
++    memcpy(args, &params32, sizeof(params32));
++    return ret;
++}
++
++static NTSTATUS wow64_wg_transform_read_data(void *args)
++{
++    struct
++    {
++        wg_transform_t transform;
++        PTR32 sample;
++        HRESULT result;
++    } params32;
++    struct wg_transform_read_data_params params;
++    NTSTATUS ret;
++
++    memcpy(&params32, args, sizeof(params32));
++    memset(&params, 0, sizeof(params));
++    params.transform = params32.transform;
++    params.sample = ULongToPtr(params32.sample);
++
++    ret = wg_transform_read_data(&params);
++    params32.result = params.result;
++    memcpy(args, &params32, sizeof(params32));
++    return ret;
++}
++
++static NTSTATUS wow64_wg_transform_get_status(void *args)
++{
++    struct wg_transform_get_status_params params;
++    NTSTATUS ret;
++
++    memcpy(&params, args, sizeof(params));
++    ret = wg_transform_get_status(&params);
++    memcpy(args, &params, sizeof(params));
++    return ret;
++}
++
++const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
++{
++    [unix_wg_init_gstreamer]                    = wg_init_gstreamer,
++
++    [unix_wg_parser_create]                     = wg_unsupported_stub,
++    [unix_wg_parser_destroy]                    = wg_noop_stub,
++
++    [unix_wg_parser_connect]                    = wg_unsupported_stub,
++    [unix_wg_parser_disconnect]                 = wg_noop_stub,
++
++    [unix_wg_parser_get_next_read_offset]       = wg_unsupported_stub,
++    [unix_wg_parser_push_data]                  = wg_unsupported_stub,
++
++    [unix_wg_parser_get_stream_count]           = wg_unsupported_stub,
++    [unix_wg_parser_get_stream]                 = wg_unsupported_stub,
++
++    [unix_wg_parser_stream_get_current_format]  = wg_unsupported_stub,
++    [unix_wg_parser_stream_get_codec_format]    = wg_unsupported_stub,
++    [unix_wg_parser_stream_enable]              = wg_unsupported_stub,
++    [unix_wg_parser_stream_disable]             = wg_unsupported_stub,
++
++    [unix_wg_parser_stream_get_buffer]          = wg_unsupported_stub,
++    [unix_wg_parser_stream_copy_buffer]         = wg_unsupported_stub,
++    [unix_wg_parser_stream_release_buffer]      = wg_noop_stub,
++    [unix_wg_parser_stream_notify_qos]          = wg_noop_stub,
++
++    [unix_wg_parser_stream_get_duration]        = wg_unsupported_stub,
++    [unix_wg_parser_stream_get_tag]             = wg_unsupported_stub,
++    [unix_wg_parser_stream_seek]                = wg_unsupported_stub,
++
++    [unix_wg_transform_create]                  = wow64_wg_transform_create,
++    [unix_wg_transform_destroy]                 = wg_transform_destroy,
++    [unix_wg_transform_get_output_type]         = wow64_wg_transform_get_output_type,
++    [unix_wg_transform_set_output_type]         = wow64_wg_transform_set_output_type,
++
++    [unix_wg_transform_push_data]               = wow64_wg_transform_push_data,
++    [unix_wg_transform_read_data]               = wow64_wg_transform_read_data,
++    [unix_wg_transform_get_status]              = wow64_wg_transform_get_status,
++    [unix_wg_transform_drain]                   = wg_transform_drain,
++    [unix_wg_transform_flush]                   = wg_transform_flush,
++    [unix_wg_transform_notify_qos]              = wg_transform_notify_qos,
++
++    [unix_wg_muxer_create]                      = wg_unsupported_stub,
++    [unix_wg_muxer_destroy]                     = wg_noop_stub,
++    [unix_wg_muxer_add_stream]                  = wg_unsupported_stub,
++    [unix_wg_muxer_start]                       = wg_unsupported_stub,
++    [unix_wg_muxer_push_sample]                 = wg_unsupported_stub,
++    [unix_wg_muxer_read_data]                   = wg_unsupported_stub,
++    [unix_wg_muxer_finalize]                    = wg_unsupported_stub,
++};
++
++C_ASSERT(ARRAYSIZE(__wine_unix_call_wow64_funcs) == unix_wg_funcs_count);
++
++#endif  /* _WIN64 */
++
++#else /* !HAVE_UMESHU_MEDIA */
++
++typedef int umeshu_media_unix_unused_t;
++
++#endif /* HAVE_UMESHU_MEDIA */
+diff --git a/dlls/winegstreamer/unixlib.c b/dlls/winegstreamer/unixlib.c
+index 354a7ba..cb8fce9 100644
+--- a/dlls/winegstreamer/unixlib.c
++++ b/dlls/winegstreamer/unixlib.c
+@@ -24,6 +24,8 @@
+ 
+ #include "config.h"
+ 
++#ifndef HAVE_UMESHU_MEDIA
++
+ #include <assert.h>
+ #include <stdarg.h>
+ #include <stdio.h>
+@@ -340,3 +342,9 @@ void set_max_threads(GstElement *element)
+         g_object_set(element, "max-threads", max_threads, NULL);
+     }
+ }
++
++#else /* HAVE_UMESHU_MEDIA */
++
++typedef int umeshu_unused_unixlib_t;
++
++#endif /* !HAVE_UMESHU_MEDIA */
+diff --git a/dlls/winegstreamer/wg_allocator.c b/dlls/winegstreamer/wg_allocator.c
+index a46a3de..d84f02c 100644
+--- a/dlls/winegstreamer/wg_allocator.c
++++ b/dlls/winegstreamer/wg_allocator.c
+@@ -24,6 +24,8 @@
+ 
+ #include "config.h"
+ 
++#ifndef HAVE_UMESHU_MEDIA
++
+ #include <assert.h>
+ #include <stdarg.h>
+ 
+@@ -318,3 +320,9 @@ void wg_allocator_release_sample(GstAllocator *gst_allocator, struct wg_sample *
+         GST_ERROR("Couldn't find memory for sample %p", sample);
+     pthread_mutex_unlock(&allocator->mutex);
+ }
++
++#else /* HAVE_UMESHU_MEDIA */
++
++typedef int umeshu_unused_wg_allocator_t;
++
++#endif /* !HAVE_UMESHU_MEDIA */
+diff --git a/dlls/winegstreamer/wg_format.c b/dlls/winegstreamer/wg_format.c
+index bed7ffb..c620cc1 100644
+--- a/dlls/winegstreamer/wg_format.c
++++ b/dlls/winegstreamer/wg_format.c
+@@ -26,6 +26,8 @@
+ 
+ #include "config.h"
+ 
++#ifndef HAVE_UMESHU_MEDIA
++
+ #include <assert.h>
+ #include <stdarg.h>
+ #include <stdio.h>
+@@ -1175,3 +1177,9 @@ bool wg_format_compare(const struct wg_format *a, const struct wg_format *b)
+     assert(0);
+     return false;
+ }
++
++#else /* HAVE_UMESHU_MEDIA */
++
++typedef int umeshu_unused_wg_format_t;
++
++#endif /* !HAVE_UMESHU_MEDIA */
+diff --git a/dlls/winegstreamer/wg_media_type.c b/dlls/winegstreamer/wg_media_type.c
+index b5ce04e..bbe9f79 100644
+--- a/dlls/winegstreamer/wg_media_type.c
++++ b/dlls/winegstreamer/wg_media_type.c
+@@ -22,6 +22,8 @@
+ 
+ #include "config.h"
+ 
++#ifndef HAVE_UMESHU_MEDIA
++
+ #include <stdarg.h>
+ #include <stddef.h>
+ 
+@@ -839,3 +841,9 @@ NTSTATUS caps_to_media_type(GstCaps *caps, struct wg_media_type *media_type, UIN
+ 
+     return STATUS_SUCCESS;
+ }
++
++#else /* HAVE_UMESHU_MEDIA */
++
++typedef int umeshu_unused_wg_media_type_t;
++
++#endif /* !HAVE_UMESHU_MEDIA */
+diff --git a/dlls/winegstreamer/wg_muxer.c b/dlls/winegstreamer/wg_muxer.c
+index 0055d9e..faf7715 100644
+--- a/dlls/winegstreamer/wg_muxer.c
++++ b/dlls/winegstreamer/wg_muxer.c
+@@ -43,6 +43,8 @@
+ #pragma makedep unix
+ #endif
+ 
++#ifndef HAVE_UMESHU_MEDIA
++
+ #include <stdio.h>
+ 
+ #include "ntstatus.h"
+@@ -558,3 +560,9 @@ NTSTATUS wg_muxer_finalize(void *args)
+ 
+     return STATUS_SUCCESS;
+ }
++
++#else /* HAVE_UMESHU_MEDIA */
++
++typedef int umeshu_unused_wg_muxer_t;
++
++#endif /* !HAVE_UMESHU_MEDIA */
+diff --git a/dlls/winegstreamer/wg_parser.c b/dlls/winegstreamer/wg_parser.c
+index 1a29015..7836286 100644
+--- a/dlls/winegstreamer/wg_parser.c
++++ b/dlls/winegstreamer/wg_parser.c
+@@ -26,6 +26,8 @@
+ 
+ #include "config.h"
+ 
++#ifndef HAVE_UMESHU_MEDIA
++
+ #include <assert.h>
+ #include <stdarg.h>
+ #include <stdio.h>
+@@ -2351,3 +2353,9 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
+ C_ASSERT(ARRAYSIZE(__wine_unix_call_wow64_funcs) == unix_wg_funcs_count);
+ 
+ #endif  /* _WIN64 */
++
++#else /* HAVE_UMESHU_MEDIA */
++
++typedef int umeshu_unused_wg_parser_t;
++
++#endif /* !HAVE_UMESHU_MEDIA */
+diff --git a/dlls/winegstreamer/wg_transform.c b/dlls/winegstreamer/wg_transform.c
+index f8bf447..e87d739 100644
+--- a/dlls/winegstreamer/wg_transform.c
++++ b/dlls/winegstreamer/wg_transform.c
+@@ -24,6 +24,8 @@
+ 
+ #include "config.h"
+ 
++#ifndef HAVE_UMESHU_MEDIA
++
+ #include <assert.h>
+ #include <stdarg.h>
+ #include <stdio.h>
+@@ -1503,3 +1505,9 @@ static void wg_stepper_init(WgStepper *stepper)
+ 
+     GST_DEBUG("Created new stepper element %"GST_PTR_FORMAT, stepper);
+ }
++
++#else /* HAVE_UMESHU_MEDIA */
++
++typedef int umeshu_unused_wg_transform_t;
++
++#endif /* !HAVE_UMESHU_MEDIA */
+-- 
+2.54.0
+

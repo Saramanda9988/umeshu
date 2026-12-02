@@ -23,6 +23,10 @@ internal class StagedRuntime(private val context: Context) {
     val allFiles: List<File> get() = files
     val wineAndroidPresent get() = driverPresent("wineandroid")
     val wineAAudioPresent get() = driverPresent("wineaaudio")
+    val wineDsoundPresent get() = driverPresent("dsound")
+    val wineGstreamerPresent get() = driverPresent("winegstreamer")
+    val umeshuAudioLib get() = File(nativeDir, "libumeshu_audio.so").takeIf { it.isFile }
+    val umeshuMediaLib get() = File(nativeDir, "libumeshu_media.so").takeIf { it.isFile }
 
     private fun driverPresent(name: String): Boolean = File(nativeDir, "libwine_$name.so").isFile ||
         wineDir.walkTopDown().any { it.name == "$name.so" && it.isFile }
@@ -140,6 +144,10 @@ object DeviceProbe {
             put("ndkVersion", "27.2.12479018")
             put("wineAndroidPresent", staged.wineAndroidPresent)
             put("wineAAudioPresent", staged.wineAAudioPresent)
+            put("wineDsoundPresent", staged.wineDsoundPresent)
+            put("wineGstreamerPresent", staged.wineGstreamerPresent)
+            put("umeshuAudioStaged", staged.umeshuAudioLib != null && staged.wineDsoundPresent)
+            put("umeshuMediaStaged", staged.umeshuMediaLib != null && staged.wineGstreamerPresent)
             put("cncDdrawStaged", runCatching { staged.ensureCncDdraw() != null }.getOrDefault(false))
             put("dxvkX86Staged", runCatching { staged.ensureDxvk("x86").keys.containsAll(StagedRuntime.DXVK_CORE_DLLS) }.getOrDefault(false))
             put("dxvkX64Staged", runCatching { staged.ensureDxvk("x64").keys.containsAll(StagedRuntime.DXVK_CORE_DLLS) }.getOrDefault(false))

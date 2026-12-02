@@ -1,0 +1,15 @@
+[package]
+name = "umeshu-audio"
+description = "Native DirectSound audio mixer, polyphase resampler, and normalizer for Wine"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[lints]
+workspace = true
+
+[dependencies]
