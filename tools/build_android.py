@@ -624,7 +624,10 @@ fi
 # Size trimming. Android loads every PE image with pread() into anonymous
 # memory (see patch 0002), so page-sized file alignment buys no mmap sharing;
 # winegcc otherwise pads ARM64/ARM64EC sections to 64 KiB on disk. Section
-# alignment stays at the winegcc default.
+# alignment stays at the winegcc default. The flag goes into the generated
+# Makefile after configure: winegcc translates the MinGW-style option for
+# lld-link, but configure's compiler probes pass CROSSLDFLAGS to clang with
+# an MSVC target and -Wl,-WX, where lld-link rejects it.
 # Desktop programs with no use in a game session are not built; wine.inf
 # skips missing fake DLLs. winemenubuilder would otherwise start on every
 # prefix boot through RunServices.
@@ -636,7 +639,6 @@ for module in $wine_disabled; do
 done
 CC="$cc" CXX="$cxx" \
     CFLAGS="${WINE_CFLAGS:--O2}" CXXFLAGS="${WINE_CXXFLAGS:--O2}" CROSSCFLAGS="${WINE_CROSSCFLAGS:--O2}" \
-    CROSSLDFLAGS="${WINE_CROSSLDFLAGS:--Wl,--file-alignment,0x200}" \
     FREETYPE_CFLAGS="-I$ft_prefix/include/freetype2" \
     FREETYPE_LIBS="-L$ft_prefix/lib -lfreetype" \
     FFMPEG_CFLAGS="-I$ff_prefix/include" \
@@ -648,6 +650,12 @@ CC="$cc" CXX="$cxx" \
     --enable-archs="${WINE_ARCHS:-i386,aarch64,arm64ec}" --disable-tests --without-x \
     ${target_fonts:+"$target_fonts"} $disable_flags \
     --prefix="$work/install" --exec-prefix="$work/install"
+pe_ldflags="${WINE_PE_LDFLAGS:--Wl,--file-alignment,0x200}"
+sed -E "s#^((aarch64|arm64ec|i386)_LDFLAGS = .*)\$#\\1 $pe_ldflags#" Makefile > Makefile.umeshu
+mv Makefile.umeshu Makefile
+for arch in $(printf '%s' "${WINE_ARCHS:-i386,aarch64,arm64ec}" | tr ',' ' '); do
+    grep "^${arch}_LDFLAGS = " Makefile | grep -Fq -- "$pe_ldflags"
+done
 disabled_dirs=$(sed -n 's/^DISABLED_SUBDIRS = //p' Makefile | tr ' ' '\n')
 for module in $wine_disabled; do
     printf '%s\n' "$disabled_dirs" | grep -Fqx -e "dlls/$module" -e "programs/$module"
