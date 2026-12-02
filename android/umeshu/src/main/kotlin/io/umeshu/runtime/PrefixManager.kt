@@ -3,6 +3,7 @@ package io.umeshu.runtime
 import android.content.Context
 import android.system.ErrnoException
 import android.system.Os
+import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
@@ -174,6 +175,7 @@ internal class PrefixManager(
             }
         }
 
+        linkBuiltinModules(prefix, runtime, logDir, onProgress)
         cleanupStaleGameFonts(prefix, plan.stageFiles)
         preparePrefixEnvDirs(prefix, plan)
         writePlannedFiles(prefix, plan.writeFiles)
@@ -272,6 +274,34 @@ internal class PrefixManager(
             if (needsCopy) {
                 copyAtomically(source, target)
             }
+        }
+    }
+
+    /**
+     * Replaces the prefix's copies of builtin Wine modules with links to the shared runtime
+     * files. Runs again whenever Wine updates the prefix, which rewrites `.update-timestamp`.
+     * The native side refuses unless the staged wineserver copies such links before writes.
+     * Failures leave the copies in place and never block a launch.
+     */
+    private fun linkBuiltinModules(prefix: File, runtime: StagedRuntime, logDir: File, onProgress: (String) -> Unit) {
+        val updateStamp = File(prefix, ".update-timestamp")
+        val linkStamp = File(prefix, ".umeshu-module-links-v1")
+        val key = runCatching { updateStamp.readText() }.getOrNull()?.takeIf { it.isNotBlank() } ?: return
+        if (runCatching { linkStamp.readText() }.getOrNull() == key) return
+        val server = runtime.wineserver ?: return
+        checkCancelled()
+        onProgress("Sharing Wine modules")
+        val log = File(logDir, "module-links.log")
+        val result = runCatching {
+            JSONObject(UmeshuHostBridge.nativeLinkPrefixModules(prefix.path, File(runtime.wineDir, "lib/wine").path, server.path))
+        }
+        result.onSuccess { json ->
+            runCatching { log.writeText(json.toString() + "\n") }
+            if (json.optInt("status", -1) == 0) {
+                runCatching { writeTextAtomically(linkStamp, key) }
+            }
+        }.onFailure { error ->
+            runCatching { log.writeText(error.toString() + "\n") }
         }
     }
 

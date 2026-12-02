@@ -1174,6 +1174,28 @@ extern "C" JNIEXPORT jstring JNICALL HOST(nativeDetectGameDir)(JNIEnv *env, jobj
 #endif
 }
 
+extern "C" JNIEXPORT jstring JNICALL HOST(nativeLinkPrefixModules)(JNIEnv *env, jobject,
+        jstring prefix, jstring wine_dll_dir, jstring wineserver) {
+#ifdef UMESHU_HAS_RUST_HOST
+    std::string prefix_path, dll_dir, server;
+    if (!jstring_to_utf8(env, prefix, prefix_path) || !jstring_to_utf8(env, wine_dll_dir, dll_dir) ||
+        !jstring_to_utf8(env, wineserver, server)) {
+        if (env->ExceptionCheck()) return nullptr;
+        return utf8_to_jstring(env, R"({"status":-1,"error":"Invalid UTF-8 or null path"})");
+    }
+    char *json = nullptr;
+    int32_t rc = umeshu_host_link_prefix_modules(prefix_path.c_str(), dll_dir.c_str(), server.c_str(), &json);
+    std::unique_ptr<char, decltype(&umeshu_host_free_string)> owned(json, umeshu_host_free_string);
+    std::string result = R"({"status":)" + std::to_string(rc) + R"(,"result":)" + (json ? json : "null") + "}";
+    return utf8_to_jstring(env, result.c_str());
+#else
+    (void)prefix;
+    (void)wine_dll_dir;
+    (void)wineserver;
+    return utf8_to_jstring(env, R"({"status":-2,"error":"Rust host library unavailable"})");
+#endif
+}
+
 extern "C" JNIEXPORT jstring JNICALL HOST(nativeMigrateLegacyProfile)(JNIEnv *env, jobject, jstring legacy_json) {
 #ifdef UMESHU_HAS_RUST_HOST
     std::string input;

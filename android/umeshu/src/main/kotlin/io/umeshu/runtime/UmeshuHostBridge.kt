@@ -27,6 +27,7 @@ object UmeshuHostBridge {
     external fun nativeDeliverWindowViaAParcel(binder: IBinder, surface: Surface, generation: Int, width: Int, height: Int, producer: Int, flags: Int): Int
     external fun nativeDetectGameDir(gameDir: String): String?
     external fun nativeMigrateLegacyProfile(legacyJson: String): String?
+    external fun nativeLinkPrefixModules(prefix: String, wineDllDir: String, wineserver: String): String
     external fun nativePlanLaunch(factsJson: String, settingsJson: String, capsJson: String): String
     external fun nativeValidateLaunchPlan(planJson: String): String?
     external fun nativeSettingsSchema(): String?

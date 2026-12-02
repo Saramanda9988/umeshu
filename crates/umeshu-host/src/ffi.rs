@@ -1,6 +1,7 @@
 //! 供 C 与 Android 原生调用方使用的宿主会话接口。
 
 use crate::geometry::{ScalingMode, Size};
+use crate::prefix_links::{self, LinkError};
 use crate::session::{AckDisposition, HostSession};
 use std::ffi::{CStr, CString, c_char};
 use std::path::Path;
@@ -537,6 +538,63 @@ pub unsafe extern "C" fn umeshu_launch_settings_schema_json(out_json: *mut *mut 
     }
 }
 
+/// 把 prefix 中与 `wine_dll_dir` 下 `*-windows` 模块逐字节相同的副本替换为指向共享模块的
+/// 符号链接，并删除指向已不存在模块的旧链接。仅当 `wineserver` 带有写时复制保护时执行。
+///
+/// 当 `out_json` 非空时总是写出由 [`umeshu_host_free_string`] 释放的 UTF-8 JSON：
+/// - 返回 `0`：`{"linked", "already_linked", "removed", "bytes_saved"}`；
+/// - 返回 `-1`：参数为空或非法 UTF-8，写出 `{"error"}`（`out_json` 为空时直接返回 `-1`）；
+/// - 返回 `-2`：wineserver 不带保护，prefix 未修改，写出 `{"error"}`；
+/// - 返回 `-3`：读写失败，已替换的链接保持有效，写出 `{"error"}`。
+///
+/// # Safety
+/// 非空输入指针须分别指向以 NUL 结尾的可读字符串；非空 `out_json` 须指向独立、对齐且可写的指针空间。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_host_link_prefix_modules(
+    prefix: *const c_char,
+    wine_dll_dir: *const c_char,
+    wineserver: *const c_char,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    if out_json.is_null() {
+        return -1;
+    }
+    // SAFETY: 输出可写，先置空以防异常路径留下未初始化值。
+    unsafe { out_json.write(std::ptr::null_mut()) };
+    // SAFETY: 调用方保证非空输入字符串有效且以 NUL 结尾。
+    let args = unsafe {
+        (
+            read_utf8_cstr(prefix),
+            read_utf8_cstr(wine_dll_dir),
+            read_utf8_cstr(wineserver),
+        )
+    };
+    let (Some(prefix), Some(dll_dir), Some(server)) = args else {
+        // SAFETY: `out_json` 已判空，调用方保证其有效可写。
+        unsafe { write_plan_error(out_json, "paths must be non-null valid UTF-8") };
+        return -1;
+    };
+    match prefix_links::link_prefix_modules(
+        Path::new(prefix),
+        Path::new(dll_dir),
+        Path::new(server),
+    ) {
+        Ok(report) => {
+            // SAFETY: 输出指针有效，调用方取得字符串所有权。
+            unsafe { out_json.write(into_c_string(&report.to_json()).into_raw()) };
+            0
+        }
+        Err(err) => {
+            // SAFETY: `out_json` 已判空，调用方保证其有效可写。
+            unsafe { write_plan_error(out_json, &err.to_string()) };
+            match err {
+                LinkError::Unsupported => -2,
+                LinkError::Io(_) => -3,
+            }
+        }
+    }
+}
+
 /// 释放上述 FFI 函数分配的堆字符串，允许传入空指针。
 ///
 /// # Safety
@@ -853,8 +911,8 @@ mod tests {
             }"#,
         )
         .unwrap();
-        let future = CString::new(r#"{"schema_version": 99, "primary_executable": "game.exe"}"#)
-            .unwrap();
+        let future =
+            CString::new(r#"{"schema_version": 99, "primary_executable": "game.exe"}"#).unwrap();
         let malformed = CString::new("{not valid json").unwrap();
 
         // SAFETY: 所有输入字符串均以 NUL 结尾，输出指针可写，返回字符串仅释放一次。
@@ -1203,5 +1261,62 @@ mod tests {
             umeshu_host_session_free(session);
             umeshu_host_session_free(ptr::null_mut());
         }
+    }
+
+    fn link_status(prefix: &CStr, dll_dir: *const c_char, server: &CStr) -> (i32, String) {
+        let mut out = ptr::dangling_mut();
+        // SAFETY: 输入为有效 C 字符串或空指针，输出可写；读取后立即释放。
+        unsafe {
+            let status = umeshu_host_link_prefix_modules(
+                prefix.as_ptr(),
+                dll_dir,
+                server.as_ptr(),
+                &mut out,
+            );
+            assert!(!out.is_null());
+            let json = CStr::from_ptr(out).to_str().unwrap().to_owned();
+            umeshu_host_free_string(out);
+            (status, json)
+        }
+    }
+
+    #[test]
+    fn c_link_prefix_modules_reports_status() {
+        with_game_dir(|dir| {
+            let dll_dir = dir.join("lib/wine");
+            std::fs::create_dir_all(dll_dir.join("i386-windows")).unwrap();
+            let server = dir.join("libwineserver.so");
+            let prefix = CString::new(dir.join("prefix").to_str().unwrap()).unwrap();
+            let dll = CString::new(dll_dir.to_str().unwrap()).unwrap();
+            let server_c = CString::new(server.to_str().unwrap()).unwrap();
+
+            // SAFETY: 输出为空时函数直接返回，不解引用任何指针。
+            let status = unsafe {
+                umeshu_host_link_prefix_modules(
+                    prefix.as_ptr(),
+                    dll.as_ptr(),
+                    server_c.as_ptr(),
+                    ptr::null_mut(),
+                )
+            };
+            assert_eq!(status, -1);
+            let (status, json) = link_status(&prefix, ptr::null(), &server_c);
+            assert_eq!(status, -1);
+            assert!(json.contains("error"));
+
+            let (status, json) = link_status(&prefix, dll.as_ptr(), &server_c);
+            assert_eq!(status, -3, "{json}");
+
+            std::fs::write(&server, b"no marker").unwrap();
+            let (status, json) = link_status(&prefix, dll.as_ptr(), &server_c);
+            assert_eq!(status, -2, "{json}");
+
+            std::fs::write(&server, crate::prefix_links::MODULE_LINKS_FEATURE).unwrap();
+            let (status, json) = link_status(&prefix, dll.as_ptr(), &server_c);
+            assert_eq!(status, 0, "{json}");
+            let report: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(report["linked"], 0);
+            assert_eq!(report["bytes_saved"], 0);
+        });
     }
 }

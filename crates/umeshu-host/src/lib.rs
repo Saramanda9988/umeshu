@@ -2,5 +2,6 @@
 
 pub mod ffi;
 pub mod geometry;
+pub mod prefix_links;
 pub mod session;
 pub mod transport;

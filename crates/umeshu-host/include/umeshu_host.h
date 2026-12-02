@@ -66,6 +66,15 @@ int32_t umeshu_launch_validate_plan_json(const char *plan_json, char **out_error
 /* 序列化设置表单模式清单（SettingsSchema）为 UTF-8 JSON，由 umeshu_host_free_string 释放。
  * 成功返回 0，out_json 为空时返回 -1。 */
 int32_t umeshu_launch_settings_schema_json(char **out_json);
+/* 把 prefix 的 drive_c/windows 中与 wine_dll_dir 下 *-windows 模块逐字节相同的副本替换为
+ * 指向共享模块的符号链接，并删除指向已不存在模块的旧链接。仅当 wineserver 可执行文件
+ * 带有写时复制保护标记时执行；调用期间不得有使用该 prefix 的 Wine 进程。
+ * 当 out_json 非空时总是写出由 umeshu_host_free_string 释放的 UTF-8 JSON：
+ * 成功返回 0 并写出 {"linked", "already_linked", "removed", "bytes_saved"}；
+ * 失败返回负值（-1 表示参数无效，-2 表示 wineserver 不带保护且未修改 prefix，
+ * -3 表示读写失败且已替换的链接保持有效）并写出 {"error": "<message>"}。 */
+int32_t umeshu_host_link_prefix_modules(const char *prefix, const char *wine_dll_dir,
+                                        const char *wineserver, char **out_json);
 /* 原样交还上述函数返回的堆分配字符串，每个字符串仅释放一次。允许传入 NULL。 */
 void umeshu_host_free_string(char *ptr);
 /* 返回 PE 架构位数 32 或 64。空指针、无效或未知的头部返回 0。 */
