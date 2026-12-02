@@ -1,8 +1,11 @@
 //! Zero-allocation integer fixed-point video pixel format converter.
 //!
 //! Supports NV12, I420, YV12, YUY2, UYVY, BGRA, BGRX, and RGBA conversions
+//! to packed RGB (including BGR24, RGB565, and RGB555)
 //! with ITU-R BT.601 limited, BT.709 limited, and BT.601 full-range matrices,
 //! custom row strides, and Windows bottom-up DIB orientation (`height < 0`).
+
+use core::mem::MaybeUninit;
 
 use crate::abi::{
     ColorMatrix, MediaStatus, PixelFormat, UMESHU_MEDIA_ABI_VERSION, UmeshuVideoConvertDesc,
@@ -58,91 +61,102 @@ fn yuv_to_rgb(y: u8, u: u8, v: u8, matrix: ColorMatrix) -> (u8, u8, u8) {
     }
 }
 
-#[inline]
-fn write_rgb32(dst: &mut [u8], format: PixelFormat, r: u8, g: u8, b: u8, a: u8) {
+const fn rgb_bytes_per_pixel(format: PixelFormat) -> Option<usize> {
     match format {
-        PixelFormat::Bgra => {
-            dst[0] = b;
-            dst[1] = g;
-            dst[2] = r;
-            dst[3] = a;
-        }
-        PixelFormat::Bgrx => {
-            dst[0] = b;
-            dst[1] = g;
-            dst[2] = r;
-            dst[3] = 0xff;
-        }
-        PixelFormat::Rgba => {
-            dst[0] = r;
-            dst[1] = g;
-            dst[2] = b;
-            dst[3] = a;
-        }
-        _ => {}
+        PixelFormat::Bgra | PixelFormat::Bgrx | PixelFormat::Rgba => Some(4),
+        PixelFormat::Bgr24 => Some(3),
+        PixelFormat::Rgb565 | PixelFormat::Rgb555 => Some(2),
+        _ => None,
     }
 }
 
-/// Compute the required tight destination buffer size in bytes for `format`, `width`, `height`, and optional `dst_stride`.
+#[inline]
+fn write_rgb(dst: &mut [MaybeUninit<u8>], format: PixelFormat, r: u8, g: u8, b: u8, a: u8) {
+    match format {
+        PixelFormat::Bgra => dst.write_copy_of_slice(&[b, g, r, a]),
+        PixelFormat::Bgrx => dst.write_copy_of_slice(&[b, g, r, 0xff]),
+        PixelFormat::Rgba => dst.write_copy_of_slice(&[r, g, b, a]),
+        PixelFormat::Bgr24 => dst.write_copy_of_slice(&[b, g, r]),
+        PixelFormat::Rgb565 | PixelFormat::Rgb555 => {
+            let red = u16::from(r >> 3);
+            let blue = u16::from(b >> 3);
+            let word = if format == PixelFormat::Rgb565 {
+                (red << 11) | (u16::from(g >> 2) << 5) | blue
+            } else {
+                (red << 10) | (u16::from(g >> 3) << 5) | blue
+            };
+            dst.write_copy_of_slice(&word.to_le_bytes())
+        }
+        _ => unreachable!("destination was validated as packed RGB"),
+    };
+}
+
+/// Tight row stride in bytes, measured on the Y plane for planar formats.
 #[must_use]
-pub fn required_frame_bytes(
+pub fn default_stride(format: PixelFormat, width: u32) -> Option<usize> {
+    if width == 0 {
+        return None;
+    }
+    let bytes = match format {
+        PixelFormat::Nv12 | PixelFormat::I420 | PixelFormat::Yv12 => 1,
+        PixelFormat::Yuy2 | PixelFormat::Uyvy => 2,
+        _ => rgb_bytes_per_pixel(format)?,
+    };
+    (width as usize).checked_mul(bytes)
+}
+
+// Return both the first-plane stride and the complete allocation size.
+fn frame_layout(
+    format: PixelFormat,
+    width: u32,
+    height: u32,
+    dst_stride: u32,
+) -> Option<(usize, usize)> {
+    let tight = default_stride(format, width)?;
+    let row = if dst_stride == 0 {
+        tight
+    } else {
+        dst_stride as usize
+    };
+    if height == 0 || row < tight {
+        return None;
+    }
+    let h = height as usize;
+    let y_bytes = row.checked_mul(h)?;
+    let uv_h = h.div_ceil(2);
+    let uv_bytes = match format {
+        PixelFormat::Nv12 => {
+            let uv_row = row.max((width as usize).div_ceil(2).checked_mul(2)?);
+            uv_row.checked_mul(uv_h)?
+        }
+        PixelFormat::I420 | PixelFormat::Yv12 => {
+            row.div_ceil(2).checked_mul(uv_h)?.checked_mul(2)?
+        }
+        _ => 0,
+    };
+    Some((row, y_bytes.checked_add(uv_bytes)?))
+}
+
+/// Compute the minimum buffer capacity for a whole frame, including row padding.
+#[must_use]
+pub fn min_buffer_size(
     format: PixelFormat,
     width: u32,
     height: u32,
     dst_stride: u32,
 ) -> Option<usize> {
-    if width == 0 || height == 0 {
-        return None;
-    }
-    let w = usize::try_from(width).ok()?;
-    let h = usize::try_from(height).ok()?;
-    let stride = usize::try_from(dst_stride).ok()?;
-    match format {
-        PixelFormat::Bgra | PixelFormat::Bgrx | PixelFormat::Rgba => {
-            let min_stride = w.checked_mul(4)?;
-            let row = if stride == 0 { min_stride } else { stride };
-            if row < min_stride {
-                return None;
-            }
-            row.checked_mul(h)
-        }
-        PixelFormat::Yuy2 | PixelFormat::Uyvy => {
-            let min_stride = w.checked_mul(2)?;
-            let row = if stride == 0 { min_stride } else { stride };
-            if row < min_stride {
-                return None;
-            }
-            row.checked_mul(h)
-        }
-        PixelFormat::Nv12 | PixelFormat::I420 | PixelFormat::Yv12 => {
-            let row = if stride == 0 { w } else { stride };
-            if row < w {
-                return None;
-            }
-            let y_bytes = row.checked_mul(h)?;
-            let uv_h = h.div_ceil(2);
-            let uv_row = if matches!(format, PixelFormat::Nv12) {
-                row.max(w.div_ceil(2).checked_mul(2)?)
-            } else {
-                row.div_ceil(2)
-            };
-            let uv_bytes = if matches!(format, PixelFormat::Nv12) {
-                uv_row.checked_mul(uv_h)?
-            } else {
-                uv_row.checked_mul(uv_h)?.checked_mul(2)?
-            };
-            y_bytes.checked_add(uv_bytes)
-        }
-        PixelFormat::Unknown => None,
-    }
+    frame_layout(format, width, height, dst_stride).map(|(_, bytes)| bytes)
 }
+
+/// Required destination size for the frame and stride.
+pub use min_buffer_size as required_frame_bytes;
 
 /// Check whether `(src_format, dst_format)` conversion is supported.
 #[must_use]
 pub const fn is_conversion_supported(src: PixelFormat, dst: PixelFormat) -> bool {
-    matches!(
-        (src, dst),
-        (
+    (rgb_bytes_per_pixel(dst).is_some()
+        && matches!(
+            src,
             PixelFormat::Nv12
                 | PixelFormat::I420
                 | PixelFormat::Yv12
@@ -150,11 +164,15 @@ pub const fn is_conversion_supported(src: PixelFormat, dst: PixelFormat) -> bool
                 | PixelFormat::Uyvy
                 | PixelFormat::Bgra
                 | PixelFormat::Bgrx
-                | PixelFormat::Rgba,
-            PixelFormat::Bgra | PixelFormat::Bgrx | PixelFormat::Rgba,
-        ) | (PixelFormat::Nv12, PixelFormat::Nv12 | PixelFormat::I420)
-            | (PixelFormat::I420, PixelFormat::I420 | PixelFormat::Nv12)
-    )
+                | PixelFormat::Rgba
+        ))
+        || matches!(
+            (src, dst),
+            (
+                PixelFormat::Nv12 | PixelFormat::I420,
+                PixelFormat::Nv12 | PixelFormat::I420
+            )
+        )
 }
 
 /// Execute video pixel conversion described by [`UmeshuVideoConvertDesc`].
@@ -162,7 +180,7 @@ pub const fn is_conversion_supported(src: PixelFormat, dst: PixelFormat) -> bool
 /// # Safety
 /// The caller must ensure `desc.src_y`, optional `desc.src_u` / `desc.src_v`, and `desc.dst`
 /// point to valid readable/writable buffers large enough for the declared format, dimensions,
-/// and strides.
+/// and strides. The writable destination must be disjoint from the source.
 pub unsafe fn convert_video_raw(desc: &UmeshuVideoConvertDesc) -> MediaStatus {
     if desc.abi_version != UMESHU_MEDIA_ABI_VERSION {
         return MediaStatus::ErrInvalid;
@@ -189,7 +207,8 @@ pub unsafe fn convert_video_raw(desc: &UmeshuVideoConvertDesc) -> MediaStatus {
     let bottom_up = desc.height < 0;
     let width = desc.width as usize;
     let height = desc.height.unsigned_abs() as usize;
-    let Some(req_dst) = required_frame_bytes(dst_fmt, desc.width, height as u32, desc.dst_stride)
+    let Some((dst_stride, req_dst)) =
+        frame_layout(dst_fmt, desc.width, height as u32, desc.dst_stride)
     else {
         return MediaStatus::ErrInvalid;
     };
@@ -197,11 +216,14 @@ pub unsafe fn convert_video_raw(desc: &UmeshuVideoConvertDesc) -> MediaStatus {
         return MediaStatus::ErrBufferTooSmall;
     }
 
-    // SAFETY: Caller guarantees `desc.dst` is writable for `desc.dst_size >= req_dst` bytes.
-    let dst = unsafe { core::slice::from_raw_parts_mut(desc.dst as *mut u8, req_dst) };
+    if req_dst > isize::MAX as usize {
+        return MediaStatus::ErrInvalid;
+    }
+    // SAFETY: Caller guarantees disjoint writable storage; output and padding may be uninitialized.
+    let dst = unsafe { core::slice::from_raw_parts_mut(desc.dst as *mut MaybeUninit<u8>, req_dst) };
 
-    match (src_fmt, dst_fmt) {
-        (PixelFormat::Nv12, PixelFormat::Bgra | PixelFormat::Bgrx | PixelFormat::Rgba) => {
+    match (src_fmt, rgb_bytes_per_pixel(dst_fmt)) {
+        (PixelFormat::Nv12, Some(bpp)) => {
             let y_stride = if desc.src_stride_y == 0 {
                 width
             } else {
@@ -216,11 +238,6 @@ pub unsafe fn convert_video_raw(desc: &UmeshuVideoConvertDesc) -> MediaStatus {
             if y_stride < width || uv_stride < uv_w_bytes {
                 return MediaStatus::ErrInvalid;
             }
-            let dst_stride = if desc.dst_stride == 0 {
-                width * 4
-            } else {
-                desc.dst_stride as usize
-            };
             let uv_h = height.div_ceil(2);
             let y_ptr = desc.src_y as *const u8;
             let uv_ptr = if desc.src_u != 0 {
@@ -238,19 +255,18 @@ pub unsafe fn convert_video_raw(desc: &UmeshuVideoConvertDesc) -> MediaStatus {
                 let dst_row_idx = if bottom_up { height - 1 - row } else { row };
                 let y_row = &y_plane[row * y_stride..row * y_stride + width];
                 let uv_row = &uv_plane[(row / 2) * uv_stride..(row / 2) * uv_stride + uv_w_bytes];
-                let dst_row = &mut dst[dst_row_idx * dst_stride..dst_row_idx * dst_stride + width * 4];
+                let dst_row =
+                    &mut dst[dst_row_idx * dst_stride..dst_row_idx * dst_stride + width * bpp];
                 for x in 0..width {
                     let uv_idx = (x / 2) * 2;
-                    let (r, g, b) = yuv_to_rgb(y_row[x], uv_row[uv_idx], uv_row[uv_idx + 1], matrix);
-                    write_rgb32(&mut dst_row[x * 4..x * 4 + 4], dst_fmt, r, g, b, 0xff);
+                    let (r, g, b) =
+                        yuv_to_rgb(y_row[x], uv_row[uv_idx], uv_row[uv_idx + 1], matrix);
+                    write_rgb(&mut dst_row[x * bpp..(x + 1) * bpp], dst_fmt, r, g, b, 0xff);
                 }
             }
             MediaStatus::Ok
         }
-        (
-            PixelFormat::I420 | PixelFormat::Yv12,
-            PixelFormat::Bgra | PixelFormat::Bgrx | PixelFormat::Rgba,
-        ) => {
+        (PixelFormat::I420 | PixelFormat::Yv12, Some(bpp)) => {
             let y_stride = if desc.src_stride_y == 0 {
                 width
             } else {
@@ -266,11 +282,6 @@ pub unsafe fn convert_video_raw(desc: &UmeshuVideoConvertDesc) -> MediaStatus {
             if y_stride < width || uv_stride < uv_w {
                 return MediaStatus::ErrInvalid;
             }
-            let dst_stride = if desc.dst_stride == 0 {
-                width * 4
-            } else {
-                desc.dst_stride as usize
-            };
             let y_ptr = desc.src_y as *const u8;
             let p1_ptr = if desc.src_u != 0 {
                 desc.src_u as *const u8
@@ -306,19 +317,17 @@ pub unsafe fn convert_video_raw(desc: &UmeshuVideoConvertDesc) -> MediaStatus {
                 let y_row = &y_plane[row * y_stride..row * y_stride + width];
                 let u_row = &u_plane[(row / 2) * uv_stride..(row / 2) * uv_stride + uv_w];
                 let v_row = &v_plane[(row / 2) * uv_stride..(row / 2) * uv_stride + uv_w];
-                let dst_row = &mut dst[dst_row_idx * dst_stride..dst_row_idx * dst_stride + width * 4];
+                let dst_row =
+                    &mut dst[dst_row_idx * dst_stride..dst_row_idx * dst_stride + width * bpp];
                 for x in 0..width {
                     let cx = x / 2;
                     let (r, g, b) = yuv_to_rgb(y_row[x], u_row[cx], v_row[cx], matrix);
-                    write_rgb32(&mut dst_row[x * 4..x * 4 + 4], dst_fmt, r, g, b, 0xff);
+                    write_rgb(&mut dst_row[x * bpp..(x + 1) * bpp], dst_fmt, r, g, b, 0xff);
                 }
             }
             MediaStatus::Ok
         }
-        (
-            PixelFormat::Yuy2 | PixelFormat::Uyvy,
-            PixelFormat::Bgra | PixelFormat::Bgrx | PixelFormat::Rgba,
-        ) => {
+        (PixelFormat::Yuy2 | PixelFormat::Uyvy, Some(bpp)) => {
             if !width.is_multiple_of(2) {
                 return MediaStatus::ErrInvalid;
             }
@@ -330,17 +339,15 @@ pub unsafe fn convert_video_raw(desc: &UmeshuVideoConvertDesc) -> MediaStatus {
             if src_stride < width * 2 {
                 return MediaStatus::ErrInvalid;
             }
-            let dst_stride = if desc.dst_stride == 0 {
-                width * 4
-            } else {
-                desc.dst_stride as usize
-            };
             // SAFETY: Caller guarantees packed 4:2:2 source covers `src_stride * height`.
-            let src = unsafe { core::slice::from_raw_parts(desc.src_y as *const u8, src_stride * height) };
+            let src = unsafe {
+                core::slice::from_raw_parts(desc.src_y as *const u8, src_stride * height)
+            };
             for row in 0..height {
                 let dst_row_idx = if bottom_up { height - 1 - row } else { row };
                 let srow = &src[row * src_stride..row * src_stride + width * 2];
-                let drow = &mut dst[dst_row_idx * dst_stride..dst_row_idx * dst_stride + width * 4];
+                let drow =
+                    &mut dst[dst_row_idx * dst_stride..dst_row_idx * dst_stride + width * bpp];
                 for pair in 0..(width / 2) {
                     let s = pair * 4;
                     let (y0, u, y1, v) = if src_fmt == PixelFormat::Yuy2 {
@@ -350,17 +357,14 @@ pub unsafe fn convert_video_raw(desc: &UmeshuVideoConvertDesc) -> MediaStatus {
                     };
                     let (r0, g0, b0) = yuv_to_rgb(y0, u, v, matrix);
                     let (r1, g1, b1) = yuv_to_rgb(y1, u, v, matrix);
-                    let d0 = pair * 8;
-                    write_rgb32(&mut drow[d0..d0 + 4], dst_fmt, r0, g0, b0, 0xff);
-                    write_rgb32(&mut drow[d0 + 4..d0 + 8], dst_fmt, r1, g1, b1, 0xff);
+                    let d0 = pair * 2 * bpp;
+                    write_rgb(&mut drow[d0..d0 + bpp], dst_fmt, r0, g0, b0, 0xff);
+                    write_rgb(&mut drow[d0 + bpp..d0 + 2 * bpp], dst_fmt, r1, g1, b1, 0xff);
                 }
             }
             MediaStatus::Ok
         }
-        (
-            PixelFormat::Bgra | PixelFormat::Bgrx | PixelFormat::Rgba,
-            PixelFormat::Bgra | PixelFormat::Bgrx | PixelFormat::Rgba,
-        ) => {
+        (PixelFormat::Bgra | PixelFormat::Bgrx | PixelFormat::Rgba, Some(bpp)) => {
             let src_stride = if desc.src_stride_y == 0 {
                 width * 4
             } else {
@@ -369,19 +373,17 @@ pub unsafe fn convert_video_raw(desc: &UmeshuVideoConvertDesc) -> MediaStatus {
             if src_stride < width * 4 {
                 return MediaStatus::ErrInvalid;
             }
-            let dst_stride = if desc.dst_stride == 0 {
-                width * 4
-            } else {
-                desc.dst_stride as usize
-            };
             // SAFETY: Caller guarantees RGBA/BGRA source covers `src_stride * height`.
-            let src = unsafe { core::slice::from_raw_parts(desc.src_y as *const u8, src_stride * height) };
+            let src = unsafe {
+                core::slice::from_raw_parts(desc.src_y as *const u8, src_stride * height)
+            };
             for row in 0..height {
                 let dst_row_idx = if bottom_up { height - 1 - row } else { row };
                 let srow = &src[row * src_stride..row * src_stride + width * 4];
-                let drow = &mut dst[dst_row_idx * dst_stride..dst_row_idx * dst_stride + width * 4];
+                let drow =
+                    &mut dst[dst_row_idx * dst_stride..dst_row_idx * dst_stride + width * bpp];
                 if src_fmt == dst_fmt && dst_fmt != PixelFormat::Bgrx {
-                    drow.copy_from_slice(srow);
+                    drow.write_copy_of_slice(srow);
                 } else {
                     for x in 0..width {
                         let p = x * 4;
@@ -391,13 +393,13 @@ pub unsafe fn convert_video_raw(desc: &UmeshuVideoConvertDesc) -> MediaStatus {
                             PixelFormat::Rgba => (srow[p], srow[p + 1], srow[p + 2], srow[p + 3]),
                             _ => unreachable!(),
                         };
-                        write_rgb32(&mut drow[p..p + 4], dst_fmt, r, g, b, a);
+                        write_rgb(&mut drow[x * bpp..(x + 1) * bpp], dst_fmt, r, g, b, a);
                     }
                 }
             }
             MediaStatus::Ok
         }
-        (PixelFormat::Nv12, PixelFormat::I420 | PixelFormat::Nv12) => {
+        (PixelFormat::Nv12, None) => {
             let y_stride = if desc.src_stride_y == 0 {
                 width
             } else {
@@ -413,11 +415,6 @@ pub unsafe fn convert_video_raw(desc: &UmeshuVideoConvertDesc) -> MediaStatus {
             if y_stride < width || uv_stride < uv_w * 2 {
                 return MediaStatus::ErrInvalid;
             }
-            let dst_y_stride = if desc.dst_stride == 0 {
-                width
-            } else {
-                desc.dst_stride as usize
-            };
             let y_ptr = desc.src_y as *const u8;
             let uv_ptr = if desc.src_u != 0 {
                 desc.src_u as *const u8
@@ -432,21 +429,21 @@ pub unsafe fn convert_video_raw(desc: &UmeshuVideoConvertDesc) -> MediaStatus {
 
             for row in 0..height {
                 let dst_row_idx = if bottom_up { height - 1 - row } else { row };
-                dst[dst_row_idx * dst_y_stride..dst_row_idx * dst_y_stride + width]
-                    .copy_from_slice(&y_plane[row * y_stride..row * y_stride + width]);
+                dst[dst_row_idx * dst_stride..dst_row_idx * dst_stride + width]
+                    .write_copy_of_slice(&y_plane[row * y_stride..row * y_stride + width]);
             }
-            let y_dst_bytes = dst_y_stride * height;
+            let y_dst_bytes = dst_stride * height;
             if dst_fmt == PixelFormat::Nv12 {
-                let dst_uv_stride = dst_y_stride.max(uv_w * 2);
+                let dst_uv_stride = dst_stride.max(uv_w * 2);
                 for row in 0..uv_h {
                     let dst_row_idx = if bottom_up { uv_h - 1 - row } else { row };
                     let s = &uv_plane[row * uv_stride..row * uv_stride + uv_w * 2];
                     let d = &mut dst[y_dst_bytes + dst_row_idx * dst_uv_stride
                         ..y_dst_bytes + dst_row_idx * dst_uv_stride + uv_w * 2];
-                    d.copy_from_slice(s);
+                    d.write_copy_of_slice(s);
                 }
             } else {
-                let dst_uv_stride = dst_y_stride.div_ceil(2);
+                let dst_uv_stride = dst_stride.div_ceil(2);
                 let u_off = y_dst_bytes;
                 let v_off = y_dst_bytes + dst_uv_stride * uv_h;
                 for row in 0..uv_h {
@@ -455,14 +452,14 @@ pub unsafe fn convert_video_raw(desc: &UmeshuVideoConvertDesc) -> MediaStatus {
                     let u_base = u_off + dst_row_idx * dst_uv_stride;
                     let v_base = v_off + dst_row_idx * dst_uv_stride;
                     for x in 0..uv_w {
-                        dst[u_base + x] = s[x * 2];
-                        dst[v_base + x] = s[x * 2 + 1];
+                        dst[u_base + x].write(s[x * 2]);
+                        dst[v_base + x].write(s[x * 2 + 1]);
                     }
                 }
             }
             MediaStatus::Ok
         }
-        (PixelFormat::I420, PixelFormat::I420 | PixelFormat::Nv12) => {
+        (PixelFormat::I420, None) => {
             let y_stride = if desc.src_stride_y == 0 {
                 width
             } else {
@@ -478,11 +475,6 @@ pub unsafe fn convert_video_raw(desc: &UmeshuVideoConvertDesc) -> MediaStatus {
             if y_stride < width || uv_stride < uv_w {
                 return MediaStatus::ErrInvalid;
             }
-            let dst_y_stride = if desc.dst_stride == 0 {
-                width
-            } else {
-                desc.dst_stride as usize
-            };
             let y_ptr = desc.src_y as *const u8;
             let u_ptr = if desc.src_u != 0 {
                 desc.src_u as *const u8
@@ -505,31 +497,33 @@ pub unsafe fn convert_video_raw(desc: &UmeshuVideoConvertDesc) -> MediaStatus {
 
             for row in 0..height {
                 let dst_row_idx = if bottom_up { height - 1 - row } else { row };
-                dst[dst_row_idx * dst_y_stride..dst_row_idx * dst_y_stride + width]
-                    .copy_from_slice(&y_plane[row * y_stride..row * y_stride + width]);
+                dst[dst_row_idx * dst_stride..dst_row_idx * dst_stride + width]
+                    .write_copy_of_slice(&y_plane[row * y_stride..row * y_stride + width]);
             }
-            let y_dst_bytes = dst_y_stride * height;
+            let y_dst_bytes = dst_stride * height;
             if dst_fmt == PixelFormat::I420 {
-                let dst_uv_stride = dst_y_stride.div_ceil(2);
+                let dst_uv_stride = dst_stride.div_ceil(2);
                 let u_off = y_dst_bytes;
                 let v_off = y_dst_bytes + dst_uv_stride * uv_h;
                 for row in 0..uv_h {
                     let dst_row_idx = if bottom_up { uv_h - 1 - row } else { row };
-                    dst[u_off + dst_row_idx * dst_uv_stride..u_off + dst_row_idx * dst_uv_stride + uv_w]
-                        .copy_from_slice(&u_plane[row * uv_stride..row * uv_stride + uv_w]);
-                    dst[v_off + dst_row_idx * dst_uv_stride..v_off + dst_row_idx * dst_uv_stride + uv_w]
-                        .copy_from_slice(&v_plane[row * uv_stride..row * uv_stride + uv_w]);
+                    dst[u_off + dst_row_idx * dst_uv_stride
+                        ..u_off + dst_row_idx * dst_uv_stride + uv_w]
+                        .write_copy_of_slice(&u_plane[row * uv_stride..row * uv_stride + uv_w]);
+                    dst[v_off + dst_row_idx * dst_uv_stride
+                        ..v_off + dst_row_idx * dst_uv_stride + uv_w]
+                        .write_copy_of_slice(&v_plane[row * uv_stride..row * uv_stride + uv_w]);
                 }
             } else {
-                let dst_uv_stride = dst_y_stride.max(uv_w * 2);
+                let dst_uv_stride = dst_stride.max(uv_w * 2);
                 for row in 0..uv_h {
                     let dst_row_idx = if bottom_up { uv_h - 1 - row } else { row };
                     let u_row = &u_plane[row * uv_stride..row * uv_stride + uv_w];
                     let v_row = &v_plane[row * uv_stride..row * uv_stride + uv_w];
                     let d_base = y_dst_bytes + dst_row_idx * dst_uv_stride;
                     for x in 0..uv_w {
-                        dst[d_base + x * 2] = u_row[x];
-                        dst[d_base + x * 2 + 1] = v_row[x];
+                        dst[d_base + x * 2].write(u_row[x]);
+                        dst[d_base + x * 2 + 1].write(v_row[x]);
                     }
                 }
             }
@@ -538,3 +532,6 @@ pub unsafe fn convert_video_raw(desc: &UmeshuVideoConvertDesc) -> MediaStatus {
         _ => MediaStatus::ErrUnsupported,
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -1,17 +1,18 @@
-//! Native ARM64 media decoding and video pixel-conversion library for Umeshu.
+//! Native ARM64 media decoding, PCM conversion, and video pixel-conversion library for Umeshu.
 //!
 //! Loaded via `dlopen("libumeshu_media.so")` inside Wine's `winegstreamer.so` Unix library.
 //! Installs no signal handlers and brings no async runtime dependencies.
 
 pub mod abi;
 pub mod android_mediacodec;
+pub mod audio;
 pub mod bitstream;
 pub mod color;
 pub mod decoder;
 
 use crate::abi::{
-    MediaCodec, MediaStatus, UMESHU_MEDIA_ABI_VERSION, UmeshuDecoderCreateDesc, UmeshuMediaCaps,
-    UmeshuMediaFormat, UmeshuMediaFrame, UmeshuMediaPacket, UmeshuVideoConvertDesc,
+    MediaCodec, MediaStatus, UMESHU_MEDIA_ABI_VERSION, UmeshuAudioConvertDesc, UmeshuDecoderCreateDesc,
+    UmeshuMediaCaps, UmeshuMediaFormat, UmeshuMediaFrame, UmeshuMediaPacket, UmeshuVideoConvertDesc,
 };
 use crate::android_mediacodec::{has_mediacodec, mediacodec_codec_mask};
 use crate::color::convert_video_raw;
@@ -44,11 +45,11 @@ pub unsafe extern "C" fn umeshu_media_probe_caps(out_caps: *mut UmeshuMediaCaps)
     MediaStatus::Ok.as_i32()
 }
 
-/// Convert a single video frame in-place from `desc.src_*` into `desc.dst`.
+/// Convert a single video frame from `desc.src_*` into `desc.dst`.
 ///
 /// # Safety
 /// `desc` must be non-null and point to a valid [`UmeshuVideoConvertDesc`] whose source and
-/// destination buffers satisfy the declared dimensions, format, and strides.
+/// destination buffers are disjoint and satisfy the declared dimensions, format, and strides.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn umeshu_media_convert_video(desc: *const UmeshuVideoConvertDesc) -> i32 {
     if desc.is_null() {
@@ -58,6 +59,22 @@ pub unsafe extern "C" fn umeshu_media_convert_video(desc: *const UmeshuVideoConv
     let copy = unsafe { desc.read_unaligned() };
     // SAFETY: Buffer validity preconditions are forwarded from caller.
     unsafe { convert_video_raw(&copy) }.as_i32()
+}
+
+/// Convert planar or interleaved PCM into the requested interleaved output format.
+///
+/// # Safety
+/// A non-null `desc` must point to a readable descriptor (alignment is optional).
+/// Its sample buffers must satisfy [`audio::convert_audio_raw`]'s requirements.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_media_convert_audio(desc: *const UmeshuAudioConvertDesc) -> i32 {
+    if desc.is_null() {
+        return MediaStatus::ErrInvalid.as_i32();
+    }
+    // SAFETY: Caller supplies a readable descriptor, possibly on a WoW64 stack.
+    let copy = unsafe { desc.read_unaligned() };
+    // SAFETY: The caller provides the declared source and destination buffers.
+    unsafe { audio::convert_audio_raw(&copy) }.as_i32()
 }
 
 /// Create a stateful decoder or video color-conversion transform.

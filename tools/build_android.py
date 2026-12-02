@@ -554,6 +554,42 @@ cmake --install "$ft_build"
 test -s "$ft_prefix/lib/libfreetype.so"
 "$ndk_bin/llvm-readelf" -d "$ft_prefix/lib/libfreetype.so" | grep -Fq '[libfreetype.so]'
 
+# Build only the FFmpeg libraries and media formats used by Wine on Android.
+ff_checkout="$root/upstream/src/ffmpeg"
+test -d "$ff_checkout/.git"
+ff_src="$work/ffmpeg-src"
+ff_prefix="$work/ffmpeg-install"
+git init -q "$ff_src"
+git -C "$ff_src" fetch --quiet --no-tags --depth 1 "$ff_checkout" "$ffmpeg_revision"
+git -C "$ff_src" checkout --quiet --detach FETCH_HEAD
+test "$(git -C "$ff_src" rev-parse HEAD)" = "$ffmpeg_revision"
+for patch in "$root/upstream/ffmpeg/patches/"*.patch; do
+    [ -f "$patch" ] || continue
+    git -C "$ff_src" apply --check "$patch"
+    git -C "$ff_src" apply "$patch"
+done
+cd "$ff_src"
+./configure --target-os=android --arch=aarch64 --enable-cross-compile \
+    --prefix="$ff_prefix" \
+    --cc="$ndk_bin/aarch64-linux-android33-clang" \
+    --cxx="$ndk_bin/aarch64-linux-android33-clang++" \
+    --ar="$ndk_bin/llvm-ar" --nm="$ndk_bin/llvm-nm" \
+    --ranlib="$ndk_bin/llvm-ranlib" --strip="$ndk_bin/llvm-strip" \
+    --enable-shared --disable-static --disable-programs --disable-doc --disable-debug \
+    --disable-avdevice --disable-swresample --disable-swscale --disable-postproc --disable-avfilter --disable-network \
+    --disable-everything --disable-autodetect --enable-zlib --enable-neon --enable-asm --enable-pic \
+    --enable-demuxer=asf,asf_o,avi,mov,mpegps,mpegts,mpegvideo,matroska,ogg,wav,mp3,aac,flac,rawvideo \
+    --enable-parser=h264,hevc,mpegvideo,mpeg4video,mpegaudio,aac,aac_latm,vp8,vp9,vc1,vorbis,flac \
+    --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,aac_adtstoasc,null \
+    --enable-decoder=h264,hevc,vp8,vp9,mpeg4,msmpeg4v1,msmpeg4v2,msmpeg4v3,wmv1,wmv2,wmv3,vc1,mpeg1video,mpeg2video,cinepak,indeo3,indeo4,indeo5,theora,mjpeg,rawvideo,aac,aac_latm,mp1,mp2,mp3,wmav1,wmav2,wmapro,wmavoice,wmalossless,vorbis,flac,pcm_u8,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_f64le,adpcm_ms,adpcm_ima_wav \
+    --enable-protocol=file
+make -j"${JOBS:-2}"
+make install
+for lib in libavutil.so libavcodec.so libavformat.so; do
+    test -s "$ff_prefix/lib/$lib"
+    "$ndk_bin/llvm-readelf" -d "$ff_prefix/lib/$lib" | grep -Fq "[$lib]"
+done
+
 mkdir "$work/host" "$work/android"
 cd "$work/host"
 if pkg-config --exists freetype2 2>/dev/null; then
@@ -589,20 +625,24 @@ CC="$cc" CXX="$cxx" \
     CFLAGS="${WINE_CFLAGS:--O2}" CXXFLAGS="${WINE_CXXFLAGS:--O2}" CROSSCFLAGS="${WINE_CROSSCFLAGS:--O2}" \
     FREETYPE_CFLAGS="-I$ft_prefix/include/freetype2" \
     FREETYPE_LIBS="-L$ft_prefix/lib -lfreetype" \
+    FFMPEG_CFLAGS="-I$ff_prefix/include" \
+    FFMPEG_LIBS="-L$ff_prefix/lib -Wl,-rpath-link,$ff_prefix/lib -lavformat -lavcodec -lavutil" \
     LD="$ndk_bin/ld.lld" STRIP="$ndk_bin/llvm-strip" READELF="$ndk_bin/llvm-readelf" \
     "$src/configure" --build="$(sh "$src/tools/config.guess")" --host=aarch64-linux-android \
     --with-wine-tools="$work/host" --with-mingw=clang --with-aaudio --with-freetype \
-    --without-gstreamer --with-umeshu-media \
+    --with-ffmpeg --without-gstreamer --with-umeshu-media \
     --enable-archs="${WINE_ARCHS:-i386,aarch64,arm64ec}" --disable-tests --without-x \
     ${target_fonts:+"$target_fonts"} \
     --prefix="$work/install" --exec-prefix="$work/install"
 grep -q 'SONAME_LIBFREETYPE.*"libfreetype\.so"' include/config.h
 grep -q 'SONAME_LIBVULKAN.*"libvulkan\.so"' include/config.h
+grep -q '#define HAVE_FFMPEG 1' include/config.h
 make -s -j"${JOBS:-2}" loader/wine server/wineserver
 make -s -j"${JOBS:-2}" all
 test -s dlls/wineandroid.drv/wineandroid.so
 test -s dlls/wineaaudio.drv/wineaaudio.so
 test -s dlls/dsound/dsound.so
+test -s dlls/winedmo/winedmo.so
 test -s dlls/winegstreamer/winegstreamer.so
 '''
 
@@ -637,6 +677,9 @@ def wine_fex_plan(args):
     ft_pin = versions.get("freetype", {})
     if not ft_pin.get("version") or not ft_pin.get("rev"):
         raise RuntimeError("Missing version or revision for freetype")
+    ff_pin = versions.get("ffmpeg", {})
+    if not ff_pin.get("version") or not ff_pin.get("rev"):
+        raise RuntimeError("Missing version or revision for ffmpeg")
     for component, filename, commands in (
         ("wine", "build_wine_android.sh", WINE_COMMANDS),
         ("fex", "build_fex_pe.sh", FEX_COMMANDS),
@@ -647,7 +690,9 @@ def wine_fex_plan(args):
         extra_vars = ""
         if component == "wine":
             extra_vars = (f"freetype_version={shlex.quote(ft_pin['version'])}\n"
-                          + f"freetype_revision={shlex.quote(ft_pin['rev'])}\n")
+                          + f"freetype_revision={shlex.quote(ft_pin['rev'])}\n"
+                          + f"ffmpeg_version={shlex.quote(ff_pin['version'])}\n"
+                          + f"ffmpeg_revision={shlex.quote(ff_pin['rev'])}\n")
         script = ("#!/bin/sh\nset -eu\n" + f"component={component}\n"
                   + f"version={shlex.quote(pin['version'])}\nrevision={shlex.quote(pin['rev'])}\n"
                   + extra_vars

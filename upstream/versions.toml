@@ -18,6 +18,13 @@ rev = "42608f77f20749dd6ddc9e0536788eaad70ea4b5"
 license = "FTL OR GPL-2.0-or-later"
 role = "Android 端 Wine (win32u/dwrite) 的 TrueType/OpenType/TTC 字体光栅化引擎"
 
+[ffmpeg]
+url = "https://github.com/FFmpeg/FFmpeg.git"
+version = "n7.1.6"
+rev = "bfc1195a2bc9b3d88cd4d1fddfb23193a6ef08ee"
+license = "LGPL-2.1-or-later"
+role = "裁剪版 ARM64 原生音视频解封装与解码库（libavutil/libavcodec/libavformat），供 Wine winedmo 与 winegstreamer 使用"
+
 [fex]
 url = "https://github.com/FEX-Emu/FEX.git"
 version = "FEX-2611.1"

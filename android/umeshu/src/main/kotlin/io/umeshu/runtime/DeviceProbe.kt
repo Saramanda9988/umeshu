@@ -24,7 +24,9 @@ internal class StagedRuntime(private val context: Context) {
     val wineAndroidPresent get() = driverPresent("wineandroid")
     val wineAAudioPresent get() = driverPresent("wineaaudio")
     val wineDsoundPresent get() = driverPresent("dsound")
+    val wineDmoPresent get() = driverPresent("winedmo")
     val wineGstreamerPresent get() = driverPresent("winegstreamer")
+    val ffmpegStaged get() = listOf("libavutil.so", "libavcodec.so", "libavformat.so").all { File(nativeDir, it).isFile }
     val umeshuAudioLib get() = File(nativeDir, "libumeshu_audio.so").takeIf { it.isFile }
     val umeshuMediaLib get() = File(nativeDir, "libumeshu_media.so").takeIf { it.isFile }
 
@@ -145,7 +147,9 @@ object DeviceProbe {
             put("wineAndroidPresent", staged.wineAndroidPresent)
             put("wineAAudioPresent", staged.wineAAudioPresent)
             put("wineDsoundPresent", staged.wineDsoundPresent)
+            put("wineDmoPresent", staged.wineDmoPresent)
             put("wineGstreamerPresent", staged.wineGstreamerPresent)
+            put("ffmpegStaged", staged.ffmpegStaged)
             put("umeshuAudioStaged", staged.umeshuAudioLib != null && staged.wineDsoundPresent)
             put("umeshuMediaStaged", staged.umeshuMediaLib != null && staged.wineGstreamerPresent)
             put("cncDdrawStaged", runCatching { staged.ensureCncDdraw() != null }.getOrDefault(false))

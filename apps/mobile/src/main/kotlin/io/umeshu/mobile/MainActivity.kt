@@ -549,7 +549,8 @@ class MainActivity : Activity() {
             "DXVK x86 ${staged(device.optBoolean("dxvkX86Staged"))} · DXVK x64 ${staged(device.optBoolean("dxvkX64Staged"))} · " +
             "Turnip ${staged(device.optBoolean("turnipStaged") && device.optBoolean("vkLoaderStaged"))}\n" +
             "Native audio ${staged(device.optBoolean("umeshuAudioStaged"))} · " +
-            "Native media ${staged(device.optBoolean("umeshuMediaStaged"))}"
+            "Native media ${staged(device.optBoolean("umeshuMediaStaged"))} · " +
+            "FFmpeg ${staged(device.optBoolean("ffmpegStaged") && device.optBoolean("wineDmoPresent"))}"
     }
 
     @Suppress("DEPRECATION")

@@ -4,8 +4,9 @@ use std::mem::{offset_of, size_of};
 use std::path::PathBuf;
 use std::process::Command;
 use umeshu_media::abi::{
-    UMESHU_MEDIA_ABI_VERSION, UmeshuDecoderCreateDesc, UmeshuMediaCaps, UmeshuMediaFrame,
-    UmeshuMediaPacket, UmeshuVideoConvertDesc,
+    AudioSampleFormat, MediaCodec, PixelFormat, UMESHU_MEDIA_ABI_VERSION, UmeshuAudioConvertDesc,
+    UmeshuDecoderCreateDesc, UmeshuMediaCaps, UmeshuMediaFrame, UmeshuMediaPacket,
+    UmeshuVideoConvertDesc,
 };
 
 #[test]
@@ -13,15 +14,19 @@ fn c11_header_matches_rust_abi() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let include_dir = manifest_dir.join("include");
     let c_src = manifest_dir.join("tests/c_abi_check.c");
-    let out_bin = std::env::temp_dir().join(format!(
-        "umeshu_media_c_abi_check_{}",
-        std::process::id()
-    ));
+    let out_bin =
+        std::env::temp_dir().join(format!("umeshu_media_c_abi_check_{}", std::process::id()));
 
+    let exe = std::env::current_exe().expect("integration test executable");
+    let deps = exe.parent().expect("Cargo dependency directory");
     let compile = Command::new("cc")
         .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-I"])
         .arg(&include_dir)
         .arg(&c_src)
+        .arg("-L")
+        .arg(deps)
+        .arg("-lumeshu_media")
+        .arg(format!("-Wl,-rpath,{}", deps.display()))
         .arg("-o")
         .arg(&out_bin)
         .output()
@@ -34,7 +39,11 @@ fn c11_header_matches_rust_abi() {
 
     let run = Command::new(&out_bin).output().expect("run c_abi_check");
     let _ = std::fs::remove_file(&out_bin);
-    assert!(run.status.success());
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
 
     let stdout = String::from_utf8(run.stdout).expect("utf-8 output");
     let expected = format!(
@@ -65,4 +74,60 @@ fn c11_header_matches_rust_abi() {
         offset_of!(UmeshuMediaFrame, pts_100ns),
     );
     assert_eq!(stdout, expected);
+}
+
+#[test]
+fn rust_audio_descriptor_and_format_ids_match_v1() {
+    assert_eq!(size_of::<UmeshuAudioConvertDesc>(), 104);
+    assert_eq!(offset_of!(UmeshuAudioConvertDesc, abi_version), 0);
+    assert_eq!(offset_of!(UmeshuAudioConvertDesc, src_format), 4);
+    assert_eq!(offset_of!(UmeshuAudioConvertDesc, dst_format), 8);
+    assert_eq!(offset_of!(UmeshuAudioConvertDesc, src_channels), 12);
+    assert_eq!(offset_of!(UmeshuAudioConvertDesc, dst_channels), 16);
+    assert_eq!(offset_of!(UmeshuAudioConvertDesc, frames), 20);
+    assert_eq!(offset_of!(UmeshuAudioConvertDesc, src_planes), 24);
+    assert_eq!(offset_of!(UmeshuAudioConvertDesc, dst), 88);
+    assert_eq!(offset_of!(UmeshuAudioConvertDesc, dst_size), 96);
+    assert_eq!(offset_of!(UmeshuAudioConvertDesc, _pad0), 100);
+    for (format, id) in [
+        (MediaCodec::Wmv1, 7),
+        (MediaCodec::Wmv2, 8),
+        (MediaCodec::Wmv3, 9),
+        (MediaCodec::Vc1, 10),
+        (MediaCodec::Mpeg1, 11),
+        (MediaCodec::Mpeg2, 12),
+        (MediaCodec::Theora, 13),
+        (MediaCodec::Cinepak, 14),
+        (MediaCodec::Indeo, 15),
+        (MediaCodec::Wma, 104),
+        (MediaCodec::Mp2, 105),
+    ] {
+        assert_eq!(format as u32, id);
+        assert_eq!(MediaCodec::from_u32(id), Some(format));
+    }
+    for (format, id) in [
+        (PixelFormat::Bgr24, 9),
+        (PixelFormat::Rgb565, 10),
+        (PixelFormat::Rgb555, 11),
+    ] {
+        assert_eq!(format as u32, id);
+        assert_eq!(PixelFormat::from_u32(id), Some(format));
+    }
+    for (format, id) in [
+        (AudioSampleFormat::Unknown, 0),
+        (AudioSampleFormat::U8, 1),
+        (AudioSampleFormat::S16, 2),
+        (AudioSampleFormat::S24, 3),
+        (AudioSampleFormat::S32, 4),
+        (AudioSampleFormat::F32, 5),
+        (AudioSampleFormat::F64, 6),
+        (AudioSampleFormat::U8p, 11),
+        (AudioSampleFormat::S16p, 12),
+        (AudioSampleFormat::S32p, 13),
+        (AudioSampleFormat::F32p, 14),
+        (AudioSampleFormat::F64p, 15),
+    ] {
+        assert_eq!(format as u32, id);
+        assert_eq!(AudioSampleFormat::from_u32(id), Some(format));
+    }
 }

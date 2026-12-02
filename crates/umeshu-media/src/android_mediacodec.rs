@@ -12,7 +12,7 @@ use crate::abi::{
 pub fn has_mediacodec() -> bool {
     #[cfg(target_os = "android")]
     {
-        imp::load_api().is_some()
+        imp::is_available()
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -202,7 +202,11 @@ mod imp {
         Some(unsafe { core::mem::transmute_copy(&ptr) })
     }
 
-    pub fn load_api() -> Option<&'static MediaNdkApi> {
+    pub fn is_available() -> bool {
+        load_api().is_some()
+    }
+
+    fn load_api() -> Option<&'static MediaNdkApi> {
         API.get_or_init(|| {
             // SAFETY: Dynamic lookup of Android's system `libmediandk.so` without link-time dependency.
             let handle = unsafe { libc::dlopen(c"libmediandk.so".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
@@ -574,12 +578,25 @@ mod imp {
                 }
                 let y_stride = self.src_stride.max(w);
                 let slice_h = self.src_slice_height.max(h);
-                // SAFETY: `offset + size <= out_cap` verified above.
+                let y_bytes = (y_stride as usize).saturating_mul(slice_h as usize);
+                let min_src_bytes = if src_fmt == PixelFormat::I420 {
+                    let uv_stride = y_stride.div_ceil(2) as usize;
+                    y_bytes.saturating_add(uv_stride.saturating_mul((slice_h as usize).div_ceil(2)).saturating_mul(2))
+                } else {
+                    y_bytes.saturating_add((y_stride as usize).saturating_mul((slice_h as usize).div_ceil(2)))
+                };
+                if size < min_src_bytes {
+                    // SAFETY: Release dequeued buffer on truncated MediaCodec output.
+                    unsafe { (self.api.release_output_buffer)(self.codec_ptr, idx as usize, false) };
+                    return MediaStatus::ErrBackend;
+                }
+                // SAFETY: `offset + size <= out_cap` and `size >= min_src_bytes` verified above.
                 let y_base = unsafe { src_ptr.add(offset) };
-                let uv_base = unsafe { y_base.add((y_stride as usize) * (slice_h as usize)) };
+                // SAFETY: Chroma plane starts at `y_bytes` within `min_src_bytes <= size`.
+                let uv_base = unsafe { y_base.add(y_bytes) };
                 let v_base = if src_fmt == PixelFormat::I420 {
                     let uv_stride = y_stride.div_ceil(2) as usize;
-                    // SAFETY: Planar I420 V plane follows U plane.
+                    // SAFETY: Planar I420 V plane follows U plane within `min_src_bytes <= size`.
                     unsafe { uv_base.add(uv_stride * (slice_h as usize).div_ceil(2)) as u64 }
                 } else {
                     0

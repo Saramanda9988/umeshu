@@ -31,6 +31,24 @@ pub enum MediaCodec {
     Vp9 = 5,
     /// MPEG-4 Part 2 video.
     Mpeg4 = 6,
+    /// Windows Media Video 7.
+    Wmv1 = 7,
+    /// Windows Media Video 8.
+    Wmv2 = 8,
+    /// Windows Media Video 9.
+    Wmv3 = 9,
+    /// SMPTE VC-1 video.
+    Vc1 = 10,
+    /// MPEG-1 video.
+    Mpeg1 = 11,
+    /// MPEG-2 video.
+    Mpeg2 = 12,
+    /// Xiph Theora video.
+    Theora = 13,
+    /// Cinepak video.
+    Cinepak = 14,
+    /// Intel Indeo video.
+    Indeo = 15,
     /// Uncompressed raw PCM audio.
     RawAudio = 100,
     /// Advanced Audio Coding (AAC).
@@ -39,6 +57,10 @@ pub enum MediaCodec {
     Mp3 = 102,
     /// Xiph Vorbis audio.
     Vorbis = 103,
+    /// Windows Media Audio.
+    Wma = 104,
+    /// MPEG Layer II audio.
+    Mp2 = 105,
 }
 
 impl MediaCodec {
@@ -53,10 +75,21 @@ impl MediaCodec {
             4 => Some(Self::Vp8),
             5 => Some(Self::Vp9),
             6 => Some(Self::Mpeg4),
+            7 => Some(Self::Wmv1),
+            8 => Some(Self::Wmv2),
+            9 => Some(Self::Wmv3),
+            10 => Some(Self::Vc1),
+            11 => Some(Self::Mpeg1),
+            12 => Some(Self::Mpeg2),
+            13 => Some(Self::Theora),
+            14 => Some(Self::Cinepak),
+            15 => Some(Self::Indeo),
             100 => Some(Self::RawAudio),
             101 => Some(Self::Aac),
             102 => Some(Self::Mp3),
             103 => Some(Self::Vorbis),
+            104 => Some(Self::Wma),
+            105 => Some(Self::Mp2),
             _ => None,
         }
     }
@@ -72,10 +105,21 @@ impl MediaCodec {
             Self::Vp8 => 1 << 4,
             Self::Vp9 => 1 << 5,
             Self::Mpeg4 => 1 << 6,
+            Self::Wmv1 => 1 << 7,
+            Self::Wmv2 => 1 << 8,
+            Self::Wmv3 => 1 << 9,
+            Self::Vc1 => 1 << 10,
+            Self::Mpeg1 => 1 << 11,
+            Self::Mpeg2 => 1 << 12,
+            Self::Theora => 1 << 13,
+            Self::Cinepak => 1 << 14,
+            Self::Indeo => 1 << 15,
             Self::RawAudio => 1 << 16,
             Self::Aac => 1 << 17,
             Self::Mp3 => 1 << 18,
             Self::Vorbis => 1 << 19,
+            Self::Wma => 1 << 20,
+            Self::Mp2 => 1 << 21,
         }
     }
 
@@ -84,7 +128,21 @@ impl MediaCodec {
     pub const fn is_video(self) -> bool {
         matches!(
             self,
-            Self::RawVideo | Self::H264 | Self::Hevc | Self::Vp8 | Self::Vp9 | Self::Mpeg4
+            Self::RawVideo
+                | Self::H264
+                | Self::Hevc
+                | Self::Vp8
+                | Self::Vp9
+                | Self::Mpeg4
+                | Self::Wmv1
+                | Self::Wmv2
+                | Self::Wmv3
+                | Self::Vc1
+                | Self::Mpeg1
+                | Self::Mpeg2
+                | Self::Theora
+                | Self::Cinepak
+                | Self::Indeo
         )
     }
 
@@ -93,7 +151,7 @@ impl MediaCodec {
     pub const fn is_audio(self) -> bool {
         matches!(
             self,
-            Self::RawAudio | Self::Aac | Self::Mp3 | Self::Vorbis
+            Self::RawAudio | Self::Aac | Self::Mp3 | Self::Vorbis | Self::Wma | Self::Mp2
         )
     }
 }
@@ -120,6 +178,12 @@ pub enum PixelFormat {
     Yuy2 = 7,
     /// Packed 4:2:2 `[U0, Y0, V0, Y1]`.
     Uyvy = 8,
+    /// Packed blue, green, red bytes.
+    Bgr24 = 9,
+    /// Little-endian 5:6:5 RGB word.
+    Rgb565 = 10,
+    /// Little-endian 0:5:5:5 RGB word.
+    Rgb555 = 11,
 }
 
 impl PixelFormat {
@@ -136,6 +200,61 @@ impl PixelFormat {
             6 => Some(Self::Yv12),
             7 => Some(Self::Yuy2),
             8 => Some(Self::Uyvy),
+            9 => Some(Self::Bgr24),
+            10 => Some(Self::Rgb565),
+            11 => Some(Self::Rgb555),
+            _ => None,
+        }
+    }
+}
+
+/// Little-endian PCM formats matching `enum umeshu_audio_sample_format`.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AudioSampleFormat {
+    /// Unknown or unspecified sample format.
+    Unknown = 0,
+    /// Unsigned 8-bit PCM.
+    U8 = 1,
+    /// Signed 16-bit PCM.
+    S16 = 2,
+    /// Signed packed 24-bit PCM.
+    S24 = 3,
+    /// Signed 32-bit PCM.
+    S32 = 4,
+    /// 32-bit IEEE floating-point PCM.
+    F32 = 5,
+    /// 64-bit IEEE floating-point PCM.
+    F64 = 6,
+    /// Planar unsigned 8-bit PCM.
+    U8p = 11,
+    /// Planar signed 16-bit PCM.
+    S16p = 12,
+    /// Planar signed 32-bit PCM.
+    S32p = 13,
+    /// Planar 32-bit floating-point PCM.
+    F32p = 14,
+    /// Planar 64-bit floating-point PCM.
+    F64p = 15,
+}
+
+impl AudioSampleFormat {
+    /// Decode a raw C sample format identifier.
+    #[must_use]
+    pub const fn from_u32(value: u32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Unknown),
+            1 => Some(Self::U8),
+            2 => Some(Self::S16),
+            3 => Some(Self::S24),
+            4 => Some(Self::S32),
+            5 => Some(Self::F32),
+            6 => Some(Self::F64),
+            11 => Some(Self::U8p),
+            12 => Some(Self::S16p),
+            13 => Some(Self::S32p),
+            14 => Some(Self::F32p),
+            15 => Some(Self::F64p),
             _ => None,
         }
     }
@@ -251,6 +370,32 @@ pub struct UmeshuVideoConvertDesc {
     pub _pad1: u32,
 }
 
+/// PCM conversion parameters matching `struct umeshu_audio_convert_desc`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct UmeshuAudioConvertDesc {
+    /// Must equal [`UMESHU_MEDIA_ABI_VERSION`].
+    pub abi_version: u32,
+    /// Source [`AudioSampleFormat`] discriminant.
+    pub src_format: u32,
+    /// Interleaved destination [`AudioSampleFormat`] discriminant.
+    pub dst_format: u32,
+    /// Source channel count (1 through 8).
+    pub src_channels: u32,
+    /// Destination channel count (1 through 8), or zero to retain the source count.
+    pub dst_channels: u32,
+    /// Sample frames per channel.
+    pub frames: u32,
+    /// Readable plane addresses, one per planar channel or just plane zero for interleaved PCM.
+    pub src_planes: [u64; 8],
+    /// Address of the interleaved output buffer.
+    pub dst: u64,
+    /// Output capacity in bytes.
+    pub dst_size: u32,
+    /// Explicit trailing padding.
+    pub _pad0: u32,
+}
+
 /// Media stream format matching `struct umeshu_media_format`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -330,6 +475,7 @@ pub struct UmeshuMediaFrame {
 }
 
 const _: () = {
+    assert!(size_of::<UmeshuAudioConvertDesc>() == 104);
     assert!(size_of::<UmeshuMediaCaps>() == 16);
     assert!(size_of::<UmeshuVideoConvertDesc>() == 80);
     assert!(size_of::<UmeshuMediaFormat>() == 32);

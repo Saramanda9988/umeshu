@@ -1,5 +1,5 @@
 /*
- * Native ARM64 media decoding and video color-conversion C11 ABI for Umeshu.
+ * Native ARM64 media decoding, PCM and pixel conversion C11 ABI for Umeshu.
  *
  * Loaded via `dlopen` inside the Wine game process (`winegstreamer.so` Unix library).
  * Must stay strictly synchronized with `crates/umeshu-media/src/abi.rs`.
@@ -32,6 +32,18 @@ extern "C" {
 #define UMESHU_CODEC_MASK_MP3       (1u << 18)
 #define UMESHU_CODEC_MASK_VORBIS    (1u << 19)
 
+#define UMESHU_CODEC_MASK_WMV1      (1u << 7)
+#define UMESHU_CODEC_MASK_WMV2      (1u << 8)
+#define UMESHU_CODEC_MASK_WMV3      (1u << 9)
+#define UMESHU_CODEC_MASK_VC1       (1u << 10)
+#define UMESHU_CODEC_MASK_MPEG1     (1u << 11)
+#define UMESHU_CODEC_MASK_MPEG2     (1u << 12)
+#define UMESHU_CODEC_MASK_THEORA    (1u << 13)
+#define UMESHU_CODEC_MASK_CINEPAK   (1u << 14)
+#define UMESHU_CODEC_MASK_INDEO     (1u << 15)
+#define UMESHU_CODEC_MASK_WMA       (1u << 20)
+#define UMESHU_CODEC_MASK_MP2       (1u << 21)
+
 enum umeshu_media_codec {
     UMESHU_CODEC_UNKNOWN = 0,
     UMESHU_CODEC_RAW_VIDEO = 1,
@@ -40,10 +52,21 @@ enum umeshu_media_codec {
     UMESHU_CODEC_VP8     = 4,
     UMESHU_CODEC_VP9     = 5,
     UMESHU_CODEC_MPEG4   = 6,
+    UMESHU_CODEC_WMV1    = 7,
+    UMESHU_CODEC_WMV2    = 8,
+    UMESHU_CODEC_WMV3    = 9,
+    UMESHU_CODEC_VC1     = 10,
+    UMESHU_CODEC_MPEG1   = 11,
+    UMESHU_CODEC_MPEG2   = 12,
+    UMESHU_CODEC_THEORA  = 13,
+    UMESHU_CODEC_CINEPAK = 14,
+    UMESHU_CODEC_INDEO   = 15,
     UMESHU_CODEC_RAW_AUDIO = 100,
     UMESHU_CODEC_AAC     = 101,
     UMESHU_CODEC_MP3     = 102,
     UMESHU_CODEC_VORBIS  = 103,
+    UMESHU_CODEC_WMA     = 104,
+    UMESHU_CODEC_MP2     = 105,
 };
 
 enum umeshu_pixel_format {
@@ -56,6 +79,25 @@ enum umeshu_pixel_format {
     UMESHU_PIXFMT_YV12    = 6,
     UMESHU_PIXFMT_YUY2    = 7,
     UMESHU_PIXFMT_UYVY    = 8,
+    UMESHU_PIXFMT_BGR24   = 9,
+    UMESHU_PIXFMT_RGB565  = 10,
+    UMESHU_PIXFMT_RGB555  = 11,
+};
+
+/* Multibyte PCM is little-endian. The P suffix denotes one plane per channel. */
+enum umeshu_audio_sample_format {
+    UMESHU_SAMPLE_UNKNOWN = 0,
+    UMESHU_SAMPLE_U8      = 1,
+    UMESHU_SAMPLE_S16     = 2,
+    UMESHU_SAMPLE_S24     = 3,
+    UMESHU_SAMPLE_S32     = 4,
+    UMESHU_SAMPLE_F32     = 5,
+    UMESHU_SAMPLE_F64     = 6,
+    UMESHU_SAMPLE_U8P     = 11,
+    UMESHU_SAMPLE_S16P    = 12,
+    UMESHU_SAMPLE_S32P    = 13,
+    UMESHU_SAMPLE_F32P    = 14,
+    UMESHU_SAMPLE_F64P    = 15,
 };
 
 enum umeshu_color_matrix {
@@ -98,7 +140,7 @@ struct umeshu_video_convert_desc {
     int32_t  height;         /* positive = top-down, negative = bottom-up (Windows DIB) */
     uint32_t src_stride_y;   /* 0 = tight width */
     uint32_t src_stride_uv;  /* 0 = default for format */
-    uint32_t dst_stride;     /* 0 = tight width * 4 (or tight plane stride) */
+    uint32_t dst_stride;     /* 0 = tight stride for dst_format */
     uint32_t _pad0;
     uint64_t src_y;          /* const uint8_t* (or packed buffer for YUY2/UYVY) */
     uint64_t src_u;          /* const uint8_t* (or interleaved UV for NV12; 0 = contiguous after Y) */
@@ -106,6 +148,19 @@ struct umeshu_video_convert_desc {
     uint64_t dst;            /* uint8_t* */
     uint32_t dst_size;       /* capacity of dst in bytes */
     uint32_t _pad1;
+};
+
+struct umeshu_audio_convert_desc {
+    uint32_t abi_version;
+    uint32_t src_format;      /* umeshu_audio_sample_format */
+    uint32_t dst_format;      /* interleaved umeshu_audio_sample_format */
+    uint32_t src_channels;    /* 1..8 */
+    uint32_t dst_channels;    /* 1..8, or 0 to retain src_channels */
+    uint32_t frames;          /* sample frames per channel */
+    uint64_t src_planes[8];   /* plane 0 for interleaved, one per channel for planar */
+    uint64_t dst;             /* uint8_t* */
+    uint32_t dst_size;        /* capacity of dst in bytes */
+    uint32_t _pad0;
 };
 
 struct umeshu_media_format {
@@ -152,6 +207,12 @@ typedef struct UmeshuMediaDecoder UmeshuMediaDecoder;
 uint32_t umeshu_media_abi_version(void);
 int32_t umeshu_media_probe_caps(struct umeshu_media_caps *out_caps);
 int32_t umeshu_media_convert_video(const struct umeshu_video_convert_desc *desc);
+/* Source planes must be readable for all frames and disjoint from the writable
+ * destination. With zero frames, the buffer addresses may be null.
+ * Integer output saturates and rounds to the nearest PCM code (ties away from
+ * zero); NaN maps to silence. Channels 0, 1, and 2 are left, right, and center
+ * when downmixing to stereo. */
+int32_t umeshu_media_convert_audio(const struct umeshu_audio_convert_desc *desc);
 int32_t umeshu_media_decoder_create(const struct umeshu_decoder_create_desc *desc, UmeshuMediaDecoder **out_decoder);
 void    umeshu_media_decoder_destroy(UmeshuMediaDecoder *decoder);
 int32_t umeshu_media_decoder_push_packet(UmeshuMediaDecoder *decoder, const struct umeshu_media_packet *packet);
