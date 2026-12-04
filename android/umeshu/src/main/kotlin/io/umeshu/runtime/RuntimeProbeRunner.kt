@@ -8,10 +8,14 @@ import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.RandomAccessFile
+import java.nio.file.Files
 import java.util.concurrent.TimeUnit
 
 /** Run on a worker thread. Each invocation owns its socket, output files and Wine prefix. */
-class RuntimeProbeRunner(private val context: Context) {
+class RuntimeProbeRunner @JvmOverloads constructor(
+    private val context: Context,
+    private val config: UmeshuRuntimeConfig = UmeshuRuntimeConfig.default(context),
+) {
     enum class ExecOutcome { PASSED, NOT_STAGED, LAUNCH_FAILURE, MODULE_ARCH_MISMATCH, TRANSLATION_ERROR, CHILD_PROCESS_FAILURE, OUTPUT_MISMATCH }
 
     private data class Command(val stdout: String = "", val stderr: String = "", val exit: Int? = null, val error: String? = null) {
@@ -20,11 +24,12 @@ class RuntimeProbeRunner(private val context: Context) {
             .put("error", error ?: JSONObject.NULL).put("fields", JSONObject(fields))
     }
 
-    private val staged = StagedRuntime(context)
-    private val stageDir = File(context.filesDir, "runtime-probes")
+    private val staged = StagedRuntime(context, config)
+    private val stageDir = File(config.runtimeDir, "probes")
     private val runDir = File(stageDir, "run-${System.nanoTime()}")
 
     fun run(): JSONObject {
+        Files.createDirectories(config.cacheDir.toPath())
         check(runDir.mkdirs()) { "Cannot create $runDir" }
         val native = nativeProbe()
         val result = JSONObject().put("native", native).put("runDir", runDir.path)
@@ -66,7 +71,7 @@ class RuntimeProbeRunner(private val context: Context) {
     private fun nativeProbe(): JSONObject {
         val exe = File(staged.nativeDir, "libumeshu_exec_probe.so")
         if (!exe.isFile) return outcome(ExecOutcome.NOT_STAGED, "Missing $exe")
-        val socket = File(context.cacheDir, "e${System.nanoTime().toString(16)}").path
+        val socket = File(config.cacheDir, "e${System.nanoTime().toString(16)}").path
         val handle = UmeshuHostBridge.nativeCreateHostSession(socket, 1, 1)
         if (handle == 0L) return outcome(ExecOutcome.LAUNCH_FAILURE, "Could not open $socket")
         var handshake = -1
@@ -93,7 +98,9 @@ class RuntimeProbeRunner(private val context: Context) {
         val name = "pe_probe_$arch.exe"
         val exe = File(runDir, name)
         try {
-            context.assets.open("probes/$name").use { input -> exe.outputStream().use { input.copyTo(it) } }
+            val external = File(stageDir, name)
+            val input = if (external.isFile) external.inputStream() else context.assets.open("probes/$name")
+            input.use { stream -> exe.outputStream().use { stream.copyTo(it) } }
         } catch (e: FileNotFoundException) { return outcome(ExecOutcome.NOT_STAGED, "Missing asset probes/$name") }
         catch (e: IOException) { return outcome(ExecOutcome.LAUNCH_FAILURE, e.toString()) }
         val machine = peMachine(exe)
@@ -118,9 +125,9 @@ class RuntimeProbeRunner(private val context: Context) {
             "WINE_DLL_DIR" to File(staged.wineDir, "lib/wine").path,
             "WINE_DATA_DIR" to File(staged.wineDir, "share/wine").path,
             "WINEDLLOVERRIDES" to "mscoree,mshtml,winemenubuilder.exe=d",
-            "TMPDIR" to context.cacheDir.path, "HOME" to context.filesDir.path,
+            "TMPDIR" to config.cacheDir.path, "HOME" to config.homeDir.path,
             "LD_LIBRARY_PATH" to "${staged.nativeDir}:${File(staged.wineDir, "lib")}", "WINEDEBUG" to "+loaddll",
-            "WINEDLLPATH" to listOfNotNull(fex.parent, File(staged.wineDir, "lib/wine").path).joinToString(":"))
+            "WINEDLLPATH" to (listOfNotNull(fex.parentFile, File(staged.wineDir, "lib/wine")) + config.extraDllSearchDirs).distinct().joinToString(":"))
         info.put("prefix", prefix.path).put("wine", wine.path).put("wineserver", server.path).put("fex", fex.path)
             .put("wineVersion", command(listOf(wine.path, "--version"), env, 10).json())
         val start = command(listOf(server.path, "-p60"), env, 10)

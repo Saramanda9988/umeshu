@@ -1,5 +1,6 @@
 plugins {
     id("com.android.library")
+    id("maven-publish")
     id("org.jetbrains.kotlin.android")
 }
 
@@ -24,5 +25,15 @@ android {
             version = "3.22.1"
         }
     }
+    publishing { singleVariant("release") { withSourcesJar() } }
     buildFeatures { aidl = true }
+}
+
+afterEvaluate {
+    publishing.publications.create<MavenPublication>("release") {
+        from(components["release"])
+        groupId = "io.umeshu"
+        artifactId = "umeshu-runtime"
+        version = "0.1.0"
+    }
 }

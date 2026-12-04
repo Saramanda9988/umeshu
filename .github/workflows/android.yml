@@ -454,7 +454,7 @@ jobs:
           if-no-files-found: error
 
   mobile-app-arm64:
-    name: Build Android AAR & mobile APK (arm64-v8a)
+    name: Build Android AARs, plugin APK and mobile APK (arm64-v8a)
     runs-on: ubuntu-24.04
     needs: [pe-probes, dxvk-pe, turnip-arm64, rust-host-arm64, fex-pe-arm64, wine-android-arm64]
     if: ${{ !failure() && !cancelled() && needs.pe-probes.result == 'success' && needs.dxvk-pe.result == 'success' && needs.turnip-arm64.result == 'success' && needs.rust-host-arm64.result == 'success' }}
@@ -513,9 +513,9 @@ jobs:
 
       - name: Stage Turnip Vulkan driver into APK jniLibs
         run: |
-          mkdir -p apps/mobile/src/main/jniLibs/arm64-v8a
-          cp target/turnip/libvulkan_freedreno.so apps/mobile/src/main/jniLibs/arm64-v8a/libvulkan_freedreno.so
-          test -s apps/mobile/src/main/jniLibs/arm64-v8a/libvulkan_freedreno.so
+          for app in apps/mobile apps/plugin-android; do
+            install -D target/turnip/libvulkan_freedreno.so "$app/src/main/jniLibs/arm64-v8a/libvulkan_freedreno.so"
+          done
 
       - name: Download libumeshu_host.so (arm64-v8a)
         uses: actions/download-artifact@v4
@@ -523,7 +523,7 @@ jobs:
           name: umeshu-host-arm64-v8a
           path: android/umeshu/src/main/jniLibs/arm64-v8a
 
-      - name: Stage Wine arm64-v8a binaries into APK jniLibs (when built)
+      - name: Download Wine arm64-v8a binaries (when built)
         if: ${{ needs.wine-android-arm64.result == 'success' }}
         uses: actions/download-artifact@v4
         with:
@@ -540,90 +540,105 @@ jobs:
           restore-keys: |
             wine-jnilibs-${{ env.ANDROID_NDK_VERSION }}-${{ hashFiles('upstream/versions.toml', 'upstream/wine/patches/**', 'upstream/freetype/patches/**', 'upstream/ffmpeg/patches/**') }}-
 
-      - name: Copy staged Wine binaries for APK packaging
+      - name: Stage Wine binaries in the native AAR
         run: |
-          mkdir -p apps/mobile/src/main/jniLibs/arm64-v8a
           if [ "${{ needs.wine-android-arm64.result }}" = "success" ]; then
-            cp target/wine-download/jniLibs/arm64-v8a/*.so apps/mobile/src/main/jniLibs/arm64-v8a/
-            test -f apps/mobile/src/main/jniLibs/arm64-v8a/libwine_ntdll.so
-          elif [ -f target/android-artifacts/wine/jniLibs/arm64-v8a/libwine_ntdll.so ]; then
-            cp target/android-artifacts/wine/jniLibs/arm64-v8a/*.so apps/mobile/src/main/jniLibs/arm64-v8a/
-            echo "Restored cached Wine jniLibs into APK"
+            src=target/wine-download/jniLibs/arm64-v8a
+          elif [ -d target/android-artifacts/wine/jniLibs/arm64-v8a ]; then
+            src=target/android-artifacts/wine/jniLibs/arm64-v8a
           else
-            echo "::warning::Wine jniLibs were neither built nor found in cache; APK will omit libwine_*.so"
+            echo "::warning::Wine native binaries were neither built nor cached"
+            exit 0
           fi
+          test -s "$src/libwine_ntdll.so"
+          dest=android/umeshu-wine-native/src/main/jniLibs/arm64-v8a
+          mkdir -p "$dest"
+          cp "$src"/libwine_*.so "$src/libwineserver.so" "$src/libfreetype.so" "$src"/libav*.so "$dest/"
 
       - name: Fetch verified MIDI bank and license
         run: python3 tools/upstream.py fetch --component fluidr3mono
 
-      - name: Build :umeshu AAR and :mobile APK (arm64-v8a only)
+      - name: Build runtime AARs, plugin APKs and mobile APKs
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew --no-daemon :umeshu:assembleDebug :mobile:assembleDebug :mobile:assembleRelease
+          ./gradlew --no-daemon :umeshu:assembleDebug :umeshu:assembleRelease :umeshu-wine-native:assembleRelease :plugin-android:assembleDebug :plugin-android:assembleRelease :mobile:assembleDebug :mobile:assembleRelease
 
-      - name: Verify APK contains arm64-v8a native libraries, probes and DirectDraw
+      - name: Verify APK contents and AAR outputs
         run: |
-          APK="apps/mobile/build/outputs/apk/debug/mobile-debug.apk"
-          unzip -Z1 "${APK}" > target/apk-contents.txt
-          cat target/apk-contents.txt
-          # Ensure only arm64-v8a native ABI is packaged
-          if grep -E "lib/(armeabi-v7a|x86|x86_64)/" target/apk-contents.txt; then
-            echo "Unexpected non-arm64-v8a ABI found in APK" >&2
-            exit 1
-          fi
-          for entry in \
-            "lib/arm64-v8a/libumeshu_host.so" \
-            "lib/arm64-v8a/libumeshu_midi.so" \
-            "lib/arm64-v8a/libumeshu_audio.so" \
-            "lib/arm64-v8a/libumeshu_media.so" \
-            "lib/arm64-v8a/libumeshu_android_jni.so" \
-            "lib/arm64-v8a/libumeshu_exec_probe.so" \
-            "lib/arm64-v8a/libumeshu_vk_loader.so" \
-            "lib/arm64-v8a/libvulkan_freedreno.so" \
-            "assets/probes/pe_probe_x86.exe" \
-            "assets/probes/pe_probe_x64.exe" \
-            "assets/probes/gdi_probe_x86.exe" \
-            "assets/probes/gdi_probe_x64.exe" \
-            "assets/runtime/midi/FluidR3Mono_GM.sf3" \
-            "assets/runtime/midi/FluidR3Mono_License.md" \
-            "assets/runtime/ddraw.dll" \
-            "assets/runtime/dxvk/x32/d3d9.dll" \
-            "assets/runtime/dxvk/x32/d3d11.dll" \
-            "assets/runtime/dxvk/x32/dxgi.dll" \
-            "assets/runtime/dxvk/x64/d3d9.dll" \
-            "assets/runtime/dxvk/x64/d3d11.dll" \
-            "assets/runtime/dxvk/x64/dxgi.dll"; do
-            grep -Fxq "${entry}" target/apk-contents.txt || { echo "Missing ${entry} in APK" >&2; exit 1; }
-          done
-          if [ "${{ needs.wine-android-arm64.result }}" = "success" ] || [ -f apps/mobile/src/main/jniLibs/arm64-v8a/libwine_ntdll.so ]; then
-            for entry in \
-              "lib/arm64-v8a/libwine_unix.so" \
-              "lib/arm64-v8a/libwineserver.so" \
-              "lib/arm64-v8a/libwine_ntdll.so" \
-              "lib/arm64-v8a/libwine_wineandroid.so" \
-              "lib/arm64-v8a/libwine_wineaaudio.so" \
-              "lib/arm64-v8a/libfreetype.so"; do
-              grep -Fxq "${entry}" target/apk-contents.txt || { echo "Missing ${entry} in APK" >&2; exit 1; }
-            done
-          fi
-          if [ "${{ needs.wine-android-arm64.result }}" = "success" ]; then
-            for entry in \
-              "lib/arm64-v8a/libwine_dsound.so" \
-              "lib/arm64-v8a/libwine_winedmo.so" \
-              "lib/arm64-v8a/libwine_winegstreamer.so" \
-              "lib/arm64-v8a/libavutil.so" \
-              "lib/arm64-v8a/libavcodec.so" \
-              "lib/arm64-v8a/libavformat.so"; do
-              grep -Fxq "${entry}" target/apk-contents.txt || { echo "Missing ${entry} in APK" >&2; exit 1; }
-            done
-          fi
+          python3 - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
 
-      - name: Upload :umeshu AAR (arm64-v8a)
+          wine_dir = Path("android/umeshu-wine-native/src/main/jniLibs/arm64-v8a")
+          native = {
+              "libumeshu_host.so", "libumeshu_audio.so", "libumeshu_midi.so",
+              "libumeshu_media.so", "libumeshu_android_jni.so", "libumeshu_vk_loader.so",
+              "libvulkan_freedreno.so",
+          }
+          wine = {file.name for file in wine_dir.glob("*.so")}
+          if wine:
+              wine.update({
+                  "libwine_unix.so", "libwineserver.so", "libwine_ntdll.so", "libfreetype.so",
+                  "libwine_wineandroid.so", "libwine_wineaaudio.so", "libwine_dsound.so",
+                  "libwine_winedmo.so", "libwine_winegstreamer.so",
+                  "libavutil.so", "libavcodec.so", "libavformat.so",
+              })
+          required = {"lib/arm64-v8a/" + name for name in native | wine}
+          required.update({
+              "assets/runtime/ddraw.dll", "assets/runtime/midi/FluidR3Mono_GM.sf3",
+              "assets/runtime/midi/FluidR3Mono_License.md",
+          })
+          required.update(f"assets/runtime/dxvk/{arch}/{dll}.dll"
+                          for arch in ("x32", "x64") for dll in ("d3d9", "d3d11", "dxgi"))
+          mobile_probes = {f"assets/probes/{probe}_{arch}.exe"
+                           for probe in ("pe_probe", "gdi_probe") for arch in ("x86", "x64")}
+          mobile_probes.add("lib/arm64-v8a/libumeshu_exec_probe.so")
+
+          for app, report, extra in [("mobile", "apk-contents.txt", mobile_probes),
+                                     ("plugin-android", "plugin-apk-contents.txt", set())]:
+              outputs = Path("apps") / app / "build/outputs/apk"
+              apk = outputs / "debug" / f"{app}-debug.apk"
+              with ZipFile(apk) as archive:
+                  entries = archive.namelist()
+              (Path("target") / report).write_text("\n".join(entries) + "\n", encoding="utf-8")
+              missing = (required | extra).difference(entries)
+              other_abis = {e for e in entries if e.startswith("lib/") and e != "lib/"
+                            and not e.startswith("lib/arm64-v8a/")}
+              if missing or other_abis:
+                  raise SystemExit(f"{apk}: missing {sorted(missing)}, unexpected ABI entries {sorted(other_abis)}")
+              if not (outputs / "release" / f"{app}-release-unsigned.apk").is_file():
+                  raise SystemExit(f"Missing release APK for {app}")
+
+          for module, variant in [("umeshu", "debug"), ("umeshu", "release"), ("umeshu-wine-native", "release")]:
+              aar = Path("android") / module / "build/outputs/aar" / f"{module}-{variant}.aar"
+              if not aar.is_file():
+                  raise SystemExit(f"Missing {aar}")
+              if module == "umeshu-wine-native" and wine:
+                  with ZipFile(aar) as archive:
+                      missing = {f"jni/arm64-v8a/{name}" for name in wine}.difference(archive.namelist())
+                  if missing:
+                      raise SystemExit(f"{aar}: missing {sorted(missing)}")
+          PY
+
+      - name: Upload runtime AARs (arm64-v8a)
         uses: actions/upload-artifact@v4
         with:
           name: umeshu-aar-arm64-v8a
-          path: android/umeshu/build/outputs/aar/umeshu-debug.aar
+          path: |
+            android/umeshu/build/outputs/aar/umeshu-debug.aar
+            android/umeshu/build/outputs/aar/umeshu-release.aar
+            android/umeshu-wine-native/build/outputs/aar/umeshu-wine-native-release.aar
+          if-no-files-found: error
+
+      - name: Upload plugin APKs (arm64-v8a)
+        uses: actions/upload-artifact@v4
+        with:
+          name: umeshu-plugin-apk-arm64-v8a
+          path: |
+            apps/plugin-android/build/outputs/apk/debug/plugin-android-debug.apk
+            apps/plugin-android/build/outputs/apk/release/plugin-android-release-unsigned.apk
+            target/plugin-apk-contents.txt
           if-no-files-found: error
 
       - name: Upload mobile APKs (arm64-v8a)

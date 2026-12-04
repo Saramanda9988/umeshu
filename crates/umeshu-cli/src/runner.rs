@@ -1,0 +1,676 @@
+//! Resolve, prepare and supervise a desktop Wine launch.
+pub use crate::paths::{resolve_inside_dir, resolve_target_in_prefix};
+pub use crate::store::{PrefixInfo, PrefixStore, discover_save_dirs};
+use crate::{
+    Result,
+    paths::{location, reject_link, stage_atomic, write_atomic},
+    probe::Runtime,
+    registry,
+    store::lock_prefix,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env,
+    fs::{self, File},
+    io,
+    os::unix::process::ExitStatusExt,
+    path::{Path, PathBuf},
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::mpsc::{Receiver, RecvTimeoutError},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use umeshu_launch::{LaunchPlan, StageMode, validate_plan};
+use umeshu_profile::ExecutableArch;
+
+/// Filesystem locations and runtime used by one launch or preparation.
+pub struct Executor<'a> {
+    /// Imported game directory, read only to the executor.
+    pub game_dir: &'a Path,
+    /// Parent directory containing managed Wine prefixes.
+    pub prefix_root: &'a Path,
+    /// Selected Wine tools and asset tree.
+    pub runtime: &'a Runtime,
+    /// Session output directory, or a fresh directory inside the prefix.
+    pub log_dir: Option<&'a Path>,
+}
+
+/// One resolved stage declaration.
+#[derive(Serialize)]
+pub struct StageAction {
+    /// Asset declaration from the plan.
+    pub asset_id: String,
+    /// Existing source file, absent for a missing optional asset.
+    pub source: Option<PathBuf>,
+    /// Absolute destination inside the prefix.
+    pub target: PathBuf,
+    /// Requested staging mechanism.
+    pub mode: StageMode,
+    /// Whether a missing asset can be skipped.
+    pub optional: bool,
+}
+/// One resolved configuration-file declaration.
+#[derive(Serialize)]
+pub struct WriteAction {
+    /// Absolute destination inside the prefix.
+    pub target: PathBuf,
+    /// Complete UTF-8 file content.
+    pub contents: String,
+    /// Replace an existing file when true.
+    pub overwrite: bool,
+}
+/// Complete preflight result; constructing this report performs no writes or Wine calls.
+#[derive(Serialize)]
+pub struct DryRunReport {
+    /// Loader, absolute executable, and each individual argument.
+    pub command: Vec<String>,
+    /// Game process working directory.
+    pub working_dir: PathBuf,
+    /// Managed Wine prefix.
+    pub prefix_dir: PathBuf,
+    /// Effective environment passed to Wine.
+    pub env: BTreeMap<String, String>,
+    /// Resolved stage declarations, including optional missing assets.
+    pub stage_actions: Vec<StageAction>,
+    /// Resolved generated files.
+    pub write_actions: Vec<WriteAction>,
+    /// Text of the UTF-16LE registry import before encoding.
+    pub registry_reg_preview: String,
+    /// Commands to execute with Wine after the prefix is configured.
+    pub pre_commands: Vec<Vec<String>>,
+}
+
+fn asset(id: &str, game: &Path, runtime: &Runtime) -> Result<Option<PathBuf>> {
+    let p = if let Some(rel) = id.strip_prefix("game_font:") {
+        resolve_inside_dir(game, rel)?
+    } else if let Some(path) = id
+        .strip_prefix("system_font:")
+        .or_else(|| id.strip_prefix("file:"))
+    {
+        std::path::absolute(path)?
+    } else {
+        let Some(dir) = runtime.runtime_dir.as_ref() else {
+            return Ok(None);
+        };
+        if id == "cnc-ddraw/ddraw.dll" && dir.join("ddraw.dll").is_file() {
+            resolve_inside_dir(dir, "ddraw.dll")?
+        } else if id == "cnc-ddraw/ddraw.dll"
+            || ["dxvk/x32/", "dxvk/x64/", "fex/"]
+                .iter()
+                .any(|s| id.starts_with(s))
+        {
+            resolve_inside_dir(dir, id)?
+        } else {
+            return Ok(None);
+        }
+    };
+    Ok(p.is_file().then_some(p))
+}
+
+/// Construct the child environment from desktop session variables and the plan.
+pub fn build_desktop_env(
+    prefix: &Path,
+    plan: &LaunchPlan,
+    runtime: &Runtime,
+) -> Result<BTreeMap<String, String>> {
+    let mut vars = BTreeMap::new();
+    for key in [
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "PATH",
+        "TMPDIR",
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "XAUTHORITY",
+        "XDG_RUNTIME_DIR",
+        "XDG_DATA_DIRS",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "PULSE_SERVER",
+        "LANG",
+    ] {
+        if let Ok(value) = env::var(key) {
+            vars.insert(key.to_owned(), value);
+        }
+    }
+    for key in ["WINEPREFIX", "WINELOADER", "WINESERVER"] {
+        if plan.env.contains_key(key) || plan.prefix_env_paths.contains_key(key) {
+            return Err(format!("executor owns {key}").into());
+        }
+    }
+    vars.insert("WINEPREFIX".into(), location(prefix)?.display().to_string());
+    for (key, path, fallback) in [
+        ("WINELOADER", &runtime.wine, "wine"),
+        ("WINESERVER", &runtime.wineserver, "wineserver"),
+    ] {
+        vars.insert(
+            key.into(),
+            path.as_deref()
+                .unwrap_or(Path::new(fallback))
+                .display()
+                .to_string(),
+        );
+    }
+    for (key, rel) in &plan.prefix_env_paths {
+        let target = resolve_target_in_prefix(prefix, rel)?;
+        reject_link(&target)?;
+        vars.insert(key.clone(), target.display().to_string());
+    }
+    if plan
+        .stage_files
+        .iter()
+        .any(|stage| stage.target_in_prefix.starts_with("umeshu-overrides/"))
+    {
+        let overrides = resolve_target_in_prefix(prefix, "umeshu-overrides")?;
+        reject_link(&overrides)?;
+        vars.entry("WINEDLLPATH".into())
+            .or_insert_with(|| overrides.display().to_string());
+    }
+    vars.extend(plan.env.clone());
+    Ok(vars)
+}
+
+fn separate(game: &Path, output: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    // dev/ino also identifies aliases on case-insensitive desktop filesystems.
+    let same_directory = |dir: &Path, ancestors: &Path| -> io::Result<bool> {
+        let metadata = match dir.metadata() {
+            Ok(value) => value,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        for parent in ancestors.ancestors() {
+            match parent.metadata() {
+                Ok(m) if m.dev() == metadata.dev() && m.ino() == metadata.ino() => return Ok(true),
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+        Ok(false)
+    };
+    if same_directory(game, output)? || same_directory(output, game)? {
+        return Err(format!("game and output directories overlap: {}", output.display()).into());
+    }
+    Ok(())
+}
+
+impl Executor<'_> {
+    /// Validate and resolve a launch without creating a prefix or running any program.
+    pub fn resolve(&self, plan: &LaunchPlan) -> Result<DryRunReport> {
+        self.resolve_plan(plan, true)
+    }
+
+    fn resolve_plan(&self, plan: &LaunchPlan, require_sources: bool) -> Result<DryRunReport> {
+        validate_plan(plan)?;
+        let game = self.game_dir.canonicalize()?;
+        let prefix = PrefixStore::new(self.prefix_root)?.prefix_dir(&plan.prefix_id)?;
+        separate(&game, &prefix)?;
+        if let Some(log) = self.log_dir {
+            separate(&game, &location(log)?)?;
+        }
+        let exe = resolve_inside_dir(&game, &plan.executable)?;
+        if !exe.is_file() {
+            return Err(format!("missing executable: {}", exe.display()).into());
+        }
+        let cwd = if plan.working_dir == "." {
+            game.clone()
+        } else {
+            resolve_inside_dir(&game, &plan.working_dir)?
+        };
+        if !cwd.is_dir() {
+            return Err(format!("missing working directory: {}", cwd.display()).into());
+        }
+        let env = build_desktop_env(&prefix, plan, self.runtime)?;
+        let mut command = vec![env["WINELOADER"].clone(), exe.display().to_string()];
+        command.extend_from_slice(&plan.args);
+        let mut stages = Vec::new();
+        for entry in &plan.stage_files {
+            let source = asset(&entry.asset_id, &game, self.runtime)?;
+            if require_sources && source.is_none() && !entry.optional {
+                return Err(format!("missing required asset: {}", entry.asset_id).into());
+            }
+            stages.push(StageAction {
+                asset_id: entry.asset_id.clone(),
+                source,
+                target: resolve_target_in_prefix(&prefix, &entry.target_in_prefix)?,
+                mode: entry.mode,
+                optional: entry.optional,
+            });
+        }
+        let writes = plan
+            .write_files
+            .iter()
+            .map(|w| {
+                Ok(WriteAction {
+                    target: resolve_target_in_prefix(&prefix, &w.target_in_prefix)?,
+                    contents: w.contents.clone(),
+                    overwrite: w.overwrite,
+                })
+            })
+            .collect::<Result<_>>()?;
+        if let Some(rel) = &plan.live_controls.target_fps_file {
+            resolve_target_in_prefix(&prefix, rel)?;
+        }
+        Ok(DryRunReport {
+            command,
+            env,
+            working_dir: cwd,
+            prefix_dir: prefix,
+            stage_actions: stages,
+            write_actions: writes,
+            registry_reg_preview: registry::render(&plan.registry)?,
+            pre_commands: plan.pre_commands.clone(),
+        })
+    }
+
+    fn begin(&self, prefix: &Path) -> Result<(File, PathBuf)> {
+        if self.runtime.wine.is_none() || self.runtime.wineserver.is_none() {
+            return Err("Wine and wineserver are required".into());
+        }
+        fs::create_dir_all(prefix)?;
+        let lock = lock_prefix(prefix)?;
+        let log = match self.log_dir {
+            Some(log) => location(log)?,
+            None => resolve_target_in_prefix(
+                prefix,
+                &format!(
+                    ".umeshu-logs/session-{}-{}",
+                    std::process::id(),
+                    SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+                ),
+            )?,
+        };
+        reject_link(&log)?;
+        fs::create_dir_all(&log)?;
+        Ok((lock, log))
+    }
+}
+
+/// A child with deterministic cleanup on every early return.
+struct Process(Child);
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+fn command<'a>(
+    binary: &str,
+    args: impl IntoIterator<Item = &'a str>,
+    dir: &Path,
+    env: &BTreeMap<String, String>,
+) -> Command {
+    let mut cmd = Command::new(binary);
+    cmd.args(args)
+        .current_dir(dir)
+        .env_clear()
+        .envs(env)
+        .stdin(Stdio::null());
+    cmd
+}
+fn log_file(dir: &Path, name: &str) -> Result<File> {
+    let path = dir.join(name);
+    write_atomic(&path, b"")?;
+    Ok(File::options()
+        .append(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?)
+}
+use std::os::unix::fs::OpenOptionsExt;
+fn run_setup(
+    report: &DryRunReport,
+    binary: &str,
+    args: &[&str],
+    log: &Path,
+    name: &str,
+    timeout: u64,
+) -> Result<()> {
+    let output = log_file(log, name)?;
+    let mut child = Process(
+        command(
+            binary,
+            args.iter().copied(),
+            &report.prefix_dir,
+            &report.env,
+        )
+        .stdout(output.try_clone()?)
+        .stderr(output)
+        .spawn()?,
+    );
+    let deadline = Instant::now() + Duration::from_secs(timeout);
+    loop {
+        if let Some(status) = child.0.try_wait()? {
+            if status.success() {
+                return Ok(());
+            }
+            return Err(format!(
+                "{binary} {args:?} exited with {status}; see {}",
+                log.join(name).display()
+            )
+            .into());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "{binary} {args:?} timed out; see {}",
+                log.join(name).display()
+            )
+            .into());
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+}
+
+fn stage(plan: &LaunchPlan, report: &DryRunReport, fex: bool) -> Result<()> {
+    for (entry, action) in plan.stage_files.iter().zip(&report.stage_actions) {
+        if entry.asset_id.starts_with("fex/") != fex {
+            continue;
+        }
+        if let Some(source) = &action.source {
+            let target = resolve_target_in_prefix(&report.prefix_dir, &entry.target_in_prefix)?;
+            let result = stage_atomic(source, &target, entry.mode == StageMode::SymlinkOrCopy);
+            if !entry.optional {
+                result?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn remove_file(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => Ok(other?),
+    }
+}
+
+fn configure_files(plan: &LaunchPlan, report: &DryRunReport) -> Result<()> {
+    let prefix = &report.prefix_dir;
+    let fonts = resolve_target_in_prefix(prefix, "drive_c/windows/Fonts/.probe")?;
+    let dir = fonts.parent().ok_or("invalid fonts directory")?;
+    if dir.is_dir() {
+        let active: BTreeSet<_> = report
+            .stage_actions
+            .iter()
+            .map(|s| s.target.file_name())
+            .collect();
+        for entry in fs::read_dir(dir)? {
+            let path = entry?.path();
+            if path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("umeshu_game_"))
+                && !active.contains(&path.file_name())
+            {
+                remove_file(&path)?;
+            }
+        }
+    }
+    for path in plan.prefix_env_paths.values() {
+        let target = resolve_target_in_prefix(prefix, path)?;
+        reject_link(&target)?;
+        let is_file = plan.write_files.iter().any(|w| &w.target_in_prefix == path)
+            || plan.stage_files.iter().any(|s| &s.target_in_prefix == path)
+            || plan.live_controls.target_fps_file.as_ref() == Some(path)
+            || target.is_file();
+        fs::create_dir_all(if is_file {
+            target.parent().ok_or("invalid environment path")?
+        } else {
+            &target
+        })?;
+    }
+    for write in &plan.write_files {
+        let target = resolve_target_in_prefix(prefix, &write.target_in_prefix)?;
+        if write.overwrite || !target.is_file() {
+            write_atomic(&target, write.contents.as_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+fn prepare_locked(plan: &LaunchPlan, report: &DryRunReport, log: &Path) -> Result<()> {
+    let prefix = &report.prefix_dir;
+    let wine = &report.env["WINELOADER"];
+    let stamp = prefix.join(".umeshu-prefix-v2");
+    let fonts = prefix.join(".umeshu-fonts-v3");
+    let sysreg = prefix.join("system.reg");
+    reject_link(&sysreg)?;
+    let kernel = resolve_target_in_prefix(prefix, "drive_c/windows/syswow64/kernel32.dll")?;
+    let init = !stamp.is_file()
+        || !sysreg.is_file()
+        || (plan.arch == ExecutableArch::X86 && !kernel.is_file());
+    let expected = format!("{}\n", plan.font_stamp_key);
+    let needs_registry = !plan.registry.is_empty()
+        && (init || fs::read_to_string(&fonts).ok().as_deref() != Some(&expected));
+    let needs_wine = init || needs_registry || !plan.pre_commands.is_empty();
+    if needs_wine {
+        run_setup(
+            report,
+            &report.env["WINESERVER"],
+            &["-p60"],
+            log,
+            "wineserver-init.log",
+            10,
+        )?;
+    }
+    let prepared = (|| -> Result<()> {
+        if init {
+            for file in [&stamp, &fonts, &prefix.join(".update-timestamp")] {
+                remove_file(file)?;
+            }
+            stage(plan, report, true)?;
+            fs::create_dir_all(kernel.parent().ok_or("invalid kernel path")?)?;
+            run_setup(
+                report,
+                wine,
+                &["wineboot", "--init"],
+                log,
+                "wineboot.log",
+                90,
+            )?;
+        }
+        stage(plan, report, true)?;
+        stage(plan, report, false)?;
+        if needs_registry {
+            let reg = prefix.join("umeshu-setup.reg");
+            write_atomic(&reg, &registry::encode(&report.registry_reg_preview))?;
+            let windows = format!("Z:{}", reg.display().to_string().replace('/', "\\"));
+            run_setup(
+                report,
+                wine,
+                &["regedit", "/S", &windows],
+                log,
+                "regedit.log",
+                30,
+            )?;
+        }
+        configure_files(plan, report)?;
+        for (i, args) in plan.pre_commands.iter().enumerate() {
+            run_setup(
+                report,
+                wine,
+                &args.iter().map(String::as_str).collect::<Vec<_>>(),
+                log,
+                &format!("precmd-{i}.log"),
+                60,
+            )?;
+        }
+        Ok(())
+    })();
+    let stopped = if needs_wine {
+        stop_server(report, log)
+    } else {
+        Ok(())
+    };
+    prepared?;
+    stopped?;
+    if init {
+        if !sysreg.is_file() {
+            return Err("wineboot did not create system.reg".into());
+        }
+        write_atomic(&stamp, b"2\n")?;
+    }
+    if needs_registry {
+        write_atomic(&fonts, expected.as_bytes())?;
+    }
+    Ok(())
+}
+
+fn stop_server(report: &DryRunReport, log: &Path) -> Result<()> {
+    let server = &report.env["WINESERVER"];
+    // Wine may already have shut itself down. Waiting verifies that shutdown
+    // finished and system.reg has been flushed before committing the stamps.
+    let kill = run_setup(report, server, &["-k"], log, "wineserver-stop.log", 10);
+    let wait = run_setup(report, server, &["-w"], log, "wineserver-wait.log", 10);
+    if wait.is_err() {
+        kill?;
+    }
+    wait
+}
+
+/// Initialize, stage and configure the prefix, or return the preflight report for dry-run.
+pub fn prepare_prefix(
+    exec: &Executor<'_>,
+    plan: &LaunchPlan,
+    dry_run: bool,
+) -> Result<DryRunReport> {
+    let report = exec.resolve(plan)?;
+    if !dry_run {
+        let (_guard, log) = exec.begin(&report.prefix_dir)?;
+        prepare_locked(plan, &report, &log)?;
+    }
+    Ok(report)
+}
+
+/// Atomically update a supported live frame-rate control. Zero is unlimited.
+pub fn update_live_fps(prefix: &Path, plan: &LaunchPlan, fps: i32) -> Result<u32> {
+    validate_plan(plan)?;
+    let rel = plan
+        .live_controls
+        .target_fps_file
+        .as_ref()
+        .filter(|_| plan.live_controls.supports_live_fps)
+        .ok_or("plan does not support live fps")?;
+    if !prefix.is_dir() {
+        return Err("prefix does not exist".into());
+    }
+    let target = resolve_target_in_prefix(prefix, rel)?;
+    let fps = if fps <= 0 {
+        0
+    } else {
+        fps.clamp(15, 120) as u32
+    };
+    write_atomic(&target, format!("{fps}\n").as_bytes())?;
+    Ok(fps)
+}
+
+/// Input from the manager while a launch is active.
+#[derive(Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum Control {
+    /// Set the live FPS file in the active prefix.
+    SetFps {
+        /// Requested cap, normalized by the executor.
+        fps: i32,
+    },
+    /// Stop the game and its private wineserver.
+    Stop,
+}
+
+fn wait_game(
+    child: &mut Child,
+    controls: Option<&Receiver<String>>,
+    plan: &LaunchPlan,
+    prefix: &Path,
+    emit: &mut impl FnMut(Value) -> Result<()>,
+) -> Result<(ExitStatus, bool)> {
+    let mut controls = controls;
+    loop {
+        let Some(rx) = controls else {
+            return Ok((child.wait()?, false));
+        };
+        if let Some(status) = child.try_wait()? {
+            return Ok((status, false));
+        }
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(line) => match serde_json::from_str::<Control>(&line) {
+                Ok(Control::Stop) => {
+                    child.kill()?;
+                    return Ok((child.wait()?, true));
+                }
+                Ok(Control::SetFps { fps }) => match update_live_fps(prefix, plan, fps) {
+                    Ok(fps) => emit(json!({"event":"fps_updated","fps":fps}))?,
+                    Err(e) => emit(json!({"event":"control_error","message":e.to_string()}))?,
+                },
+                Err(e) => emit(json!({"event":"control_error","message":e.to_string()}))?,
+            },
+            Err(RecvTimeoutError::Disconnected) => controls = None,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+/// Emit a dry-run report or supervise a game to exit, with optional NDJSON controls.
+/// Child output goes to session logs and never enters the manager's event stream.
+pub fn launch(
+    exec: &Executor<'_>,
+    plan: &LaunchPlan,
+    dry_run: bool,
+    skip_prepare: bool,
+    controls: Option<&Receiver<String>>,
+    mut emit: impl FnMut(Value) -> Result<()>,
+) -> Result<()> {
+    let report = exec.resolve_plan(plan, dry_run || !skip_prepare)?;
+    if dry_run {
+        return emit(serde_json::to_value(report)?);
+    }
+    let (_guard, log) = exec.begin(&report.prefix_dir)?;
+    emit(json!({"event":"preparing","prefix_dir":report.prefix_dir,"log_dir":log}))?;
+    let run = (|| -> Result<(ExitStatus, bool)> {
+        if !skip_prepare {
+            prepare_locked(plan, &report, &log)?;
+        }
+        run_setup(
+            &report,
+            &report.env["WINESERVER"],
+            &["-p30"],
+            &log,
+            "wineserver.log",
+            10,
+        )?;
+        let mut child = Process(
+            command(
+                &report.command[0],
+                report.command[1..].iter().map(String::as_str),
+                &report.working_dir,
+                &report.env,
+            )
+            .stdout(log_file(&log, "stdout.log")?)
+            .stderr(log_file(&log, "stderr.log")?)
+            .spawn()?,
+        );
+        emit(json!({"event":"launched","pid":child.0.id()}))?;
+        wait_game(&mut child.0, controls, plan, &report.prefix_dir, &mut emit)
+    })();
+    let cleanup = stop_server(&report, &log);
+    let (code, stopped, signal) = run
+        .as_ref()
+        .map(|(s, stop)| (s.code(), *stop, s.signal()))
+        .unwrap_or_default();
+    let failure = run.err().or_else(|| cleanup.err());
+    let abnormal = failure.is_some() || (!stopped && code != Some(0));
+    let session = json!({"exit_code":code,"signal":signal,"stopped":stopped,"abnormal":abnormal,"error":failure.as_ref().map(ToString::to_string),
+        "game_dir":exec.game_dir,"prefix_dir":report.prefix_dir,"log_dir":log,"plan":plan,"command":report.command});
+    let path = log.join("session-report.json");
+    write_atomic(&path, &serde_json::to_vec_pretty(&session)?)?;
+    emit(
+        json!({"event":"exited","exit_code":code,"signal":signal,"stopped":stopped,"abnormal":abnormal,"report":path}),
+    )?;
+    if let Some(err) = failure {
+        return Err(err);
+    }
+    if abnormal {
+        return Err(format!("Wine exited abnormally; see {}", path.display()).into());
+    }
+    Ok(())
+}

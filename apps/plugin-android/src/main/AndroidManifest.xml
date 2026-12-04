@@ -1,0 +1,27 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application
+        android:label="Umeshu Backend Plugin"
+        android:extractNativeLibs="true"
+        android:theme="@android:style/Theme.Material.NoActionBar">
+        <service android:name=".UmeshuBackendService" android:exported="true">
+            <intent-filter>
+                <action android:name="io.umeshu.action.BACKEND_PLUGIN" />
+            </intent-filter>
+            <meta-data android:name="io.umeshu.plugin.backend_id" android:value="umeshu" />
+            <meta-data android:name="io.umeshu.plugin.display_name" android:value="Umeshu" />
+            <meta-data android:name="io.umeshu.plugin.protocol_version" android:value="1" />
+            <meta-data android:name="io.umeshu.plugin.guest_archs" android:value="x86,x64" />
+        </service>
+        <activity
+            android:name=".UmeshuGameActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:enableOnBackInvokedCallback="true"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode">
+            <intent-filter>
+                <action android:name="io.umeshu.action.LAUNCH_GAME" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

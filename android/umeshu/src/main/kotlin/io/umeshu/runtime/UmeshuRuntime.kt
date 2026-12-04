@@ -14,6 +14,15 @@ interface GameHandle {
 }
 
 interface UmeshuRuntime : AutoCloseable {
+    val config: UmeshuRuntimeConfig
+    val prefixes: PrefixStore
+    val components: RuntimeComponentManager
+    fun backendInfo(): BackendInfo
+    fun activeHandle(): GameHandle?
+    fun applyOverrides(plan: LaunchPlan, overrides: LaunchOverrides): Result<LaunchPlan> = runCatching {
+        overrides.applyTo(plan).also { validatePlan(it).getOrThrow() }
+    }
+
     fun deviceCaps(): DeviceCaps
     fun settingsSchema(): Result<SettingsSchema>
     fun detect(gameDir: File, hooks: UmeshuHooks = UmeshuHooks.NONE): Result<GameFacts>
@@ -46,11 +55,20 @@ interface UmeshuRuntime : AutoCloseable {
     ): GameHandle
 }
 
-class DefaultUmeshuRuntime(context: Context) : UmeshuRuntime {
+class DefaultUmeshuRuntime @JvmOverloads constructor(
+    context: Context,
+    override val config: UmeshuRuntimeConfig = UmeshuRuntimeConfig.default(context),
+) : UmeshuRuntime {
     private val appContext = context.applicationContext
-    private val session = GameSession(appContext, ::validatePlan)
+    override val prefixes: PrefixStore = DefaultPrefixStore(config)
+    override val components = RuntimeComponentManager(appContext, config)
+    private val session = GameSession(appContext, config, ::validatePlan)
 
-    override fun deviceCaps(): DeviceCaps = DeviceProbe.collectDeviceCaps(appContext)
+    override fun backendInfo(): BackendInfo = BackendInfo(readiness = components.inspect())
+
+    override fun activeHandle(): GameHandle? = session.activeHandle()
+
+    override fun deviceCaps(): DeviceCaps = DeviceProbe.collectDeviceCaps(appContext, config)
 
     override fun settingsSchema(): Result<SettingsSchema> = runCatching {
         val raw = UmeshuHostBridge.nativeSettingsSchema()
@@ -105,16 +123,15 @@ class DefaultUmeshuRuntime(context: Context) : UmeshuRuntime {
         onProgress: (String) -> Unit,
     ): Result<Unit> = runCatching {
         validatePlan(plan).getOrThrow()
-        val prefixes = PrefixManager(appContext)
-        val prefix = prefixes.prefixDir(plan.prefixId)
-        val root = appContext.getExternalFilesDir(null) ?: appContext.filesDir
-        val logs = File(root, "logs")
+        val manager = PrefixManager(appContext, config)
+        val prefix = manager.prefixDir(plan.prefixId)
+        val logs = config.logRoot
         Files.createDirectories(logs.toPath())
         var ts = System.currentTimeMillis()
         while (File(logs, "prepare-$ts").exists()) ts++
         val logDir = File(logs, "prepare-$ts")
         check(logDir.mkdir()) { "Cannot create $logDir" }
-        prefixes.ensureReady(prefix, gameDir, plan, logDir, hooks, onProgress).getOrThrow()
+        manager.ensureReady(prefix, gameDir, plan, logDir, hooks, onProgress).getOrThrow()
     }
 
     override fun launch(
@@ -133,7 +150,7 @@ class DefaultUmeshuRuntime(context: Context) : UmeshuRuntime {
         hooks: UmeshuHooks,
     ): GameHandle = session.launchDeferred("GDI Probe ($arch)", surface, hooks) {
         require(arch == "x86" || arch == "x64") { "Unsupported probe architecture $arch" }
-        val exe = StagedRuntime(appContext).ensureGdiProbe(arch)
+        val exe = StagedRuntime(appContext, config).ensureGdiProbe(arch)
             ?: error("Stage gdi_probe_$arch.exe in runtime/probes or bundle it in assets/probes")
         val probeDir = requireNotNull(exe.absoluteFile.parentFile) { "Invalid probe path: $exe" }
         val facts = GameFacts(

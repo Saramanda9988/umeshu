@@ -520,7 +520,7 @@ class MainActivity : Activity() {
         refreshButton.isEnabled = false
         deviceStatus.text = "Checking device and runtime…"
         workers.execute {
-            val text = runCatching { describeDevice(DeviceProbe.collect(applicationContext)) }
+            val text = runCatching { describeDevice(DeviceProbe.collect(applicationContext, runtime.config)) }
                 .getOrElse { "Device status unavailable (${it.localizedMessage})" }
             val games = runCatching { library.listGames() }
             onUi {
@@ -535,7 +535,7 @@ class MainActivity : Activity() {
     private fun describeDevice(device: JSONObject): String {
         val files = device.getJSONArray("stagedFiles")
         val paths = List(files.length()) { File(files.getString(it)) }
-        val launchDirs = setOf(File(device.getString("nativeLibraryDir")), File(filesDir, "wine/bin"))
+        val launchDirs = setOf(File(device.getString("nativeLibraryDir")), File(runtime.config.wineDir, "bin"))
         val launchers = paths.filter { it.parentFile in launchDirs }.map { it.name }
         val wine = launchers.any { it in setOf("wine", "libwine_unix.so", "libwine.so") } &&
             launchers.any { it in setOf("wineserver", "libwineserver.so") }
@@ -842,15 +842,15 @@ class MainActivity : Activity() {
         testButton.isEnabled = false
         notifyUser("Self-test running…")
         workers.execute {
-            val device = runCatching { DeviceProbe.collect(applicationContext) }
+            val device = runCatching { DeviceProbe.collect(applicationContext, runtime.config) }
                 .getOrElse { JSONObject().put("error", it.toString()) }
-            val execution = runCatching { RuntimeProbeRunner(applicationContext).run() }
+            val execution = runCatching { RuntimeProbeRunner(applicationContext, runtime.config).run() }
                 .getOrElse { JSONObject().put("error", it.toString()) }
             val report = JSONObject().put("device", device).put("execution", execution)
             val outcomes = if (execution.has("error")) "Self-test failed (${execution.optString("error")})" else
                 listOf("native", "x86", "x64").joinToString(" / ") { "$it ${execution.optJSONObject(it)?.optString("outcome") ?: "unknown"}" }
             val location = runCatching {
-                val directory = File(getExternalFilesDir(null) ?: filesDir, "reports")
+                val directory = runtime.config.reportsDir
                 check(directory.mkdirs() || directory.isDirectory) { "Cannot create $directory" }
                 val file = File(directory, "runtime-probe-${System.currentTimeMillis()}.json")
                 file.writeText(report.toString(2))

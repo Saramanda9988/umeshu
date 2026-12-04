@@ -19,13 +19,20 @@ import kotlin.concurrent.withLock
 
 internal class GameSession(
     context: Context,
+    private val config: UmeshuRuntimeConfig = UmeshuRuntimeConfig.default(context),
     private val validatePlan: (LaunchPlan) -> Result<Unit>,
 ) : AutoCloseable {
+    constructor(context: Context, validatePlan: (LaunchPlan) -> Result<Unit>) :
+        this(context, UmeshuRuntimeConfig.default(context), validatePlan)
+
     private val context = context.applicationContext
     private val main = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
     private var closed = false
-    private var request: Request? = null
+    private var currentHandle: ActiveHandle? = null
+
+    @Synchronized
+    fun activeHandle(): GameHandle? = currentHandle
 
     private class Request {
         // The worker sleeps until either Wine exits or a caller requests shutdown.
@@ -80,7 +87,7 @@ internal class GameSession(
                     ?: return Result.failure(IllegalStateException("Game session prefix is not ready"))
                 val activePlan = plan
                     ?: return Result.failure(IllegalStateException("Game launch plan is not ready"))
-                return PrefixManager(context).updateLiveTargetFps(activePrefix, activePlan, fps)
+                return PrefixManager(context, config).updateLiveTargetFps(activePrefix, activePlan, fps)
             }
             return Result.success(Unit)
         }
@@ -98,6 +105,11 @@ internal class GameSession(
 
     private fun publish(handle: ActiveHandle, hooks: UmeshuHooks, state: GameState, after: (() -> Unit)? = null) {
         handle.currentState = state
+        if (state is GameState.Exited || state is GameState.Failed) {
+            synchronized(this) {
+                if (currentHandle === handle) currentHandle = null
+            }
+        }
         main.post {
             hooks.onLifecycle(state)
             after?.invoke()
@@ -136,7 +148,7 @@ internal class GameSession(
             latest?.stop()
             latest = next
         }
-        request = next
+        currentHandle = activeHandle
         worker.execute {
             // A replacement Activity can launch before the old Activity finishes asynchronous cleanup.
             sessionLock.withLock {
@@ -158,7 +170,7 @@ internal class GameSession(
 
     @Synchronized
     fun stop() {
-        request?.stop()
+        currentHandle?.stop()
     }
 
     @Synchronized
@@ -176,7 +188,7 @@ internal class GameSession(
         request: Request,
         activeHandle: ActiveHandle,
     ) {
-        val prefixes = PrefixManager(context, request::checkActive)
+        val prefixes = PrefixManager(context, config, request::checkActive)
         var gameDir: File? = null
         var effectivePlan: LaunchPlan? = activeHandle.plan
         var logDir: File? = null
@@ -192,8 +204,7 @@ internal class GameSession(
 
         try {
             publish(activeHandle, hooks, GameState.Preparing("Preparing $title"))
-            val root = context.getExternalFilesDir(null) ?: context.filesDir
-            val logs = File(root, "logs")
+            val logs = config.logRoot
             Files.createDirectories(logs.toPath())
             var ts = System.currentTimeMillis()
             while (File(logs, "session-$ts").exists()) ts++
@@ -226,7 +237,7 @@ internal class GameSession(
             }.getOrThrow()
             request.checkActive()
 
-            socket = File(context.cacheDir, "u${System.nanoTime().toString(16)}.sock")
+            socket = File(config.cacheDir, "u${System.nanoTime().toString(16)}.sock")
             env = prefixes.buildWineEnv(prefix, planAfterHook, socket.path)
 
             hostHandle = UmeshuHostBridge.nativeCreateHostSession(socket.path, 640, 480)
@@ -389,7 +400,7 @@ internal class GameSession(
                 String(ByteArray(size).also(input::readFully), Charsets.UTF_8)
             }
         }
-        val reports = File(logDir.parentFile?.parentFile, "reports")
+        val reports = config.reportsDir
         Files.createDirectories(reports.toPath())
         val json = JSONObject()
             .put("title", title)

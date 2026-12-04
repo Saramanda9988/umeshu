@@ -67,4 +67,15 @@ val stagePeAssets by tasks.registering(Sync::class) {
 android.sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("generated/peAssets"))
 tasks.named("preBuild").configure { dependsOn(stagePeAssets) }
 
-dependencies { implementation(project(":umeshu")) }
+val legacyWineLibraries: List<String> by rootProject.extra
+val stageMobileNativeLibraries by tasks.registering(Sync::class) {
+    from("src/main/jniLibs") { exclude(legacyWineLibraries) }
+    into(layout.buildDirectory.dir("generated/mobileJniLibs"))
+}
+android.sourceSets["main"].jniLibs.setSrcDirs(listOf(layout.buildDirectory.dir("generated/mobileJniLibs")))
+tasks.named("preBuild").configure { dependsOn(stageMobileNativeLibraries) }
+
+dependencies {
+    implementation(project(":umeshu"))
+    implementation(project(":umeshu-wine-native"))
+}

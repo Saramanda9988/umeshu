@@ -1,0 +1,592 @@
+//! Exercise the public binary as an external desktop game manager would.
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    os::unix::fs::{PermissionsExt, symlink},
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
+};
+use umeshu_cli::{
+    rpc::read_json,
+    runner::{PrefixStore, update_live_fps},
+};
+use umeshu_launch::LaunchPlan;
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+struct Game {
+    root: PathBuf,
+    game: PathBuf,
+}
+impl Drop for Game {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+impl Game {
+    fn new(machine: u16) -> Self {
+        let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "umeshu-cli-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&root).unwrap();
+        let game = root.join("game");
+        fs::create_dir(&game).unwrap();
+        let mut pe = [0u8; 256];
+        pe[..2].copy_from_slice(b"MZ");
+        pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&machine.to_le_bytes());
+        fs::write(game.join("novel.exe"), pe).unwrap();
+        fs::write(root.join("caps.json"), "{}").unwrap();
+        Self { root, game }
+    }
+    fn cmd(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_umeshu-backend"));
+        cmd.current_dir(&self.root);
+        cmd
+    }
+    fn output(&self, args: &[&str]) -> Output {
+        self.cmd().args(args).output().unwrap()
+    }
+    fn json(&self, args: &[&str]) -> Value {
+        let out = self.output(args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+    fn plan(&self) -> Value {
+        self.json(&["plan", "--game-dir", "game", "--caps-file", "caps.json"])
+    }
+    fn save_plan(&self, p: &Value) {
+        fs::write(self.root.join("plan.json"), serde_json::to_vec(p).unwrap()).unwrap();
+    }
+    fn script(&self, name: &str, script: &str) {
+        let path = self.root.join(name);
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fn install_tools(&self) {
+        self.script(
+            "wine",
+            r#"#!/bin/sh
+set -eu
+case "$1" in
+--version) echo wine-test; exit;;
+esac
+echo "$1" >> "$WINEPREFIX/calls"
+case "$1" in
+wineboot)
+    test "$2" = --init
+    mkdir -p "$WINEPREFIX/drive_c/windows/syswow64" "$WINEPREFIX/drive_c/windows/fonts"
+    touch "$WINEPREFIX/drive_c/windows/syswow64/kernel32.dll"
+    touch "$WINEPREFIX/booted"
+    ;;
+regedit) test "$2" = /S; test -s "$WINEPREFIX/umeshu-setup.reg";;
+setup.exe) test -f "$WINEPREFIX/config";;
+*) echo game-stdout; echo game-stderr >&2
+   if test "${WAIT_FOR_STOP:-}" = yes; then exec sleep 8; fi
+   exit "${GUEST_EXIT:-0}";;
+esac
+"#,
+        );
+        self.script(
+            "wineserver",
+            r#"#!/bin/sh
+set -eu
+echo "$1" >> "$WINEPREFIX/server-calls"
+if test "$1" = -w && test -f "$WINEPREFIX/booted"; then touch "$WINEPREFIX/system.reg"; fi
+"#,
+        );
+    }
+    fn run_args<'a>(&self, verb: &'a str) -> Vec<&'a str> {
+        vec![
+            verb,
+            "--game-dir",
+            "game",
+            "--prefix-root",
+            "prefixes",
+            "--plan-file",
+            "plan.json",
+            "--wine",
+            "./wine",
+            "--wineserver",
+            "./wineserver",
+        ]
+    }
+    fn prefix(&self) -> PathBuf {
+        self.root.join("prefixes/default")
+    }
+}
+
+#[test]
+fn detect_plan_validate_both_pe_architectures() {
+    for (machine, arch) in [(0x14c, "x86"), (0x8664, "x64")] {
+        let g = Game::new(machine);
+        let facts = g.json(&["detect", "game"]);
+        assert_eq!(facts["arch"], arch);
+        fs::write(g.root.join("facts.json"), facts.to_string()).unwrap();
+        let plan = g.json(&[
+            "plan",
+            "--game-dir",
+            "game",
+            "--facts-file",
+            "facts.json",
+            "--caps-file",
+            "caps.json",
+            "--settings-json",
+            r#"{"extra_args":["two words"]}"#,
+        ]);
+        assert_eq!(plan["arch"], arch);
+        assert_eq!(plan["executable"], "novel.exe");
+        assert_eq!(plan["args"], json!(["two words"]));
+        g.save_plan(&plan);
+        assert_eq!(
+            g.json(&["validate", "--plan-file", "plan.json"]),
+            json!({"valid":true})
+        );
+    }
+}
+
+#[test]
+fn overrides_merge_grouped_dlls_files_commands_and_presentation() {
+    let g = Game::new(0x14c);
+    let overrides = json!({"prefix_id":"romance","extra_args":["--new"],"env_overrides":{"K":"V","WINEDLLOVERRIDES":"a,b=d;c=n,b"},
+        "dll_overrides":{"A":"b","C,d":"n"},"extra_stage_files":[{"asset_id":"file:/tmp/font","target_in_prefix":"font","mode":"copy","optional":true}],
+        "extra_write_files":[{"target_in_prefix":"extra/ddraw.ini","contents":" MAXFPS = 60\r\n","overwrite":true}],
+        "extra_pre_commands":[["setup.exe","--init"]],"scaling":"integer","frame_rate_cap":45});
+    let path = g.root.join("overrides");
+    let args = [
+        "plan",
+        "--game-dir",
+        "game",
+        "--caps-file",
+        "caps.json",
+        "--overrides-file",
+        "overrides",
+    ];
+    fs::write(&path, overrides.to_string()).unwrap();
+    let p = g.json(&args);
+    assert_eq!(p["env"]["WINEDLLOVERRIDES"], "a=b;b=d;c=n;d=n");
+    assert_eq!(p["env"]["K"], "V");
+    assert_eq!(p["prefix_id"], "romance");
+    assert_eq!(p["presentation"]["scaling"], "integer");
+    assert_eq!(p["live_controls"]["initial_target_fps"], 45);
+    assert_eq!(p["args"], json!(["--new"]));
+    assert_eq!(p["stage_files"][0]["target_in_prefix"], "font");
+    assert_eq!(
+        p["write_files"].as_array().unwrap().last().unwrap()["contents"],
+        " MAXFPS =45\r\n"
+    );
+    assert_eq!(p["pre_commands"], json!([["setup.exe", "--init"]]));
+    for invalid in [
+        json!({"prefix_id":"../outside"}),
+        json!({"extra_write_files":[{"target_in_prefix":"../game/config","contents":"","overwrite":true}]}),
+        json!({"schema_version":2}),
+        json!({"frame_rate_cap":9}),
+        json!({"dll_overrides":{"x":"oops"}}),
+    ] {
+        fs::write(&path, invalid.to_string()).unwrap();
+        let out = g.output(&args);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stderr).unwrap()["error"]["code"],
+            "runtime_error"
+        );
+    }
+}
+
+#[test]
+fn probe_respects_overrides_and_complete_component_sets() {
+    let g = Game::new(0x8664);
+    g.install_tools();
+    let info = g.json(&["info", "--wine", "./wine", "--wineserver", "./wineserver"]);
+    assert_eq!(info["backend_id"], "umeshu");
+    assert_eq!(info["ready"], true);
+    assert_eq!(info["wine_version"], "wine-test");
+    assert_eq!(info["protocol_version"], 1);
+    assert_eq!(info["supported_guest_archs"], json!(["x86", "x64"]));
+    let absent = g.json(&["info", "--wine", "./absent", "--wineserver", "./wineserver"]);
+    assert_eq!(absent["missing_components"], json!(["wine"]));
+    for file in [
+        "ddraw.dll",
+        "dxvk/x32/d3d9.dll",
+        "dxvk/x32/d3d11.dll",
+        "dxvk/x32/dxgi.dll",
+        "dxvk/x64/d3d9.dll",
+        "fex/libwow64fex.dll",
+    ] {
+        let path = g.root.join("assets").join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"dll").unwrap();
+    }
+    let c = g.json(&["caps", "--runtime-dir", "assets"]);
+    let a = &c["available_components"];
+    assert_eq!(a["cnc_ddraw"], true);
+    assert_eq!(a["dxvk_x86"], true);
+    assert_eq!(a["dxvk_x64"], false);
+    assert_eq!(a["fex_wow64"], true);
+    assert_eq!(a["fex_arm64ec"], false);
+    assert!(c["page_size"].as_u64().unwrap().is_power_of_two());
+    assert_eq!(c["platform"], std::env::consts::OS);
+}
+
+#[test]
+fn dry_run_and_preparation_share_file_actions_and_registry_stamps() {
+    let g = Game::new(0x14c);
+    g.install_tools();
+    fs::write(g.game.join("custom.ttf"), b"font").unwrap();
+    let mut p = g.plan();
+    p["write_files"] = json!([{"target_in_prefix":"config","contents":"first","overwrite":false}]);
+    p["prefix_env_paths"] = json!({"CACHE_DIR":"cache","CONFIG_PATH":"config"});
+    p["pre_commands"] = json!([["setup.exe"]]);
+    p["registry"] = json!([{"path":"HKEY_CURRENT_USER\\Software\\Umeshu","name":"@","value":{"type":"string","value":"界"}}]);
+    let assets = g.root.join("runtime");
+    for (rel, target) in [
+        ("ddraw.dll", "ddraw.dll"),
+        ("dxvk/x32/d3d9.dll", "x32.dll"),
+        ("dxvk/x64/dxgi.dll", "x64.dll"),
+        ("fex/libwow64fex.dll", "translator.dll"),
+    ] {
+        fs::create_dir_all(assets.join(rel).parent().unwrap()).unwrap();
+        fs::write(assets.join(rel), rel).unwrap();
+        let id = if rel == "ddraw.dll" {
+            "cnc-ddraw/ddraw.dll"
+        } else {
+            rel
+        };
+        p["stage_files"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"asset_id":id,"target_in_prefix":target,"mode":"copy"}));
+    }
+    p["stage_files"].as_array_mut().unwrap().push(json!({"asset_id":format!("system_font:{}",g.game.join("custom.ttf").display()),"target_in_prefix":"system.ttf","mode":"symlink_or_copy"}));
+    p["stage_files"].as_array_mut().unwrap().push(json!({"asset_id":"dxvk/x64/optional.dll","target_in_prefix":"optional.dll","mode":"copy","optional":true}));
+    g.save_plan(&p);
+    let mut args = g.run_args("launch");
+    args.extend(["--dry-run", "--runtime-dir", "runtime"]);
+    let report = g.json(&args);
+    assert_eq!(
+        report["command"][1],
+        g.game.join("novel.exe").to_str().unwrap()
+    );
+    assert_eq!(report["working_dir"], g.game.to_str().unwrap());
+    assert_eq!(report["env"]["WINEPREFIX"], g.prefix().to_str().unwrap());
+    assert_eq!(
+        report["env"]["CACHE_DIR"],
+        g.prefix().join("cache").to_str().unwrap()
+    );
+    assert!(
+        report["registry_reg_preview"]
+            .as_str()
+            .unwrap()
+            .contains("@=\"界\"\r\n")
+    );
+    assert_eq!(
+        report["stage_actions"].as_array().unwrap().last().unwrap()["source"],
+        Value::Null
+    );
+    assert_eq!(report["write_actions"][0]["contents"], "first");
+    assert!(!g.root.join("prefixes").exists());
+    let mut args = g.run_args("prepare");
+    args.extend(["--runtime-dir", "runtime"]);
+    g.json(&args);
+    assert_eq!(
+        fs::read_to_string(g.prefix().join("x32.dll")).unwrap(),
+        "dxvk/x32/d3d9.dll"
+    );
+    assert!(g.prefix().join("cache").is_dir());
+    assert!(g.prefix().join("system.ttf").is_symlink());
+    assert!(g.prefix().join("system.reg").is_file());
+    let game_font = fs::read_dir(g.prefix().join("drive_c/windows/fonts"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert!(game_font.is_symlink());
+    assert_eq!(fs::read(&game_font).unwrap(), b"font");
+    fs::write(g.prefix().join("config"), b"preserved").unwrap();
+    g.json(&args);
+    assert_eq!(fs::read(g.prefix().join("config")).unwrap(), b"preserved");
+    p["font_stamp_key"] = json!("new stamp");
+    p["stage_files"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|s| !s["asset_id"].as_str().unwrap().starts_with("game_font:"));
+    g.save_plan(&p);
+    g.json(&args);
+    assert!(!game_font.exists());
+    let calls = fs::read_to_string(g.prefix().join("calls")).unwrap();
+    assert_eq!(calls.lines().filter(|s| *s == "wineboot").count(), 1);
+    assert_eq!(calls.lines().filter(|s| *s == "regedit").count(), 2);
+    assert_eq!(calls.lines().filter(|s| *s == "setup.exe").count(), 3);
+    assert_eq!(fs::read_dir(&g.game).unwrap().count(), 2);
+    assert_eq!(fs::read(g.game.join("custom.ttf")).unwrap(), b"font");
+}
+
+#[test]
+fn reject_symlink_traversal_overlapping_roots_and_env_redirection() {
+    let g = Game::new(0x8664);
+    g.install_tools();
+    let mut p = g.plan();
+    fs::create_dir_all(g.prefix()).unwrap();
+    symlink(&g.game, g.prefix().join("redirect")).unwrap();
+    p["write_files"] =
+        json!([{"target_in_prefix":"redirect/marker","contents":"escape","overwrite":true}]);
+    g.save_plan(&p);
+    assert_eq!(g.output(&g.run_args("prepare")).status.code(), Some(1));
+    p["write_files"] = json!([]);
+    p["env"]["WINEPREFIX"] = json!(g.game);
+    g.save_plan(&p);
+    assert_eq!(g.output(&g.run_args("launch")).status.code(), Some(1));
+    p["env"].as_object_mut().unwrap().remove("WINEPREFIX");
+    p["stage_files"] =
+        json!([{"asset_id":"game_font:../wine","target_in_prefix":"font","mode":"copy"}]);
+    g.save_plan(&p);
+    assert_eq!(g.output(&g.run_args("prepare")).status.code(), Some(1));
+    p["stage_files"] = json!([]);
+    g.save_plan(&p);
+    assert_eq!(
+        g.output(&[
+            "launch",
+            "--game-dir",
+            "game",
+            "--plan-file",
+            "plan.json",
+            "--prefix-root",
+            "game/prefixes",
+            "--dry-run"
+        ])
+        .status
+        .code(),
+        Some(1)
+    );
+    let mut args = g.run_args("launch");
+    args.extend(["--log-dir", "game/logs"]);
+    assert_eq!(g.output(&args).status.code(), Some(1));
+    assert_eq!(fs::read_dir(&g.game).unwrap().count(), 1);
+}
+
+#[test]
+fn prefix_inventory_saves_reset_and_delete_do_not_follow_links() {
+    let g = Game::new(0x8664);
+    let store = PrefixStore::new(&g.root.join("prefixes")).unwrap();
+    assert!(store.list_prefixes().unwrap().is_empty());
+    let p = store.reset_prefix("novel").unwrap().dir;
+    let user = p.join("drive_c/users/wine");
+    fs::create_dir_all(user.join("AppData/LocalLow")).unwrap();
+    fs::create_dir(user.join("Saved Games")).unwrap();
+    symlink(&g.game, user.join("Documents")).unwrap();
+    fs::write(p.join("system.reg"), b"registry").unwrap();
+    fs::write(p.join(".umeshu-prefix-v2"), b"2\n").unwrap();
+    let info = store.get_prefix("novel").unwrap();
+    assert!(info.initialized);
+    assert_eq!(info.size_bytes, 10);
+    assert_eq!(
+        info.save_dirs,
+        vec![user.join("AppData/LocalLow"), user.join("Saved Games")]
+    );
+    assert_eq!(store.list_prefixes().unwrap()[0].prefix_id, "novel");
+    for id in ["..", ".", "a/b", "../game", "a\\b", ""] {
+        assert!(store.delete_prefix(id).is_err());
+    }
+    symlink(&g.game, p.parent().unwrap().join("outside")).unwrap();
+    assert!(store.reset_prefix("outside").is_err());
+    assert!(store.delete_prefix("outside").is_err());
+    let reset = store.reset_prefix("novel").unwrap();
+    assert!(!reset.initialized);
+    assert_eq!(fs::read_dir(p).unwrap().count(), 0);
+    store.delete_prefix("novel").unwrap();
+    assert!(store.list_prefixes().unwrap().is_empty());
+    assert!(g.game.join("novel.exe").exists());
+}
+
+fn fps_plan(g: &Game) -> Value {
+    let mut p = g.plan();
+    p["live_controls"] =
+        json!({"initial_target_fps":60,"supports_live_fps":true,"target_fps_file":"controls/fps"});
+    p
+}
+
+#[test]
+fn live_fps_normalizes_values_and_atomically_replaces_a_leaf_link() {
+    let g = Game::new(0x8664);
+    let p: LaunchPlan = serde_json::from_value(fps_plan(&g)).unwrap();
+    let control = g.prefix().join("controls/fps");
+    fs::create_dir_all(control.parent().unwrap()).unwrap();
+    let source = g.game.join("old");
+    fs::write(&source, b"original").unwrap();
+    symlink(&source, &control).unwrap();
+    for (request, expected) in [(-3, 0), (0, 0), (3, 15), (46, 46), (130, 120)] {
+        assert_eq!(update_live_fps(&g.prefix(), &p, request).unwrap(), expected);
+        assert_eq!(
+            fs::read_to_string(&control).unwrap(),
+            format!("{expected}\n")
+        );
+    }
+    assert!(!control.is_symlink());
+    assert_eq!(fs::read(source).unwrap(), b"original");
+    assert_eq!(fs::read_dir(control.parent().unwrap()).unwrap().count(), 1);
+}
+
+#[test]
+fn rpc_recovers_from_errors_and_dispatches_all_manager_methods() {
+    let g = Game::new(0x14c);
+    g.install_tools();
+    let p = fps_plan(&g);
+    fs::create_dir_all(g.prefix()).unwrap();
+    let mut child = g
+        .cmd()
+        .args([
+            "serve",
+            "--prefix-root",
+            "prefixes",
+            "--wine",
+            "./wine",
+            "--wineserver",
+            "./wineserver",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let calls = [
+        ("info", json!({})),
+        ("caps", json!({})),
+        ("schema", json!({})),
+        ("detect", json!({"game_dir":"game"})),
+        (
+            "plan",
+            json!({"game_dir":"game","caps":{},"settings":{"prefix_id":"rpc"},"overrides":{"extra_args":["A"]}}),
+        ),
+        ("validate", json!({"plan":p})),
+        ("live.set_fps", json!({"plan":p,"fps":4})),
+        ("prefix.list", json!({})),
+        ("prefix.info", json!({"id":"default"})),
+        ("prefix.saves", json!({"prefix_id":"default"})),
+        ("prefix.reset", json!({"id":"default"})),
+        ("prefix.delete", json!({"id":"default"})),
+        ("other", json!({})),
+    ];
+    let mut input = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    writeln!(input, "malformed").unwrap();
+    let malformed: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+    assert_eq!(malformed["id"], Value::Null);
+    assert_eq!(malformed["error"]["code"], "parse_error");
+    for (i, (method, params)) in calls.into_iter().enumerate() {
+        writeln!(input, "{}", json!({"id":i,"method":method,"params":params})).unwrap();
+        let reply: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        assert_eq!(reply["id"], i);
+        match method {
+            "other" => assert_eq!(reply["error"]["code"], "method_not_found"),
+            "plan" => assert_eq!(reply["ok"]["prefix_id"], "rpc"),
+            "live.set_fps" => assert_eq!(reply["ok"]["fps"], 15),
+            _ => assert!(reply.get("ok").is_some(), "{reply}"),
+        }
+    }
+    drop(input);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn launch_controls_are_flushed_and_reports_capture_stop_and_guest_output() {
+    let g = Game::new(0x8664);
+    g.install_tools();
+    let mut p = fps_plan(&g);
+    p["env"]["WAIT_FOR_STOP"] = json!("yes");
+    // The manager prepared this prefix earlier and no longer has the staging media.
+    p["stage_files"] = json!([{"asset_id":"dxvk/x32/d3d9.dll","target_in_prefix":"drive_c/windows/syswow64/d3d9.dll","mode":"copy"}]);
+    let staged = g.prefix().join("drive_c/windows/syswow64/d3d9.dll");
+    fs::create_dir_all(staged.parent().unwrap()).unwrap();
+    fs::write(staged, b"staged DLL").unwrap();
+    g.save_plan(&p);
+    let mut args = g.run_args("launch");
+    args.extend(["--skip-prepare", "--log-dir", "logs"]);
+    let mut child = g
+        .cmd()
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut next = || serde_json::from_str::<Value>(&lines.next().unwrap().unwrap()).unwrap();
+    assert_eq!(next()["event"], "preparing");
+    assert_eq!(next()["event"], "launched");
+    assert!(
+        PrefixStore::new(&g.root.join("prefixes"))
+            .unwrap()
+            .delete_prefix("default")
+            .is_err()
+    );
+    writeln!(input, "{}", json!({"cmd":"set_fps","fps":45})).unwrap();
+    assert_eq!(next(), json!({"event":"fps_updated","fps":45}));
+    assert_eq!(
+        fs::read_to_string(g.prefix().join("controls/fps")).unwrap(),
+        "45\n"
+    );
+    writeln!(input, "{}", json!({"cmd":"stop"})).unwrap();
+    let exit = next();
+    assert_eq!(exit["event"], "exited");
+    assert_eq!(exit["stopped"], true);
+    assert!(child.wait().unwrap().success());
+    let session: Value = read_json(Path::new(exit["report"].as_str().unwrap())).unwrap();
+    assert_eq!(session["abnormal"], false);
+    assert!(
+        fs::read_to_string(g.prefix().join("server-calls"))
+            .unwrap()
+            .contains("-k\n")
+    );
+}
+
+#[test]
+fn process_failures_and_usage_errors_have_distinct_exit_status() {
+    let g = Game::new(0x8664);
+    g.install_tools();
+    let mut p = g.plan();
+    p["env"]["GUEST_EXIT"] = json!("7");
+    g.save_plan(&p);
+    let mut args = g.run_args("launch");
+    args.extend(["--log-dir", "logs"]);
+    let out = g.output(&args);
+    assert_eq!(out.status.code(), Some(1));
+    let events = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str::<Value>(s).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[2]["exit_code"], 7);
+    let report: Value = read_json(&g.root.join("logs/session-report.json")).unwrap();
+    assert_eq!(report["abnormal"], true);
+    assert_eq!(
+        fs::read_to_string(g.root.join("logs/stdout.log")).unwrap(),
+        "game-stdout\n"
+    );
+    assert_eq!(
+        fs::read_to_string(g.root.join("logs/stderr.log")).unwrap(),
+        "game-stderr\n"
+    );
+    for args in [
+        vec!["missing"],
+        vec!["launch"],
+        vec!["prefix", "delete", "--prefix-root", "prefixes"],
+        vec!["schema", "--dry-run"],
+    ] {
+        let out = g.output(&args);
+        assert_eq!(out.status.code(), Some(2));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stderr).unwrap()["error"]["code"],
+            "usage_error"
+        );
+    }
+}

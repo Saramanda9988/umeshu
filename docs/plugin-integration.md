@@ -1,0 +1,292 @@
+# 游戏管理器接入 Umeshu
+
+游戏管理器保存游戏库、用户设置和所选后端。Umeshu 识别 Windows 主程序，依据游戏特征与设备能力生成 `LaunchPlan`，为每款游戏准备 Wine prefix，并报告会话状态。管理器应分别记录后端标识、协议版本和游戏位数。协议版本相同的后端仍可能具备不同的组件。
+
+| 接入方式 | 管理器与后端如何通信 | 游戏画面与数据归属 |
+| --- | --- | --- |
+| LunaBox 手机端嵌入 AAR | 在应用进程中调用 Kotlin 接口，使用 `GameHandle` 控制会话 | LunaBox 提供 `UmeshuSurfaceView`，管理自己的 prefix 与组件目录 |
+| 第三方 Android 管理器安装插件 APK | 通过包管理器发现服务，以 AIDL 查询和控制，通过 Activity 启动游戏 | 插件提供游戏窗口，持有自己的 prefix 和日志 |
+| LunaBox 桌面端调用 `umeshu-backend` | 执行本机程序，使用 JSON 查询，使用逐行 JSON（NDJSON）控制进程 | Wine 提供桌面窗口，管理器指定游戏目录和 prefix 根目录 |
+
+Android CI 将两个运行时模块归入 `umeshu-aar-arm64-v8a`，将独立插件和移动示例分别归入 `umeshu-plugin-apk-arm64-v8a` 和 `umeshu-mobile-arm64-v8a`。两个 APK 归档各带一份 debug 包内容清单，供管理器核对组件。
+
+**Android 组件的安装位置。** 系统对可写目录中的本机可执行文件施加执行限制。Wine 的 Unix 加载器以 `libwine_unix.so` 命名，与 `libwineserver.so`、`libwine_*.so`、FreeType 和 FFmpeg 库一起随 APK 安装到 `applicationInfo.nativeLibraryDir`。运行时 AAR 提供宿主库、JNI 和 `libumeshu_vk_loader.so`。CI 为两个应用 APK 另行打包 Turnip 的 `libvulkan_freedreno.so`。嵌入 AAR 的应用需要使用 Turnip 时，可把驱动放在自己模块的 `src/main/jniLibs/arm64-v8a/`。组件管理接口将 `wine-unix` 和 `vk-loader` 视为只读组件。
+
+Wine 的 Windows 模块与数据安装在 `wineDir`，FEX 翻译 DLL 安装在 `fexDir`。DXVK、cnc-ddraw 和 MIDI 音色库可由应用随附，也可分别安装到 `runtimeDir` 下。字体使用 `fontsDir`。CI 仅在构建 Wine 或命中 Wine 缓存时打包 Wine 本机库。Wine PE 与 FEX 仍需单独准备。Wine 构建产物中的 `.tar.xz` 需先解包，如使用 ZIP 安装接口，再以安装目录的内容为根制作 ZIP。安装完成后，查询后端报告中对应位数的就绪状态。
+
+## 1. Android AAR 嵌入接入（LunaBox 手机端）
+
+在 Umeshu 的 `android/` 目录执行下列命令，将两个 release 组件发布到本机 Maven 仓库。发布带本机库的版本前，按 CI 的步骤准备 `:umeshu` 的 Rust 库和 `:umeshu-wine-native` 的 Wine 库。消费方在 Gradle 设置的 `dependencyResolutionManagement.repositories` 中加入 `mavenLocal()`。
+
+```sh
+./gradlew :umeshu:publishToMavenLocal :umeshu-wine-native:publishToMavenLocal
+```
+
+宿主应用模块使用以下 Kotlin DSL 配置。第二项依赖用于随应用分发 Wine 本机库。自行将同一套 Wine 库打包进宿主 APK 的应用可省略该依赖。
+
+```kotlin
+dependencies {
+    implementation("io.umeshu:umeshu-runtime:0.1.0")
+    implementation("io.umeshu:umeshu-wine-native:0.1.0")
+}
+
+android {
+    defaultConfig {
+        minSdk = 33
+        ndk { abiFilters += "arm64-v8a" }
+    }
+    packaging { jniLibs { useLegacyPackaging = true } }
+}
+```
+
+将 `android:extractNativeLibs="true"` 设在宿主清单的 `<application>` 上，使系统在安装时提取原生库，供 Wine 按文件名启动加载器和 wineserver。
+
+**从组件安装到启动。** 示例使用 `io.umeshu.runtime` 中的类型。LunaBox 持有一个 `DefaultUmeshuRuntime`，将已经挂载到游戏界面的 `UmeshuSurfaceView` 交给它。文件复制、游戏识别和 prefix 枚举可在后台线程执行。以下安装示例针对 x86。x64 游戏使用 `FEX_ARM64EC` 和 `libarm64ecfex.dll`。摘要与版本取自各组件自己的发行清单。
+
+```kotlin
+import android.content.Context
+import io.umeshu.runtime.*
+import java.io.File
+
+fun openRuntime(context: Context): UmeshuRuntime {
+    val config = UmeshuRuntimeConfig.forRoot(context, File(context.filesDir, "umeshu"))
+    return DefaultUmeshuRuntime(context, config)
+}
+
+fun installX86(rt: UmeshuRuntime, wineZip: File, wine: RuntimeManifestEntry,
+               fexDll: File, fex: RuntimeManifestEntry) {
+    // ZIP 根目录包含 lib/wine/aarch64-windows、lib/wine/i386-windows 和 share/wine。
+    rt.components.installZipArchive(RuntimeComponentKind.WINE_PE, wineZip,
+        wine.sha256, wine.version).getOrThrow()
+    rt.components.installFile(RuntimeComponentKind.FEX_WOW64, fexDll,
+        fex.sha256, fex.version).getOrThrow()
+}
+
+fun startGame(rt: UmeshuRuntime, dir: File, view: UmeshuSurfaceView,
+              settings: GameSettings, hooks: UmeshuHooks): GameHandle {
+    val info = rt.backendInfo()
+    val facts = rt.detect(dir, hooks).getOrThrow()
+    val missing = if (facts.arch == "x86") info.readiness.missingForX86
+                  else info.readiness.missingForX64
+    check(missing.isEmpty()) { missing.joinToString() }
+    val base = rt.plan(facts, settings, rt.deviceCaps()).getOrThrow()
+    val plan = rt.applyOverrides(base, LaunchOverrides(scaling = ScalingMode.FIT)).getOrThrow()
+    return rt.launch(dir.name, dir, plan, view, hooks)
+}
+
+// 设置界面打开时读取字段定义。收到 Running 状态后，响应用户的帧率与缩放选择。
+fun settingsFor(rt: UmeshuRuntime) = rt.settingsSchema().getOrThrow()
+fun updateDisplay(handle: GameHandle) =
+    handle.updateLiveSettings(LiveSettingsPatch(frameRateCap = 45, scaling = ScalingMode.INTEGER))
+```
+
+`applyOverrides` 会验证合并后的计划。`launch` 异步准备 prefix 并返回句柄。管理器通过 `UmeshuHooks.onLifecycle`、`onFrame` 和 `onExit` 更新界面。实时帧率取决于计划中的控制文件，界面应检查 `updateLiveSettings` 返回的 `Result`。用户退出时调用 `handle.stop()`。管理器释放运行时实例时调用 `rt.close()`。
+
+**Prefix 管理。** `rt.prefixes.listPrefixes()` 返回各 prefix 的标识、初始化状态和大小。`getPrefix(id)` 查看单项，`discoverSaveDirs(id)` 返回可供备份的存档目录，`listLogDirs()` 枚举日志。游戏退出并备份存档后，`resetPrefix(id).getOrThrow()` 清空内容并保留空目录供下次启动初始化。`deletePrefix(id).getOrThrow()` 删除整个目录。这些方法均属于 `rt.prefixes`。
+
+## 2. Android 独立插件 APK 接入（第三方多后端游戏管理器）
+
+安装 `:plugin-android` 生成的 `io.umeshu.plugin`。调试 APK 可用于开发，发行用的 `plugin-android-release-unsigned.apk` 须先签名。管理器在自己的清单中声明服务查询，使包可见性过滤允许它发现兼容后端。
+
+```xml
+<queries>
+    <intent>
+        <action android:name="io.umeshu.action.BACKEND_PLUGIN" />
+    </intent>
+</queries>
+```
+
+以下代码从所有候选服务中选出 Umeshu。元数据属于服务，查询时须带 `GET_META_DATA`。管理器可用相同的查询结果呈现其他后端。
+
+```kotlin
+val action = "io.umeshu.action.BACKEND_PLUGIN"
+val pm = context.packageManager
+val service = pm.queryIntentServices(
+    Intent(action), PackageManager.ResolveInfoFlags.of(PackageManager.GET_META_DATA.toLong())
+).map { it.serviceInfo }.firstOrNull { s ->
+    val meta = s.metaData
+    s.packageName == "io.umeshu.plugin" &&
+        meta?.getString("io.umeshu.plugin.backend_id") == "umeshu" &&
+        meta.getInt("io.umeshu.plugin.protocol_version") == 1
+} ?: return // 交由管理器显示其他可用后端。
+val displayName = service.metaData.getString("io.umeshu.plugin.display_name") // Umeshu
+val guestArchs = service.metaData.getString("io.umeshu.plugin.guest_archs")   // x86,x64
+val bindIntent = Intent(action).setComponent(ComponentName(service.packageName, service.name))
+```
+
+接口定义位于 `android/umeshu/src/main/aidl/io/umeshu/runtime/plugin/`。仅调用独立插件的管理器可将这两个 AIDL 文件放入自己模块的同名包，并启用 `android.buildFeatures.aidl = true`。两个接口 `IUmeshuBackendService` 和 `IUmeshuBackendCallback` 均属于 `io.umeshu.runtime.plugin` 包。管理器用显式组件绑定选定服务。在 `ServiceConnection` 中将 Binder 转为接口，核验版本后注册管理器实现的 `IUmeshuBackendCallback.Stub`。回调的 `onLifecycleEvent(sessionId, stateJson)`、`onFrameStats(sessionId, snapshotJson)`、`onExit(sessionId, exitJson)` 分别用于会话状态、帧统计和退出报告。更新界面时切换到主线程。
+
+```kotlin
+// callback 是管理器持有的 IUmeshuBackendCallback.Stub 实例。
+var backend: IUmeshuBackendService? = null
+val connection = object : ServiceConnection {
+    override fun onServiceConnected(name: ComponentName, binder: IBinder) {
+        val candidate = IUmeshuBackendService.Stub.asInterface(binder)
+        if (candidate.getProtocolVersion() == 1) {
+            candidate.registerCallback(callback)
+            backend = candidate
+        }
+    }
+    override fun onServiceDisconnected(name: ComponentName) { backend = null }
+}
+val bound = context.bindService(bindIntent, connection, Context.BIND_AUTO_CREATE)
+// 在管理器解除绑定时调用 backend?.unregisterCallback(callback)，
+// 对返回 true 的绑定调用 context.unbindService(connection)。
+```
+
+`getProtocolVersion()` 返回整数。带 `Json` 后缀的方法返回 JSON 字符串，成功响应形如 `{"ok": ...}`，错误响应形如 `{"error":{"code":"...","message":"..."}}`。管理器先检查 `error`，再按方法读取 `ok` 的值。Binder 连接中断通过 Android 的 `RemoteException` 等机制报告。识别、组件安装等同步调用应在后台线程执行。
+
+| 操作 | 服务方法 |
+| --- | --- |
+| 识别后端、组件状态及设置项 | `getBackendInfoJson()`、`getDeviceCapsJson()`、`getSettingsSchemaJson()` |
+| 生成计划 | `detectGameJson(gameDirPath)`、`planLaunchJson(factsJson, settingsJson, overridesJson)`、`validatePlanJson(planJson)` |
+| 管理 prefix | `listPrefixesJson()`、`deletePrefixJson(prefixId)`、`resetPrefixJson(prefixId)` |
+| 安装组件 | `installComponentFromFileJson(componentKind, sourcePath, expectedSha256, version)`、`installComponentFromZipJson(componentKind, zipPath, expectedSha256, version)` |
+| 移除组件 | `removeComponentJson(componentKind)` |
+| 控制会话 | `getActiveSessionJson()`、`updateLiveSettingsJson(sessionId, patchJson)`、`stopSessionJson(sessionId)` |
+| 订阅事件 | `registerCallback(cb)`、`unregisterCallback(cb)` |
+
+**从服务切换到游戏窗口。** 启动前的修改使用声明式 `LaunchOverrides`。例如，`{"schema_version":1,"prefix_id":"novel-jp","scaling":"fit","frame_rate_cap":60}` 指定 prefix、缩放与初始帧率。`extra_args` 是参数数组，`env_overrides` 与 `dll_overrides` 是字符串映射。下例在规划阶段应用修改，将最终计划交给 Activity，避免重复追加参数。示例中的 `launcher` 使用 `ActivityResultContracts.StartActivityForResult()` 注册。
+
+```kotlin
+fun payload(raw: String): Any {
+    val reply = JSONObject(raw)
+    reply.optJSONObject("error")?.let { error("${it.getString("code")}: ${it.getString("message")}") }
+    return reply.get("ok")
+}
+
+// 后台线程，gameDir 是插件能读取的游戏目录。
+val facts = payload(api.detectGameJson(gameDir.absolutePath)).toString()
+val overrides = """{"schema_version":1,"prefix_id":"novel-jp","scaling":"fit"}"""
+val plan = payload(api.planLaunchJson(facts, "{}", overrides)).toString()
+payload(api.validatePlanJson(plan))
+
+// 回到 Activity 主线程后启动，并保留 sessionId 供后续控制使用。
+val sessionId = UUID.randomUUID().toString()
+val launch = Intent("io.umeshu.action.LAUNCH_GAME").setPackage(service.packageName)
+    .putExtra("io.umeshu.extra.TITLE", gameDir.name)
+    .putExtra("io.umeshu.extra.GAME_DIR", gameDir.absolutePath)
+    .putExtra("io.umeshu.extra.LAUNCH_PLAN_JSON", plan)
+    .putExtra("io.umeshu.extra.SESSION_ID", sessionId)
+    .putExtra("io.umeshu.extra.SHOW_OVERLAY", true)
+launcher.launch(launch)
+```
+
+也可交由 Activity 规划，此时传入游戏目录，以字符串 `io.umeshu.extra.SETTINGS_JSON` 和 `io.umeshu.extra.OVERRIDES_JSON` 提供设置与声明式修改，省略 `io.umeshu.extra.LAUNCH_PLAN_JSON`。运行期间向同一个 `sessionId` 调用 `updateLiveSettingsJson(sessionId, """{"frame_rate_cap":45,"scaling":"integer"}""")`。帧率值为 0 时解除限制，指定上限时可取 15 至 120。缩放支持 `fit`、`integer` 和 `stretch`。管理器可用 `stopSessionJson(sessionId)` 请求结束，读取 Activity 结果中的以下字段。
+
+| 结果 extra | 用途 |
+| --- | --- |
+| `io.umeshu.extra.RESULT_EXIT_CODE` | 整数，缺少退出码时为 `-1` |
+| `io.umeshu.extra.RESULT_ABNORMAL` | 布尔值，标记异常结束 |
+| `io.umeshu.extra.RESULT_LOG_DIR` | 字符串，记录日志目录，可能为空 |
+| `io.umeshu.extra.RESULT_SUMMARY` | 字符串，供界面展示会话摘要 |
+
+Activity 完成时，结果 Intent 同时带有 `io.umeshu.extra.SESSION_ID`。管理器可用该标识将 Activity 结果与 `onExit` 回调归入同一会话，并在收到任一退出报告时更新界面。
+
+**存储边界。** `GAME_DIR`、组件文件与 ZIP 参数均为插件进程能读取的文件系统名称。管理器应使用双方均获准访问的游戏目录，或经导入将游戏放入插件可访问的位置。管理器自己的私有目录以及仅向管理器授权的 SAF URI 均只在管理器的访问范围内。prefix 保留在插件私有 `filesDir` 下，以支持 Wine 使用的 POSIX 符号链接。管理器通过服务操作 prefix。读取结果中标识的日志仍需相应的文件访问权限。
+
+## 3. 桌面端后端插件接入（LunaBox 桌面端 · Linux 与 macOS）
+
+在目标宿主上执行 `cargo build --release -p umeshu-cli`，生成 `target/release/umeshu-backend`。管理器启动适合本机架构的程序，通过 `info` 检查 `backend_id`、`protocol_version`、`ready` 和 `missing_components`。`ready` 表示找到可执行的 Wine 与 wineserver。游戏位数与图形能力还取决于所用 Wine 构建和宿主。工具可通过 `--wine`、`--wineserver`、`--runtime-dir` 指定，也可使用 `UMESHU_WINE`、`WINESERVER`、`UMESHU_RUNTIME_DIR`。Wine 探测还支持 `WINELOADER` 和 `PATH`，macOS 另检查常见 Wine 应用目录。
+
+| CLI 命令与必需参数 | 输出与用途 |
+| --- | --- |
+| `info`、`caps`、`schema` | 后端身份与就绪状态、设备能力、设置字段定义 |
+| `detect DIR` | 游戏特征 JSON，目录是位置参数 |
+| `plan --game-dir DIR` | 输出计划。可提供 `--facts-file`、`--caps-file`、`--overrides-file`、`--runtime-dir`。设置使用 `--settings-file` 或 `--settings-json` |
+| `validate --plan-file FILE` | 验证成功返回 `{"valid":true}` |
+| `prepare --game-dir DIR --prefix-root ROOT --plan-file FILE` | 准备 prefix。`--dry-run` 输出准备报告 |
+| `launch --game-dir DIR --prefix-root ROOT` | 默认自行规划并准备。可传 `--plan-file FILE` 复用计划，或提供规划输入。两种方式都可附加 `--overrides-file`。另支持 `--log-dir`、`--skip-prepare`、`--dry-run` |
+| `prefix list --prefix-root ROOT` | 枚举游戏 prefix |
+| `prefix info`、`prefix saves`、`prefix reset`、`prefix delete` | 每项都需要 `--prefix-root ROOT --id ID`，分别查询详情、发现存档目录、重置和删除 |
+| `serve` | 常驻逐行请求服务，可用 `--prefix-root ROOT` 设置默认目录 |
+
+**Go 启动示例。** 以下函数演示一次会话控制检查。它在 `launched` 后请求 45 FPS，收到确认或控制错误后发送停止指令。游戏管理界面可在相应的用户操作时发送这两条消息。stdout 仅用于解析事件，stderr 保留给后端诊断。读取到 EOF 后还须等待进程，启动早期的错误可能仅通过 stderr 和进程退出状态报告。
+
+```go
+package backend
+
+import (
+    "context"
+    "encoding/json"
+    "errors"
+    "fmt"
+    "io"
+    "os"
+    "os/exec"
+    "strings"
+)
+
+func CheckSession(ctx context.Context, bin, gameDir, prefixRoot, planFile string) error {
+    ctx, cancel := context.WithCancel(ctx)
+    defer cancel()
+    cmd := exec.CommandContext(ctx, bin, "launch", "--game-dir", gameDir,
+        "--prefix-root", prefixRoot, "--plan-file", planFile)
+    cmd.Stderr = os.Stderr
+    in, err := cmd.StdinPipe()
+    if err != nil { return err }
+    defer in.Close()
+    out, err := cmd.StdoutPipe()
+    if err != nil { return err }
+    if err := cmd.Start(); err != nil { return err }
+
+    decoder := json.NewDecoder(out)
+    var protocolErr error
+    var exited bool
+    for {
+        var event struct {
+            Event, Report, Message string
+            LogDir string `json:"log_dir"`
+            PID int `json:"pid"`
+            ExitCode *int `json:"exit_code"`
+            Abnormal bool
+        }
+        err = decoder.Decode(&event)
+        if errors.Is(err, io.EOF) { break }
+        if err != nil { protocolErr = err; break }
+        switch event.Event {
+        case "preparing":
+            fmt.Println("日志目录", event.LogDir)
+        case "launched":
+            fmt.Println("Wine PID", event.PID)
+            _, err = fmt.Fprintln(in, `{"cmd":"set_fps","fps":45}`)
+        case "fps_updated", "control_error":
+            if event.Event == "control_error" { protocolErr = errors.New(event.Message) }
+            _, err = fmt.Fprintln(in, `{"cmd":"stop"}`)
+        case "exited":
+            exited = true
+            fmt.Println("会话报告", event.Report, "异常退出", event.Abnormal)
+            if event.ExitCode != nil { fmt.Println("退出码", *event.ExitCode) }
+        }
+        if err != nil { protocolErr = err; break }
+    }
+    if err != nil && !errors.Is(err, io.EOF) { cancel() }
+    if waitErr := cmd.Wait(); waitErr != nil { return errors.Join(protocolErr, waitErr) }
+    if protocolErr != nil { return protocolErr }
+    if !exited { return errors.New("会话缺少 exited 事件") }
+    return nil
+}
+```
+
+**Go 查询示例。** `serve` 使用 Umeshu 的 JSON-RPC 消息格式，通过 NDJSON 传输。每行包含 `id`、`method` 和可选的对象 `params`，响应携带同一 `id` 和 `ok` 或 `error`。以下函数与前例共用包和导入，发送一次查询后通过 stdin 的 EOF 结束服务。常驻客户端保留 stdin，每次发送一行并按 `id` 匹配响应。
+
+```go
+func QueryCaps(ctx context.Context, bin string) (json.RawMessage, error) {
+    cmd := exec.CommandContext(ctx, bin, "serve")
+    cmd.Stdin = strings.NewReader(`{"id":1,"method":"caps","params":{}}` + "\n")
+    cmd.Stderr = os.Stderr
+    data, err := cmd.Output()
+    if err != nil { return nil, err }
+    var reply struct {
+        ID int
+        OK json.RawMessage
+        Error *struct{ Code, Message string }
+    }
+    if err := json.Unmarshal(data, &reply); err != nil { return nil, err }
+    if reply.ID != 1 { return nil, fmt.Errorf("响应 ID %d", reply.ID) }
+    if reply.Error != nil { return nil, fmt.Errorf("%s: %s", reply.Error.Code, reply.Error.Message) }
+    return reply.OK, nil
+}
+```
+
+`serve` 接受 `info`、`caps`、`schema`、`detect`、`plan`、`validate`、`prefix.list`、`prefix.info`、`prefix.saves`、`prefix.reset`、`prefix.delete` 和 `live.set_fps`。`detect` 使用 `params.game_dir`。`plan` 可接收 `facts`、`settings`、`caps`、`overrides` 对象。`validate` 和 `live.set_fps` 接受 `plan` 或 `plan_file`。后者还需要 `fps` 以及请求中或服务启动时指定的 `prefix_root`。准备和启动游戏分别创建 `prepare` 和 `launch` 子进程。停止指令发给所属 `launch` 进程的 stdin。

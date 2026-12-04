@@ -30,6 +30,7 @@ flowchart LR
 | --- | --- |
 | `crates/umeshu-profile` | Game fingerprinting, PE bitness, translation patch detection and user settings |
 | `crates/umeshu-launch` | Combines game facts, user settings and device capabilities into a validated launch plan |
+| `crates/umeshu-cli` | Desktop backend executable `umeshu-backend` for Linux and macOS game managers |
 | `crates/umeshu-host` | Host sessions, viewport scaling and touch coordinates |
 | `crates/umeshu-protocol` | Messages between the game process and the host, with matching C headers |
 | `crates/umeshu-sync` | User-space ntsync implementation |
@@ -38,11 +39,17 @@ flowchart LR
 | `crates/umeshu-media` | Native ARM64 video decoding and color conversion |
 | `crates/umeshu-wsi` | Early shared-buffer presentation experiment, no longer in the production path |
 | `android/umeshu/` | Android runtime library `:umeshu`: Kotlin AAR, hook interfaces, JNI bridge and Vulkan presentation |
+| `android/umeshu-wine-native/` | Optional Android AAR containing the Wine Unix executables and native dependencies |
+| `apps/plugin-android/` | Standalone Android backend APK `:plugin-android` (`io.umeshu.plugin`) for third-party game managers |
 | `apps/mobile/` | Android sample app `:mobile` (`io.umeshu.mobile`), the first consumer of the runtime API |
 | `tests/` | x86 and x64 console probes and a Win32 GDI window probe |
 | `tools/` | Host verification, Android build and upstream source management scripts |
 | `upstream/` | Pinned upstream versions and patches; changes to Wine, Mesa and other components live here as patches |
 | `docs/` | Design, milestones and acceptance methods |
+
+## Plugin & Manager Integration
+
+LunaBox Mobile embeds the runtime AAR. Third-party Android managers discover and bind the standalone plugin APK. LunaBox Desktop runs `umeshu-backend` over NDJSON on Linux and macOS. [Plugin integration guide](docs/plugin-integration.md)
 
 ## Development
 

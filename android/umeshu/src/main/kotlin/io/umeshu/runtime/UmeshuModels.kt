@@ -7,21 +7,21 @@ import java.io.File
 const val PROFILE_SCHEMA_VERSION: Int = 1
 const val LAUNCH_SCHEMA_VERSION: Int = 1
 
-private fun JSONObject.optNullableString(key: String): String? =
+internal fun JSONObject.optNullableString(key: String): String? =
     if (!has(key) || isNull(key)) null else getString(key)
 
 private fun JSONObject.optStringOrDefault(key: String, default: String): String =
     optNullableString(key) ?: default
 
-private fun JSONObject.optNullableInt(key: String): Int? =
+internal fun JSONObject.optNullableInt(key: String): Int? =
     if (!has(key) || isNull(key)) null else getInt(key)
 
-private fun JSONObject.optStringList(key: String): List<String> {
+internal fun JSONObject.optStringList(key: String): List<String> {
     val arr = optJSONArray(key) ?: return emptyList()
     return List(arr.length()) { arr.getString(it) }
 }
 
-private fun JSONObject.optStringMap(key: String): Map<String, String> {
+internal fun JSONObject.optStringMap(key: String): Map<String, String> {
     val obj = optJSONObject(key) ?: return emptyMap()
     val out = LinkedHashMap<String, String>(obj.length())
     val keys = obj.keys()
@@ -32,6 +32,11 @@ private fun JSONObject.optStringMap(key: String): Map<String, String> {
         }
     }
     return out
+}
+
+internal fun <T> JSONObject.objectList(key: String, parse: (JSONObject) -> T): List<T> {
+    val array = optJSONArray(key) ?: return emptyList()
+    return List(array.length()) { parse(array.getJSONObject(it)) }
 }
 
 private fun listToJson(list: List<String>): JSONArray =
@@ -288,6 +293,17 @@ data class DisplayCaps(
     val refreshMhz: Int = 60_000,
     val densityDpi: Int = 0,
 ) {
+    companion object {
+        fun fromJson(obj: JSONObject): DisplayCaps = DisplayCaps(
+            widthPx = obj.optInt("width_px", 0),
+            heightPx = obj.optInt("height_px", 0),
+            refreshMhz = obj.optInt("refresh_mhz", 60_000),
+            densityDpi = obj.optInt("density_dpi", 0),
+        )
+
+        fun fromJson(json: String): DisplayCaps = fromJson(JSONObject(json))
+    }
+
     fun toJson(): JSONObject = JSONObject()
         .put("width_px", widthPx)
         .put("height_px", heightPx)
@@ -306,6 +322,22 @@ data class AvailableComponents(
     val fexWow64: Boolean = false,
     val fexArm64ec: Boolean = false,
 ) {
+    companion object {
+        fun fromJson(obj: JSONObject): AvailableComponents = AvailableComponents(
+            wineAndroid = obj.optBoolean("wine_android", false),
+            wineAAudio = obj.optBoolean("wine_aaudio", false),
+            cncDdraw = obj.optBoolean("cnc_ddraw", false),
+            dxvkX86 = obj.optBoolean("dxvk_x86", false),
+            dxvkX64 = obj.optBoolean("dxvk_x64", false),
+            turnip = obj.optBoolean("turnip", false),
+            vkLoader = obj.optBoolean("vk_loader", false),
+            fexWow64 = obj.optBoolean("fex_wow64", false),
+            fexArm64ec = obj.optBoolean("fex_arm64ec", false),
+        )
+
+        fun fromJson(json: String): AvailableComponents = fromJson(JSONObject(json))
+    }
+
     fun toJson(): JSONObject = JSONObject()
         .put("wine_android", wineAndroid)
         .put("wine_aaudio", wineAAudio)
@@ -325,6 +357,18 @@ data class VulkanCaps(
     val shaderInt64: Boolean = false,
     val externalMemoryAhb: Boolean = false,
 ) {
+    companion object {
+        fun fromJson(obj: JSONObject): VulkanCaps = VulkanCaps(
+            deviceName = obj.optStringOrDefault("device_name", ""),
+            apiVersion = obj.optLong("api_version", 0L) and 0xffffffffL,
+            driverVersion = obj.optLong("driver_version", 0L) and 0xffffffffL,
+            shaderInt64 = obj.optBoolean("shader_int64", false),
+            externalMemoryAhb = obj.optBoolean("external_memory_ahb", false),
+        )
+
+        fun fromJson(json: String): VulkanCaps = fromJson(JSONObject(json))
+    }
+
     fun toJson(): JSONObject = JSONObject()
         .put("device_name", deviceName)
         .put("api_version", apiVersion and 0xffffffffL)
@@ -339,6 +383,17 @@ data class SystemFontInfo(
     val families: List<String> = emptyList(),
     val isLatinFallback: Boolean = false,
 ) {
+    companion object {
+        fun fromJson(obj: JSONObject): SystemFontInfo = SystemFontInfo(
+            path = obj.getString("path"),
+            fileName = obj.getString("file_name"),
+            families = obj.optStringList("families"),
+            isLatinFallback = obj.optBoolean("is_latin_fallback", false),
+        )
+
+        fun fromJson(json: String): SystemFontInfo = fromJson(JSONObject(json))
+    }
+
     fun toJson(): JSONObject = JSONObject()
         .put("path", path)
         .put("file_name", fileName)
@@ -361,6 +416,26 @@ data class DeviceCaps(
     val turnipVulkan: VulkanCaps? = null,
     val systemFonts: List<SystemFontInfo> = emptyList(),
 ) {
+    companion object {
+        fun fromJson(obj: JSONObject): DeviceCaps = DeviceCaps(
+            schemaVersion = obj.optInt("schema_version", LAUNCH_SCHEMA_VERSION),
+            platform = obj.optStringOrDefault("platform", "android"),
+            hostArch = obj.optStringOrDefault("host_arch", "aarch64"),
+            socModel = obj.optStringOrDefault("soc_model", ""),
+            gpu = obj.optStringOrDefault("gpu", ""),
+            apiLevel = obj.optInt("api_level", 0),
+            pageSize = obj.optLong("page_size", 4096L),
+            kgslAccessible = obj.optBoolean("kgsl_accessible", false),
+            display = obj.optJSONObject("display")?.let(DisplayCaps::fromJson) ?: DisplayCaps(),
+            availableComponents = obj.optJSONObject("available_components")?.let(AvailableComponents::fromJson) ?: AvailableComponents(),
+            systemVulkan = obj.optJSONObject("system_vulkan")?.let(VulkanCaps::fromJson),
+            turnipVulkan = obj.optJSONObject("turnip_vulkan")?.let(VulkanCaps::fromJson),
+            systemFonts = obj.objectList("system_fonts", SystemFontInfo::fromJson),
+        )
+
+        fun fromJson(json: String): DeviceCaps = fromJson(JSONObject(json))
+    }
+
     fun toJson(): JSONObject = JSONObject().apply {
         put("schema_version", schemaVersion)
         put("platform", platform)
@@ -641,6 +716,8 @@ data class SettingOption(
     val value: String,
     val label: String,
 ) {
+    fun toJson(): JSONObject = JSONObject().put("value", value).put("label", label)
+
     companion object {
         fun fromJson(obj: JSONObject): SettingOption = SettingOption(
             value = obj.getString("value"),
@@ -659,6 +736,16 @@ data class SettingFieldSchema(
     val requiresRestart: Boolean = true,
     val description: String = "",
 ) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("key", key)
+        .put("group", group)
+        .put("label", label)
+        .put("field_type", fieldType)
+        .put("options", JSONArray(options.map { it.toJson() }))
+        .put("default_value", JSONObject.wrap(defaultValue) ?: JSONObject.NULL)
+        .put("requires_restart", requiresRestart)
+        .put("description", description)
+
     companion object {
         fun fromJson(obj: JSONObject): SettingFieldSchema {
             val optArr = obj.optJSONArray("options")
@@ -690,6 +777,10 @@ data class SettingsSchema(
     val schemaVersion: Int,
     val fields: List<SettingFieldSchema>,
 ) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("schema_version", schemaVersion)
+        .put("fields", JSONArray(fields.map { it.toJson() }))
+
     companion object {
         fun fromJson(obj: JSONObject): SettingsSchema {
             val arr = obj.optJSONArray("fields")
@@ -717,7 +808,20 @@ data class SettingsSchema(
 data class LiveSettingsPatch(
     val frameRateCap: Int? = null,
     val scaling: ScalingMode? = null,
-)
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("frame_rate_cap", frameRateCap ?: JSONObject.NULL)
+        .put("scaling", scaling?.wire ?: JSONObject.NULL)
+
+    companion object {
+        fun fromJson(obj: JSONObject): LiveSettingsPatch = LiveSettingsPatch(
+            frameRateCap = obj.optNullableInt("frame_rate_cap"),
+            scaling = obj.optNullableString("scaling")?.let(ScalingMode::fromWire),
+        )
+
+        fun fromJson(json: String): LiveSettingsPatch = fromJson(JSONObject(json))
+    }
+}
 
 sealed class GameState {
     object Idle : GameState()
@@ -740,4 +844,16 @@ sealed class GameState {
         val error: String,
         val logDir: File?,
     ) : GameState()
+
+    fun toJson(): JSONObject = when (this) {
+        Idle -> JSONObject().put("type", "idle")
+        is Preparing -> JSONObject().put("type", "preparing").put("message", message)
+        is Running -> JSONObject().put("type", "running").put("title", title)
+            .put("plan", plan.toJson()).put("wine_pid", winePid).put("socket_path", socketPath)
+        is Exited -> JSONObject().put("type", "exited").put("title", title)
+            .put("exit_code", exitCode ?: JSONObject.NULL).put("abnormal", abnormal)
+            .put("summary", summary).put("log_dir", logDir?.path ?: JSONObject.NULL)
+        is Failed -> JSONObject().put("type", "failed").put("title", title)
+            .put("error", error).put("log_dir", logDir?.path ?: JSONObject.NULL)
+    }
 }

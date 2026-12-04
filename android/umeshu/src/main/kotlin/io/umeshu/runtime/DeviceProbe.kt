@@ -11,15 +11,19 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.RandomAccessFile
+import java.nio.file.Files
 
-internal class StagedRuntime(private val context: Context) {
-    val nativeDir = File(context.applicationInfo.nativeLibraryDir)
-    val wineDir = File(context.filesDir, "wine")
-    val fexDir = File(context.filesDir, "fex")
-    val turnipDir = File(context.filesDir, "turnip")
-    val runtimeDir = File(context.filesDir, "runtime")
-    val fontsDir = File(context.filesDir, "fonts")
-    private val roots = listOf(nativeDir, wineDir, fexDir, turnipDir)
+internal class StagedRuntime(
+    private val context: Context,
+    config: UmeshuRuntimeConfig = UmeshuRuntimeConfig.default(context),
+) {
+    val nativeDir = config.nativeLibraryDir
+    val wineDir = config.wineDir
+    val fexDir = config.fexDir
+    val turnipDir = config.turnipDir
+    val runtimeDir = config.runtimeDir
+    val fontsDir = config.fontsDir
+    private val roots = listOf(fexDir, nativeDir, wineDir, turnipDir)
     val allFiles: List<File> get() = files
     val wineAndroidPresent get() = driverPresent("wineandroid")
     val wineAAudioPresent get() = driverPresent("wineaaudio")
@@ -31,7 +35,7 @@ internal class StagedRuntime(private val context: Context) {
     val umeshuMediaLib get() = File(nativeDir, "libumeshu_media.so").takeIf { it.isFile }
 
     private fun driverPresent(name: String): Boolean = File(nativeDir, "libwine_$name.so").isFile ||
-        wineDir.walkTopDown().any { it.name == "$name.so" && it.isFile }
+        wineDir.walkTopDown().onEnter { !Files.isSymbolicLink(it.toPath()) }.any { it.name == "$name.so" && it.isFile }
 
     private fun extractAsset(asset: String, target: File): File? {
         val input = try { context.assets.open(asset) } catch (_: java.io.FileNotFoundException) { return null }
@@ -51,26 +55,27 @@ internal class StagedRuntime(private val context: Context) {
         require(arch == "x86" || arch == "x64") { "Unsupported probe architecture $arch" }
         val name = "gdi_probe_$arch.exe"
         val target = File(runtimeDir, "probes/$name")
-        return extractAsset("probes/$name", target) ?: listOf(target, File(context.filesDir, "runtime-probes/$name"))
-            .firstOrNull { it.isFile }
+        return extractAsset("probes/$name", target) ?: target.takeIf { it.isFile }
+            ?: File(runtimeDir.parentFile, "runtime-probes/$name").takeIf { it.isFile }
     }
 
-    fun ensureCncDdraw(): File? {
+    fun findCncDdraw(): File? {
         val target = File(runtimeDir, "ddraw.dll")
         if (target.isFile) return target
         val builtins = File(wineDir, "lib/wine")
-        return sequenceOf(runtimeDir, wineDir).flatMap { dir -> dir.walkTopDown().onEnter { it != builtins } }
-            .firstOrNull { it.name.equals("ddraw.dll", ignoreCase = true) && it.isFile }
-            ?: extractAsset("runtime/ddraw.dll", target)
+        val excluded = listOf(builtins, File(runtimeDir, "probes"), File(runtimeDir, "dxvk"), File(runtimeDir, "midi"))
+        return sequenceOf(runtimeDir, wineDir).flatMap { dir ->
+            dir.walkTopDown().onEnter { it !in excluded && !Files.isSymbolicLink(it.toPath()) }
+        }.firstOrNull { it.name.equals("ddraw.dll", ignoreCase = true) && it.isFile }
     }
+
+    fun ensureCncDdraw(): File? = findCncDdraw() ?: extractAsset("runtime/ddraw.dll", File(runtimeDir, "ddraw.dll"))
 
     fun ensureMidiSoundfont(): File? {
         val name = "FluidR3Mono_GM.sf3"
         val target = File(runtimeDir, "midi/2.312/$name")
-        // A smaller APK may omit MIDI after an update. Only reuse the file
-        // when the current package still supplies the bank.
-        if (target.isFile) return target.takeIf { name in context.assets.list("runtime/midi").orEmpty() }
-        return extractAsset("runtime/midi/$name", target)
+        return listOf(target, File(runtimeDir, "midi/$name")).firstOrNull { it.isFile }
+            ?: extractAsset("runtime/midi/$name", target)
     }
 
     fun ensureDxvk(arch: String): Map<String, File> {
@@ -94,14 +99,20 @@ internal class StagedRuntime(private val context: Context) {
         val DXVK_DLLS = DXVK_CORE_DLLS + "d3d10core.dll"
     }
 
-    val files by lazy { roots.flatMap { root -> root.walkTopDown().filter { it.isFile }.toList() } }
-    fun find(vararg names: String): File? = names.firstNotNullOfOrNull { name -> files.find { it.name == name } }
+    val files by lazy {
+        roots.flatMap { root ->
+            root.walkTopDown().onEnter { !Files.isSymbolicLink(it.toPath()) }.filter { it.isFile }.toList()
+        }
+    }
+    fun find(vararg names: String): File? = names.firstNotNullOfOrNull { name ->
+        File(fexDir, name).takeIf { it.name == name && it.isFile } ?: files.find { it.name == name }
+    }
     private fun launcher(vararg names: String): File? = listOf(nativeDir, File(wineDir, "bin")).firstNotNullOfOrNull { dir ->
         names.map { File(dir, it) }.firstOrNull { it.isFile }
     }
     val wine = launcher("wine", "libwine_unix.so", "libwine.so")
     val wineserver = launcher("wineserver", "libwineserver.so")
-    val turnip = listOf(nativeDir, File(context.filesDir, "turnip")).firstNotNullOfOrNull { dir ->
+    val turnip = listOf(turnipDir, nativeDir).firstNotNullOfOrNull { dir ->
         listOf("libvulkan_freedreno.so", "libvulkan_turnip.so").map { File(dir, it) }.firstOrNull { it.isFile }
     }
     val vkLoader = File(nativeDir, "libumeshu_vk_loader.so").takeIf { it.isFile }
@@ -135,8 +146,9 @@ object DeviceProbe {
         )
     }
 
-    fun collect(context: Context): JSONObject {
-        val staged = StagedRuntime(context)
+    @JvmOverloads
+    fun collect(context: Context, config: UmeshuRuntimeConfig = UmeshuRuntimeConfig.default(context)): JSONObject {
+        val staged = StagedRuntime(context, config)
         val system = probeVulkanJson(null)
         val pageSize = runCatching { Os.sysconf(OsConstants._SC_PAGESIZE) }.getOrDefault(-1L)
         return JSONObject().apply {
@@ -169,8 +181,9 @@ object DeviceProbe {
         }
     }
 
-    fun collectDeviceCaps(context: Context): DeviceCaps {
-        val staged = StagedRuntime(context)
+    @JvmOverloads
+    fun collectDeviceCaps(context: Context, config: UmeshuRuntimeConfig = UmeshuRuntimeConfig.default(context)): DeviceCaps {
+        val staged = StagedRuntime(context, config)
         val systemJson = probeVulkanJson(null)
         val turnipJson = staged.turnip?.let { probeVulkanJson(it.path) }
         val primaryAbi = Build.SUPPORTED_ABIS.firstOrNull().orEmpty()

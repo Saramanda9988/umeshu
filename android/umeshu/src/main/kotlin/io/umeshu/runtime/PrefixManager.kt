@@ -12,15 +12,15 @@ import java.util.concurrent.TimeUnit
 
 internal class PrefixManager(
     private val context: Context,
+    private val config: UmeshuRuntimeConfig = UmeshuRuntimeConfig.default(context),
     private val checkCancelled: () -> Unit = {},
 ) {
-    private val staged get() = StagedRuntime(context)
+    constructor(context: Context, checkCancelled: () -> Unit) :
+        this(context, UmeshuRuntimeConfig.default(context), checkCancelled)
 
-    fun prefixDir(id: String): File {
-        val name = id.replace(Regex("[^a-zA-Z0-9._-]"), "")
-            .takeUnless { it.isEmpty() || it == "." || it == ".." }
-        return File(File(context.filesDir, "prefixes"), name ?: "default")
-    }
+    private val staged get() = StagedRuntime(context, config)
+
+    fun prefixDir(id: String): File = DefaultPrefixStore(config).prefixDir(id)
 
     fun buildWineEnv(
         prefix: File,
@@ -35,7 +35,7 @@ internal class PrefixManager(
             runtime.find("libarm64ecfex.dll")?.parentFile,
             modules,
             File(prefix, "umeshu-overrides").takeIf { it.isDirectory },
-        ).distinct()
+        )
 
         return buildMap {
             put("WINEPREFIX", prefix.path)
@@ -46,9 +46,9 @@ internal class PrefixManager(
             runtime.ensureMidiSoundfont()?.let { put("UMESHU_MIDI_SOUNDFONT", it.path) }
             put("WINE_DATA_DIR", File(runtime.wineDir, "share/wine").path)
             put("LD_LIBRARY_PATH", "${runtime.nativeDir}:${File(runtime.wineDir, "lib")}")
-            put("WINEDLLPATH", dllPath.joinToString(":"))
-            put("TMPDIR", context.cacheDir.path)
-            put("HOME", context.filesDir.path)
+            put("WINEDLLPATH", dllPath.distinct().joinToString(":"))
+            put("TMPDIR", config.cacheDir.path)
+            put("HOME", config.homeDir.path)
 
             if (plan.useTurnip) {
                 val turnip = runtime.turnip
@@ -64,6 +64,10 @@ internal class PrefixManager(
             }
 
             putAll(plan.env)
+            if (config.extraDllSearchDirs.isNotEmpty()) {
+                val paths = getValue("WINEDLLPATH").split(File.pathSeparator) + config.extraDllSearchDirs.map { it.path }
+                put("WINEDLLPATH", paths.filter(String::isNotEmpty).distinct().joinToString(File.pathSeparator))
+            }
 
             if (socketPath != null) {
                 put("UMESHU_HOST_SOCKET", socketPath)
@@ -81,6 +85,7 @@ internal class PrefixManager(
     ): Result<Unit> = runCatching {
         checkCancelled()
         val runtime = staged
+        Files.createDirectories(config.cacheDir.toPath())
         Files.createDirectories(prefix.toPath())
         Files.createDirectories(logDir.toPath())
 
