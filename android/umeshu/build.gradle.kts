@@ -16,6 +16,7 @@ android {
     kotlinOptions { jvmTarget = "17" }
     defaultConfig {
         minSdk = 33
+        consumerProguardFiles("consumer-rules.pro")
         ndk { abiFilters += "arm64-v8a" }
         externalNativeBuild { cmake { arguments += "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON" } }
     }
