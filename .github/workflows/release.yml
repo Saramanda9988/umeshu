@@ -125,7 +125,7 @@ jobs:
 
           version_code = max(1, version_code)
           tag = f"v{version}"
-          release_title = f'Umeshu {tag} "{codename}"'
+          release_title = f"{codename} {tag}"
 
           outputs = {
               "channel": channel,
@@ -1137,40 +1137,19 @@ jobs:
           (out / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8")
 
           # 6. Release notes
-          channel_label = "Beta 预发布版" if channel == "beta" else "正式版"
-          wine_pe_line = (
-              f"   - `umeshu-wine-pe-{tag}-arm64-v8a.zip`（直接供 `RuntimeComponentManager.installZipArchive` 安装）与 `.tar.xz`"
-              if has_wine_pe
-              else "   - ⚠️ 本次构建使用 `build_wine=false` 且未命中 Wine PE 缓存，未附带 `umeshu-wine-pe-*`；如需完整 Wine PE 包，请勾选 `build_wine=true` 重跑一次。"
-          )
+          channel_label = "Beta" if channel == "beta" else "Stable"
           notes_lines = [
               f"## {release_title}",
               "",
-              f"- **发布通道**：{channel_label}（代号 **`{codename}`**）",
-              f"- **版本号**：`{version}`（Tag：`{tag}`）",
-              f"- **上游版本**：Wine `{versions['wine']['version']}` · FEX `{versions['fex']['version']}` · DXVK `{versions['dxvk']['version']}` · cnc-ddraw `{versions['cnc-ddraw']['version']}` · Mesa Turnip `{versions['mesa']['version']}` · FFmpeg `{versions['ffmpeg']['version']}`",
-              "",
-              "### 按场景选择下载",
-              "",
-              "1. **LunaBox 手机端 / Flutter AAR 接入**",
-              f"   - `umeshu-maven-repo-{tag}.tar.gz`：解压后设置 `UMESHU_MAVEN_REPO=<目录>` 即可编译（`bindings/flutter/umeshu` 会自动从 `maven-metadata.xml` 识别版本 `{version}`）。",
-              f"   - `umeshu-runtime-{tag}.aar`、`umeshu-wine-native-{tag}.aar`：对应独立 AAR 文件。",
-              f"   - 配套运行时组件：见下方 `umeshu-manifest-{tag}.json`（含 SHA-256 与下载地址）。",
-              "2. **第三方 Android 游戏管理器（独立插件 APK）**",
-              f"   - `umeshu-plugin-{tag}-arm64-v8a-debug.apk`（测试直接安装）或 `umeshu-plugin-{tag}-arm64-v8a-release-unsigned.apk`（自签分发）。",
-              "3. **Android 真机体验（独立示例 App）**",
-              f"   - `umeshu-mobile-{tag}-arm64-v8a-debug.apk` / `release-unsigned.apk`。",
-              "4. **外置运行时组件（`RuntimeComponentManager` / 手动导入）**",
-              wine_pe_line,
-              f"   - `umeshu-fex-wow64-{tag}.dll`（x86）/ `umeshu-fex-arm64ec-{tag}.dll`（x64）",
-              f"   - `umeshu-dxvk-{tag}-x32.zip` / `umeshu-dxvk-{tag}-x64.zip`",
-              f"   - `umeshu-cnc-ddraw-{tag}-x86.dll`、`umeshu-turnip-{tag}-arm64-v8a.so`、`umeshu-midi-soundfont-{tag}.sf3`",
-              f"   - `umeshu-manifest-{tag}.json`（标准 `RuntimeManifest` v1 清单）",
-              "5. **桌面端后端插件（LunaBox 桌面端）**",
-              f"   - `umeshu-backend-{tag}-linux-x86_64.tar.gz`",
-              f"   - `umeshu-backend-{tag}-macos-arm64.tar.gz`",
-              "",
+              f"- **Channel**: {channel_label} (`{codename}`)",
+              f"- **Version**: `{version}` (Tag: `{tag}`)",
+              f"- **Upstream**: Wine `{versions['wine']['version']}` · FEX `{versions['fex']['version']}` · DXVK `{versions['dxvk']['version']}` · cnc-ddraw `{versions['cnc-ddraw']['version']}` · Mesa Turnip `{versions['mesa']['version']}` · FFmpeg `{versions['ffmpeg']['version']}`",
           ]
+          if not has_wine_pe:
+              notes_lines.append(
+                  "- **Note**: Built with `build_wine=false` and no cached Wine PE archive; `umeshu-wine-pe-*` is omitted."
+              )
+          notes_lines.append("")
           Path("target/release-notes.md").write_text("\n".join(notes_lines), encoding="utf-8")
           print("Assembled assets:")
           for asset in sorted(out.iterdir()):
