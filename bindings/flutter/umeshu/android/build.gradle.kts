@@ -72,7 +72,7 @@ kotlin {
 }
 
 dependencies {
-    implementation("io.umeshu:umeshu-runtime:$umeshuVersion")
+    api("io.umeshu:umeshu-runtime:$umeshuVersion")
     implementation("io.umeshu:umeshu-wine-native:$umeshuVersion")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
 }

@@ -79,7 +79,7 @@ private fun existingFile(path: String): File {
 }
 
 class UmeshuPlugin : FlutterPlugin, ActivityAware, PluginRegistry.ActivityResultListener,
-    UmeshuHostApi, UmeshuSessionListener {
+    UmeshuHostApi {
 
     companion object {
         private const val LAUNCH_REQUEST = 0x554D
@@ -119,11 +119,11 @@ class UmeshuPlugin : FlutterPlugin, ActivityAware, PluginRegistry.ActivityResult
         eventScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         events = UmeshuEventsApi(binding.binaryMessenger)
         UmeshuHostApi.setUp(binding.binaryMessenger, this)
-        UmeshuSessions.addListener(this)
+        UmeshuSessions.addListener(sessionListener)
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
-        UmeshuSessions.removeListener(this)
+        UmeshuSessions.removeListener(sessionListener)
         eventScope.cancel()
         UmeshuHostApi.setUp(binding.binaryMessenger, null)
         onDetachedFromActivity()
@@ -278,38 +278,40 @@ class UmeshuPlugin : FlutterPlugin, ActivityAware, PluginRegistry.ActivityResult
         }
     }
 
-    override fun onLifecycle(sessionId: String, state: GameState) {
-        val payload = JSONObject()
-        val name = when (state) {
-            GameState.Idle -> "idle"
-            is GameState.Preparing -> {
-                payload.put("message", state.message)
-                "preparing"
+    private val sessionListener = object : UmeshuSessionListener {
+        override fun onLifecycle(sessionId: String, state: GameState) {
+            val payload = JSONObject()
+            val name = when (state) {
+                GameState.Idle -> "idle"
+                is GameState.Preparing -> {
+                    payload.put("message", state.message)
+                    "preparing"
+                }
+                is GameState.Running -> {
+                    payload.put("wine_pid", state.winePid)
+                    "running"
+                }
+                is GameState.Exited -> {
+                    payload.put("message", state.summary)
+                    "exited"
+                }
+                is GameState.Failed -> {
+                    payload.put("message", state.error)
+                    "failed"
+                }
             }
-            is GameState.Running -> {
-                payload.put("wine_pid", state.winePid)
-                "running"
-            }
-            is GameState.Exited -> {
-                payload.put("message", state.summary)
-                "exited"
-            }
-            is GameState.Failed -> {
-                payload.put("message", state.error)
-                "failed"
-            }
+            emit("lifecycle", sessionId, payload.put("state", name))
         }
-        emit("lifecycle", sessionId, payload.put("state", name))
-    }
 
-    override fun onFrame(sessionId: String, snapshot: SurfaceSnapshot) {
-        emit("frame", sessionId, JSONObject().put("frame", snapshot.frame)
-            .put("width", snapshot.width).put("height", snapshot.height)
-            .put("content_width", snapshot.contentWidth).put("content_height", snapshot.contentHeight)
-            .put("scaling", snapshot.scalingMode.wire))
-    }
+        override fun onFrame(sessionId: String, snapshot: SurfaceSnapshot) {
+            emit("frame", sessionId, JSONObject().put("frame", snapshot.frame)
+                .put("width", snapshot.width).put("height", snapshot.height)
+                .put("content_width", snapshot.contentWidth).put("content_height", snapshot.contentHeight)
+                .put("scaling", snapshot.scalingMode.wire))
+        }
 
-    override fun onExit(sessionId: String, result: UmeshuSessionResult) {
-        emit("exit", sessionId, JSONObject().put("result", result.toJson()))
+        override fun onExit(sessionId: String, result: UmeshuSessionResult) {
+            emit("exit", sessionId, JSONObject().put("result", result.toJson()))
+        }
     }
 }
