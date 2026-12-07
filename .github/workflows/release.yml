@@ -1,27 +1,47 @@
-name: Android (arm64-v8a)
+name: Release (Sea / Umi)
 
 on:
   workflow_dispatch:
     inputs:
+      channel:
+        description: "Release channel: beta (codename Sea) or stable (codename Umi)"
+        type: choice
+        default: beta
+        options:
+          - beta
+          - stable
+      version:
+        description: "SemVer version (e.g. 0.1.0-beta.1 for Sea, 0.1.0 for Umi; optional leading v)"
+        type: string
+        required: true
+        default: "0.1.0-beta.1"
       build_fex:
-        description: "Build FEX PE translators (libwow64fex.dll, libarm64ecfex.dll)"
+        description: "Build / include FEX PE translators (libwow64fex.dll, libarm64ecfex.dll)"
         type: boolean
         default: true
       build_wine:
-        description: "Build Android Bionic Wine arm64-v8a runtime (long build)"
+        description: "Build Android Bionic Wine arm64-v8a runtime from scratch (long build; false reuses cache)"
         type: boolean
         default: false
+      publish_release:
+        description: "Create/update the GitHub Release and attach deliverables"
+        type: boolean
+        default: true
       llvm_mingw_tag:
         description: "Optional mstorsjo/llvm-mingw release tag (leave empty for latest)"
         type: string
         default: ""
+  push:
+    tags:
+      - "v*-beta*"
+      - "v[0-9]+.[0-9]+.[0-9]+"
 
 permissions:
   contents: read
 
 concurrency:
-  group: android-${{ github.ref }}
-  cancel-in-progress: true
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   ANDROID_COMPILE_SDK: "35"
@@ -30,8 +50,105 @@ env:
   ANDROID_CMAKE_VERSION: "3.22.1"
 
 jobs:
+  prepare:
+    name: Resolve release metadata
+    runs-on: ubuntu-24.04
+    outputs:
+      channel: ${{ steps.meta.outputs.channel }}
+      codename: ${{ steps.meta.outputs.codename }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      release_title: ${{ steps.meta.outputs.release_title }}
+      version_code: ${{ steps.meta.outputs.version_code }}
+      build_fex: ${{ steps.meta.outputs.build_fex }}
+      build_wine: ${{ steps.meta.outputs.build_wine }}
+      publish_release: ${{ steps.meta.outputs.publish_release }}
+      llvm_mingw_tag: ${{ steps.meta.outputs.llvm_mingw_tag }}
+    steps:
+      - name: Validate channel, codename and SemVer
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_BUILD_FEX: ${{ inputs.build_fex }}
+          INPUT_BUILD_WINE: ${{ inputs.build_wine }}
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          INPUT_LLVM_MINGW_TAG: ${{ inputs.llvm_mingw_tag }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+
+          event = os.environ["EVENT_NAME"]
+          if event == "push":
+              raw_version = os.environ["REF_NAME"].strip()
+              channel = "beta" if "-beta" in raw_version else "stable"
+              build_fex = "true"
+              build_wine = "false"
+              publish_release = "true"
+              llvm_mingw_tag = ""
+          else:
+              channel = os.environ["INPUT_CHANNEL"].strip()
+              raw_version = os.environ["INPUT_VERSION"].strip()
+              build_fex = os.environ["INPUT_BUILD_FEX"].strip().lower()
+              build_wine = os.environ["INPUT_BUILD_WINE"].strip().lower()
+              publish_release = os.environ["INPUT_PUBLISH_RELEASE"].strip().lower()
+              llvm_mingw_tag = os.environ["INPUT_LLVM_MINGW_TAG"].strip()
+
+          version = raw_version[1:] if raw_version.startswith("v") else raw_version
+          if channel == "beta":
+              match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)-beta(?:\.(\d+))?", version)
+              if not match:
+                  raise SystemExit(
+                      f"Beta (Sea) release version must match X.Y.Z-beta.N (got {raw_version!r})"
+                  )
+              major, minor, patch = (int(match.group(i)) for i in (1, 2, 3))
+              beta_num = int(match.group(4)) if match.group(4) is not None else 1
+              codename = "Sea"
+              prerelease = "true"
+              version_code = major * 10_000_000 + minor * 100_000 + patch * 1_000 + min(beta_num, 998)
+          elif channel == "stable":
+              match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", version)
+              if not match:
+                  raise SystemExit(
+                      f"Stable (Umi) release version must match X.Y.Z without pre-release suffix (got {raw_version!r})"
+                  )
+              major, minor, patch = (int(match.group(i)) for i in (1, 2, 3))
+              codename = "Umi"
+              prerelease = "false"
+              version_code = major * 10_000_000 + minor * 100_000 + patch * 1_000 + 999
+          else:
+              raise SystemExit(f"Unsupported channel: {channel!r}")
+
+          version_code = max(1, version_code)
+          tag = f"v{version}"
+          release_title = f'Umeshu {tag} "{codename}"'
+
+          outputs = {
+              "channel": channel,
+              "codename": codename,
+              "prerelease": prerelease,
+              "version": version,
+              "tag": tag,
+              "release_title": release_title,
+              "version_code": str(version_code),
+              "build_fex": build_fex,
+              "build_wine": build_wine,
+              "publish_release": publish_release,
+              "llvm_mingw_tag": llvm_mingw_tag,
+          }
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              for key, value in outputs.items():
+                  fh.write(f"{key}={value}\n")
+                  print(f"{key}={value}")
+          PY
+
   pe-probes:
     name: Build PE probes (x86 & x64) and cnc-ddraw (x86)
+    needs: [prepare]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -82,6 +199,7 @@ jobs:
 
   dxvk-pe:
     name: Build DXVK DLLs (x32 & x64)
+    needs: [prepare]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -121,6 +239,7 @@ jobs:
 
   turnip-arm64:
     name: Build Mesa Turnip Vulkan driver (arm64-v8a)
+    needs: [prepare]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -168,6 +287,7 @@ jobs:
 
   rust-host-arm64:
     name: Build umeshu-host (arm64-v8a)
+    needs: [prepare]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -219,24 +339,80 @@ jobs:
             android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_media.so
           if-no-files-found: error
 
-  fex-pe-arm64:
-    name: Build FEX PE DLLs (WoW64 & ARM64EC)
-    runs-on: ubuntu-24.04
-    if: ${{ inputs.build_fex }}
+  desktop-backend:
+    name: Build desktop backend (${{ matrix.target }})
+    needs: [prepare]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: linux-x86_64
+          - os: macos-15
+            target: macos-arm64
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install Rust toolchain
+        run: |
+          rustup update stable
+          rustup default stable
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/release/
+          key: ${{ runner.os }}-cargo-desktop-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-desktop-
+
+      - name: Build umeshu-backend (${{ matrix.target }})
+        run: |
+          cargo build --release --locked -p umeshu-cli --bin umeshu-backend
+          mkdir -p target/desktop-release
+          tar -C target/release -czf "target/desktop-release/umeshu-backend-${{ needs.prepare.outputs.tag }}-${{ matrix.target }}.tar.gz" umeshu-backend
+          ls -lh target/desktop-release/
+
+      - name: Upload desktop backend (${{ matrix.target }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: umeshu-desktop-${{ matrix.target }}
+          path: target/desktop-release/*.tar.gz
+          if-no-files-found: error
+
+  fex-pe-arm64:
+    name: Build FEX PE DLLs (WoW64 & ARM64EC)
+    needs: [prepare]
+    runs-on: ubuntu-24.04
+    if: ${{ needs.prepare.outputs.build_fex == 'true' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache FEX PE DLLs
+        id: fex-cache
+        uses: actions/cache@v4
+        with:
+          path: target/android-artifacts/fex
+          key: fex-pe-${{ hashFiles('upstream/versions.toml', 'upstream/fex/patches/**', 'tools/build_android.py') }}
+
       - name: Install build tools
+        if: steps.fex-cache.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake ninja-build xz-utils curl jq
 
       - name: Resolve llvm-mingw release
+        if: steps.fex-cache.outputs.cache-hit != 'true'
         id: mingw
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="${{ inputs.llvm_mingw_tag }}"
+          TAG="${{ needs.prepare.outputs.llvm_mingw_tag }}"
           if [ -n "${TAG}" ]; then
             API="https://api.github.com/repos/mstorsjo/llvm-mingw/releases/tags/${TAG}"
           else
@@ -250,6 +426,7 @@ jobs:
           echo "url=${URL}" >> "${GITHUB_OUTPUT}"
 
       - name: Cache llvm-mingw
+        if: steps.fex-cache.outputs.cache-hit != 'true'
         id: mingw-cache
         uses: actions/cache@v4
         with:
@@ -257,12 +434,13 @@ jobs:
           key: llvm-mingw-${{ steps.mingw.outputs.tag }}-x86_64
 
       - name: Download llvm-mingw
-        if: steps.mingw-cache.outputs.cache-hit != 'true'
+        if: steps.fex-cache.outputs.cache-hit != 'true' && steps.mingw-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p /tmp/llvm-mingw
           curl -fsSL "${{ steps.mingw.outputs.url }}" | tar -xJf - --strip-components=1 -C /tmp/llvm-mingw
 
       - name: Fetch pinned FEX source and build WoW64 + ARM64EC DLLs
+        if: steps.fex-cache.outputs.cache-hit != 'true'
         env:
           LLVM_MINGW: /tmp/llvm-mingw
         run: |
@@ -287,8 +465,9 @@ jobs:
 
   wine-android-arm64:
     name: Build Android Bionic Wine (arm64-v8a)
+    needs: [prepare]
     runs-on: ubuntu-24.04
-    if: ${{ inputs.build_wine }}
+    if: ${{ needs.prepare.outputs.build_wine == 'true' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -316,7 +495,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="${{ inputs.llvm_mingw_tag }}"
+          TAG="${{ needs.prepare.outputs.llvm_mingw_tag }}"
           if [ -n "${TAG}" ]; then
             API="https://api.github.com/repos/mstorsjo/llvm-mingw/releases/tags/${TAG}"
           else
@@ -444,6 +623,12 @@ jobs:
           path: target/android-artifacts/wine/jniLibs/arm64-v8a
           key: wine-jnilibs-${{ env.ANDROID_NDK_VERSION }}-${{ hashFiles('upstream/versions.toml', 'upstream/wine/patches/**', 'upstream/freetype/patches/**', 'upstream/ffmpeg/patches/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
 
+      - name: Save Wine PE archive cache for fast releases
+        uses: actions/cache/save@v4
+        with:
+          path: target/android-artifacts/wine/wine-android-arm64-v8a.tar.xz
+          key: wine-pe-archive-${{ env.ANDROID_NDK_VERSION }}-${{ hashFiles('upstream/versions.toml', 'upstream/wine/patches/**', 'upstream/freetype/patches/**', 'upstream/ffmpeg/patches/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
+
       - name: Upload Wine Android arm64-v8a artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -453,11 +638,11 @@ jobs:
             target/android-artifacts/wine/wine-android-arm64-v8a.tar.xz
           if-no-files-found: error
 
-  mobile-app-arm64:
-    name: Build Android AARs, plugin APK and mobile APK (arm64-v8a)
+  android-packages:
+    name: Build Android AARs, Maven repo, plugin APK and mobile APK (arm64-v8a)
     runs-on: ubuntu-24.04
-    needs: [pe-probes, dxvk-pe, turnip-arm64, rust-host-arm64, fex-pe-arm64, wine-android-arm64]
-    if: ${{ !failure() && !cancelled() && needs.pe-probes.result == 'success' && needs.dxvk-pe.result == 'success' && needs.turnip-arm64.result == 'success' && needs.rust-host-arm64.result == 'success' }}
+    needs: [prepare, pe-probes, dxvk-pe, turnip-arm64, rust-host-arm64, fex-pe-arm64, wine-android-arm64]
+    if: ${{ !failure() && !cancelled() && needs.prepare.result == 'success' && needs.pe-probes.result == 'success' && needs.dxvk-pe.result == 'success' && needs.turnip-arm64.result == 'success' && needs.rust-host-arm64.result == 'success' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -562,25 +747,33 @@ jobs:
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew --no-daemon :umeshu:assembleDebug :umeshu:assembleRelease :umeshu-wine-native:assembleRelease :plugin-android:assembleDebug :plugin-android:assembleRelease :mobile:assembleDebug :mobile:assembleRelease
+          ./gradlew --no-daemon \
+            -PumeshuVersion="${{ needs.prepare.outputs.version }}" \
+            -PumeshuVersionCode="${{ needs.prepare.outputs.version_code }}" \
+            :umeshu:assembleDebug :umeshu:assembleRelease \
+            :umeshu-wine-native:assembleRelease \
+            :plugin-android:assembleDebug :plugin-android:assembleRelease \
+            :mobile:assembleDebug :mobile:assembleRelease
 
       - name: Publish release AARs to the Maven repository
         working-directory: android
-        run: ./gradlew --no-daemon :umeshu:publishReleasePublicationToLocalRepoRepository :umeshu-wine-native:publishReleasePublicationToLocalRepoRepository
+        run: |
+          ./gradlew --no-daemon \
+            -PumeshuVersion="${{ needs.prepare.outputs.version }}" \
+            -PumeshuVersionCode="${{ needs.prepare.outputs.version_code }}" \
+            :umeshu:publishReleasePublicationToLocalRepoRepository \
+            :umeshu-wine-native:publishReleasePublicationToLocalRepoRepository
 
-      - name: Upload Maven repository
-        uses: actions/upload-artifact@v4
-        with:
-          name: umeshu-maven-repo
-          path: android/build/maven-repo
-          if-no-files-found: error
-
-      - name: Verify APK contents and AAR outputs
+      - name: Verify APK contents, AAR outputs and Maven repository
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           python3 - <<'PY'
+          import os
           from pathlib import Path
           from zipfile import ZipFile
 
+          version = os.environ["RELEASE_VERSION"]
           wine_dir = Path("android/umeshu-wine-native/src/main/jniLibs/arm64-v8a")
           native = {
               "libumeshu_host.so", "libumeshu_audio.so", "libumeshu_midi.so",
@@ -630,7 +823,21 @@ jobs:
                       missing = {f"jni/arm64-v8a/{name}" for name in wine}.difference(archive.namelist())
                   if missing:
                       raise SystemExit(f"{aar}: missing {sorted(missing)}")
+
+          repo = Path("android/build/maven-repo/io/umeshu")
+          for artifact in ("umeshu-runtime", "umeshu-wine-native"):
+              published = repo / artifact / version / f"{artifact}-{version}.aar"
+              metadata = repo / artifact / "maven-metadata.xml"
+              if not published.is_file() or not metadata.is_file():
+                  raise SystemExit(f"Missing published Maven artifact {published} or {metadata}")
           PY
+
+      - name: Upload Maven repository
+        uses: actions/upload-artifact@v4
+        with:
+          name: umeshu-maven-repo
+          path: android/build/maven-repo
+          if-no-files-found: error
 
       - name: Upload runtime AARs (arm64-v8a)
         uses: actions/upload-artifact@v4
@@ -661,3 +868,310 @@ jobs:
             apps/mobile/build/outputs/apk/release/mobile-release-unsigned.apk
             target/apk-contents.txt
           if-no-files-found: error
+
+      - name: Upload MIDI soundfont
+        uses: actions/upload-artifact@v4
+        with:
+          name: umeshu-midi-soundfont
+          path: |
+            upstream/src/fluidr3mono/FluidR3Mono_GM.sf3
+            upstream/src/fluidr3mono/FluidR3Mono_License.md
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release (${{ needs.prepare.outputs.release_title }})
+    runs-on: ubuntu-24.04
+    needs:
+      - prepare
+      - pe-probes
+      - dxvk-pe
+      - turnip-arm64
+      - fex-pe-arm64
+      - wine-android-arm64
+      - desktop-backend
+      - android-packages
+    if: >-
+      ${{ !failure() && !cancelled()
+      && needs.prepare.outputs.publish_release == 'true'
+      && needs.android-packages.result == 'success'
+      && needs.desktop-backend.result == 'success' }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Android and desktop deliverables
+        run: mkdir -p target/release-inputs target/release-assets
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: umeshu-maven-repo
+          path: target/release-inputs/maven-repo
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: umeshu-aar-arm64-v8a
+          path: target/release-inputs/aar
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: umeshu-plugin-apk-arm64-v8a
+          path: target/release-inputs/plugin-apk
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: umeshu-mobile-arm64-v8a
+          path: target/release-inputs/mobile-apk
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: umeshu-dxvk
+          path: target/release-inputs/dxvk
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: umeshu-cnc-ddraw
+          path: target/release-inputs/cnc-ddraw
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: umeshu-turnip-arm64
+          path: target/release-inputs/turnip
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: umeshu-midi-soundfont
+          path: target/release-inputs/midi
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: umeshu-desktop-linux-x86_64
+          path: target/release-inputs/desktop
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: umeshu-desktop-macos-arm64
+          path: target/release-inputs/desktop
+
+      - name: Download FEX PE DLLs (when built)
+        if: ${{ needs.fex-pe-arm64.result == 'success' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: umeshu-fex-pe-arm64
+          path: target/release-inputs/fex
+
+      - name: Download Wine PE archive (when built)
+        if: ${{ needs.wine-android-arm64.result == 'success' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: umeshu-wine-android-arm64
+          path: target/release-inputs/wine
+
+      - name: Restore cached Wine PE archive (when build_wine is false)
+        if: ${{ needs.wine-android-arm64.result != 'success' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: target/release-inputs/wine/wine-android-arm64-v8a.tar.xz
+          key: wine-pe-archive-${{ env.ANDROID_NDK_VERSION }}-${{ hashFiles('upstream/versions.toml', 'upstream/wine/patches/**', 'upstream/freetype/patches/**', 'upstream/ffmpeg/patches/**') }}-
+          restore-keys: |
+            wine-pe-archive-${{ env.ANDROID_NDK_VERSION }}-${{ hashFiles('upstream/versions.toml', 'upstream/wine/patches/**', 'upstream/freetype/patches/**', 'upstream/ffmpeg/patches/**') }}-
+
+      - name: Assemble release assets, RuntimeManifest JSON, checksums and notes
+        env:
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          CHANNEL: ${{ needs.prepare.outputs.channel }}
+          CODENAME: ${{ needs.prepare.outputs.codename }}
+          RELEASE_TITLE: ${{ needs.prepare.outputs.release_title }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import shutil
+          import tarfile
+          import tomllib
+          from zipfile import ZIP_DEFLATED, ZipFile
+
+          repo = os.environ["REPO"]
+          tag = os.environ["TAG"]
+          version = os.environ["VERSION"]
+          channel = os.environ["CHANNEL"]
+          codename = os.environ["CODENAME"]
+          release_title = os.environ["RELEASE_TITLE"]
+
+          inputs = Path("target/release-inputs")
+          out = Path("target/release-assets")
+          out.mkdir(parents=True, exist_ok=True)
+
+          versions = tomllib.loads(Path("upstream/versions.toml").read_text(encoding="utf-8"))
+
+          def sha256(path: Path) -> str:
+              digest = hashlib.sha256()
+              with path.open("rb") as fh:
+                  for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                      digest.update(chunk)
+              return digest.hexdigest()
+
+          def copy_asset(src: Path, dest_name: str) -> Path:
+              dest = out / dest_name
+              shutil.copy2(src, dest)
+              return dest
+
+          def zip_flat_dir(src_dir: Path, dest_name: str) -> Path:
+              dest = out / dest_name
+              with ZipFile(dest, "w", compression=ZIP_DEFLATED, compresslevel=9) as zf:
+                  for item in sorted(src_dir.rglob("*")):
+                      if item.is_file():
+                          zf.write(item, item.relative_to(src_dir).as_posix())
+              return dest
+
+          # 1. Maven repository archive + standalone AARs
+          maven_tar = out / f"umeshu-maven-repo-{tag}.tar.gz"
+          with tarfile.open(maven_tar, "w:gz") as tf:
+              for item in sorted((inputs / "maven-repo").rglob("*")):
+                  tf.add(item, arcname=item.relative_to(inputs / "maven-repo").as_posix())
+          copy_asset(inputs / "aar/umeshu-release.aar", f"umeshu-runtime-{tag}.aar")
+          copy_asset(inputs / "aar/umeshu-wine-native-release.aar", f"umeshu-wine-native-{tag}.aar")
+
+          # 2. Android APKs (plugin + demo mobile)
+          copy_asset(inputs / "plugin-apk/plugin-android-debug.apk", f"umeshu-plugin-{tag}-arm64-v8a-debug.apk")
+          copy_asset(inputs / "plugin-apk/plugin-android-release-unsigned.apk", f"umeshu-plugin-{tag}-arm64-v8a-release-unsigned.apk")
+          copy_asset(inputs / "mobile-apk/mobile-debug.apk", f"umeshu-mobile-{tag}-arm64-v8a-debug.apk")
+          copy_asset(inputs / "mobile-apk/mobile-release-unsigned.apk", f"umeshu-mobile-{tag}-arm64-v8a-release-unsigned.apk")
+
+          # 3. Desktop backend archives
+          for archive in sorted((inputs / "desktop").glob("*.tar.gz")):
+              copy_asset(archive, archive.name)
+
+          # 4. External runtime components + RuntimeManifest v1 entries
+          manifest_entries = []
+          base_url = f"https://github.com/{repo}/releases/download/{tag}"
+
+          def record_component(component_id: str, comp_version: str, asset_path: Path, fmt: str):
+              manifest_entries.append({
+                  "component_id": component_id,
+                  "version": comp_version,
+                  "sha256": sha256(asset_path),
+                  "min_api": 33,
+                  "format": fmt,
+                  "url": f"{base_url}/{asset_path.name}",
+                  "file_name": asset_path.name,
+              })
+
+          wine_tar_src = inputs / "wine/wine-android-arm64-v8a.tar.xz"
+          has_wine_pe = wine_tar_src.is_file()
+          if has_wine_pe:
+              wine_tar_out = copy_asset(wine_tar_src, f"umeshu-wine-pe-{tag}-arm64-v8a.tar.xz")
+              wine_zip_out = out / f"umeshu-wine-pe-{tag}-arm64-v8a.zip"
+              with tarfile.open(wine_tar_out, "r:xz") as tf, ZipFile(wine_zip_out, "w", compression=ZIP_DEFLATED, compresslevel=6) as zf:
+                  for member in tf.getmembers():
+                      if not member.isfile():
+                          continue
+                      rel = member.name.removeprefix("./").lstrip("/")
+                      if not rel:
+                          continue
+                      extracted = tf.extractfile(member)
+                      if extracted is not None:
+                          zf.writestr(rel, extracted.read())
+              record_component("wine-pe", versions["wine"]["version"], wine_zip_out, "zip")
+
+          fex_dir = inputs / "fex"
+          if (fex_dir / "libwow64fex.dll").is_file():
+              p = copy_asset(fex_dir / "libwow64fex.dll", f"umeshu-fex-wow64-{tag}.dll")
+              record_component("fex-wow64", versions["fex"]["version"], p, "file")
+          if (fex_dir / "libarm64ecfex.dll").is_file():
+              p = copy_asset(fex_dir / "libarm64ecfex.dll", f"umeshu-fex-arm64ec-{tag}.dll")
+              record_component("fex-arm64ec", versions["fex"]["version"], p, "file")
+
+          dxvk_x32 = zip_flat_dir(inputs / "dxvk/x32", f"umeshu-dxvk-{tag}-x32.zip")
+          dxvk_x64 = zip_flat_dir(inputs / "dxvk/x64", f"umeshu-dxvk-{tag}-x64.zip")
+          record_component("dxvk-x86", versions["dxvk"]["version"], dxvk_x32, "zip")
+          record_component("dxvk-x64", versions["dxvk"]["version"], dxvk_x64, "zip")
+
+          ddraw_out = copy_asset(inputs / "cnc-ddraw/ddraw.dll", f"umeshu-cnc-ddraw-{tag}-x86.dll")
+          record_component("cnc-ddraw", versions["cnc-ddraw"]["version"], ddraw_out, "file")
+
+          turnip_out = copy_asset(inputs / "turnip/libvulkan_freedreno.so", f"umeshu-turnip-{tag}-arm64-v8a.so")
+          record_component("turnip", versions["mesa"]["version"], turnip_out, "file")
+
+          midi_out = copy_asset(inputs / "midi/FluidR3Mono_GM.sf3", f"umeshu-midi-soundfont-{tag}.sf3")
+          record_component("midi-soundfont", versions["fluidr3mono"]["version"], midi_out, "file")
+
+          manifest_path = out / f"umeshu-manifest-{tag}.json"
+          manifest_path.write_text(
+              json.dumps({"schema_version": 1, "entries": manifest_entries}, indent=2) + "\n",
+              encoding="utf-8",
+          )
+
+          # 5. SHA256SUMS.txt
+          sums = []
+          for asset in sorted(out.iterdir()):
+              if asset.is_file() and asset.name != "SHA256SUMS.txt":
+                  sums.append(f"{sha256(asset)}  {asset.name}")
+          (out / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8")
+
+          # 6. Release notes
+          channel_label = "Beta 预发布版" if channel == "beta" else "正式版"
+          wine_pe_line = (
+              f"   - `umeshu-wine-pe-{tag}-arm64-v8a.zip`（直接供 `RuntimeComponentManager.installZipArchive` 安装）与 `.tar.xz`"
+              if has_wine_pe
+              else "   - ⚠️ 本次构建使用 `build_wine=false` 且未命中 Wine PE 缓存，未附带 `umeshu-wine-pe-*`；如需完整 Wine PE 包，请勾选 `build_wine=true` 重跑一次。"
+          )
+          notes_lines = [
+              f"## {release_title}",
+              "",
+              f"- **发布通道**：{channel_label}（代号 **`{codename}`**）",
+              f"- **版本号**：`{version}`（Tag：`{tag}`）",
+              f"- **上游版本**：Wine `{versions['wine']['version']}` · FEX `{versions['fex']['version']}` · DXVK `{versions['dxvk']['version']}` · cnc-ddraw `{versions['cnc-ddraw']['version']}` · Mesa Turnip `{versions['mesa']['version']}` · FFmpeg `{versions['ffmpeg']['version']}`",
+              "",
+              "### 按场景选择下载",
+              "",
+              "1. **LunaBox 手机端 / Flutter AAR 接入**",
+              f"   - `umeshu-maven-repo-{tag}.tar.gz`：解压后设置 `UMESHU_MAVEN_REPO=<目录>` 即可编译（`bindings/flutter/umeshu` 会自动从 `maven-metadata.xml` 识别版本 `{version}`）。",
+              f"   - `umeshu-runtime-{tag}.aar`、`umeshu-wine-native-{tag}.aar`：对应独立 AAR 文件。",
+              f"   - 配套运行时组件：见下方 `umeshu-manifest-{tag}.json`（含 SHA-256 与下载地址）。",
+              "2. **第三方 Android 游戏管理器（独立插件 APK）**",
+              f"   - `umeshu-plugin-{tag}-arm64-v8a-debug.apk`（测试直接安装）或 `umeshu-plugin-{tag}-arm64-v8a-release-unsigned.apk`（自签分发）。",
+              "3. **Android 真机体验（独立示例 App）**",
+              f"   - `umeshu-mobile-{tag}-arm64-v8a-debug.apk` / `release-unsigned.apk`。",
+              "4. **外置运行时组件（`RuntimeComponentManager` / 手动导入）**",
+              wine_pe_line,
+              f"   - `umeshu-fex-wow64-{tag}.dll`（x86）/ `umeshu-fex-arm64ec-{tag}.dll`（x64）",
+              f"   - `umeshu-dxvk-{tag}-x32.zip` / `umeshu-dxvk-{tag}-x64.zip`",
+              f"   - `umeshu-cnc-ddraw-{tag}-x86.dll`、`umeshu-turnip-{tag}-arm64-v8a.so`、`umeshu-midi-soundfont-{tag}.sf3`",
+              f"   - `umeshu-manifest-{tag}.json`（标准 `RuntimeManifest` v1 清单）",
+              "5. **桌面端后端插件（LunaBox 桌面端）**",
+              f"   - `umeshu-backend-{tag}-linux-x86_64.tar.gz`",
+              f"   - `umeshu-backend-{tag}-macos-arm64.tar.gz`",
+              "",
+          ]
+          Path("target/release-notes.md").write_text("\n".join(notes_lines), encoding="utf-8")
+          print("Assembled assets:")
+          for asset in sorted(out.iterdir()):
+              print(f"  {asset.name} ({asset.stat().st_size} bytes)")
+          PY
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          TITLE: ${{ needs.prepare.outputs.release_title }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+        run: |
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" target/release-assets/* --clobber
+            if [ "${PRERELEASE}" = "true" ]; then
+              gh release edit "${TAG}" --title "${TITLE}" --notes-file target/release-notes.md --prerelease
+            else
+              gh release edit "${TAG}" --title "${TITLE}" --notes-file target/release-notes.md --prerelease=false
+            fi
+          else
+            ARGS=(release create "${TAG}" target/release-assets/* --target "${GITHUB_SHA}" --title "${TITLE}" --notes-file target/release-notes.md)
+            if [ "${PRERELEASE}" = "true" ]; then
+              ARGS+=(--prerelease)
+            fi
+            gh "${ARGS[@]}"
+          fi

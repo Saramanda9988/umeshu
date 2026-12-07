@@ -34,11 +34,13 @@ publishing.repositories.maven {
     url = uri(rootProject.layout.buildDirectory.dir("maven-repo"))
 }
 
+val releaseVersion = providers.gradleProperty("umeshuVersion").orElse("0.1.0")
+
 afterEvaluate {
     publishing.publications.create<MavenPublication>("release") {
         from(components["release"])
         groupId = "io.umeshu"
         artifactId = "umeshu-runtime"
-        version = "0.1.0"
+        version = releaseVersion.get()
     }
 }

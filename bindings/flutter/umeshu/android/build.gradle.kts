@@ -18,9 +18,26 @@ plugins {
 group = "io.umeshu.flutter"
 version = "0.1.0"
 
+val umeshuMavenRepo = System.getenv("UMESHU_MAVEN_REPO")?.takeIf { it.isNotBlank() }
+
+fun resolveUmeshuVersion(): String {
+    System.getenv("UMESHU_VERSION")?.takeIf { it.isNotBlank() }?.let { return it }
+    if (umeshuMavenRepo != null) {
+        val metadata = file("$umeshuMavenRepo/io/umeshu/umeshu-runtime/maven-metadata.xml")
+        if (metadata.isFile) {
+            val xml = metadata.readText()
+            val match = Regex("<(?:release|latest)>([^<]+)</(?:release|latest)>").find(xml)
+            if (match != null) return match.groupValues[1].trim()
+        }
+    }
+    return "0.1.0"
+}
+
+val umeshuVersion = resolveUmeshuVersion()
+
 repositories {
     mavenLocal()
-    System.getenv("UMESHU_MAVEN_REPO")?.takeIf { it.isNotBlank() }?.let { repo ->
+    umeshuMavenRepo?.let { repo ->
         maven { url = uri(repo) }
     }
     google()
@@ -55,7 +72,7 @@ kotlin {
 }
 
 dependencies {
-    implementation("io.umeshu:umeshu-runtime:0.1.0")
-    implementation("io.umeshu:umeshu-wine-native:0.1.0")
+    implementation("io.umeshu:umeshu-runtime:$umeshuVersion")
+    implementation("io.umeshu:umeshu-wine-native:$umeshuVersion")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
 }
