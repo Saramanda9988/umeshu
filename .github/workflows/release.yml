@@ -1015,6 +1015,25 @@ jobs:
                       digest.update(chunk)
               return digest.hexdigest()
 
+          def find_optional(root: Path, name: str) -> Path | None:
+              if not root.exists():
+                  return None
+              matches = sorted(p for p in root.rglob(name) if p.is_file())
+              return matches[0] if matches else None
+
+          def find_file(root: Path, name: str) -> Path:
+              found = find_optional(root, name)
+              if found is None:
+                  existing = [p.relative_to(root).as_posix() for p in sorted(root.rglob("*")) if p.is_file()] if root.exists() else []
+                  raise FileNotFoundError(f"Missing {name} under {root} (found: {existing})")
+              return found
+
+          def find_dir(root: Path, name: str) -> Path:
+              matches = sorted(p for p in root.rglob(name) if p.is_dir()) if root.exists() else []
+              if not matches:
+                  raise FileNotFoundError(f"Missing directory {name} under {root}")
+              return matches[0]
+
           def copy_asset(src: Path, dest_name: str) -> Path:
               dest = out / dest_name
               shutil.copy2(src, dest)
@@ -1029,21 +1048,24 @@ jobs:
               return dest
 
           # 1. Maven repository archive + standalone AARs
+          maven_root = inputs / "maven-repo"
+          if not (maven_root / "io/umeshu").is_dir():
+              raise FileNotFoundError(f"Expected io/umeshu under {maven_root}")
           maven_tar = out / f"umeshu-maven-repo-{tag}.tar.gz"
           with tarfile.open(maven_tar, "w:gz") as tf:
-              for item in sorted((inputs / "maven-repo").rglob("*")):
-                  tf.add(item, arcname=item.relative_to(inputs / "maven-repo").as_posix())
-          copy_asset(inputs / "aar/umeshu-release.aar", f"umeshu-runtime-{tag}.aar")
-          copy_asset(inputs / "aar/umeshu-wine-native-release.aar", f"umeshu-wine-native-{tag}.aar")
+              for item in sorted(maven_root.rglob("*")):
+                  tf.add(item, arcname=item.relative_to(maven_root).as_posix())
+          copy_asset(find_file(inputs / "aar", "umeshu-release.aar"), f"umeshu-runtime-{tag}.aar")
+          copy_asset(find_file(inputs / "aar", "umeshu-wine-native-release.aar"), f"umeshu-wine-native-{tag}.aar")
 
           # 2. Android APKs (plugin + demo mobile)
-          copy_asset(inputs / "plugin-apk/plugin-android-debug.apk", f"umeshu-plugin-{tag}-arm64-v8a-debug.apk")
-          copy_asset(inputs / "plugin-apk/plugin-android-release-unsigned.apk", f"umeshu-plugin-{tag}-arm64-v8a-release-unsigned.apk")
-          copy_asset(inputs / "mobile-apk/mobile-debug.apk", f"umeshu-mobile-{tag}-arm64-v8a-debug.apk")
-          copy_asset(inputs / "mobile-apk/mobile-release-unsigned.apk", f"umeshu-mobile-{tag}-arm64-v8a-release-unsigned.apk")
+          copy_asset(find_file(inputs / "plugin-apk", "plugin-android-debug.apk"), f"umeshu-plugin-{tag}-arm64-v8a-debug.apk")
+          copy_asset(find_file(inputs / "plugin-apk", "plugin-android-release-unsigned.apk"), f"umeshu-plugin-{tag}-arm64-v8a-release-unsigned.apk")
+          copy_asset(find_file(inputs / "mobile-apk", "mobile-debug.apk"), f"umeshu-mobile-{tag}-arm64-v8a-debug.apk")
+          copy_asset(find_file(inputs / "mobile-apk", "mobile-release-unsigned.apk"), f"umeshu-mobile-{tag}-arm64-v8a-release-unsigned.apk")
 
           # 3. Desktop backend archives
-          for archive in sorted((inputs / "desktop").glob("*.tar.gz")):
+          for archive in sorted((inputs / "desktop").rglob("*.tar.gz")):
               copy_asset(archive, archive.name)
 
           # 4. External runtime components + RuntimeManifest v1 entries
@@ -1061,9 +1083,9 @@ jobs:
                   "file_name": asset_path.name,
               })
 
-          wine_tar_src = inputs / "wine/wine-android-arm64-v8a.tar.xz"
-          has_wine_pe = wine_tar_src.is_file()
-          if has_wine_pe:
+          wine_tar_src = find_optional(inputs / "wine", "wine-android-arm64-v8a.tar.xz")
+          has_wine_pe = wine_tar_src is not None
+          if wine_tar_src is not None:
               wine_tar_out = copy_asset(wine_tar_src, f"umeshu-wine-pe-{tag}-arm64-v8a.tar.xz")
               wine_zip_out = out / f"umeshu-wine-pe-{tag}-arm64-v8a.zip"
               with tarfile.open(wine_tar_out, "r:xz") as tf, ZipFile(wine_zip_out, "w", compression=ZIP_DEFLATED, compresslevel=6) as zf:
@@ -1078,26 +1100,27 @@ jobs:
                           zf.writestr(rel, extracted.read())
               record_component("wine-pe", versions["wine"]["version"], wine_zip_out, "zip")
 
-          fex_dir = inputs / "fex"
-          if (fex_dir / "libwow64fex.dll").is_file():
-              p = copy_asset(fex_dir / "libwow64fex.dll", f"umeshu-fex-wow64-{tag}.dll")
+          fex_wow64 = find_optional(inputs / "fex", "libwow64fex.dll")
+          if fex_wow64 is not None:
+              p = copy_asset(fex_wow64, f"umeshu-fex-wow64-{tag}.dll")
               record_component("fex-wow64", versions["fex"]["version"], p, "file")
-          if (fex_dir / "libarm64ecfex.dll").is_file():
-              p = copy_asset(fex_dir / "libarm64ecfex.dll", f"umeshu-fex-arm64ec-{tag}.dll")
+          fex_arm64ec = find_optional(inputs / "fex", "libarm64ecfex.dll")
+          if fex_arm64ec is not None:
+              p = copy_asset(fex_arm64ec, f"umeshu-fex-arm64ec-{tag}.dll")
               record_component("fex-arm64ec", versions["fex"]["version"], p, "file")
 
-          dxvk_x32 = zip_flat_dir(inputs / "dxvk/x32", f"umeshu-dxvk-{tag}-x32.zip")
-          dxvk_x64 = zip_flat_dir(inputs / "dxvk/x64", f"umeshu-dxvk-{tag}-x64.zip")
+          dxvk_x32 = zip_flat_dir(find_dir(inputs / "dxvk", "x32"), f"umeshu-dxvk-{tag}-x32.zip")
+          dxvk_x64 = zip_flat_dir(find_dir(inputs / "dxvk", "x64"), f"umeshu-dxvk-{tag}-x64.zip")
           record_component("dxvk-x86", versions["dxvk"]["version"], dxvk_x32, "zip")
           record_component("dxvk-x64", versions["dxvk"]["version"], dxvk_x64, "zip")
 
-          ddraw_out = copy_asset(inputs / "cnc-ddraw/ddraw.dll", f"umeshu-cnc-ddraw-{tag}-x86.dll")
+          ddraw_out = copy_asset(find_file(inputs / "cnc-ddraw", "ddraw.dll"), f"umeshu-cnc-ddraw-{tag}-x86.dll")
           record_component("cnc-ddraw", versions["cnc-ddraw"]["version"], ddraw_out, "file")
 
-          turnip_out = copy_asset(inputs / "turnip/libvulkan_freedreno.so", f"umeshu-turnip-{tag}-arm64-v8a.so")
+          turnip_out = copy_asset(find_file(inputs / "turnip", "libvulkan_freedreno.so"), f"umeshu-turnip-{tag}-arm64-v8a.so")
           record_component("turnip", versions["mesa"]["version"], turnip_out, "file")
 
-          midi_out = copy_asset(inputs / "midi/FluidR3Mono_GM.sf3", f"umeshu-midi-soundfont-{tag}.sf3")
+          midi_out = copy_asset(find_file(inputs / "midi", "FluidR3Mono_GM.sf3"), f"umeshu-midi-soundfont-{tag}.sf3")
           record_component("midi-soundfont", versions["fluidr3mono"]["version"], midi_out, "file")
 
           manifest_path = out / f"umeshu-manifest-{tag}.json"
