@@ -1,0 +1,10 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <application>
+        <!-- Keep the game in the caller's task so startActivityForResult retains its recipient. -->
+        <activity
+            android:name="io.umeshu.runtime.ui.UmeshuGameActivity"
+            android:launchMode="standard"
+            tools:replace="android:launchMode" />
+    </application>
+</manifest>

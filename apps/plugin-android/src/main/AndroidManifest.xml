@@ -1,4 +1,5 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
     <application
         android:label="Umeshu Backend Plugin"
         android:extractNativeLibs="true"
@@ -13,11 +14,10 @@
             <meta-data android:name="io.umeshu.plugin.guest_archs" android:value="x86,x64" />
         </service>
         <activity
-            android:name=".UmeshuGameActivity"
+            android:name="io.umeshu.runtime.ui.UmeshuGameActivity"
             android:exported="true"
-            android:launchMode="singleTask"
-            android:enableOnBackInvokedCallback="true"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode">
+            tools:node="merge"
+            tools:replace="android:exported">
             <intent-filter>
                 <action android:name="io.umeshu.action.LAUNCH_GAME" />
                 <category android:name="android.intent.category.DEFAULT" />

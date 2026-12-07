@@ -27,6 +27,11 @@ val stageWineLibraries by tasks.registering(Sync::class) {
 android.sourceSets["main"].jniLibs.setSrcDirs(listOf(layout.buildDirectory.dir("generated/wineJniLibs")))
 tasks.named("preBuild").configure { dependsOn(stageWineLibraries) }
 
+publishing.repositories.maven {
+    name = "localRepo"
+    url = uri(rootProject.layout.buildDirectory.dir("maven-repo"))
+}
+
 afterEvaluate {
     publishing.publications.create<MavenPublication>("release") {
         from(components["release"])

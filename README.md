@@ -41,6 +41,7 @@ flowchart LR
 | `android/umeshu/` | Android runtime library `:umeshu`: Kotlin AAR, hook interfaces, JNI bridge and Vulkan presentation |
 | `android/umeshu-wine-native/` | Optional Android AAR containing the Wine Unix executables and native dependencies |
 | `apps/plugin-android/` | Standalone Android backend APK `:plugin-android` (`io.umeshu.plugin`) for third-party game managers |
+| `bindings/flutter/umeshu/` | Flutter plugin `umeshu` that calls the runtime AAR and launches the shared game Activity; iOS reports unsupported |
 | `apps/mobile/` | Android sample app `:mobile` (`io.umeshu.mobile`), the first consumer of the runtime API |
 | `tests/` | x86 and x64 console probes and a Win32 GDI window probe |
 | `tools/` | Host verification, Android build and upstream source management scripts |
@@ -49,7 +50,7 @@ flowchart LR
 
 ## Plugin & Manager Integration
 
-LunaBox Mobile embeds the runtime AAR. Third-party Android managers discover and bind the standalone plugin APK. LunaBox Desktop runs `umeshu-backend` over NDJSON on Linux and macOS. [Plugin integration guide](docs/plugin-integration.md)
+LunaBox Mobile embeds the runtime AAR through the Flutter plugin in `bindings/flutter/umeshu`. Third-party Android managers discover and bind the standalone plugin APK. LunaBox Desktop runs `umeshu-backend` over NDJSON on Linux and macOS. [Plugin integration guide](docs/plugin-integration.md)
 
 ## Development
 

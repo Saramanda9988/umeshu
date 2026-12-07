@@ -564,6 +564,17 @@ jobs:
           chmod +x gradlew
           ./gradlew --no-daemon :umeshu:assembleDebug :umeshu:assembleRelease :umeshu-wine-native:assembleRelease :plugin-android:assembleDebug :plugin-android:assembleRelease :mobile:assembleDebug :mobile:assembleRelease
 
+      - name: Publish release AARs to the Maven repository
+        working-directory: android
+        run: ./gradlew --no-daemon :umeshu:publishReleasePublicationToLocalRepoRepository :umeshu-wine-native:publishReleasePublicationToLocalRepoRepository
+
+      - name: Upload Maven repository
+        uses: actions/upload-artifact@v4
+        with:
+          name: umeshu-maven-repo
+          path: android/build/maven-repo
+          if-no-files-found: error
+
       - name: Verify APK contents and AAR outputs
         run: |
           python3 - <<'PY'

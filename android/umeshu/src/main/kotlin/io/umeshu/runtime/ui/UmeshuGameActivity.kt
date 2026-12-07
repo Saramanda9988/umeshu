@@ -1,4 +1,4 @@
-package io.umeshu.plugin
+package io.umeshu.runtime.ui
 
 import android.app.Activity
 import android.app.AlertDialog
@@ -14,7 +14,7 @@ import android.widget.LinearLayout
 import android.widget.Toast
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
-import io.umeshu.plugin.PluginSessionRegistry.Session
+import io.umeshu.runtime.ui.UmeshuSessions.Session
 import io.umeshu.runtime.GameSettings
 import io.umeshu.runtime.GameState
 import io.umeshu.runtime.LaunchOverrides
@@ -24,15 +24,14 @@ import io.umeshu.runtime.ScalingMode
 import io.umeshu.runtime.SurfaceSnapshot
 import io.umeshu.runtime.UmeshuHooks
 import io.umeshu.runtime.UmeshuSurfaceView
-import io.umeshu.runtime.plugin.UmeshuPluginContract as Contract
 import java.io.File
-import java.util.UUID
+import java.io.FileNotFoundException
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 
 class UmeshuGameActivity : Activity() {
     private val executor = Executors.newSingleThreadExecutor()
-    private val runtime get() = PluginSessionRegistry.runtime(this)
+    private val runtime get() = UmeshuSessions.runtime(this)
     private lateinit var root: FrameLayout
     private lateinit var surfaceView: UmeshuSurfaceView
     private var session: Session? = null
@@ -60,37 +59,33 @@ class UmeshuGameActivity : Activity() {
     }
 
     private fun startGame(intent: Intent) {
-        val id = intent.getStringExtra(Contract.EXTRA_SESSION_ID)?.takeUnless(String::isBlank)
-            ?: UUID.randomUUID().toString()
-        if (session?.id == id) return
+        val request = UmeshuLaunchRequest.fromIntent(intent)
+        if (session?.id == request.sessionId) return
 
         exitDialog?.dismiss()
         overlay?.let(root::removeView)
         overlay = null
-        val gamePath = intent.getStringExtra(Contract.EXTRA_GAME_DIR)
-        val dir = File(gamePath.orEmpty())
-        val title = intent.getStringExtra(Contract.EXTRA_TITLE)?.takeUnless(String::isBlank) ?: dir.name
-        val planJson = intent.getStringExtra(Contract.EXTRA_LAUNCH_PLAN_JSON)
-        val settingsJson = intent.getStringExtra(Contract.EXTRA_SETTINGS_JSON)
-        val overridesJson = intent.getStringExtra(Contract.EXTRA_OVERRIDES_JSON)
-        val showOverlay = intent.getBooleanExtra(Contract.EXTRA_SHOW_OVERLAY, false)
+        val dir = File(request.gameDir)
+        val title = request.title
 
         planning?.cancel(true)
-        val next = Session(id, title, dir, ::cancelPlanning)
+        val next = Session(request.sessionId, title, dir, ::cancelPlanning)
         session = next
-        PluginSessionRegistry.begin(next)
+        UmeshuSessions.begin(next)
         surfaceView.requestFocus()
         planning = executor.submit {
             val result = runCatching {
-                val gameDir = gamePath.gameDirectory()
-                val plan = if (planJson.isNullOrBlank()) {
-                    val settings = settingsJson?.takeUnless(String::isBlank)?.let(GameSettings::fromJson) ?: GameSettings()
-                    runtime.plan(runtime.detect(gameDir).getOrThrow(), settings).getOrThrow()
+                require(request.gameDir.isNotBlank()) { "Missing game directory" }
+                if (!dir.exists()) throw FileNotFoundException(dir.path)
+                require(dir.isDirectory) { "Expected a game directory: $dir" }
+                val plan = if (request.planJson == null) {
+                    val settings = request.settingsJson?.let(GameSettings::fromJson) ?: GameSettings()
+                    runtime.plan(runtime.detect(dir).getOrThrow(), settings).getOrThrow()
                 } else {
-                    LaunchPlan.fromJson(planJson)
+                    LaunchPlan.fromJson(request.planJson)
                 }
-                val effective = if (overridesJson.isNullOrBlank()) plan
-                    else runtime.applyOverrides(plan, LaunchOverrides.fromJson(overridesJson)).getOrThrow()
+                val effective = if (request.overridesJson == null) plan
+                    else runtime.applyOverrides(plan, LaunchOverrides.fromJson(request.overridesJson)).getOrThrow()
                 runtime.validatePlan(effective).getOrThrow()
                 effective
             }
@@ -99,11 +94,11 @@ class UmeshuGameActivity : Activity() {
                 planning = null
                 result.mapCatching { plan ->
                     next.handle = runtime.launch(title, dir, plan, surfaceView, hooks(next))
-                    if (showOverlay) showOverlay(next, plan)
+                    if (request.showOverlay) showOverlay(next, plan)
                 }.onFailure { error ->
                     next.handle?.stop()
                     val message = error.message ?: error.javaClass.simpleName
-                    PluginSessionRegistry.lifecycle(next, GameState.Failed(title, message, null))
+                    UmeshuSessions.lifecycle(next, GameState.Failed(title, message, null))
                     complete(next, null, true, null, message)
                 }
             }
@@ -112,10 +107,10 @@ class UmeshuGameActivity : Activity() {
 
     private fun hooks(owner: Session) = object : UmeshuHooks {
         override fun onLifecycle(state: GameState) {
-            if (!owner.finished) PluginSessionRegistry.lifecycle(owner, state)
+            UmeshuSessions.lifecycle(owner, state)
         }
 
-        override fun onFrame(snapshot: SurfaceSnapshot) = PluginSessionRegistry.frame(owner, snapshot)
+        override fun onFrame(snapshot: SurfaceSnapshot) = UmeshuSessions.frame(owner, snapshot)
 
         override fun onExit(title: String, exitCode: Int?, abnormal: Boolean, logDir: File?) {
             val summary = when (val state = owner.state) {
@@ -130,22 +125,17 @@ class UmeshuGameActivity : Activity() {
     private fun cancelPlanning(owner: Session) {
         if (session === owner) planning?.cancel(true)
         val summary = "Stopped ${owner.title} before launch"
-        PluginSessionRegistry.lifecycle(owner, GameState.Exited(owner.title, null, false, summary, null))
+        UmeshuSessions.lifecycle(owner, GameState.Exited(owner.title, null, false, summary, null))
         complete(owner, null, false, null, summary)
     }
 
     private fun complete(owner: Session, exitCode: Int?, abnormal: Boolean, logDir: File?, summary: String) {
         if (owner.finished) return
-        PluginSessionRegistry.exit(owner, exitCode, abnormal, logDir, summary)
+        val result = UmeshuSessionResult(owner.id, owner.title, exitCode, abnormal, logDir?.path, summary)
+        UmeshuSessions.exit(owner, result)
         if (session !== owner || isDestroyed) return
         session = null
-        setResult(RESULT_OK, Intent().apply {
-            putExtra(Contract.EXTRA_SESSION_ID, owner.id)
-            putExtra(Contract.EXTRA_RESULT_EXIT_CODE, exitCode ?: -1)
-            putExtra(Contract.EXTRA_RESULT_ABNORMAL, abnormal)
-            putExtra(Contract.EXTRA_RESULT_LOG_DIR, logDir?.path)
-            putExtra(Contract.EXTRA_RESULT_SUMMARY, summary)
-        })
+        setResult(RESULT_OK, result.toIntent())
         if (abnormal) Toast.makeText(this, summary, Toast.LENGTH_LONG).show()
         finish()
     }

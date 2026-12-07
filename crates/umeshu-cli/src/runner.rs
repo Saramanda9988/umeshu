@@ -6,7 +6,7 @@ use crate::{
     paths::{location, reject_link, stage_atomic, write_atomic},
     probe::Runtime,
     registry,
-    store::lock_prefix,
+    store::{PrefixLock, lock_prefix},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -265,7 +265,7 @@ impl Executor<'_> {
         })
     }
 
-    fn begin(&self, prefix: &Path) -> Result<(File, PathBuf)> {
+    fn begin(&self, prefix: &Path) -> Result<(PrefixLock, PathBuf)> {
         if self.runtime.wine.is_none() || self.runtime.wineserver.is_none() {
             return Err("Wine and wineserver are required".into());
         }

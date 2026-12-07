@@ -1,0 +1,28 @@
+name: umeshu
+description: Embed the Umeshu Android game runtime in a Flutter game manager.
+version: 0.1.0
+repository: https://github.com/Saramanda9988/umeshu
+
+environment:
+  sdk: ^3.11.0
+  flutter: '>=3.50.1'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  meta: ^1.17.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+  pigeon: 29.2.0
+
+flutter:
+  plugin:
+    platforms:
+      android:
+        package: io.umeshu.flutter
+        pluginClass: UmeshuPlugin
+      ios:
+        pluginClass: UmeshuPlugin

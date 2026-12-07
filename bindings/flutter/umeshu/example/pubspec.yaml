@@ -1,0 +1,14 @@
+name: umeshu_example
+description: Minimal Android host for the Umeshu Flutter plugin.
+publish_to: none
+environment:
+  sdk: ^3.11.0
+dependencies:
+  flutter:
+    sdk: flutter
+  material_ui: ^1.1.0
+  umeshu:
+    path: ..
+
+dev_dependencies:
+  flutter_lints: ^6.0.0

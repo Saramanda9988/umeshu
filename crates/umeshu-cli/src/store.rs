@@ -35,7 +35,17 @@ pub struct PrefixInfo {
 
 /// Hold this guard throughout preparation and gameplay. A different plugin process
 /// cannot reset the prefix or kill a server shared with an active session.
-pub(crate) fn lock_prefix(dir: &Path) -> Result<File> {
+pub(crate) struct PrefixLock(File);
+
+impl Drop for PrefixLock {
+    fn drop(&mut self) {
+        // Unlock explicitly: a concurrently spawned child can briefly share this
+        // open file description, which would otherwise keep the lock held after close.
+        let _ = self.0.unlock();
+    }
+}
+
+pub(crate) fn lock_prefix(dir: &Path) -> Result<PrefixLock> {
     reject_link(dir)?;
     let file = File::open(dir)?;
     file.try_lock()
@@ -45,7 +55,7 @@ pub(crate) fn lock_prefix(dir: &Path) -> Result<File> {
     if !named.is_dir() || (locked.dev(), locked.ino()) != (named.dev(), named.ino()) {
         return Err("prefix changed while acquiring lock".into());
     }
-    Ok(file)
+    Ok(PrefixLock(file))
 }
 
 impl PrefixStore {

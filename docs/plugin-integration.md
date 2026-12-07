@@ -4,8 +4,8 @@
 
 | 接入方式 | 管理器与后端如何通信 | 游戏画面与数据归属 |
 | --- | --- | --- |
-| LunaBox 手机端嵌入 AAR | 在应用进程中调用 Kotlin 接口，使用 `GameHandle` 控制会话 | LunaBox 提供 `UmeshuSurfaceView`，管理自己的 prefix 与组件目录 |
-| 第三方 Android 管理器安装插件 APK | 通过包管理器发现服务，以 AIDL 查询和控制，通过 Activity 启动游戏 | 插件提供游戏窗口，持有自己的 prefix 和日志 |
+| LunaBox 手机端嵌入 AAR | 在应用进程中调用 Kotlin 接口，通过 `UmeshuSessions` 控制全屏会话，或通过 `GameHandle` 控制嵌入视图 | AAR 提供游戏 Activity 和 `UmeshuSurfaceView`，LunaBox 管理自己的 prefix 与组件目录 |
+| 第三方 Android 管理器安装插件 APK | 通过包管理器发现服务，以 AIDL 查询和控制，通过 Activity 启动游戏 | 插件导出 AAR 的游戏 Activity，持有自己的 prefix 和日志 |
 | LunaBox 桌面端调用 `umeshu-backend` | 执行本机程序，使用 JSON 查询，使用逐行 JSON（NDJSON）控制进程 | Wine 提供桌面窗口，管理器指定游戏目录和 prefix 根目录 |
 
 Android CI 将两个运行时模块归入 `umeshu-aar-arm64-v8a`，将独立插件和移动示例分别归入 `umeshu-plugin-apk-arm64-v8a` 和 `umeshu-mobile-arm64-v8a`。两个 APK 归档各带一份 debug 包内容清单，供管理器核对组件。
@@ -20,6 +20,16 @@ Wine 的 Windows 模块与数据安装在 `wineDir`，FEX 翻译 DLL 安装在 `
 
 ```sh
 ./gradlew :umeshu:publishToMavenLocal :umeshu-wine-native:publishToMavenLocal
+```
+
+也可下载 Android CI 的 `umeshu-maven-repo` 归档，解压到本机目录。在宿主的 Gradle 设置中注册含有 `io/` 子目录的仓库根目录，即可按相同的坐标引用两个组件。
+
+```kotlin
+dependencyResolutionManagement {
+    repositories {
+        maven { url = uri("<dir>") }
+    }
+}
 ```
 
 宿主应用模块使用以下 Kotlin DSL 配置。第二项依赖用于随应用分发 Wine 本机库。自行将同一套 Wine 库打包进宿主 APK 的应用可省略该依赖。
@@ -41,7 +51,38 @@ android {
 
 将 `android:extractNativeLibs="true"` 设在宿主清单的 `<application>` 上，使系统在安装时提取原生库，供 Wine 按文件名启动加载器和 wineserver。
 
-**从组件安装到启动。** 示例使用 `io.umeshu.runtime` 中的类型。LunaBox 持有一个 `DefaultUmeshuRuntime`，将已经挂载到游戏界面的 `UmeshuSurfaceView` 交给它。文件复制、游戏识别和 prefix 枚举可在后台线程执行。以下安装示例针对 x86。x64 游戏使用 `FEX_ARM64EC` 和 `libarm64ecfex.dll`。摘要与版本取自各组件自己的发行清单。
+**使用全屏 Activity。** AAR 提供 `io.umeshu.runtime.ui.UmeshuGameActivity`，其清单默认仅允许宿主应用启动该窗口。宿主可在 `Application.onCreate` 中调用 `UmeshuSessions.configure` 设置组件和 prefix 目录。首次调用 `runtime(context)` 时创建进程共享的运行时，组件安装也使用该实例。
+
+```kotlin
+UmeshuSessions.configure { app ->
+    UmeshuRuntimeConfig.forRoot(app, File(app.filesDir, "umeshu"))
+}
+```
+
+以下示例从宿主 Activity 启动游戏。宿主在主线程收到退出报告，通过会话标识找到对应的游戏。宿主在创建时注册监听器，在销毁时调用 `UmeshuSessions.removeListener(listener)`。
+
+```kotlin
+import android.app.Activity
+import io.umeshu.runtime.ui.*
+import java.io.File
+
+fun observeExits(reportExit: (UmeshuSessionResult) -> Unit): UmeshuSessionListener {
+    val listener = object : UmeshuSessionListener {
+        override fun onExit(sessionId: String, result: UmeshuSessionResult) = reportExit(result)
+    }
+    UmeshuSessions.addListener(listener)
+    return listener
+}
+
+fun launchFullscreen(context: Activity, dir: File) {
+    val request = UmeshuLaunchRequest(title = dir.name, gameDir = dir.absolutePath)
+    context.startActivity(request.toIntent(context))
+}
+```
+
+`onLifecycle` 报告状态变化，`onFrame` 每个会话每秒最多报告两次帧统计。宿主可通过 `UmeshuSessions.activeSession()` 查询当前会话，通过 `updateLiveSettings` 调整显示设置，通过 `stopSession` 请求退出。使用 Activity 结果的宿主可通过 `UmeshuSessionResult.fromIntent(data)` 解析退出报告。
+
+**在自定义界面嵌入视图。** 宿主也可自行创建 `DefaultUmeshuRuntime`，将挂载到界面的 `UmeshuSurfaceView` 交给它。示例使用 `io.umeshu.runtime` 中的类型。文件复制、游戏识别和 prefix 枚举可在后台线程执行。以下安装示例针对 x86。x64 游戏使用 `FEX_ARM64EC` 和 `libarm64ecfex.dll`。摘要与版本取自各组件自己的发行清单。
 
 ```kotlin
 import android.content.Context
@@ -83,6 +124,8 @@ fun updateDisplay(handle: GameHandle) =
 `applyOverrides` 会验证合并后的计划。`launch` 异步准备 prefix 并返回句柄。管理器通过 `UmeshuHooks.onLifecycle`、`onFrame` 和 `onExit` 更新界面。实时帧率取决于计划中的控制文件，界面应检查 `updateLiveSettings` 返回的 `Result`。用户退出时调用 `handle.stop()`。管理器释放运行时实例时调用 `rt.close()`。
 
 **Prefix 管理。** `rt.prefixes.listPrefixes()` 返回各 prefix 的标识、初始化状态和大小。`getPrefix(id)` 查看单项，`discoverSaveDirs(id)` 返回可供备份的存档目录，`listLogDirs()` 枚举日志。游戏退出并备份存档后，`resetPrefix(id).getOrThrow()` 清空内容并保留空目录供下次启动初始化。`deletePrefix(id).getOrThrow()` 删除整个目录。这些方法均属于 `rt.prefixes`。
+
+**Flutter 应用。** `bindings/flutter/umeshu` 提供 Dart 包 `umeshu`，Android 端调用上述 AAR，iOS 端的所有方法报告 `unsupported`。宿主应用的 Android 配置与本节相同。插件在附加到 Flutter 引擎时以 `UmeshuRuntimeConfig.forRoot` 配置运行时，根目录默认为 `filesDir/umeshu`，可由应用的 `io.umeshu.flutter.RUNTIME_ROOT` 元数据修改。`Umeshu.instance.launch` 以 `startActivityForResult` 打开 AAR 中的 `UmeshuGameActivity`，游戏结束后返回会话结果。`events` 流提供生命周期、帧统计和退出事件。插件从 `mavenLocal()` 或环境变量 `UMESHU_MAVEN_REPO` 指定的目录解析两个 AAR。用法与生成代码的方法见该目录的 README。
 
 ## 2. Android 独立插件 APK 接入（第三方多后端游戏管理器）
 
@@ -146,7 +189,7 @@ val bound = context.bindService(bindIntent, connection, Context.BIND_AUTO_CREATE
 | 控制会话 | `getActiveSessionJson()`、`updateLiveSettingsJson(sessionId, patchJson)`、`stopSessionJson(sessionId)` |
 | 订阅事件 | `registerCallback(cb)`、`unregisterCallback(cb)` |
 
-**从服务切换到游戏窗口。** 启动前的修改使用声明式 `LaunchOverrides`。例如，`{"schema_version":1,"prefix_id":"novel-jp","scaling":"fit","frame_rate_cap":60}` 指定 prefix、缩放与初始帧率。`extra_args` 是参数数组，`env_overrides` 与 `dll_overrides` 是字符串映射。下例在规划阶段应用修改，将最终计划交给 Activity，避免重复追加参数。示例中的 `launcher` 使用 `ActivityResultContracts.StartActivityForResult()` 注册。
+**从服务切换到游戏窗口。** 插件在自己的清单中导出 AAR 提供的游戏 Activity，供第三方管理器通过 `io.umeshu.action.LAUNCH_GAME` 启动。启动前的修改使用声明式 `LaunchOverrides`。例如，`{"schema_version":1,"prefix_id":"novel-jp","scaling":"fit","frame_rate_cap":60}` 指定 prefix、缩放与初始帧率。`extra_args` 是参数数组，`env_overrides` 与 `dll_overrides` 是字符串映射。下例在规划阶段应用修改，将最终计划交给 Activity，避免重复追加参数。示例中的 `launcher` 使用 `ActivityResultContracts.StartActivityForResult()` 注册。
 
 ```kotlin
 fun payload(raw: String): Any {

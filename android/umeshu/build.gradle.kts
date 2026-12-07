@@ -29,6 +29,11 @@ android {
     buildFeatures { aidl = true }
 }
 
+publishing.repositories.maven {
+    name = "localRepo"
+    url = uri(rootProject.layout.buildDirectory.dir("maven-repo"))
+}
+
 afterEvaluate {
     publishing.publications.create<MavenPublication>("release") {
         from(components["release"])
