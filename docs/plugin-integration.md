@@ -8,21 +8,19 @@
 | 第三方 Android 管理器安装插件 APK | 通过包管理器发现服务，以 AIDL 查询和控制，通过 Activity 启动游戏 | 插件导出 AAR 的游戏 Activity，持有自己的 prefix 和日志 |
 | LunaBox 桌面端调用 `umeshu-backend` | 执行本机程序，使用 JSON 查询，使用逐行 JSON（NDJSON）控制进程 | Wine 提供桌面窗口，管理器指定游戏目录和 prefix 根目录 |
 
-Android CI 将两个运行时模块归入 `umeshu-aar-arm64-v8a`，将独立插件和移动示例分别归入 `umeshu-plugin-apk-arm64-v8a` 和 `umeshu-mobile-arm64-v8a`。两个 APK 归档各带一份 debug 包内容清单，供管理器核对组件。
+Android CI 将单一全量运行时模块归入 `umeshu-aar-arm64-v8a`（对应唯一 Maven 产物 `io.umeshu:umeshu-runtime`），将自包含独立插件和移动示例分别归入 `umeshu-plugin-apk-arm64-v8a` 和 `umeshu-mobile-arm64-v8a`。两个 APK 归档各带一份 debug 包内容清单，供管理器核对组件。
 
-**Android 组件的安装位置。** 系统对可写目录中的本机可执行文件施加执行限制。Wine 的 Unix 加载器以 `libwine_unix.so` 命名，与 `libwineserver.so`、`libwine_*.so`、FreeType 和 FFmpeg 库一起随 APK 安装到 `applicationInfo.nativeLibraryDir`。运行时 AAR 提供宿主库、JNI 和 `libumeshu_vk_loader.so`。CI 为两个应用 APK 另行打包 Turnip 的 `libvulkan_freedreno.so`。嵌入 AAR 的应用需要使用 Turnip 时，可把驱动放在自己模块的 `src/main/jniLibs/arm64-v8a/`。组件管理接口将 `wine-unix` 和 `vk-loader` 视为只读组件。
-
-Wine 的 Windows 模块与数据安装在 `wineDir`，FEX 翻译 DLL 安装在 `fexDir`。DXVK、cnc-ddraw 和 MIDI 音色库可由应用随附，也可分别安装到 `runtimeDir` 下。字体使用 `fontsDir`。CI 仅在构建 Wine 或命中 Wine 缓存时打包 Wine 本机库。Wine PE 与 FEX 仍需单独准备。Wine 构建产物中的 `.tar.xz` 需先解包，如使用 ZIP 安装接口，再以安装目录的内容为根制作 ZIP。安装完成后，查询后端报告中对应位数的就绪状态。
+**Android 开箱即用的单包结构。** 系统对可写目录中的本机可执行文件施加执行限制。单一 AAR（`io.umeshu:umeshu-runtime`）在 `jni/arm64-v8a/` 中内置宿主 Rust 库、JNI、`libumeshu_vk_loader.so`、Turnip（`libvulkan_freedreno.so`）以及 Wine 的 `libwine_unix.so`、`libwineserver.so`、`libwine_*.so`、FreeType 与 FFmpeg，随 APK 安装到 `applicationInfo.nativeLibraryDir`。同时在 `assets/runtime/umeshu-runtime-bundle.zip` 中内置 Wine PE、FEX（x86/x64）、DXVK（x32/x64）、cnc-ddraw 和 MIDI 音色库。首次调用 `backendInfo()`、`deviceCaps()` 或启动游戏时，运行时自动按版本戳将内嵌归档原子解压到 `wineDir`、`fexDir` 和 `runtimeDir`，宿主管理器无需自行下载或拼装组件；如需替换单个组件（例如自定义 Turnip 驱动），仍可通过 `rt.components` 覆盖安装。
 
 ## 1. Android AAR 嵌入接入（LunaBox 手机端）
 
-在 Umeshu 的 `android/` 目录执行下列命令，将两个 release 组件发布到本机 Maven 仓库。发布带本机库的版本前，按 CI 的步骤准备 `:umeshu` 的 Rust 库和 `:umeshu-wine-native` 的 Wine 库。消费方在 Gradle 设置的 `dependencyResolutionManagement.repositories` 中加入 `mavenLocal()`。
+在 Umeshu 的 `android/` 目录执行下列命令，将单一全量 release AAR 发布到本机 Maven 仓库。发布前按 CI 的步骤准备 `:umeshu` 的原生库与 `target/runtime-bundle/`。消费方在 Gradle 设置的 `dependencyResolutionManagement.repositories` 中加入 `mavenLocal()`。
 
 ```sh
-./gradlew :umeshu:publishToMavenLocal :umeshu-wine-native:publishToMavenLocal
+./gradlew :umeshu:publishToMavenLocal
 ```
 
-也可下载 Android CI 的 `umeshu-maven-repo` 归档，解压到本机目录。在宿主的 Gradle 设置中注册含有 `io/` 子目录的仓库根目录，即可按相同的坐标引用两个组件。
+也可下载 Release 中的 `umeshu-maven-repo` 归档，解压到本机目录。在宿主的 Gradle 设置中注册含有 `io/` 子目录的仓库根目录，即可仅引入**一个依赖**：
 
 ```kotlin
 dependencyResolutionManagement {
@@ -32,12 +30,11 @@ dependencyResolutionManagement {
 }
 ```
 
-宿主应用模块使用以下 Kotlin DSL 配置。第二项依赖用于随应用分发 Wine 本机库。自行将同一套 Wine 库打包进宿主 APK 的应用可省略该依赖。
+宿主应用模块使用以下 Kotlin DSL 配置：
 
 ```kotlin
 dependencies {
     implementation("io.umeshu:umeshu-runtime:0.1.0")
-    implementation("io.umeshu:umeshu-wine-native:0.1.0")
 }
 
 android {
@@ -46,6 +43,7 @@ android {
         ndk { abiFilters += "arm64-v8a" }
     }
     packaging { jniLibs { useLegacyPackaging = true } }
+    androidResources { noCompress += "zip" }
 }
 ```
 
@@ -82,7 +80,7 @@ fun launchFullscreen(context: Activity, dir: File) {
 
 `onLifecycle` 报告状态变化，`onFrame` 每个会话每秒最多报告两次帧统计。宿主可通过 `UmeshuSessions.activeSession()` 查询当前会话，通过 `updateLiveSettings` 调整显示设置，通过 `stopSession` 请求退出。使用 Activity 结果的宿主可通过 `UmeshuSessionResult.fromIntent(data)` 解析退出报告。
 
-**在自定义界面嵌入视图。** 宿主也可自行创建 `DefaultUmeshuRuntime`，将挂载到界面的 `UmeshuSurfaceView` 交给它。示例使用 `io.umeshu.runtime` 中的类型。文件复制、游戏识别和 prefix 枚举可在后台线程执行。以下安装示例针对 x86。x64 游戏使用 `FEX_ARM64EC` 和 `libarm64ecfex.dll`。摘要与版本取自各组件自己的发行清单。
+**在自定义界面嵌入视图。** 宿主也可自行创建 `DefaultUmeshuRuntime`，将挂载到界面的 `UmeshuSurfaceView` 交给它。使用全量 AAR 时，首次调用 `backendInfo()`、`deviceCaps()` 或启动游戏会自动解压内置组件包，无需手动安装组件；下面仅展示常规启动与实时调节用法（高级场景仍可通过 `rt.components.installFile` / `installZipArchive` 覆盖单个组件）。
 
 ```kotlin
 import android.content.Context
@@ -92,15 +90,6 @@ import java.io.File
 fun openRuntime(context: Context): UmeshuRuntime {
     val config = UmeshuRuntimeConfig.forRoot(context, File(context.filesDir, "umeshu"))
     return DefaultUmeshuRuntime(context, config)
-}
-
-fun installX86(rt: UmeshuRuntime, wineZip: File, wine: RuntimeManifestEntry,
-               fexDll: File, fex: RuntimeManifestEntry) {
-    // ZIP 根目录包含 lib/wine/aarch64-windows、lib/wine/i386-windows 和 share/wine。
-    rt.components.installZipArchive(RuntimeComponentKind.WINE_PE, wineZip,
-        wine.sha256, wine.version).getOrThrow()
-    rt.components.installFile(RuntimeComponentKind.FEX_WOW64, fexDll,
-        fex.sha256, fex.version).getOrThrow()
 }
 
 fun startGame(rt: UmeshuRuntime, dir: File, view: UmeshuSurfaceView,
@@ -125,7 +114,7 @@ fun updateDisplay(handle: GameHandle) =
 
 **Prefix 管理。** `rt.prefixes.listPrefixes()` 返回各 prefix 的标识、初始化状态和大小。`getPrefix(id)` 查看单项，`discoverSaveDirs(id)` 返回可供备份的存档目录，`listLogDirs()` 枚举日志。游戏退出并备份存档后，`resetPrefix(id).getOrThrow()` 清空内容并保留空目录供下次启动初始化。`deletePrefix(id).getOrThrow()` 删除整个目录。这些方法均属于 `rt.prefixes`。
 
-**Flutter 应用。** `bindings/flutter/umeshu` 提供 Dart 包 `umeshu`，Android 端调用上述 AAR，iOS 端的所有方法报告 `unsupported`。宿主应用的 Android 配置与本节相同。插件在附加到 Flutter 引擎时以 `UmeshuRuntimeConfig.forRoot` 配置运行时，根目录默认为 `filesDir/umeshu`，可由应用的 `io.umeshu.flutter.RUNTIME_ROOT` 元数据修改。`Umeshu.instance.launch` 以 `startActivityForResult` 打开 AAR 中的 `UmeshuGameActivity`，游戏结束后返回会话结果。`events` 流提供生命周期、帧统计和退出事件。插件从 `mavenLocal()` 或环境变量 `UMESHU_MAVEN_REPO` 指定的目录解析两个 AAR。用法与生成代码的方法见该目录的 README。
+**Flutter 应用。** `bindings/flutter/umeshu` 提供 Dart 包 `umeshu`，Android 端调用上述单一全量 AAR，iOS 端的所有方法报告 `unsupported`。宿主应用的 Android 配置与本节相同。插件在附加到 Flutter 引擎时以 `UmeshuRuntimeConfig.forRoot` 配置运行时，根目录默认为 `filesDir/umeshu`，可由应用的 `io.umeshu.flutter.RUNTIME_ROOT` 元数据修改。`Umeshu.instance.launch` 以 `startActivityForResult` 打开 AAR 中的 `UmeshuGameActivity`，游戏结束后返回会话结果。`events` 流提供生命周期、帧统计和退出事件。插件从 `mavenLocal()` 或环境变量 `UMESHU_MAVEN_REPO` 指定的目录解析 `io.umeshu:umeshu-runtime`。用法与生成代码的方法见该目录的 README。
 
 ## 2. Android 独立插件 APK 接入（第三方多后端游戏管理器）
 

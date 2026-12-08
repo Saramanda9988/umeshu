@@ -22,28 +22,9 @@ android {
         ndk { abiFilters += "arm64-v8a" }
     }
     packaging { jniLibs { useLegacyPackaging = true } }
+    androidResources { noCompress += "zip" }
 }
-
-val pluginAssets = layout.buildDirectory.dir("generated/pluginAssets")
-val stagePluginAssets by tasks.registering(Sync::class) {
-    into(pluginAssets)
-    from(rootProject.file("../target/cnc-ddraw")) {
-        include("ddraw.dll")
-        into("runtime")
-    }
-    from(rootProject.file("../target/dxvk")) {
-        include("x32/*.dll", "x64/*.dll")
-        into("runtime/dxvk")
-    }
-    from(rootProject.file("../upstream/src/fluidr3mono")) {
-        include("FluidR3Mono_GM.sf3", "FluidR3Mono_License.md")
-        into("runtime/midi")
-    }
-}
-android.sourceSets["main"].assets.srcDir(pluginAssets)
-tasks.named("preBuild").configure { dependsOn(stagePluginAssets) }
 
 dependencies {
     implementation(project(":umeshu"))
-    implementation(project(":umeshu-wine-native"))
 }

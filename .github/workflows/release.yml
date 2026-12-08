@@ -713,17 +713,18 @@ jobs:
           name: umeshu-turnip-arm64
           path: target/turnip
 
-      - name: Stage Turnip Vulkan driver into APK jniLibs
-        run: |
-          for app in apps/mobile apps/plugin-android; do
-            install -D target/turnip/libvulkan_freedreno.so "$app/src/main/jniLibs/arm64-v8a/libvulkan_freedreno.so"
-          done
-
       - name: Download libumeshu_host.so (arm64-v8a)
         uses: actions/download-artifact@v4
         with:
           name: umeshu-host-arm64-v8a
           path: android/umeshu/src/main/jniLibs/arm64-v8a
+
+      - name: Download FEX PE DLLs (when built)
+        if: ${{ needs.fex-pe-arm64.result == 'success' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: umeshu-fex-pe-arm64
+          path: target/android-artifacts/fex
 
       - name: Download Wine arm64-v8a binaries (when built)
         if: ${{ needs.wine-android-arm64.result == 'success' }}
@@ -742,7 +743,16 @@ jobs:
           restore-keys: |
             wine-jnilibs-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.wine_rev }}-${{ hashFiles('upstream/versions.toml', 'upstream/freetype/patches/**', 'upstream/ffmpeg/patches/**', 'tools/wine_prune.py', 'tools/build_android.py') }}-
 
-      - name: Stage Wine binaries in the native AAR
+      - name: Restore cached Wine PE archive (when build_wine is false)
+        if: ${{ needs.wine-android-arm64.result != 'success' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: target/android-artifacts/wine/wine-android-arm64-v8a.tar.xz
+          key: wine-pe-archive-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.wine_rev }}-${{ hashFiles('upstream/versions.toml', 'upstream/freetype/patches/**', 'upstream/ffmpeg/patches/**', 'tools/wine_prune.py', 'tools/build_android.py') }}-
+          restore-keys: |
+            wine-pe-archive-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.wine_rev }}-${{ hashFiles('upstream/versions.toml', 'upstream/freetype/patches/**', 'upstream/ffmpeg/patches/**', 'tools/wine_prune.py', 'tools/build_android.py') }}-
+
+      - name: Stage Wine Unix libraries into the single runtime AAR
         run: |
           if [ "${{ needs.wine-android-arm64.result }}" = "success" ]; then
             src=target/wine-download/jniLibs/arm64-v8a
@@ -753,14 +763,30 @@ jobs:
             exit 0
           fi
           test -s "$src/libwine_ntdll.so"
-          dest=android/umeshu-wine-native/src/main/jniLibs/arm64-v8a
+          dest=android/umeshu/src/main/jniLibs/arm64-v8a
           mkdir -p "$dest"
           cp "$src"/libwine_*.so "$src/libwineserver.so" "$src/libfreetype.so" "$src"/libav*.so "$dest/"
 
       - name: Fetch verified MIDI bank and license
         run: python3 tools/upstream.py fetch --component fluidr3mono
 
-      - name: Build runtime AARs, plugin APKs and mobile APKs
+      - name: Assemble embedded all-in-one runtime bundle
+        run: |
+          WINE_TAR=""
+          if [ -f target/wine-download/wine-android-arm64-v8a.tar.xz ]; then
+            WINE_TAR="target/wine-download/wine-android-arm64-v8a.tar.xz"
+          elif [ -f target/android-artifacts/wine/wine-android-arm64-v8a.tar.xz ]; then
+            WINE_TAR="target/android-artifacts/wine/wine-android-arm64-v8a.tar.xz"
+          fi
+          ARGS=(tools/build_android.py runtime-bundle --version "${{ needs.prepare.outputs.version }}")
+          if [ -n "${WINE_TAR}" ]; then
+            ARGS+=(--wine-tar "${WINE_TAR}")
+          else
+            echo "::warning::Wine PE archive was neither built nor cached; bundle will omit wine-pe"
+          fi
+          python3 "${ARGS[@]}"
+
+      - name: Build all-in-one runtime AAR, plugin APKs and mobile APKs
         working-directory: android
         run: |
           chmod +x gradlew
@@ -768,36 +794,35 @@ jobs:
             -PumeshuVersion="${{ needs.prepare.outputs.version }}" \
             -PumeshuVersionCode="${{ needs.prepare.outputs.version_code }}" \
             :umeshu:assembleDebug :umeshu:assembleRelease \
-            :umeshu-wine-native:assembleRelease \
             :plugin-android:assembleDebug :plugin-android:assembleRelease \
             :mobile:assembleDebug :mobile:assembleRelease
 
-      - name: Publish release AARs to the Maven repository
+      - name: Publish all-in-one release AAR to the Maven repository
         working-directory: android
         run: |
           ./gradlew --no-daemon \
             -PumeshuVersion="${{ needs.prepare.outputs.version }}" \
             -PumeshuVersionCode="${{ needs.prepare.outputs.version_code }}" \
-            :umeshu:publishReleasePublicationToLocalRepoRepository \
-            :umeshu-wine-native:publishReleasePublicationToLocalRepoRepository
+            :umeshu:publishReleasePublicationToLocalRepoRepository
 
-      - name: Verify APK contents, AAR outputs and Maven repository
+      - name: Verify APK contents, all-in-one AAR and Maven repository
         env:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           python3 - <<'PY'
+          import json
           import os
           from pathlib import Path
           from zipfile import ZipFile
 
           version = os.environ["RELEASE_VERSION"]
-          wine_dir = Path("android/umeshu-wine-native/src/main/jniLibs/arm64-v8a")
+          jni_dir = Path("android/umeshu/src/main/jniLibs/arm64-v8a")
           native = {
               "libumeshu_host.so", "libumeshu_audio.so", "libumeshu_midi.so",
               "libumeshu_media.so", "libumeshu_android_jni.so", "libumeshu_vk_loader.so",
               "libvulkan_freedreno.so",
           }
-          wine = {file.name for file in wine_dir.glob("*.so")}
+          wine = {file.name for file in jni_dir.glob("*.so") if file.name not in native}
           if wine:
               wine.update({
                   "libwine_unix.so", "libwineserver.so", "libwine_ntdll.so", "libfreetype.so",
@@ -805,13 +830,35 @@ jobs:
                   "libwine_winedmo.so", "libwine_winegstreamer.so",
                   "libavutil.so", "libavcodec.so", "libavformat.so",
               })
-          required = {"lib/arm64-v8a/" + name for name in native | wine}
-          required.update({
-              "assets/runtime/ddraw.dll", "assets/runtime/midi/FluidR3Mono_GM.sf3",
-              "assets/runtime/midi/FluidR3Mono_License.md",
-          })
-          required.update(f"assets/runtime/dxvk/{arch}/{dll}.dll"
-                          for arch in ("x32", "x64") for dll in ("d3d9", "d3d11", "dxgi"))
+          required_assets = {
+              "assets/runtime/umeshu-runtime-bundle.zip",
+              "assets/runtime/umeshu-runtime-bundle.json",
+          }
+          required_apk = {"lib/arm64-v8a/" + name for name in native | wine} | required_assets
+          required_aar = {"jni/arm64-v8a/" + name for name in native | wine} | required_assets
+
+          bundle_manifest = json.loads(Path("target/runtime-bundle/umeshu-runtime-bundle.json").read_text(encoding="utf-8"))
+          bundle_comps = bundle_manifest["components"]
+          with ZipFile("target/runtime-bundle/umeshu-runtime-bundle.zip") as bz:
+              b_entries = set(bz.namelist())
+          expected_bundle = {
+              "runtime/ddraw.dll",
+              "runtime/midi/2.312/FluidR3Mono_GM.sf3",
+              "runtime/midi/2.312/FluidR3Mono_License.md",
+          }
+          expected_bundle.update(
+              f"runtime/dxvk/{arch}/{dll}.dll" for arch in ("x32", "x64") for dll in ("d3d9", "d3d11", "dxgi")
+          )
+          if "wine-pe" in bundle_comps:
+              expected_bundle.update({"wine/lib/wine/aarch64-windows/ntdll.dll", "wine/lib/wine/i386-windows/kernel32.dll"})
+          if "fex-wow64" in bundle_comps:
+              expected_bundle.add("fex/libwow64fex.dll")
+          if "fex-arm64ec" in bundle_comps:
+              expected_bundle.add("fex/libarm64ecfex.dll")
+          missing_bundle = expected_bundle.difference(b_entries)
+          if missing_bundle:
+              raise SystemExit(f"umeshu-runtime-bundle.zip missing {sorted(missing_bundle)}")
+
           mobile_probes = {f"assets/probes/{probe}_{arch}.exe"
                            for probe in ("pe_probe", "gdi_probe") for arch in ("x86", "x64")}
           mobile_probes.add("lib/arm64-v8a/libumeshu_exec_probe.so")
@@ -823,7 +870,7 @@ jobs:
               with ZipFile(apk) as archive:
                   entries = archive.namelist()
               (Path("target") / report).write_text("\n".join(entries) + "\n", encoding="utf-8")
-              missing = (required | extra).difference(entries)
+              missing = (required_apk | extra).difference(entries)
               other_abis = {e for e in entries if e.startswith("lib/") and e != "lib/"
                             and not e.startswith("lib/arm64-v8a/")}
               if missing or other_abis:
@@ -831,22 +878,22 @@ jobs:
               if not (outputs / "release" / f"{app}-release-unsigned.apk").is_file():
                   raise SystemExit(f"Missing release APK for {app}")
 
-          for module, variant in [("umeshu", "debug"), ("umeshu", "release"), ("umeshu-wine-native", "release")]:
-              aar = Path("android") / module / "build/outputs/aar" / f"{module}-{variant}.aar"
+          for variant in ("debug", "release"):
+              aar = Path(f"android/umeshu/build/outputs/aar/umeshu-{variant}.aar")
               if not aar.is_file():
                   raise SystemExit(f"Missing {aar}")
-              if module == "umeshu-wine-native" and wine:
-                  with ZipFile(aar) as archive:
-                      missing = {f"jni/arm64-v8a/{name}" for name in wine}.difference(archive.namelist())
-                  if missing:
-                      raise SystemExit(f"{aar}: missing {sorted(missing)}")
+              with ZipFile(aar) as archive:
+                  entries = set(archive.namelist())
+              missing = required_aar.difference(entries)
+              if missing:
+                  raise SystemExit(f"{aar}: missing {sorted(missing)}")
 
-          repo = Path("android/build/maven-repo/io/umeshu")
-          for artifact in ("umeshu-runtime", "umeshu-wine-native"):
-              published = repo / artifact / version / f"{artifact}-{version}.aar"
-              metadata = repo / artifact / "maven-metadata.xml"
-              if not published.is_file() or not metadata.is_file():
-                  raise SystemExit(f"Missing published Maven artifact {published} or {metadata}")
+          repo = Path("android/build/maven-repo/io/umeshu/umeshu-runtime")
+          published = repo / version / f"umeshu-runtime-{version}.aar"
+          metadata = repo / "maven-metadata.xml"
+          if not published.is_file() or not metadata.is_file():
+              raise SystemExit(f"Missing published Maven artifact {published} or {metadata}")
+          print(f"Verified single AAR ({published.stat().st_size / (1024 * 1024):.2f} MiB) with components: {bundle_comps}")
           PY
 
       - name: Upload Maven repository
@@ -856,14 +903,14 @@ jobs:
           path: android/build/maven-repo
           if-no-files-found: error
 
-      - name: Upload runtime AARs (arm64-v8a)
+      - name: Upload all-in-one runtime AAR (arm64-v8a)
         uses: actions/upload-artifact@v4
         with:
           name: umeshu-aar-arm64-v8a
           path: |
             android/umeshu/build/outputs/aar/umeshu-debug.aar
             android/umeshu/build/outputs/aar/umeshu-release.aar
-            android/umeshu-wine-native/build/outputs/aar/umeshu-wine-native-release.aar
+            target/runtime-bundle/umeshu-runtime-bundle.json
           if-no-files-found: error
 
       - name: Upload plugin APKs (arm64-v8a)
@@ -886,25 +933,11 @@ jobs:
             target/apk-contents.txt
           if-no-files-found: error
 
-      - name: Upload MIDI soundfont
-        uses: actions/upload-artifact@v4
-        with:
-          name: umeshu-midi-soundfont
-          path: |
-            upstream/src/fluidr3mono/FluidR3Mono_GM.sf3
-            upstream/src/fluidr3mono/FluidR3Mono_License.md
-          if-no-files-found: error
-
   publish-release:
     name: Publish GitHub Release (${{ needs.prepare.outputs.release_title }})
     runs-on: ubuntu-24.04
     needs:
       - prepare
-      - pe-probes
-      - dxvk-pe
-      - turnip-arm64
-      - fex-pe-arm64
-      - wine-android-arm64
       - desktop-backend
       - android-packages
     if: >-
@@ -942,26 +975,6 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: umeshu-dxvk
-          path: target/release-inputs/dxvk
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: umeshu-cnc-ddraw
-          path: target/release-inputs/cnc-ddraw
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: umeshu-turnip-arm64
-          path: target/release-inputs/turnip
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: umeshu-midi-soundfont
-          path: target/release-inputs/midi
-
-      - uses: actions/download-artifact@v4
-        with:
           name: umeshu-desktop-linux-x86_64
           path: target/release-inputs/desktop
 
@@ -970,32 +983,8 @@ jobs:
           name: umeshu-desktop-macos-arm64
           path: target/release-inputs/desktop
 
-      - name: Download FEX PE DLLs (when built)
-        if: ${{ needs.fex-pe-arm64.result == 'success' }}
-        uses: actions/download-artifact@v4
-        with:
-          name: umeshu-fex-pe-arm64
-          path: target/release-inputs/fex
-
-      - name: Download Wine PE archive (when built)
-        if: ${{ needs.wine-android-arm64.result == 'success' }}
-        uses: actions/download-artifact@v4
-        with:
-          name: umeshu-wine-android-arm64
-          path: target/release-inputs/wine
-
-      - name: Restore cached Wine PE archive (when build_wine is false)
-        if: ${{ needs.wine-android-arm64.result != 'success' }}
-        uses: actions/cache/restore@v4
-        with:
-          path: target/release-inputs/wine/wine-android-arm64-v8a.tar.xz
-          key: wine-pe-archive-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.wine_rev }}-${{ hashFiles('upstream/versions.toml', 'upstream/freetype/patches/**', 'upstream/ffmpeg/patches/**', 'tools/wine_prune.py', 'tools/build_android.py') }}-
-          restore-keys: |
-            wine-pe-archive-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.wine_rev }}-${{ hashFiles('upstream/versions.toml', 'upstream/freetype/patches/**', 'upstream/ffmpeg/patches/**', 'tools/wine_prune.py', 'tools/build_android.py') }}-
-
-      - name: Assemble release assets, RuntimeManifest JSON, checksums and notes
+      - name: Assemble all-in-one release assets, checksums and notes
         env:
-          REPO: ${{ github.repository }}
           TAG: ${{ needs.prepare.outputs.tag }}
           VERSION: ${{ needs.prepare.outputs.version }}
           CHANNEL: ${{ needs.prepare.outputs.channel }}
@@ -1010,9 +999,7 @@ jobs:
           import shutil
           import tarfile
           import tomllib
-          from zipfile import ZIP_DEFLATED, ZipFile
 
-          repo = os.environ["REPO"]
           tag = os.environ["TAG"]
           version = os.environ["VERSION"]
           channel = os.environ["CHANNEL"]
@@ -1045,37 +1032,22 @@ jobs:
                   raise FileNotFoundError(f"Missing {name} under {root} (found: {existing})")
               return found
 
-          def find_dir(root: Path, name: str) -> Path:
-              matches = sorted(p for p in root.rglob(name) if p.is_dir()) if root.exists() else []
-              if not matches:
-                  raise FileNotFoundError(f"Missing directory {name} under {root}")
-              return matches[0]
-
           def copy_asset(src: Path, dest_name: str) -> Path:
               dest = out / dest_name
               shutil.copy2(src, dest)
               return dest
 
-          def zip_flat_dir(src_dir: Path, dest_name: str) -> Path:
-              dest = out / dest_name
-              with ZipFile(dest, "w", compression=ZIP_DEFLATED, compresslevel=9) as zf:
-                  for item in sorted(src_dir.rglob("*")):
-                      if item.is_file():
-                          zf.write(item, item.relative_to(src_dir).as_posix())
-              return dest
-
-          # 1. Maven repository archive + standalone AARs
+          # 1. Single all-in-one Android AAR + single-artifact Maven repository
           maven_root = inputs / "maven-repo"
-          if not (maven_root / "io/umeshu").is_dir():
-              raise FileNotFoundError(f"Expected io/umeshu under {maven_root}")
+          if not (maven_root / "io/umeshu/umeshu-runtime").is_dir():
+              raise FileNotFoundError(f"Expected io/umeshu/umeshu-runtime under {maven_root}")
           maven_tar = out / f"umeshu-maven-repo-{tag}.tar.gz"
           with tarfile.open(maven_tar, "w:gz") as tf:
               for item in sorted(maven_root.rglob("*")):
                   tf.add(item, arcname=item.relative_to(maven_root).as_posix())
           copy_asset(find_file(inputs / "aar", "umeshu-release.aar"), f"umeshu-runtime-{tag}.aar")
-          copy_asset(find_file(inputs / "aar", "umeshu-wine-native-release.aar"), f"umeshu-wine-native-{tag}.aar")
 
-          # 2. Android APKs (plugin + demo mobile)
+          # 2. Self-contained Android APKs (plugin + demo mobile)
           copy_asset(find_file(inputs / "plugin-apk", "plugin-android-debug.apk"), f"umeshu-plugin-{tag}-arm64-v8a-debug.apk")
           copy_asset(find_file(inputs / "plugin-apk", "plugin-android-release-unsigned.apk"), f"umeshu-plugin-{tag}-arm64-v8a-release-unsigned.apk")
           copy_asset(find_file(inputs / "mobile-apk", "mobile-debug.apk"), f"umeshu-mobile-{tag}-arm64-v8a-debug.apk")
@@ -1085,75 +1057,16 @@ jobs:
           for archive in sorted((inputs / "desktop").rglob("*.tar.gz")):
               copy_asset(archive, archive.name)
 
-          # 4. External runtime components + RuntimeManifest v1 entries
-          manifest_entries = []
-          base_url = f"https://github.com/{repo}/releases/download/{tag}"
-
-          def record_component(component_id: str, comp_version: str, asset_path: Path, fmt: str):
-              manifest_entries.append({
-                  "component_id": component_id,
-                  "version": comp_version,
-                  "sha256": sha256(asset_path),
-                  "min_api": 33,
-                  "format": fmt,
-                  "url": f"{base_url}/{asset_path.name}",
-                  "file_name": asset_path.name,
-              })
-
-          wine_tar_src = find_optional(inputs / "wine", "wine-android-arm64-v8a.tar.xz")
-          has_wine_pe = wine_tar_src is not None
-          if wine_tar_src is not None:
-              wine_tar_out = copy_asset(wine_tar_src, f"umeshu-wine-pe-{tag}-arm64-v8a.tar.xz")
-              wine_zip_out = out / f"umeshu-wine-pe-{tag}-arm64-v8a.zip"
-              with tarfile.open(wine_tar_out, "r:xz") as tf, ZipFile(wine_zip_out, "w", compression=ZIP_DEFLATED, compresslevel=6) as zf:
-                  for member in tf.getmembers():
-                      if not member.isfile():
-                          continue
-                      rel = member.name.removeprefix("./").lstrip("/")
-                      if not rel:
-                          continue
-                      extracted = tf.extractfile(member)
-                      if extracted is not None:
-                          zf.writestr(rel, extracted.read())
-              record_component("wine-pe", versions["wine"]["version"], wine_zip_out, "zip")
-
-          fex_wow64 = find_optional(inputs / "fex", "libwow64fex.dll")
-          if fex_wow64 is not None:
-              p = copy_asset(fex_wow64, f"umeshu-fex-wow64-{tag}.dll")
-              record_component("fex-wow64", versions["fex"]["version"], p, "file")
-          fex_arm64ec = find_optional(inputs / "fex", "libarm64ecfex.dll")
-          if fex_arm64ec is not None:
-              p = copy_asset(fex_arm64ec, f"umeshu-fex-arm64ec-{tag}.dll")
-              record_component("fex-arm64ec", versions["fex"]["version"], p, "file")
-
-          dxvk_x32 = zip_flat_dir(find_dir(inputs / "dxvk", "x32"), f"umeshu-dxvk-{tag}-x32.zip")
-          dxvk_x64 = zip_flat_dir(find_dir(inputs / "dxvk", "x64"), f"umeshu-dxvk-{tag}-x64.zip")
-          record_component("dxvk-x86", versions["dxvk"]["version"], dxvk_x32, "zip")
-          record_component("dxvk-x64", versions["dxvk"]["version"], dxvk_x64, "zip")
-
-          ddraw_out = copy_asset(find_file(inputs / "cnc-ddraw", "ddraw.dll"), f"umeshu-cnc-ddraw-{tag}-x86.dll")
-          record_component("cnc-ddraw", versions["cnc-ddraw"]["version"], ddraw_out, "file")
-
-          turnip_out = copy_asset(find_file(inputs / "turnip", "libvulkan_freedreno.so"), f"umeshu-turnip-{tag}-arm64-v8a.so")
-          record_component("turnip", versions["mesa"]["version"], turnip_out, "file")
-
-          midi_out = copy_asset(find_file(inputs / "midi", "FluidR3Mono_GM.sf3"), f"umeshu-midi-soundfont-{tag}.sf3")
-          record_component("midi-soundfont", versions["fluidr3mono"]["version"], midi_out, "file")
-
-          manifest_path = out / f"umeshu-manifest-{tag}.json"
-          manifest_path.write_text(
-              json.dumps({"schema_version": 1, "entries": manifest_entries}, indent=2) + "\n",
-              encoding="utf-8",
-          )
-
-          # 5. SHA256SUMS.txt
+          # 4. SHA256SUMS.txt
           sums = []
           for asset in sorted(out.iterdir()):
               if asset.is_file() and asset.name != "SHA256SUMS.txt":
                   sums.append(f"{sha256(asset)}  {asset.name}")
           (out / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8")
 
-          # 6. Release notes
+          # 5. Release notes
+          bundle_meta_path = find_optional(inputs / "aar", "umeshu-runtime-bundle.json")
+          bundle_comps = json.loads(bundle_meta_path.read_text(encoding="utf-8")).get("components", {}) if bundle_meta_path else {}
           channel_label = "Beta" if channel == "beta" else "Stable"
           notes_lines = [
               f"## {release_title}",
@@ -1161,11 +1074,20 @@ jobs:
               f"- **Channel**: {channel_label} (`{codename}`)",
               f"- **Version**: `{version}` (Tag: `{tag}`)",
               f"- **Upstream**: Wine `{versions['wine']['version']}` · FEX `{versions['fex']['version']}` · DXVK `{versions['dxvk']['version']}` · cnc-ddraw `{versions['cnc-ddraw']['version']}` · Mesa Turnip `{versions['mesa']['version']}` · FFmpeg `{versions['ffmpeg']['version']}`",
+              f"- **Embedded Android runtime components**: {', '.join(f'`{k}` ({v})' for k, v in sorted(bundle_comps.items())) or 'none'}",
+              "",
+              "### Deliverables",
+              "",
           ]
-          if not has_wine_pe:
-              notes_lines.append(
-                  "- **Note**: Built with `build_wine=false` and no cached Wine PE archive; `umeshu-wine-pe-*` is omitted."
-              )
+          for asset in sorted(out.iterdir()):
+              if asset.is_file() and asset.name != "SHA256SUMS.txt":
+                  size_mib = asset.stat().st_size / (1024 * 1024)
+                  notes_lines.append(f"- `{asset.name}` ({size_mib:.2f} MiB)")
+          if "wine-pe" not in bundle_comps:
+              notes_lines.extend([
+                  "",
+                  "- **Note**: Built with `build_wine=false` and no cached Wine PE archive; embedded `wine-pe` was omitted.",
+              ])
           notes_lines.append("")
           Path("target/release-notes.md").write_text("\n".join(notes_lines), encoding="utf-8")
           print("Assembled assets:")

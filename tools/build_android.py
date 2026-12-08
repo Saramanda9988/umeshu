@@ -1,6 +1,7 @@
 """Check the Android toolchain, build probes and libraries, or collect device reports."""
 import argparse
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -10,7 +11,9 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 import upstream
 from verify import check_pe
@@ -782,6 +785,107 @@ def wine_fex_plan(args):
     return 0
 
 
+def runtime_bundle(args):
+    versions = upstream.load_versions()
+    out_dir = args.out_dir.resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    archive_path = out_dir / "umeshu-runtime-bundle.zip"
+    manifest_path = out_dir / "umeshu-runtime-bundle.json"
+
+    components = {}
+    stats = {}
+
+    def add_bytes(zf, arcname, data, bucket):
+        info = ZipInfo(arcname, date_time=(2026, 1, 1, 0, 0, 0))
+        info.compress_type = ZIP_DEFLATED
+        zf.writestr(info, data, compress_type=ZIP_DEFLATED, compresslevel=9)
+        raw_total, count = stats.get(bucket, (0, 0))
+        stats[bucket] = (raw_total + len(data), count + 1)
+
+    with tempfile.TemporaryDirectory(dir=out_dir) as scratch:
+        staged_zip = Path(scratch) / archive_path.name
+        with ZipFile(staged_zip, "w", compression=ZIP_DEFLATED, compresslevel=9) as zf:
+            if args.wine_tar and args.wine_tar.is_file():
+                with tarfile.open(args.wine_tar, "r:*") as tf:
+                    members = sorted(
+                        (m for m in tf.getmembers() if m.isfile()),
+                        key=lambda m: m.name,
+                    )
+                    for member in members:
+                        rel = member.name.removeprefix("./").lstrip("/")
+                        if not rel:
+                            continue
+                        extracted = tf.extractfile(member)
+                        if extracted is not None:
+                            add_bytes(zf, f"wine/{rel}", extracted.read(), "wine-pe")
+                if "wine-pe" in stats:
+                    components["wine-pe"] = versions["wine"]["version"]
+
+            if args.fex_dir and args.fex_dir.is_dir():
+                for comp_id, dll_name in (
+                    ("fex-wow64", "libwow64fex.dll"),
+                    ("fex-arm64ec", "libarm64ecfex.dll"),
+                ):
+                    dll = args.fex_dir / dll_name
+                    if dll.is_file():
+                        add_bytes(zf, f"fex/{dll_name}", dll.read_bytes(), comp_id)
+                        components[comp_id] = versions["fex"]["version"]
+
+            if args.dxvk_dir and args.dxvk_dir.is_dir():
+                for comp_id, subdir in (("dxvk-x86", "x32"), ("dxvk-x64", "x64")):
+                    sub = args.dxvk_dir / subdir
+                    if not sub.is_dir():
+                        continue
+                    staged_any = False
+                    for dll in sorted(sub.glob("*.dll")):
+                        add_bytes(zf, f"runtime/dxvk/{subdir}/{dll.name}", dll.read_bytes(), comp_id)
+                        staged_any = True
+                    if staged_any:
+                        components[comp_id] = versions["dxvk"]["version"]
+
+            if args.ddraw_dir and args.ddraw_dir.is_dir():
+                ddraw = args.ddraw_dir / "ddraw.dll"
+                if ddraw.is_file():
+                    add_bytes(zf, "runtime/ddraw.dll", ddraw.read_bytes(), "cnc-ddraw")
+                    components["cnc-ddraw"] = versions["cnc-ddraw"]["version"]
+
+            if args.midi_dir and args.midi_dir.is_dir():
+                sf = args.midi_dir / "FluidR3Mono_GM.sf3"
+                if sf.is_file():
+                    add_bytes(zf, "runtime/midi/2.312/FluidR3Mono_GM.sf3", sf.read_bytes(), "midi-soundfont")
+                    notice = args.midi_dir / "FluidR3Mono_License.md"
+                    if notice.is_file():
+                        add_bytes(zf, "runtime/midi/2.312/FluidR3Mono_License.md", notice.read_bytes(), "midi-soundfont")
+                    components["midi-soundfont"] = versions["fluidr3mono"]["version"]
+
+        if not components:
+            raise RuntimeError("No runtime components found to package into runtime bundle")
+
+        digest = hashlib.sha256()
+        with staged_zip.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                digest.update(chunk)
+        zip_sha256 = digest.hexdigest()
+        zip_size = staged_zip.stat().st_size
+        staged_zip.replace(archive_path)
+
+    manifest = {
+        "schema_version": 1,
+        "bundle_version": args.version,
+        "sha256": zip_sha256,
+        "size_bytes": zip_size,
+        "components": components,
+    }
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+    raw_total = sum(v[0] for v in stats.values())
+    print(f"Bundle: {archive_path} ({zip_size / (1024 * 1024):.2f} MiB compressed, {raw_total / (1024 * 1024):.2f} MiB raw)")
+    for comp_id, (raw_bytes, count) in sorted(stats.items()):
+        print(f"  {comp_id:16s}  {count:4d} file(s)  {raw_bytes / (1024 * 1024):6.2f} MiB raw")
+    print(f"Manifest: {manifest_path}")
+    return 0
+
+
 def summarize_report(report):
     device = report.get("device") or {}
     print(f"  Device: {device.get('manufacturer', 'unreported')} {device.get('model', 'unreported')}, "
@@ -841,6 +945,15 @@ def main():
     turnip_cmd.set_defaults(run=turnip)
     commands.add_parser("rust-android", help="build and stage the Android host library").set_defaults(run=rust_android)
     commands.add_parser("wine-fex-plan", help="write pinned out-of-tree build scripts").set_defaults(run=wine_fex_plan)
+    bundle = commands.add_parser("runtime-bundle", help="package Wine PE, FEX, DXVK, cnc-ddraw and MIDI into one bundle archive")
+    bundle.add_argument("--version", default="0.1.0", help="bundle version string (default: 0.1.0)")
+    bundle.add_argument("--wine-tar", type=Path, help="path to wine-android-arm64-v8a.tar.xz")
+    bundle.add_argument("--fex-dir", type=Path, default=TARGET / "android-artifacts/fex", help="directory with FEX DLLs")
+    bundle.add_argument("--dxvk-dir", type=Path, default=TARGET / "dxvk", help="directory with DXVK x32/x64 DLLs")
+    bundle.add_argument("--ddraw-dir", type=Path, default=TARGET / "cnc-ddraw", help="directory with ddraw.dll")
+    bundle.add_argument("--midi-dir", type=Path, default=ROOT / "upstream/src/fluidr3mono", help="directory with FluidR3Mono_GM.sf3")
+    bundle.add_argument("--out-dir", type=Path, default=TARGET / "runtime-bundle", help="output directory (default: target/runtime-bundle)")
+    bundle.set_defaults(run=runtime_bundle)
     evidence = commands.add_parser("collect-device", aliases=["collect-evidence"], help="pull device reports via adb")
     evidence.add_argument("--serial", help="adb device serial")
     evidence.set_defaults(run=collect_device)

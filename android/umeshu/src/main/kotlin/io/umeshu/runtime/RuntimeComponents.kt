@@ -5,6 +5,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.RandomAccessFile
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
@@ -12,6 +13,7 @@ import java.nio.file.StandardCopyOption.COPY_ATTRIBUTES
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.security.MessageDigest
 import java.util.zip.ZipFile
+import java.util.zip.ZipInputStream
 import io.umeshu.runtime.RuntimeComponentKind.*
 
 enum class RuntimeComponentKind(val id: String, val requiredForBasicLaunch: Boolean) {
@@ -179,7 +181,173 @@ class RuntimeComponentManager(
         else -> null
     }
 
-    fun inspect(): BackendReadiness = synchronized(componentLock) {
+    private fun readBundledManifest(): JSONObject? = try {
+        context.assets.open(BUNDLED_MANIFEST_ASSET).bufferedReader(Charsets.UTF_8).use { JSONObject(it.readText()) }
+    } catch (_: java.io.FileNotFoundException) {
+        null
+    }
+
+    private fun isBundledRuntimeCurrent(manifest: JSONObject): Boolean {
+        val expectedSha = manifest.optString("sha256").takeIf { it.isNotBlank() } ?: return false
+        val stampFile = File(config.runtimeDir, BUNDLE_STAMP_FILE)
+        if (!Files.isRegularFile(stampFile.toPath(), NOFOLLOW_LINKS)) return false
+        val stamp = runCatching { JSONObject(stampFile.readText()) }.getOrNull() ?: return false
+        if (!stamp.optString("sha256").equals(expectedSha, ignoreCase = true)) return false
+        val comps = manifest.optJSONObject("components") ?: return true
+        if (comps.has(WINE_PE.id) && payload(WINE_PE, config.wineDir) == null) return false
+        if (comps.has(FEX_WOW64.id) && payload(FEX_WOW64, config.fexDir) == null) return false
+        if (comps.has(FEX_ARM64EC.id) && payload(FEX_ARM64EC, config.fexDir) == null) return false
+        return true
+    }
+
+    private fun moveFile(src: File, dest: File) {
+        try {
+            Files.move(src.toPath(), dest.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+        } catch (_: AtomicMoveNotSupportedException) {
+            Files.move(src.toPath(), dest.toPath(), REPLACE_EXISTING)
+        }
+    }
+
+    private fun moveStageTree(srcDir: File, destDir: File) {
+        if (!srcDir.isDirectory) return
+        Files.createDirectories(destDir.toPath())
+        for (item in srcDir.walkTopDown().drop(1)) {
+            val rel = item.relativeTo(srcDir).path
+            val target = child(destDir, rel)
+            if (item.isDirectory) {
+                Files.createDirectories(target.toPath())
+            } else if (item.isFile) {
+                Files.createDirectories(target.parentFile!!.toPath())
+                moveFile(item, target)
+            }
+        }
+    }
+
+    private fun writeBundledStamp(kind: RuntimeComponentKind, destDir: File, version: String?, files: Collection<String>) {
+        val main = payload(kind, destDir) ?: return
+        val status = RuntimeComponentStatus(kind, true, version, main.path, "bundled")
+        File(destDir, stampName(kind)).writeText(
+            status.toJson().put("files", JSONArray(files.sorted())).toString()
+        )
+    }
+
+    /**
+     * Extracts the all-in-one runtime payload packaged in AAR/APK assets (`assets/runtime/umeshu-runtime-bundle.zip`)
+     * into writable runtime directories on first use or after an app/AAR upgrade.
+     * Returns `true` if extraction ran, `false` if already up to date or no bundle is embedded.
+     */
+    fun ensureBundledRuntimeInstalled(): Result<Boolean> = runCatching {
+        val manifest = readBundledManifest() ?: return@runCatching false
+        if (isBundledRuntimeCurrent(manifest)) return@runCatching false
+        withWriterLock {
+            if (isBundledRuntimeCurrent(manifest)) return@withWriterLock false
+            val bundleVersion = manifest.optNullableString("bundle_version")
+            val expectedSha = manifest.getString("sha256")
+            val components = manifest.optJSONObject("components") ?: JSONObject()
+
+            withWorkspace(config.runtimeDir) { work ->
+                val stageWine = Files.createDirectory(File(work, "wine").toPath()).toFile()
+                val stageFex = Files.createDirectory(File(work, "fex").toPath()).toFile()
+                val stageRuntime = Files.createDirectory(File(work, "runtime").toPath()).toFile()
+                val wineFiles = mutableListOf<String>()
+                val fexFiles = mutableListOf<String>()
+                val runtimeFiles = mutableListOf<String>()
+
+                context.assets.open(BUNDLED_ARCHIVE_ASSET).buffered().use { raw ->
+                    ZipInputStream(raw).use { zis ->
+                        while (true) {
+                            val entry = zis.nextEntry ?: break
+                            val clean = entry.name.removePrefix("./").removeSuffix("/")
+                            if (clean.isEmpty() || clean == ".") continue
+                            val (bucketDir, bucketList, relPath) = when {
+                                clean == "wine" || clean.startsWith("wine/") ->
+                                    Triple(stageWine, wineFiles, clean.removePrefix("wine").removePrefix("/"))
+                                clean == "fex" || clean.startsWith("fex/") ->
+                                    Triple(stageFex, fexFiles, clean.removePrefix("fex").removePrefix("/"))
+                                clean == "runtime" || clean.startsWith("runtime/") ->
+                                    Triple(stageRuntime, runtimeFiles, clean.removePrefix("runtime").removePrefix("/"))
+                                else -> throw IllegalArgumentException("Unexpected bundle entry: $clean")
+                            }
+                            if (relPath.isEmpty()) continue
+                            val target = child(bucketDir, relPath)
+                            if (entry.isDirectory) {
+                                Files.createDirectories(target.toPath())
+                            } else {
+                                Files.createDirectories(target.parentFile!!.toPath())
+                                target.outputStream().use { out -> zis.copyTo(out) }
+                                bucketList.add(relPath)
+                            }
+                        }
+                    }
+                }
+
+                if (wineFiles.isNotEmpty()) {
+                    val wineRoot = writableRoot(WINE_PE)
+                    Files.createDirectories(wineRoot.toPath())
+                    val oldLibWine = File(wineRoot, "lib/wine")
+                    if (oldLibWine.isDirectory) {
+                        oldLibWine.listFiles().orEmpty()
+                            .filter { it.name.endsWith("-windows") }
+                            .forEach(::deleteTree)
+                    }
+                    val oldShareWine = File(wineRoot, "share/wine")
+                    if (oldShareWine.exists()) deleteTree(oldShareWine)
+                    moveStageTree(stageWine, wineRoot)
+                    writeBundledStamp(WINE_PE, wineRoot, components.optNullableString(WINE_PE.id) ?: bundleVersion, wineFiles)
+                }
+
+                if (fexFiles.isNotEmpty()) {
+                    val fexRoot = writableRoot(FEX_WOW64)
+                    moveStageTree(stageFex, fexRoot)
+                    for (fexKind in listOf(FEX_WOW64, FEX_ARM64EC)) {
+                        val fileName = primaryName(fexKind)
+                        val matched = fexFiles.filter { it.substringAfterLast('/') == fileName }
+                        if (matched.isNotEmpty()) {
+                            writeBundledStamp(fexKind, fexRoot, components.optNullableString(fexKind.id) ?: bundleVersion, matched)
+                        }
+                    }
+                }
+
+                if (runtimeFiles.isNotEmpty()) {
+                    val runtimeRoot = writableRoot(CNC_DDRAW)
+                    moveStageTree(stageRuntime, runtimeRoot)
+                    val ddrawFiles = runtimeFiles.filter { it.substringBefore('/') !in reservedRuntimeDirs }
+                    if (ddrawFiles.isNotEmpty()) {
+                        writeBundledStamp(CNC_DDRAW, runtimeRoot, components.optNullableString(CNC_DDRAW.id) ?: bundleVersion, ddrawFiles)
+                    }
+                    val dxvkX32 = runtimeFiles.filter { it.startsWith("dxvk/x32/") }.map { it.removePrefix("dxvk/x32/") }
+                    if (dxvkX32.isNotEmpty()) {
+                        writeBundledStamp(DXVK_X86, root(DXVK_X86), components.optNullableString(DXVK_X86.id) ?: bundleVersion, dxvkX32)
+                    }
+                    val dxvkX64 = runtimeFiles.filter { it.startsWith("dxvk/x64/") }.map { it.removePrefix("dxvk/x64/") }
+                    if (dxvkX64.isNotEmpty()) {
+                        writeBundledStamp(DXVK_X64, root(DXVK_X64), components.optNullableString(DXVK_X64.id) ?: bundleVersion, dxvkX64)
+                    }
+                    val midiFiles = runtimeFiles.filter { it.startsWith("midi/") }.map { it.removePrefix("midi/") }
+                    if (midiFiles.isNotEmpty()) {
+                        writeBundledStamp(MIDI_SOUNDFONT, root(MIDI_SOUNDFONT), components.optNullableString(MIDI_SOUNDFONT.id) ?: bundleVersion, midiFiles)
+                    }
+                }
+
+                Files.createDirectories(config.runtimeDir.toPath())
+                val stampTmp = File(work, BUNDLE_STAMP_FILE)
+                stampTmp.writeText(
+                    JSONObject()
+                        .put("schema_version", 1)
+                        .put("bundle_version", bundleVersion ?: JSONObject.NULL)
+                        .put("sha256", expectedSha)
+                        .put("components", components)
+                        .toString()
+                )
+                moveFile(stampTmp, File(config.runtimeDir, BUNDLE_STAMP_FILE))
+            }
+            true
+        }
+    }
+
+    fun inspect(): BackendReadiness {
+        ensureBundledRuntimeInstalled()
+        return synchronized(componentLock) {
         val staged = StagedRuntime(context, config)
         val statuses = RuntimeComponentKind.entries.associateWith { kind ->
             val dir = root(kind)
@@ -217,6 +385,7 @@ class RuntimeComponentManager(
             missingForX64 = x64,
             components = statuses.values.toList(),
         )
+        }
     }
 
     fun sha256(file: File): String {
@@ -472,5 +641,8 @@ class RuntimeComponentManager(
     private companion object {
         val componentLock = Any()
         val reservedRuntimeDirs = setOf("midi", "dxvk", "probes")
+        const val BUNDLED_ARCHIVE_ASSET = "runtime/umeshu-runtime-bundle.zip"
+        const val BUNDLED_MANIFEST_ASSET = "runtime/umeshu-runtime-bundle.json"
+        const val BUNDLE_STAMP_FILE = ".umeshu-bundle-stamp.json"
     }
 }

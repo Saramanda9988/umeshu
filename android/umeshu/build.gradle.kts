@@ -26,8 +26,39 @@ android {
             version = "3.22.1"
         }
     }
+    androidResources {
+        // The embedded runtime bundle ZIP is already DEFLATE-9 compressed.
+        noCompress += "zip"
+    }
     publishing { singleVariant("release") { withSourcesJar() } }
     buildFeatures { aidl = true }
+}
+
+// Bundle all-in-one native libraries (Rust + Wine Unix + Turnip) and compressed
+// runtime payload (Wine PE + FEX + DXVK + cnc-ddraw + MIDI) into the single AAR.
+val stagedRuntimeJniLibs = layout.buildDirectory.dir("generated/runtimeJniLibs")
+val stageRuntimeJniLibs by tasks.registering(Sync::class) {
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    from("src/main/jniLibs")
+    from(rootProject.file("../target/turnip")) {
+        include("libvulkan_freedreno.so")
+        into("arm64-v8a")
+    }
+    into(stagedRuntimeJniLibs)
+}
+android.sourceSets["main"].jniLibs.setSrcDirs(listOf(stagedRuntimeJniLibs))
+
+val stagedRuntimeAssets = layout.buildDirectory.dir("generated/runtimeAssets")
+val stageRuntimeAssets by tasks.registering(Sync::class) {
+    into(stagedRuntimeAssets)
+    from(rootProject.file("../target/runtime-bundle")) {
+        include("umeshu-runtime-bundle.zip", "umeshu-runtime-bundle.json")
+        into("runtime")
+    }
+}
+android.sourceSets["main"].assets.srcDir(stagedRuntimeAssets)
+tasks.named("preBuild").configure {
+    dependsOn(stageRuntimeJniLibs, stageRuntimeAssets)
 }
 
 publishing.repositories.maven {

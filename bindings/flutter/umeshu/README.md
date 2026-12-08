@@ -27,17 +27,17 @@ android {
 
 ## 获取 Android 运行时
 
-插件依赖 `io.umeshu:umeshu-runtime:0.1.0` 和 `io.umeshu:umeshu-wine-native:0.1.0`。从 Android CI 下载并解压 `umeshu-maven-repo` 构建产物，把含有 `io/umeshu` 的目录指定为 Maven 仓库：
+插件仅依赖单一全量 AAR `io.umeshu:umeshu-runtime:0.1.0`（已内置 Rust/JNI、Wine Unix/PE、Turnip、FEX、DXVK、cnc-ddraw 与 MIDI 音色库，首次启动自动解压）。从 Release 下载并解压 `umeshu-maven-repo` 构建产物，把含有 `io/umeshu` 的目录指定为 Maven 仓库：
 
 ```sh
 export UMESHU_MAVEN_REPO=/absolute/directory/umeshu-maven-repo
 ```
 
-使用本地构建时，先准备运行时原生库及 Wine 组件，再从仓库根目录运行：
+使用本地构建时，先准备原生库与 `target/runtime-bundle/`，再从仓库根目录运行：
 
 ```sh
 cd android
-./gradlew :umeshu:publishToMavenLocal :umeshu-wine-native:publishToMavenLocal
+./gradlew :umeshu:publishToMavenLocal
 ```
 
 在宿主 Android 工程的依赖仓库配置中包含以下内容。示例应用在 `android/build.gradle.kts` 的 `allprojects.repositories` 中配置这些仓库。通过 `dependencyResolutionManagement` 管理仓库的宿主可将同样的配置放入设置文件。

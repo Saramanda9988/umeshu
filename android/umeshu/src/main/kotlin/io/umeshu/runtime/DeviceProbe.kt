@@ -96,7 +96,7 @@ internal class StagedRuntime(
 
     companion object {
         val DXVK_CORE_DLLS = listOf("d3d9.dll", "d3d11.dll", "dxgi.dll")
-        val DXVK_DLLS = DXVK_CORE_DLLS + "d3d10core.dll"
+        val DXVK_DLLS = DXVK_CORE_DLLS
     }
 
     val files by lazy {
@@ -148,6 +148,7 @@ object DeviceProbe {
 
     @JvmOverloads
     fun collect(context: Context, config: UmeshuRuntimeConfig = UmeshuRuntimeConfig.default(context)): JSONObject {
+        RuntimeComponentManager(context, config).ensureBundledRuntimeInstalled()
         val staged = StagedRuntime(context, config)
         val system = probeVulkanJson(null)
         val pageSize = runCatching { Os.sysconf(OsConstants._SC_PAGESIZE) }.getOrDefault(-1L)
@@ -183,6 +184,7 @@ object DeviceProbe {
 
     @JvmOverloads
     fun collectDeviceCaps(context: Context, config: UmeshuRuntimeConfig = UmeshuRuntimeConfig.default(context)): DeviceCaps {
+        RuntimeComponentManager(context, config).ensureBundledRuntimeInstalled()
         val staged = StagedRuntime(context, config)
         val systemJson = probeVulkanJson(null)
         val turnipJson = staged.turnip?.let { probeVulkanJson(it.path) }

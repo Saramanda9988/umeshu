@@ -17,11 +17,11 @@ adb shell am start -a android.intent.action.MAIN -c android.intent.category.LAUN
 
 Gradle 将 `target/pe-probe/` 中的 `pe_probe_x86.exe` 和 `pe_probe_x64.exe` 打入 APK 的 `assets/probes/`。APK 的 `lib/arm64-v8a/` 包含 `libumeshu_host.so`、`libumeshu_android_jni.so` 和可执行的 `libumeshu_exec_probe.so`。未签名的发布包位于 `apps/mobile/build/outputs/apk/release/mobile-release-unsigned.apk`。
 
-## 准备 Wine 与 FEX
+## 准备全量运行时单包（Wine、FEX、DXVK、Turnip）
 
-运行 x86 和 x64 探针需要面向 Bionic 构建的 ARM64 Wine 和对应的 FEX 翻译模块。GitHub Actions 的 `Release (Sea / Umi)` 工作流（`.github/workflows/release.yml`）可选构建这两个组件。启用 `build_wine` 时，工作流将 Wine 加载器、wineserver 和全部 `aarch64-unix/*.so` 暂存到 `android/umeshu-wine-native/src/main/jniLibs/arm64-v8a/` 后再打包 AAR 与 APK。加载器名为 `libwine_unix.so`，服务端名为 `libwineserver.so`，其余库在原文件名前加 `libwine_`（例如 `libwine_ntdll.so`）。
+运行 x86 和 x64 游戏及探针需要面向 Bionic 构建的 ARM64 Wine 与 FEX 翻译模块。GitHub Actions 的 `Release (Sea / Umi)` 工作流（`.github/workflows/release.yml`）会将所有原生 `.so`（Rust、Wine Unix 加载器/wineserver/Unix 库、FreeType、FFmpeg、Turnip）暂存到 `android/umeshu/src/main/jniLibs/arm64-v8a/`，并调用 `python3 tools/build_android.py runtime-bundle` 将 Wine PE、FEX（`libwow64fex.dll`、`libarm64ecfex.dll`）、DXVK、cnc-ddraw 和 MIDI 音色库打包为单一归档 `assets/runtime/umeshu-runtime-bundle.zip` 嵌入 `:umeshu` AAR 与 APK 中。
 
-将匹配的 Wine PE 和数据模块按安装目录结构放在应用私有的 `files/wine/` 下。工作流产出的 `wine-android-arm64-v8a.tar.xz` 只包含 `lib/wine/*-windows/` 和 `share/wine/`；加载器、wineserver、Unix 库、FreeType 与 FFmpeg 只随 APK 的 jniLibs 分发。将 `libwow64fex.dll` 和 `libarm64ecfex.dll` 放入 `files/fex/`，分别用于运行 x86 和 x64 程序。
+应用首次查询后端就绪状态或启动游戏时，`RuntimeComponentManager.ensureBundledRuntimeInstalled()` 会自动按版本戳一次性解压该内置归档至私有目录（`wine/`、`fex/`、`runtime/`），实现开箱即用，无需手动组装组件。
 
 ## 真机验证与导出
 

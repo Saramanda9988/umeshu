@@ -84,6 +84,8 @@ internal class PrefixManager(
         onProgress: (String) -> Unit = {},
     ): Result<Unit> = runCatching {
         checkCancelled()
+        onProgress("Preparing runtime bundle")
+        RuntimeComponentManager(context, config).ensureBundledRuntimeInstalled().getOrThrow()
         val runtime = staged
         Files.createDirectories(config.cacheDir.toPath())
         Files.createDirectories(prefix.toPath())
