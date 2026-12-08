@@ -152,8 +152,10 @@ def check_env(args):
 
 
 def stage_file(source, destination):
-    if destination.resolve().is_relative_to((ROOT / "upstream/src").resolve()):
-        raise RuntimeError(f"Cannot stage build output in an upstream checkout: {destination}")
+    resolved = destination.resolve()
+    for protected in (ROOT / "upstream/src", ROOT / "upstream/wine"):
+        if resolved.is_relative_to(protected.resolve()):
+            raise RuntimeError(f"Cannot stage build output in an upstream checkout: {destination}")
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=destination.parent) as scratch:
         staged = Path(scratch) / destination.name
@@ -481,6 +483,29 @@ def rust_android(args):
 
 # The scripts run against private snapshots so configure, Git submodules and
 # repository patches can only write inside the individual build directory.
+# Wine is maintained as a Git submodule at upstream/wine and built out-of-tree.
+WINE_SETUP = r'''
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+src="$root/upstream/wine"
+: "${LLVM_MINGW:?Set LLVM_MINGW to the llvm-mingw installation directory}"
+mingw=$(CDPATH= cd -- "$LLVM_MINGW/bin" && pwd -P)
+export LC_ALL=C
+test -f "$src/configure" || {
+    printf 'Missing initialized Wine submodule at %s. Run: git submodule update --init --depth 1 upstream/wine\n' "$src" >&2
+    exit 1
+}
+if [ -n "${revision:-}" ] && [ "${WINE_ALLOW_UNPINNED:-0}" != "1" ]; then
+    actual_rev=$(git -C "$src" rev-parse HEAD)
+    if [ "$actual_rev" != "$revision" ]; then
+        printf 'Wine submodule HEAD (%s) differs from pinned gitlink (%s); set WINE_ALLOW_UNPINNED=1 to override\n' "$actual_rev" "$revision" >&2
+        exit 1
+    fi
+fi
+work=$(mktemp -d "$root/target/android-build/$component.XXXXXX")
+printf 'Build directory: %s\n' "$work"
+printf 'Wine source: %s (%s)\n' "$src" "$(git -C "$src" rev-parse --short HEAD)"
+'''
+
 PLAN_SETUP = r'''
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
 checkout="$root/upstream/src/$component"
@@ -717,12 +742,16 @@ def wine_fex_plan(args):
     ff_pin = versions.get("ffmpeg", {})
     if not ff_pin.get("version") or not ff_pin.get("rev"):
         raise RuntimeError("Missing version or revision for ffmpeg")
-    for component, filename, commands in (
-        ("wine", "build_wine_android.sh", WINE_COMMANDS),
-        ("fex", "build_fex_pe.sh", FEX_COMMANDS),
+    for component, filename, setup, commands in (
+        ("wine", "build_wine_android.sh", WINE_SETUP, WINE_COMMANDS),
+        ("fex", "build_fex_pe.sh", PLAN_SETUP, FEX_COMMANDS),
     ):
         pin = versions.get(component, {})
-        if not pin.get("version") or not pin.get("rev"):
+        if "submodule" in pin:
+            revision = upstream.submodule_pin(pin["submodule"])
+        else:
+            revision = pin.get("rev")
+        if not pin.get("version") or not revision:
             raise RuntimeError(f"Missing version or revision for {component}")
         extra_vars = ""
         if component == "wine":
@@ -731,12 +760,13 @@ def wine_fex_plan(args):
                           + f"ffmpeg_version={shlex.quote(ff_pin['version'])}\n"
                           + f"ffmpeg_revision={shlex.quote(ff_pin['rev'])}\n")
         script = ("#!/bin/sh\nset -eu\n" + f"component={component}\n"
-                  + f"version={shlex.quote(pin['version'])}\nrevision={shlex.quote(pin['rev'])}\n"
+                  + f"version={shlex.quote(pin['version'])}\nrevision={shlex.quote(revision)}\n"
                   + extra_vars
-                  + PLAN_SETUP + commands)
+                  + setup + commands)
         path = directory / filename
-        if path.resolve().is_relative_to((ROOT / "upstream" / "src").resolve()):
-            raise RuntimeError(f"Script output resolves into an upstream checkout: {path}")
+        for protected in (ROOT / "upstream" / "src", ROOT / "upstream" / "wine"):
+            if path.resolve().is_relative_to(protected.resolve()):
+                raise RuntimeError(f"Script output resolves into an upstream checkout: {path}")
         directory.mkdir(parents=True, exist_ok=True)
         path.write_text(script, encoding="utf-8")
         path.chmod(0o755)

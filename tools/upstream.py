@@ -31,6 +31,17 @@ def patches(name):
     return sorted((UPSTREAM / name / "patches").glob("*.patch"))
 
 
+def submodule_pin(rel_path):
+    result = git(ROOT, "ls-files", "--stage", "--", rel_path, check=False)
+    if result.returncode != 0:
+        return None
+    for line in result.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == "160000":
+            return parts[1]
+    return None
+
+
 def pinned_files(component):
     yield component["url"], component["sha256"]
     if "notice_url" in component:
@@ -72,6 +83,26 @@ def fetch_files(name, component):
 
 
 def inspect(name, component):
+    if "submodule" in component:
+        rel = component["submodule"]
+        repo = ROOT / rel
+        rev = submodule_pin(rel)
+        row = dict(name=name, version=component.get("version"), rev=rev, state="missing",
+                   head=None, matches_pin=None, dirty=None, patches=0)
+        if not (repo / ".git").exists():
+            return row
+        try:
+            top = Path(git(repo, "rev-parse", "--show-toplevel").stdout.strip())
+            if top.resolve() != repo.resolve():
+                raise RuntimeError(f"unexpected submodule root {top}")
+            head = git(repo, "rev-parse", "--verify", "HEAD^{commit}").stdout.strip()
+            status = git(repo, "status", "--porcelain=v1", "--untracked-files=normal",
+                         "--ignore-submodules=none").stdout
+            row.update(state="submodule", head=head, matches_pin=(rev is not None and head == rev),
+                       dirty=bool(status))
+        except RuntimeError as exc:
+            row.update(state="invalid", error=str(exc))
+        return row
     repo = UPSTREAM / "src" / name
     rev = component.get("rev")
     row = dict(name=name, version=component.get("version"), rev=rev, state="missing",
@@ -150,6 +181,21 @@ def prepare_tree(destination, remote, rev, series=()):
 
 
 def fetch(name, component, apply_patches):
+    if "submodule" in component:
+        rel = component["submodule"]
+        repo = ROOT / rel
+        row = inspect(name, component)
+        if row["state"] == "invalid" or (row["state"] == "submodule" and row["dirty"]):
+            raise RuntimeError(f"{name}: refusing to change dirty or invalid submodule {repo}")
+        if row["state"] != "submodule" or not row["matches_pin"]:
+            shallow = git(ROOT, "submodule", "update", "--init", "--depth", "1", "--", rel, check=False)
+            if shallow.returncode != 0:
+                git(ROOT, "submodule", "update", "--init", "--", rel)
+        row = inspect(name, component)
+        if row["state"] != "submodule" or not row["matches_pin"] or row["dirty"]:
+            raise RuntimeError(f"{name}: expected a clean submodule checkout at {row['rev']}")
+        print(f"{name}: {repo} @ {row['head']} (submodule)")
+        return
     if "sha256" in component:
         return fetch_files(name, component)
     rev = component.get("rev")
@@ -191,7 +237,9 @@ def main():
             if args.component and args.component not in versions:
                 parser.error(f"unknown component: {args.component}")
             for name in [args.component] if args.component else versions:
-                if not args.component and not (versions[name].get("rev") or versions[name].get("sha256")):
+                if not args.component and not (
+                    versions[name].get("rev") or versions[name].get("sha256") or versions[name].get("submodule")
+                ):
                     print(f"{name}: skipped (not pinned)")
                     continue
                 fetch(name, versions[name], args.apply_patches)

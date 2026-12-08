@@ -65,7 +65,13 @@ jobs:
       build_wine: ${{ steps.meta.outputs.build_wine }}
       publish_release: ${{ steps.meta.outputs.publish_release }}
       llvm_mingw_tag: ${{ steps.meta.outputs.llvm_mingw_tag }}
+      wine_rev: ${{ steps.meta.outputs.wine_rev }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          submodules: false
+
       - name: Validate channel, codename and SemVer
         id: meta
         env:
@@ -81,6 +87,7 @@ jobs:
           python3 - <<'PY'
           import os
           import re
+          import subprocess
 
           event = os.environ["EVENT_NAME"]
           if event == "push":
@@ -127,6 +134,11 @@ jobs:
           tag = f"v{version}"
           release_title = f"{codename} {tag}"
 
+          wine_rev = subprocess.check_output(
+              ["git", "rev-parse", "HEAD:upstream/wine"],
+              text=True,
+          ).strip()
+
           outputs = {
               "channel": channel,
               "codename": codename,
@@ -139,6 +151,7 @@ jobs:
               "build_wine": build_wine,
               "publish_release": publish_release,
               "llvm_mingw_tag": llvm_mingw_tag,
+              "wine_rev": wine_rev,
           }
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
               for key, value in outputs.items():
@@ -470,6 +483,8 @@ jobs:
     if: ${{ needs.prepare.outputs.build_wine == 'true' }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: true
 
       - name: Free disk space on runner
         run: |
@@ -525,8 +540,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: /tmp/wine-ccache
-          key: wine-ccache-${{ env.ANDROID_NDK_VERSION }}-${{ steps.mingw.outputs.tag }}-${{ hashFiles('upstream/versions.toml') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: wine-ccache-${{ env.ANDROID_NDK_VERSION }}-${{ steps.mingw.outputs.tag }}-${{ needs.prepare.outputs.wine_rev }}-${{ hashFiles('upstream/versions.toml') }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
+            wine-ccache-${{ env.ANDROID_NDK_VERSION }}-${{ steps.mingw.outputs.tag }}-${{ needs.prepare.outputs.wine_rev }}-${{ hashFiles('upstream/versions.toml') }}-
             wine-ccache-${{ env.ANDROID_NDK_VERSION }}-${{ steps.mingw.outputs.tag }}-${{ hashFiles('upstream/versions.toml') }}-
             wine-ccache-${{ env.ANDROID_NDK_VERSION }}-${{ steps.mingw.outputs.tag }}-
 
@@ -615,19 +631,19 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: /tmp/wine-ccache
-          key: wine-ccache-${{ env.ANDROID_NDK_VERSION }}-${{ steps.mingw.outputs.tag }}-${{ hashFiles('upstream/versions.toml') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: wine-ccache-${{ env.ANDROID_NDK_VERSION }}-${{ steps.mingw.outputs.tag }}-${{ needs.prepare.outputs.wine_rev }}-${{ hashFiles('upstream/versions.toml') }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Save Wine jniLibs cache for fast APK-only rebuilds
         uses: actions/cache/save@v4
         with:
           path: target/android-artifacts/wine/jniLibs/arm64-v8a
-          key: wine-jnilibs-${{ env.ANDROID_NDK_VERSION }}-${{ hashFiles('upstream/versions.toml', 'upstream/wine/patches/**', 'upstream/freetype/patches/**', 'upstream/ffmpeg/patches/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: wine-jnilibs-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.wine_rev }}-${{ hashFiles('upstream/versions.toml', 'upstream/freetype/patches/**', 'upstream/ffmpeg/patches/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Save Wine PE archive cache for fast releases
         uses: actions/cache/save@v4
         with:
           path: target/android-artifacts/wine/wine-android-arm64-v8a.tar.xz
-          key: wine-pe-archive-${{ env.ANDROID_NDK_VERSION }}-${{ hashFiles('upstream/versions.toml', 'upstream/wine/patches/**', 'upstream/freetype/patches/**', 'upstream/ffmpeg/patches/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: wine-pe-archive-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.wine_rev }}-${{ hashFiles('upstream/versions.toml', 'upstream/freetype/patches/**', 'upstream/ffmpeg/patches/**') }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Upload Wine Android arm64-v8a artifacts
         uses: actions/upload-artifact@v4
@@ -721,9 +737,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: target/android-artifacts/wine/jniLibs/arm64-v8a
-          key: wine-jnilibs-${{ env.ANDROID_NDK_VERSION }}-${{ hashFiles('upstream/versions.toml', 'upstream/wine/patches/**', 'upstream/freetype/patches/**', 'upstream/ffmpeg/patches/**') }}-
+          key: wine-jnilibs-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.wine_rev }}-${{ hashFiles('upstream/versions.toml', 'upstream/freetype/patches/**', 'upstream/ffmpeg/patches/**') }}-
           restore-keys: |
-            wine-jnilibs-${{ env.ANDROID_NDK_VERSION }}-${{ hashFiles('upstream/versions.toml', 'upstream/wine/patches/**', 'upstream/freetype/patches/**', 'upstream/ffmpeg/patches/**') }}-
+            wine-jnilibs-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.wine_rev }}-${{ hashFiles('upstream/versions.toml', 'upstream/freetype/patches/**', 'upstream/ffmpeg/patches/**') }}-
 
       - name: Stage Wine binaries in the native AAR
         run: |
@@ -972,9 +988,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: target/release-inputs/wine/wine-android-arm64-v8a.tar.xz
-          key: wine-pe-archive-${{ env.ANDROID_NDK_VERSION }}-${{ hashFiles('upstream/versions.toml', 'upstream/wine/patches/**', 'upstream/freetype/patches/**', 'upstream/ffmpeg/patches/**') }}-
+          key: wine-pe-archive-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.wine_rev }}-${{ hashFiles('upstream/versions.toml', 'upstream/freetype/patches/**', 'upstream/ffmpeg/patches/**') }}-
           restore-keys: |
-            wine-pe-archive-${{ env.ANDROID_NDK_VERSION }}-${{ hashFiles('upstream/versions.toml', 'upstream/wine/patches/**', 'upstream/freetype/patches/**', 'upstream/ffmpeg/patches/**') }}-
+            wine-pe-archive-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.wine_rev }}-${{ hashFiles('upstream/versions.toml', 'upstream/freetype/patches/**', 'upstream/ffmpeg/patches/**') }}-
 
       - name: Assemble release assets, RuntimeManifest JSON, checksums and notes
         env:

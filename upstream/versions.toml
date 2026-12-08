@@ -1,15 +1,18 @@
 # 上游组件版本清单。
 #
-# 上游源码不进入本仓库：构建脚本按这里的版本拉取，再按顺序应用 upstream/<名称>/patches/ 下的补丁。
+# Wine 由 Umeshu 维护独立 fork，并以 git submodule 形式固定在 upstream/wine（精确提交由仓库 gitlink 决定）。
+# 其余上游源码不进入本仓库：构建脚本按这里的版本拉取到 upstream/src/，再按顺序应用 upstream/<名称>/patches/ 下的补丁。
 # 补丁目录在出现第一个补丁时创建。升级某个上游时，同时改这里的版本并重新验证它的补丁。
 # version 为发布标签，rev 为该标签对应的提交号。待选组件在接入时固定两者。
 
 [wine]
-url = "https://gitlab.winehq.org/wine/wine.git"
+url = "https://github.com/Saramanda9988/wine.git"
+submodule = "upstream/wine"
+branch = "umeshu-11.0"
 version = "wine-11.0"
-rev = "db11d0fe6a169c457e23d007e20404643d067aa8"
+upstream_rev = "db11d0fe6a169c457e23d007e20404643d067aa8"
 license = "LGPL-2.1-or-later"
-role = "Windows 用户态与 WoW64；ARM64 宿主可使用 ARM64EC，Android Unix 侧面向 Bionic"
+role = "Windows 用户态与 WoW64；ARM64 宿主可使用 ARM64EC，Android Unix 侧面向 Bionic（Umeshu Wine fork，作为 git submodule 位于 upstream/wine）"
 
 [freetype]
 url = "https://gitlab.freedesktop.org/freetype/freetype.git"

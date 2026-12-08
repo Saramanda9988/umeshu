@@ -23,7 +23,7 @@ Android 以 ARM64 骁龙设备为目标，首批在多个品牌上采样 8 Gen 2
 
 **Wine 体积。** Android 上 PE 映像一律经 `pread` 读入匿名内存，不共享文件页，因此 PE 以 512 字节文件对齐链接；winegcc 默认给 ARM64 和 ARM64EC 模块按 64 KiB 填充磁盘上的各段。wineboot 会把内置模块复制进每个 prefix，这项设置同时减小运行时目录与每个 prefix。游戏会话用不到的桌面程序和默认主题不构建，缺失的模块由 wine.inf 的伪 DLL 安装跳过。保留 ARM64EC 以支持 x64 游戏；把 x64 部分拆成按需安装的扩展包，待设备验证本轮裁剪后另行评估。
 
-**prefix 共享模块。** wineboot 会把每个内置模块完整复制进 prefix，每款游戏各有一个 prefix，副本随游戏数量成倍增加。prefix 初始化后，宿主把 `drive_c/windows` 中与 `WINE_DLL_DIR` 模块逐字节相同的文件换成指向共享模块的符号链接，并删除指向已不存在模块的旧链接。Wine 每次更新 prefix 都会改写 `.update-timestamp`，下次启动时宿主再链接一次。游戏和安装程序常会覆盖 `system32` 中的文件，因此 wineserver 以写方式打开指向 `WINE_DLL_DIR` 的链接前，先换成私有副本（补丁 0014）；宿主只在 wineserver 带有这项保护的标记时才建立链接。fakedll 遇到内容与内置模块一致的文件时只读比较、保留链接，不再重写（补丁 0015）。各游戏的 prefix 仍分别用自己的区域设置运行 wineboot，宿主钩子不变；共用的预制模板要按区域设置区分，另行评估。经链接修改的文件时间、只读属性和扩展属性落在共享模块上，内容写入不受影响。
+**prefix 共享模块。** wineboot 会把每个内置模块完整复制进 prefix，每款游戏各有一个 prefix，副本随游戏数量成倍增加。prefix 初始化后，宿主把 `drive_c/windows` 中与 `WINE_DLL_DIR` 模块逐字节相同的文件换成指向共享模块的符号链接，并删除指向已不存在模块的旧链接。Wine 每次更新 prefix 都会改写 `.update-timestamp`，下次启动时宿主再链接一次。游戏和安装程序常会覆盖 `system32` 中的文件，因此 wineserver 以写方式打开指向 `WINE_DLL_DIR` 的链接前，先换成私有副本；宿主只在 wineserver 带有这项保护的标记时才建立链接。fakedll 遇到内容与内置模块一致的文件时只读比较、保留链接，不再重写。各游戏的 prefix 仍分别用自己的区域设置运行 wineboot，宿主钩子不变；共用的预制模板要按区域设置区分，另行评估。经链接修改的文件时间、只读属性和扩展属性落在共享模块上，内容写入不受影响。
 
 ## Android 上的两种游戏位数
 
@@ -73,4 +73,4 @@ Kotlin 外壳负责 SurfaceView、系统回调、SAF 与输入。Rust 宿主负�
 
 Android 的 winmm 与 DirectMusic 在 Wine Unix 侧通过 `dlopen` 使用 `libumeshu_midi.so`。`python3 tools/upstream.py fetch --component fluidr3mono` 校验 FluidR3Mono GM 音色库与 MIT 声明，Gradle 将两者打入 APK。运行时提取音色库并通过 `UMESHU_MIDI_SOUNDFONT` 传递路径。每个句柄在创建时独立解码一份 SF2/SF3，所有通道组复用这份音色库，句柄销毁时释放。crates.io 的 OxiSynth 0.1.0 在处理 note-on 时可能在音频回调中分配内存。每个通道组有独立的 16 个 MIDI 通道和主音量，消息经有界队列进入音频回调。
 
-Umeshu 采用 AGPL-3.0。上游组件按各自许可分发，修改以补丁存放于 `upstream/<名称>/patches/`。三端优先验证视觉小说和轻量 Unity 游戏。实施顺序与验收方法见[阶段计划](stage.md)。
+Umeshu 采用 AGPL-3.0。上游组件按各自许可分发：Wine 在独立 fork 中维护并以 git submodule 引入 `upstream/wine`，其余上游组件的修改以补丁存放于 `upstream/<名称>/patches/`。三端优先验证视觉小说和轻量 Unity 游戏。实施顺序与验收方法见[阶段计划](stage.md)。

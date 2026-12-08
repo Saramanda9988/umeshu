@@ -5,7 +5,7 @@
 > [!IMPORTANT]
 > Umeshu is under active development. APIs, configuration formats and supported games may change without notice.
 
-Umeshu is a Windows compatibility layer tuned for visual novels (galgames) and lightweight 2D games, in the spirit of Proton: it builds on Wine, integrates FEX, DXVK and cnc-ddraw at pinned upstream versions with patches, and generates a launch plan for each game. It targets 32-bit x86 and 64-bit x86-64 Windows games on Android, Linux and macOS, with Android support focused on ARM64 devices with Qualcomm Snapdragon SoCs and Adreno GPUs.
+Umeshu is a Windows compatibility layer tuned for visual novels (galgames) and lightweight 2D games, in the spirit of Proton: it builds on a dedicated Wine fork (`upstream/wine` submodule) and integrates FEX, DXVK and cnc-ddraw at pinned upstream versions, generating a launch plan for each game. It targets 32-bit x86 and 64-bit x86-64 Windows games on Android, Linux and macOS, with Android support focused on ARM64 devices with Qualcomm Snapdragon SoCs and Adreno GPUs.
 
 ## Features
 
@@ -45,7 +45,7 @@ flowchart LR
 | `apps/mobile/` | Android sample app `:mobile` (`io.umeshu.mobile`), the first consumer of the runtime API |
 | `tests/` | x86 and x64 console probes and a Win32 GDI window probe |
 | `tools/` | Host verification, Android build and upstream source management scripts |
-| `upstream/` | Pinned upstream versions and patches; changes to Wine, Mesa and other components live here as patches |
+| `upstream/` | `upstream/wine` Git submodule (Umeshu Wine fork) plus pinned upstream versions (`versions.toml`) and patches for Mesa and other components |
 | `docs/` | Design, milestones and acceptance methods |
 
 ## Plugin & Manager Integration
