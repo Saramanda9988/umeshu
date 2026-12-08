@@ -14,6 +14,7 @@ import tempfile
 
 import upstream
 from verify import check_pe
+import wine_prune
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = ROOT / "target"
@@ -266,7 +267,6 @@ def dxvk(args):
     )
     toolchains = {subdir: find_dxvk_toolchain(cpu) for subdir, cpu, _, _ in targets}
     required_dlls = ("d3d9.dll", "d3d11.dll", "dxgi.dll")
-    optional_dlls = ("d3d10core.dll",)
 
     def meson_quote(value):
         return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
@@ -302,9 +302,9 @@ def dxvk(args):
             subprocess.run(
                 [
                     meson, "setup",
-                    "--buildtype", "release",
+                    "--buildtype", "minsize",
                     "--strip",
-                    "-Db_ndebug=if-release",
+                    "-Db_ndebug=true",
                     "--cross-file", str(cross_file),
                     "--prefix", str(install_dir),
                     "--bindir", "bin",
@@ -327,11 +327,6 @@ def dxvk(args):
                     raise RuntimeError(f"DXVK {subdir} build did not produce {name}")
                 check_pe(dll, machine)
                 stage_file(dll, args.out_dir / subdir / name)
-            for name in optional_dlls:
-                dll = locate_dll(name)
-                if dll:
-                    check_pe(dll, machine)
-                    stage_file(dll, args.out_dir / subdir / name)
     return 0
 
 
@@ -402,7 +397,8 @@ def turnip(args):
                 meson, "setup",
                 "--cross-file", str(cross_file),
                 "--wrap-mode=nofallback",
-                "--buildtype=release",
+                "--buildtype=minsize",
+                "-Db_ndebug=true",
                 "--strip",
                 "-Dplatforms=android",
                 "-Dplatform-sdk-version=33",
@@ -476,8 +472,12 @@ def rust_android(args):
         check=True,
     )
     jni_dir = ROOT / "android/umeshu/src/main/jniLibs/arm64-v8a"
+    strip = linker.parent / "llvm-strip"
     for library in ("libumeshu_host.so", "libumeshu_audio.so", "libumeshu_midi.so", "libumeshu_media.so"):
-        stage_file(TARGET / ANDROID_TARGET / "release" / library, jni_dir / library)
+        staged = jni_dir / library
+        stage_file(TARGET / ANDROID_TARGET / "release" / library, staged)
+        if strip.is_file() and os.access(strip, os.X_OK):
+            subprocess.run([str(strip), "--strip-unneeded", str(staged)], check=True)
     return 0
 
 
@@ -565,7 +565,7 @@ cmake -S "$ft_src" -B "$ft_build" $cmake_gen \
     -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
     -DANDROID_ABI=arm64-v8a \
     -DANDROID_PLATFORM=android-33 \
-    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_BUILD_TYPE=MinSizeRel \
     -DBUILD_SHARED_LIBS=ON \
     -DCMAKE_PLATFORM_NO_VERSIONED_SONAME=ON \
     -DFT_DISABLE_ZLIB=TRUE \
@@ -601,7 +601,7 @@ cd "$ff_src"
     --cxx="$ndk_bin/aarch64-linux-android33-clang++" \
     --ar="$ndk_bin/llvm-ar" --nm="$ndk_bin/llvm-nm" \
     --ranlib="$ndk_bin/llvm-ranlib" --strip="$ndk_bin/llvm-strip" \
-    --enable-shared --disable-static --disable-programs --disable-doc --disable-debug \
+    --enable-shared --disable-static --disable-programs --disable-doc --disable-debug --enable-small \
     --disable-avdevice --disable-swresample --disable-swscale --disable-postproc --disable-avfilter --disable-network \
     --disable-everything --disable-autodetect --enable-zlib --enable-neon --enable-asm --enable-pic \
     --enable-demuxer=asf,asf_o,avi,mov,mpegps,mpegts,mpegvideo,matroska,ogg,wav,mp3,aac,flac,rawvideo \
@@ -648,23 +648,19 @@ else
     cxx="$ndk_bin/aarch64-linux-android33-clang++"
 fi
 # Size trimming. Android loads every PE image with pread() into anonymous
-# memory (see patch 0002), so page-sized file alignment buys no mmap sharing;
-# winegcc otherwise pads ARM64/ARM64EC sections to 64 KiB on disk. Section
-# alignment stays at the winegcc default. The flag goes into the generated
-# Makefile after configure: winegcc translates the MinGW-style option for
-# lld-link, but configure's compiler probes pass CROSSLDFLAGS to clang with
-# an MSVC target and -Wl,-WX, where lld-link rejects it.
-# Desktop programs with no use in a game session are not built; wine.inf
-# skips missing fake DLLs. winemenubuilder would otherwise start on every
-# prefix boot through RunServices.
-wine_disabled="light.msstyles winemenubuilder clock oleview progman taskmgr uninstaller view
-    winefile winemine winver wmplayer wordpad write"
-disable_flags=""
-for module in $wine_disabled; do
-    disable_flags="$disable_flags --disable-$module"
-done
+# memory, so page-sized file alignment buys no mmap sharing; winegcc otherwise
+# pads ARM64/ARM64EC sections to 64 KiB on disk. Section alignment stays at the
+# winegcc default. The flag goes into the generated Makefile after configure:
+# winegcc translates the MinGW-style option for lld-link, but configure's
+# compiler probes pass CROSSLDFLAGS to clang with an MSVC target and -Wl,-WX,
+# where lld-link rejects it.
+# Module pruning is computed from tools/wine_prune.py (allowlist + transitive
+# IMPORTS closure + --disable-win16 + --disable-po + --without-*). wine.inf
+# skips missing fake DLLs.
+python3 "$root/tools/wine_prune.py" verify
+prune_flags=$(python3 "$root/tools/wine_prune.py" flags | tr '\n' ' ')
 CC="$cc" CXX="$cxx" \
-    CFLAGS="${WINE_CFLAGS:--O2}" CXXFLAGS="${WINE_CXXFLAGS:--O2}" CROSSCFLAGS="${WINE_CROSSCFLAGS:--O2}" \
+    CFLAGS="${WINE_CFLAGS:--Os}" CXXFLAGS="${WINE_CXXFLAGS:--Os}" CROSSCFLAGS="${WINE_CROSSCFLAGS:--Os}" \
     FREETYPE_CFLAGS="-I$ft_prefix/include/freetype2" \
     FREETYPE_LIBS="-L$ft_prefix/lib -lfreetype" \
     FFMPEG_CFLAGS="-I$ff_prefix/include" \
@@ -672,9 +668,9 @@ CC="$cc" CXX="$cxx" \
     LD="$ndk_bin/ld.lld" STRIP="$ndk_bin/llvm-strip" READELF="$ndk_bin/llvm-readelf" \
     "$src/configure" --build="$(sh "$src/tools/config.guess")" --host=aarch64-linux-android \
     --with-wine-tools="$work/host" --with-mingw=clang --with-aaudio --with-freetype \
-    --with-ffmpeg --without-gstreamer --with-umeshu-media \
-    --enable-archs="${WINE_ARCHS:-i386,aarch64,arm64ec}" --disable-tests --without-x \
-    ${target_fonts:+"$target_fonts"} $disable_flags \
+    --with-ffmpeg --with-umeshu-media \
+    --enable-archs="${WINE_ARCHS:-i386,aarch64,arm64ec}" --disable-tests \
+    ${target_fonts:+"$target_fonts"} $prune_flags \
     --prefix="$work/install" --exec-prefix="$work/install"
 pe_ldflags="${WINE_PE_LDFLAGS:--Wl,--file-alignment,0x200}"
 sed -E "s#^((aarch64|arm64ec|i386)_LDFLAGS = .*)\$#\\1 $pe_ldflags#" Makefile > Makefile.umeshu
@@ -683,8 +679,15 @@ for arch in $(printf '%s' "${WINE_ARCHS:-i386,aarch64,arm64ec}" | tr ',' ' '); d
     grep "^${arch}_LDFLAGS = " Makefile | grep -Fq -- "$pe_ldflags"
 done
 disabled_dirs=$(sed -n 's/^DISABLED_SUBDIRS = //p' Makefile | tr ' ' '\n')
-for module in $wine_disabled; do
-    printf '%s\n' "$disabled_dirs" | grep -Fqx -e "dlls/$module" -e "programs/$module"
+printf '%s\n' "$disabled_dirs" | grep -Fqx "po"
+for flag in $prune_flags; do
+    case "$flag" in
+        --disable-win16|--disable-po) ;;
+        --disable-*)
+            module=${flag#--disable-}
+            printf '%s\n' "$disabled_dirs" | grep -Fqx -e "dlls/$module" -e "programs/$module"
+            ;;
+    esac
 done
 grep -q 'SONAME_LIBFREETYPE.*"libfreetype\.so"' include/config.h
 grep -q 'SONAME_LIBVULKAN.*"libvulkan\.so"' include/config.h
@@ -727,6 +730,7 @@ for dll in wow64fex arm64ecfex; do
         -DENABLE_LTO=OFF -DENABLE_ASSERTIONS=OFF -DENABLE_JEMALLOC_GLIBC_ALLOC=OFF \
         -DBUILD_TESTING=OFF -DTUNE_ARCH=generic -DTUNE_CPU=none -DRANGES_NATIVE=OFF
     cmake --build "$build" --target "$dll" --parallel "${JOBS:-2}"
+    "$mingw/llvm-strip" --strip-unneeded "$build/Bin/lib$dll.dll"
     test -s "$build/Bin/lib$dll.dll"
     printf 'Built %s\n' "$build/Bin/lib$dll.dll"
 done
@@ -755,6 +759,10 @@ def wine_fex_plan(args):
             raise RuntimeError(f"Missing version or revision for {component}")
         extra_vars = ""
         if component == "wine":
+            if (wine_prune.WINE_DIR / "configure.ac").is_file():
+                profile = wine_prune.resolve_profile()
+                if profile["dangling_forwarders"]:
+                    raise RuntimeError(f"Dangling Wine .spec forwarders: {profile['dangling_forwarders']}")
             extra_vars = (f"freetype_version={shlex.quote(ft_pin['version'])}\n"
                           + f"freetype_revision={shlex.quote(ft_pin['rev'])}\n"
                           + f"ffmpeg_version={shlex.quote(ff_pin['version'])}\n"

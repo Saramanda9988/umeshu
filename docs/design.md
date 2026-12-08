@@ -21,7 +21,7 @@ Bionic 提供 Android 的 C 库和动态链接器。为了把 Wine 作为 APK �
 
 Android 以 ARM64 骁龙设备为目标，首批在多个品牌上采样 8 Gen 2 和 8 Gen 3。记录 SoC、GPU、系统 API 级别、内核页大小、Vulkan 驱动与实际支持的特性。品牌和型号用于标识测试记录，后端依据实际能力选择。其他骁龙代际按同一套样本逐项验证，再列入兼容清单。
 
-**Wine 体积。** Android 上 PE 映像一律经 `pread` 读入匿名内存，不共享文件页，因此 PE 以 512 字节文件对齐链接；winegcc 默认给 ARM64 和 ARM64EC 模块按 64 KiB 填充磁盘上的各段。wineboot 会把内置模块复制进每个 prefix，这项设置同时减小运行时目录与每个 prefix。游戏会话用不到的桌面程序和默认主题不构建，缺失的模块由 wine.inf 的伪 DLL 安装跳过。保留 ARM64EC 以支持 x64 游戏；把 x64 部分拆成按需安装的扩展包，待设备验证本轮裁剪后另行评估。
+**Wine 与运行时体积。** Android 上 PE 映像一律经 `pread` 读入匿名内存，不共享文件页，因此 PE 以 512 字节文件对齐链接；winegcc 默认给 ARM64 和 ARM64EC 模块按 64 KiB 填充磁盘上的各段。wineboot 会把内置模块复制进每个 prefix，这项设置同时减小运行时目录与每个 prefix。模块裁剪通过 `tools/wine_prune.py` 维护的白名单与自动 `IMPORTS` 传递闭包在 `configure` 阶段关闭所有游戏会话无关的模块（同时启用 `--disable-win16`、`--disable-po` 关闭 16 位模块与 49 语种资源目录，不删除上游源码目录），缺失模块由 wine.inf 的伪 DLL 安装跳过。Wine 默认以 `-Os` 编译，FFmpeg 启用 `--enable-small`，FreeType、DXVK（仅保留 `d3d9`/`d3d11`/`dxgi`）与 Turnip 使用 `minsize`/`MinSizeRel`，Rust 发布产物启用 `opt-level = "s"` 与符号裁剪（`strip = "symbols"` + `llvm-strip`），FEX 保持 `-O3` 运行性能并仅做 `llvm-strip`。保留 ARM64EC 以支持 x64 游戏；把 x64 部分拆成按需安装的扩展包，待设备验证本轮裁剪后另行评估。
 
 **prefix 共享模块。** wineboot 会把每个内置模块完整复制进 prefix，每款游戏各有一个 prefix，副本随游戏数量成倍增加。prefix 初始化后，宿主把 `drive_c/windows` 中与 `WINE_DLL_DIR` 模块逐字节相同的文件换成指向共享模块的符号链接，并删除指向已不存在模块的旧链接。Wine 每次更新 prefix 都会改写 `.update-timestamp`，下次启动时宿主再链接一次。游戏和安装程序常会覆盖 `system32` 中的文件，因此 wineserver 以写方式打开指向 `WINE_DLL_DIR` 的链接前，先换成私有副本；宿主只在 wineserver 带有这项保护的标记时才建立链接。fakedll 遇到内容与内置模块一致的文件时只读比较、保留链接，不再重写。各游戏的 prefix 仍分别用自己的区域设置运行 wineboot，宿主钩子不变；共用的预制模板要按区域设置区分，另行评估。经链接修改的文件时间、只读属性和扩展属性落在共享模块上，内容写入不受影响。
 

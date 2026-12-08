@@ -35,8 +35,10 @@ missing_docs = "warn"
 undocumented_unsafe_blocks = "warn"
 
 [profile.release]
+opt-level = "s"
 lto = "thin"
 codegen-units = 1
+strip = "symbols"
 # MIDI catches bank parser panics. Other cdylibs retain their C-boundary behavior:
 # Rust aborts if an uncaught panic attempts to unwind out of an extern "C" function.
 panic = "unwind"

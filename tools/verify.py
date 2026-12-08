@@ -58,7 +58,12 @@ def require(*names):
 
 def host(run):
     require("cargo", "rustc", "cc", "mktemp")
-    run.command("python-syntax", [sys.executable, "-m", "py_compile", "tools/build_android.py", "tools/verify.py"])
+    run.command(
+        "python-syntax",
+        [sys.executable, "-m", "py_compile", "tools/build_android.py", "tools/upstream.py", "tools/wine_prune.py", "tools/verify.py"],
+    )
+    if (ROOT / "upstream/wine/configure.ac").is_file():
+        run.command("wine-prune-verify", [sys.executable, "tools/wine_prune.py", "verify"])
     run.command("rust-version", ["rustc", "-Vv"])
     run.command("check", ["cargo", "check", "--workspace", "--locked"])
     run.command("clippy", ["cargo", "clippy", "--workspace", "--all-targets", "--locked"])
