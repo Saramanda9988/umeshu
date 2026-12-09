@@ -1,6 +1,5 @@
-//! arena 全局锁：基于共享 futex 的三态互斥锁（0 空闲 / 1 已持有 / 2 已持有且有等待者）。
+//! 共享内存三态互斥锁（0 空闲 / 1 已持有 / 2 已持有且有等待者），用于 arena 锁与对象级锁。
 //!
-//! 所有对象状态与等待者表都由这一把锁保护，因此多对象 wait-all 的原子性由构造保证。
 //! 锁内操作只是若干次内存读写，不做任何系统调用以外的阻塞。
 //!
 //! 持有者进程的 pid 记录在 `owner_pid` 中：客户端在持锁期间被强杀时，wineserver 调用
@@ -13,6 +12,8 @@ use crate::futex::{self, Clock};
 const UNLOCKED: u32 = 0;
 const LOCKED: u32 = 1;
 const CONTENDED: u32 = 2;
+/// 进入 futex 睡眠前的短自旋上限，避免纳秒级临界区触发内核切换。
+const SPIN_LIMIT: u32 = 32;
 
 /// 位于共享内存中的锁状态。全零即为未加锁的有效状态。
 #[repr(C)]
@@ -28,10 +29,7 @@ pub struct LockGuard<'a> {
 
 impl Drop for LockGuard<'_> {
     fn drop(&mut self) {
-        self.lock.owner_pid.store(0, Ordering::Relaxed);
-        if self.lock.state.swap(UNLOCKED, Ordering::Release) == CONTENDED {
-            futex::wake(&self.lock.state, 1);
-        }
+        self.lock.unlock_raw();
     }
 }
 
@@ -58,12 +56,44 @@ impl ArenaLock {
     /// 接管后被打断的那次操作可能只完成了一半，这是用户态实现无法避免的代价；
     /// 锁内操作很短，实际发生概率很低。
     pub fn lock_recovering(&self, dead_pid: Option<u32>) -> LockGuard<'_> {
+        self.lock_raw(dead_pid);
+        LockGuard { lock: self }
+    }
+
+    /// 检查锁当前是否正由 `pid` 持有（无锁快速预检，仅用于异常进程清理）。
+    pub(crate) fn is_owned_by(&self, pid: u32) -> bool {
+        pid != 0
+            && self.state.load(Ordering::Relaxed) != UNLOCKED
+            && self.owner_pid.load(Ordering::Relaxed) == pid
+    }
+
+    /// 获取锁但不返回守卫，由调用方负责配对调用 [`Self::unlock_raw`]。
+    pub(crate) fn lock_raw(&self, dead_pid: Option<u32>) {
         let me = current_pid();
         if self
             .state
             .compare_exchange(UNLOCKED, LOCKED, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
+            if dead_pid.is_none() {
+                for _ in 0..SPIN_LIMIT {
+                    if self.state.load(Ordering::Relaxed) == UNLOCKED
+                        && self
+                            .state
+                            .compare_exchange(
+                                UNLOCKED,
+                                LOCKED,
+                                Ordering::Acquire,
+                                Ordering::Relaxed,
+                            )
+                            .is_ok()
+                    {
+                        self.owner_pid.store(me, Ordering::Relaxed);
+                        return;
+                    }
+                    core::hint::spin_loop();
+                }
+            }
             loop {
                 if let Some(dead) = dead_pid
                     && dead != 0
@@ -83,7 +113,20 @@ impl ArenaLock {
             }
         }
         self.owner_pid.store(me, Ordering::Relaxed);
-        LockGuard { lock: self }
+    }
+
+    /// 释放由 [`Self::lock_raw`] 获取的锁。
+    pub(crate) fn unlock_raw(&self) {
+        self.owner_pid.store(0, Ordering::Relaxed);
+        if self.state.swap(UNLOCKED, Ordering::Release) == CONTENDED {
+            futex::wake(&self.state, 1);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_lock_as(&self, pid: u32) {
+        self.state.store(LOCKED, Ordering::Relaxed);
+        self.owner_pid.store(pid, Ordering::Release);
     }
 }
 

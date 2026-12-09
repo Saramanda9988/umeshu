@@ -6,6 +6,7 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::abi::{self, MAX_CLIENTS};
+use crate::lock::ArenaLock;
 
 const KIND_FREE: u32 = 0;
 const KIND_SEM: u32 = 1;
@@ -162,6 +163,7 @@ pub fn event_store(state: &mut ObjState, value: bool) -> Result<bool, i32> {
 /// arena 中的对象槽位。全零表示空闲槽位。
 #[repr(C)]
 pub struct ObjectSlot {
+    pub(crate) lock: ArenaLock,
     kind: AtomicU32,
     generation: AtomicU32,
     a: AtomicU32,
@@ -175,6 +177,11 @@ impl ObjectSlot {
     /// 槽位是否空闲。
     pub fn is_free(&self) -> bool {
         self.kind.load(Ordering::Relaxed) == KIND_FREE
+    }
+
+    /// 校验槽位存活且代数匹配（调用方须持有本槽位锁）。
+    pub fn matches(&self, expected_gen: u32) -> bool {
+        !self.is_free() && self.generation.load(Ordering::Relaxed) == expected_gen
     }
 
     /// 当前代数（句柄的一部分，用于拒绝过期句柄）。

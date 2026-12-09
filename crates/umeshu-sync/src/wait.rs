@@ -50,14 +50,103 @@ pub struct Satisfied {
     pub owner_dead: bool,
 }
 
+/// 按槽位下标升序并去重地锁住一次等待请求涉及的全部对象槽（仅在持有 `Arena.lock` 时使用）。
+struct MultiSlotGuard<'a> {
+    arena: &'a Arena,
+    indices: [usize; MAX_WAIT_COUNT + 1],
+    locked: usize,
+}
+
+impl<'a> MultiSlotGuard<'a> {
+    /// 严格解析并锁定请求中的所有对象槽与可选 alert 槽；遇到非法句柄立即返回 `EBADF`。
+    fn lock_request(arena: &'a Arena, req: &Request, dead_pid: Option<u32>) -> Result<Self, i32> {
+        let mut indices = [0usize; MAX_WAIT_COUNT + 1];
+        let mut len = 0usize;
+        for &h in &req.objs[..req.count] {
+            let (idx, _) = Arena::decode_handle(h)?;
+            indices[len] = idx;
+            len += 1;
+        }
+        if req.alert != 0 {
+            let (idx, _) = Arena::decode_handle(req.alert)?;
+            indices[len] = idx;
+            len += 1;
+        }
+        Ok(Self::lock_sorted_unique(arena, indices, len, dead_pid))
+    }
+
+    /// 宽容锁定已登记等待请求中的槽位（忽略非法值，用于唤醒与清理路径）。
+    fn lock_request_lenient(arena: &'a Arena, req: &Request, dead_pid: Option<u32>) -> Self {
+        let mut indices = [0usize; MAX_WAIT_COUNT + 1];
+        let mut len = 0usize;
+        for &h in &req.objs[..req.count] {
+            if let Ok((idx, _)) = Arena::decode_handle(h) {
+                indices[len] = idx;
+                len += 1;
+            }
+        }
+        if req.alert != 0
+            && let Ok((idx, _)) = Arena::decode_handle(req.alert)
+        {
+            indices[len] = idx;
+            len += 1;
+        }
+        Self::lock_sorted_unique(arena, indices, len, dead_pid)
+    }
+
+    fn lock_sorted_unique(
+        arena: &'a Arena,
+        mut indices: [usize; MAX_WAIT_COUNT + 1],
+        len: usize,
+        dead_pid: Option<u32>,
+    ) -> Self {
+        // 小数组插入排序（len <= 65），零堆分配。
+        for i in 1..len {
+            let key = indices[i];
+            let mut j = i;
+            while j > 0 && indices[j - 1] > key {
+                indices[j] = indices[j - 1];
+                j -= 1;
+            }
+            indices[j] = key;
+        }
+        // 原地去重，防止同一槽位被重复加锁（如 WaitAny 传入重复句柄或过期句柄与新句柄同槽）。
+        let mut unique = 0usize;
+        for i in 0..len {
+            if unique == 0 || indices[i] != indices[unique - 1] {
+                indices[unique] = indices[i];
+                unique += 1;
+            }
+        }
+        let mut guard = Self {
+            arena,
+            indices,
+            locked: 0,
+        };
+        for i in 0..unique {
+            arena.objects[guard.indices[i]].lock.lock_raw(dead_pid);
+            guard.locked = i + 1;
+        }
+        guard
+    }
+}
+
+impl Drop for MultiSlotGuard<'_> {
+    fn drop(&mut self) {
+        for i in (0..self.locked).rev() {
+            self.arena.objects[self.indices[i]].lock.unlock_raw();
+        }
+    }
+}
+
 impl Arena {
-    /// 尝试立即满足请求；成功时已完成获取（调用方持锁）。
-    fn try_satisfy(&self, req: &Request) -> Option<Satisfied> {
+    /// 尝试立即满足请求；成功时已完成获取（调用方须已锁住 `req` 涉及的全部对象槽）。
+    fn try_satisfy_locked(&self, req: &Request) -> Option<Satisfied> {
         let objs = &req.objs[..req.count];
         if req.all {
             let mut all_signaled = true;
             for &h in objs {
-                match self.state(h) {
+                match self.state_locked(h) {
                     Ok((_, s)) if s.is_signaled(req.owner) => {}
                     _ => {
                         all_signaled = false;
@@ -68,7 +157,7 @@ impl Arena {
             if all_signaled {
                 let mut owner_dead = false;
                 for &h in objs {
-                    if let Ok((slot, mut s)) = self.state(h) {
+                    if let Ok((slot, mut s)) = self.state_locked(h) {
                         owner_dead |= s.acquire(req.owner);
                         slot.store(s);
                     }
@@ -80,7 +169,7 @@ impl Arena {
             }
         } else {
             for (i, &h) in objs.iter().enumerate() {
-                if let Ok((slot, mut s)) = self.state(h)
+                if let Ok((slot, mut s)) = self.state_locked(h)
                     && s.is_signaled(req.owner)
                 {
                     let owner_dead = s.acquire(req.owner);
@@ -93,7 +182,7 @@ impl Arena {
             }
         }
         if req.alert != 0
-            && let Ok((slot, mut s)) = self.state(req.alert)
+            && let Ok((slot, mut s)) = self.state_locked(req.alert)
             && s.is_signaled(req.owner)
         {
             s.acquire(req.owner);
@@ -106,8 +195,8 @@ impl Arena {
         None
     }
 
-    /// 登记等待者占用的位图与每个被监听对象的 waiter_count（调用方持锁）。
-    fn register_waiter(&self, slot_idx: usize, client: u32, req: &Request) {
+    /// 登记等待者占用的位图与每个被监听对象的 waiter_count（调用方须持有 `Arena.lock` 及对应对象锁）。
+    fn register_waiter_locked(&self, slot_idx: usize, client: u32, req: &Request) {
         let slot = &self.waiters[slot_idx];
         slot.store_request(client, req);
         slot.state.store(SLOT_WAITING, Ordering::Relaxed);
@@ -117,37 +206,37 @@ impl Arena {
         self.waiter_mask[word].store(prev | bit, Ordering::Relaxed);
         self.active_waiters.fetch_add(1, Ordering::Relaxed);
         for &h in &req.objs[..req.count] {
-            if let Ok(obj) = self.slot(h) {
+            if let Ok(obj) = self.slot_locked(h) {
                 obj.inc_waiters();
             }
         }
         if req.alert != 0
-            && let Ok(obj) = self.slot(req.alert)
+            && let Ok(obj) = self.slot_locked(req.alert)
         {
             obj.inc_waiters();
         }
     }
 
-    /// 解除等待者的位图占位与每个被监听对象的 waiter_count（调用方持锁）。
-    fn unregister_waiter(&self, slot_idx: usize, req: &Request) {
+    /// 解除等待者的位图占位与每个被监听对象的 waiter_count（调用方须持有 `Arena.lock` 及对应对象锁）。
+    fn unregister_waiter_locked(&self, slot_idx: usize, req: &Request) {
         let word = slot_idx / 64;
         let bit = 1u64 << (slot_idx % 64);
         let prev = self.waiter_mask[word].load(Ordering::Relaxed);
         self.waiter_mask[word].store(prev & !bit, Ordering::Relaxed);
         self.active_waiters.fetch_sub(1, Ordering::Relaxed);
         for &h in &req.objs[..req.count] {
-            if let Ok(obj) = self.slot(h) {
+            if let Ok(obj) = self.slot_locked(h) {
                 obj.dec_waiters();
             }
         }
         if req.alert != 0
-            && let Ok(obj) = self.slot(req.alert)
+            && let Ok(obj) = self.slot_locked(req.alert)
         {
             obj.dec_waiters();
         }
     }
 
-    /// 对象状态变化后，通过活跃位图仅扫描等待中的槽位，代替等待者完成获取并唤醒它们（调用方持锁）。
+    /// 对象状态变化后，通过活跃位图仅扫描等待中的槽位，代替等待者完成获取并唤醒它们（调用方持 `Arena.lock`）。
     pub(crate) fn wake_waiters(&self) {
         if self.active_waiters.load(Ordering::Relaxed) == 0 {
             return;
@@ -163,25 +252,35 @@ impl Arena {
                     continue;
                 }
                 let req = w.load_request();
-                if let Some(sat) = self.try_satisfy(&req) {
-                    self.unregister_waiter(slot_idx, &req);
-                    w.index.store(sat.index, Ordering::Relaxed);
-                    w.owner_dead.store(u32::from(sat.owner_dead), Ordering::Relaxed);
-                    w.state.store(SLOT_DONE, Ordering::Release);
+                let woken = {
+                    let _slots = MultiSlotGuard::lock_request_lenient(self, &req, None);
+                    if let Some(sat) = self.try_satisfy_locked(&req) {
+                        self.unregister_waiter_locked(slot_idx, &req);
+                        w.index.store(sat.index, Ordering::Relaxed);
+                        w.owner_dead
+                            .store(u32::from(sat.owner_dead), Ordering::Relaxed);
+                        w.state.store(SLOT_DONE, Ordering::Release);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if woken {
                     futex::wake(&w.state, 1);
                 }
             }
         }
     }
 
-    /// 清理某个客户端的等待者槽位（调用方持锁）。
-    pub(crate) fn remove_client_waiters(&self, client: u32) {
+    /// 清理某个客户端的等待者槽位（调用方持 `Arena.lock`）。
+    pub(crate) fn remove_client_waiters(&self, client: u32, dead_pid: Option<u32>) {
         for (slot_idx, w) in self.waiters.iter().enumerate() {
             let state = w.state.load(Ordering::Relaxed);
             if state != SLOT_FREE && w.client.load(Ordering::Relaxed) == client {
                 if state == SLOT_WAITING {
                     let req = w.load_request();
-                    self.unregister_waiter(slot_idx, &req);
+                    let _slots = MultiSlotGuard::lock_request_lenient(self, &req, dead_pid);
+                    self.unregister_waiter_locked(slot_idx, &req);
                 }
                 w.state.store(SLOT_FREE, Ordering::Release);
             }
@@ -218,16 +317,16 @@ impl Arena {
         })
     }
 
-    /// 校验请求中的句柄与 owner（调用方持锁）。
-    fn validate_request(&self, req: &Request) -> Result<(), i32> {
+    /// 校验请求中的句柄与 owner（调用方须已锁住 `req` 涉及的全部对象槽）。
+    fn validate_request_locked(&self, req: &Request) -> Result<(), i32> {
         for &h in &req.objs[..req.count] {
-            let (_, s) = self.state(h)?;
+            let (_, s) = self.state_locked(h)?;
             if s.is_mutex() && req.owner == 0 {
                 return Err(abi::EINVAL);
             }
         }
         if req.alert != 0 {
-            match self.state(req.alert)?.1 {
+            match self.state_locked(req.alert)?.1 {
                 crate::object::ObjState::Event { .. } => {}
                 _ => return Err(abi::EINVAL),
             }
@@ -255,10 +354,40 @@ impl Arena {
         };
         let deadline = (args.timeout != TIMEOUT_INFINITE).then_some(args.timeout);
 
+        // 单对象无 alert 快路径：仅锁本对象，不触碰 Arena.lock。
+        if req.count == 1 && req.alert == 0 {
+            let (idx, generation) = Self::decode_handle(req.objs[0])?;
+            let obj = &self.objects[idx];
+            let _og = obj.lock.lock();
+            if !obj.matches(generation) {
+                return Err(abi::EBADF);
+            }
+            let mut state = obj.load().ok_or(abi::EBADF)?;
+            if state.is_mutex() && req.owner == 0 {
+                return Err(abi::EINVAL);
+            }
+            if state.is_signaled(req.owner) {
+                let owner_dead = state.acquire(req.owner);
+                obj.store(state);
+                return finish(
+                    args,
+                    Satisfied {
+                        index: 0,
+                        owner_dead,
+                    },
+                );
+            }
+            if deadline.is_some_and(|d| futex::now_ns(clock) >= d) {
+                return Err(abi::ETIMEDOUT);
+            }
+        }
+
+        // 慢路径：需要睡眠登记，或是多对象 / alertable 等待。
         let (slot_idx, slot) = {
             let _g = self.lock.lock();
-            self.validate_request(&req)?;
-            if let Some(sat) = self.try_satisfy(&req) {
+            let _slots = MultiSlotGuard::lock_request(self, &req, None)?;
+            self.validate_request_locked(&req)?;
+            if let Some(sat) = self.try_satisfy_locked(&req) {
                 return finish(args, sat);
             }
             if deadline.is_some_and(|d| futex::now_ns(clock) >= d) {
@@ -269,7 +398,7 @@ impl Arena {
                 .iter()
                 .position(|w| w.state.load(Ordering::Acquire) == SLOT_FREE)
                 .ok_or(abi::ENOMEM)?;
-            self.register_waiter(slot_idx, client, &req);
+            self.register_waiter_locked(slot_idx, client, &req);
             (slot_idx, &self.waiters[slot_idx])
         };
 
@@ -285,7 +414,8 @@ impl Arena {
                     return finish(args, slot.take_result());
                 }
                 if slot.state.load(Ordering::Relaxed) == SLOT_WAITING {
-                    self.unregister_waiter(slot_idx, &req);
+                    let _slots = MultiSlotGuard::lock_request_lenient(self, &req, None);
+                    self.unregister_waiter_locked(slot_idx, &req);
                 }
                 slot.state.store(SLOT_FREE, Ordering::Release);
                 return Err(abi::ETIMEDOUT);
@@ -507,5 +637,149 @@ mod tests {
         assert_eq!(a.event_read(e).unwrap().signaled, 1);
         // 测试线程实际仍存活：它会在超时后看到槽位已空闲并返回。
         let _ = waiter.join();
+    }
+
+    #[test]
+    fn single_object_fast_path_bypasses_arena_lock() {
+        let t = Arc::new(TestArena::new());
+        let a = t.arena();
+        let ev = a.create_event(EventArgs { manual: 0, signaled: 0 }).unwrap();
+        let sem = a.create_sem(SemArgs { count: 1, max: 4 }).unwrap();
+        let mtx = a.create_mutex(MutexArgs { owner: 0, count: 0 }).unwrap();
+
+        // 人为持住 Arena.lock：若任何单对象快路径触碰 Arena.lock，子线程将永远阻塞。
+        let arena_guard = a.lock.lock();
+
+        let t2 = Arc::clone(&t);
+        let worker = std::thread::spawn(move || {
+            let a = t2.arena();
+            a.acquire_client_ref(ev, 1).unwrap();
+            assert_eq!(a.event_set(ev), Ok(false));
+            assert_eq!(a.event_read(ev).unwrap().signaled, 1);
+
+            // 立即命中的单对象 wait 走对象级锁快路径。
+            let ev_objs = [ev];
+            let mut w = args(&ev_objs, TIMEOUT_INFINITE, 11, 0);
+            // SAFETY: ev_objs 在调用期间有效。
+            assert_eq!(unsafe { a.wait(1, &mut w, false) }, Ok(()));
+            assert_eq!(w.index, 0);
+
+            // 超时为 0 的单对象轮询也走对象级锁快路径。
+            let mut w_poll = args(&ev_objs, 0, 11, 0);
+            // SAFETY: ev_objs 在调用期间有效。
+            assert_eq!(unsafe { a.wait(1, &mut w_poll, false) }, Err(abi::ETIMEDOUT));
+
+            assert_eq!(a.event_pulse(ev), Ok(false));
+            assert_eq!(a.event_reset(ev), Ok(false));
+            assert_eq!(a.sem_release(sem, 1), Ok(1));
+            assert_eq!(a.sem_read(sem).unwrap().count, 2);
+
+            let mtx_objs = [mtx];
+            let mut wm = args(&mtx_objs, TIMEOUT_INFINITE, 22, 0);
+            // SAFETY: mtx_objs 在调用期间有效。
+            assert_eq!(unsafe { a.wait(1, &mut wm, false) }, Ok(()));
+            assert_eq!(a.mutex_read(mtx).unwrap().0, MutexArgs { owner: 22, count: 1 });
+            assert_eq!(a.mutex_unlock(mtx, 22), Ok(1));
+
+            a.release_client_ref(ev, 1).unwrap();
+        });
+
+        worker.join().expect("单对象快路径不应阻塞在 Arena.lock 上");
+        drop(arena_guard);
+    }
+
+    #[test]
+    fn cleanup_client_recovers_dead_per_object_lock() {
+        let t = TestArena::new();
+        let a = t.arena();
+        let dead_pid = 0x7fff_4321;
+        a.client_bind(5, dead_pid).unwrap();
+        let ev = a.create_event(EventArgs { manual: 1, signaled: 0 }).unwrap();
+        a.acquire_client_ref(ev, 5).unwrap();
+
+        let (idx, _) = Arena::decode_handle(ev).unwrap();
+        a.objects[idx].lock.force_lock_as(dead_pid);
+
+        a.cleanup_client(5).unwrap();
+        // 清理后对象锁已恢复，后续操作正常完成。
+        assert_eq!(a.event_set(ev), Ok(false));
+        assert_eq!(a.event_read(ev).unwrap().signaled, 1);
+    }
+
+    #[test]
+    fn concurrent_wait_all_and_single_object_stress() {
+        let t = Arc::new(TestArena::new());
+        let a = t.arena();
+        let e1 = a.create_event(EventArgs { manual: 0, signaled: 0 }).unwrap();
+        let e2 = a.create_event(EventArgs { manual: 0, signaled: 0 }).unwrap();
+        let e3 = a.create_event(EventArgs { manual: 1, signaled: 0 }).unwrap();
+
+        let done = Arc::new(core::sync::atomic::AtomicBool::new(false));
+        let mut threads = Vec::new();
+
+        // 两个单对象高频置位/复位线程（并行抢不同对象锁）。
+        for &(target, tid) in &[(e1, 1u32), (e2, 2u32)] {
+            let t_cl = Arc::clone(&t);
+            let done_cl = Arc::clone(&done);
+            threads.push(std::thread::spawn(move || {
+                let a = t_cl.arena();
+                let mut i = 0u32;
+                while !done_cl.load(Ordering::Relaxed) {
+                    let _ = a.event_set(target);
+                    if i.is_multiple_of(7) {
+                        let _ = a.event_read(target);
+                    }
+                    if i.is_multiple_of(13) {
+                        let _ = a.event_set(e3);
+                        let _ = a.event_reset(e3);
+                    }
+                    i = i.wrapping_add(1);
+                    if i.is_multiple_of(32) {
+                        std::thread::yield_now();
+                    }
+                }
+                let _ = a.event_set(target);
+                let _ = tid;
+            }));
+        }
+
+        // 两个并发 WaitAll / WaitAny 消费者线程。
+        let t_all = Arc::clone(&t);
+        let all_worker = std::thread::spawn(move || {
+            let a = t_all.arena();
+            let objs = [e2, e1]; // 故意倒序传入，测试 MultiSlotGuard 排序去重。
+            for _ in 0..80 {
+                let mut w = args(&objs, after_ms(50), 10, 0);
+                // SAFETY: objs 在调用期间有效。
+                let res = unsafe { a.wait(0, &mut w, true) };
+                assert!(matches!(res, Ok(()) | Err(abi::ETIMEDOUT)), "unexpected {res:?}");
+            }
+        });
+
+        let t_any = Arc::clone(&t);
+        let any_worker = std::thread::spawn(move || {
+            let a = t_any.arena();
+            let objs = [e1, e3, e1]; // WaitAny 允许重复句柄，测试 MultiSlotGuard 去重不自死锁。
+            for _ in 0..80 {
+                let mut w = args(&objs, after_ms(50), 11, 0);
+                // SAFETY: objs 在调用期间有效。
+                let res = unsafe { a.wait(1, &mut w, false) };
+                assert!(matches!(res, Ok(()) | Err(abi::ETIMEDOUT)), "unexpected {res:?}");
+            }
+        });
+
+        all_worker.join().unwrap();
+        any_worker.join().unwrap();
+        done.store(true, Ordering::Relaxed);
+        for th in threads {
+            th.join().unwrap();
+        }
+
+        assert_eq!(a.active_waiters.load(Ordering::Relaxed), 0);
+        for h in [e1, e2, e3] {
+            let (idx, _) = Arena::decode_handle(h).unwrap();
+            let _g = a.objects[idx].lock.lock();
+            assert_eq!(a.objects[idx].waiter_count(), 0);
+        }
     }
 }

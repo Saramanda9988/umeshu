@@ -1,10 +1,18 @@
-//! 共享内存 arena：对象槽位池、客户端表、等待者表与全局锁。
+//! 共享内存 arena：对象槽位池、客户端表、等待者表与两级锁。
 //!
 //! 整个 arena 是一个 `#[repr(C)]` 定长结构，全部字段为原子整数，全零即合法初值，
 //! 因此可以直接放在 memfd 上由多个进程同时映射。不做任何堆分配。
 //!
-//! 句柄编码：`(generation << 12) | slot_index`，generation 从 1 开始、19 位回绕，
-//! 保证句柄为正的 31 位整数，并能拒绝已释放后被复用的槽位上的过期句柄。
+//! 两级锁顺序（严格分层，杜绝死锁）：
+//! 1. 外层 `Arena.lock`：保护等待者表、槽位分配、多对象操作（`WaitAll`/`WaitAny`）与客户端清理；
+//! 2. 内层 `ObjectSlot.lock`：保护单个对象的状态、引用计数与等待者计数。
+//!
+//! 单对象高频路径（无等待者时的 `SetEvent`/`ReleaseMutex`/`ReleaseSemaphore`/`Query*`、
+//! 任意时刻的 `ResetEvent` 以及立即命中的单对象 `Wait`）只获取对象级锁，不触碰 `Arena.lock`；
+//! 持对象级锁时绝不申请 `Arena.lock` 或其他对象锁。
+//!
+//! 句柄编码：`(generation << 14) | slot_index`，generation 从 1 开始、14 位回绕，
+//! 保证句柄为正的 28 位整数，并能拒绝已释放后被复用的槽位上的过期句柄。
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -16,7 +24,7 @@ use crate::wait::WaiterSlot;
 /// arena 魔数 `"UMSY"`。
 const ARENA_MAGIC: u32 = 0x5953_4D55;
 /// arena 布局版本；任何布局变化都要递增，wineserver 与 ntdll 必须来自同一次构建。
-const ARENA_VERSION: u32 = 2;
+const ARENA_VERSION: u32 = 3;
 
 const INDEX_BITS: u32 = 14;
 const INDEX_MASK: u32 = (1 << INDEX_BITS) - 1;
@@ -38,7 +46,7 @@ pub struct Arena {
     pub(crate) active_waiters: AtomicU32,
     pub(crate) waiter_mask: [AtomicU64; WAITER_MASK_WORDS],
     clients: [AtomicU32; MAX_CLIENTS],
-    objects: [ObjectSlot; MAX_OBJECTS],
+    pub(crate) objects: [ObjectSlot; MAX_OBJECTS],
     pub(crate) waiters: [WaiterSlot; MAX_WAITERS],
 }
 
@@ -98,25 +106,33 @@ impl Arena {
         ((generation << INDEX_BITS) | index as u32) as i32
     }
 
-    /// 解析句柄并返回对应槽位（不加锁；调用方需持锁后再读状态）。
-    pub(crate) fn slot(&self, handle: i32) -> Result<&ObjectSlot, i32> {
+    /// 解码句柄为 `(slot_index, expected_generation)`（不读槽位内容）。
+    pub(crate) fn decode_handle(handle: i32) -> Result<(usize, u32), i32> {
         if handle <= 0 {
             return Err(abi::EBADF);
         }
         let raw = handle as u32;
-        let slot = self
-            .objects
-            .get((raw & INDEX_MASK) as usize)
-            .ok_or(abi::EBADF)?;
-        if slot.is_free() || slot.generation() != raw >> INDEX_BITS {
+        let idx = (raw & INDEX_MASK) as usize;
+        let generation = raw >> INDEX_BITS;
+        if idx >= MAX_OBJECTS || generation == 0 {
+            return Err(abi::EBADF);
+        }
+        Ok((idx, generation))
+    }
+
+    /// 解析并校验句柄对应槽位（调用方必须已持有该槽位的 `ObjectSlot.lock`）。
+    pub(crate) fn slot_locked(&self, handle: i32) -> Result<&ObjectSlot, i32> {
+        let (idx, generation) = Self::decode_handle(handle)?;
+        let slot = &self.objects[idx];
+        if !slot.matches(generation) {
             return Err(abi::EBADF);
         }
         Ok(slot)
     }
 
-    /// 读取句柄对应对象的状态（调用方持锁）。
-    pub(crate) fn state(&self, handle: i32) -> Result<(&ObjectSlot, ObjState), i32> {
-        let slot = self.slot(handle)?;
+    /// 读取句柄对应对象的状态（调用方必须已持有该槽位的 `ObjectSlot.lock`）。
+    pub(crate) fn state_locked(&self, handle: i32) -> Result<(&ObjectSlot, ObjState), i32> {
+        let slot = self.slot_locked(handle)?;
         let state = slot.load().ok_or(abi::EBADF)?;
         Ok((slot, state))
     }
@@ -131,7 +147,7 @@ impl Arena {
         Ok(())
     }
 
-    /// 客户端进程异常退出后的清理：接管其可能持有的锁，释放其引用与等待者槽位。
+    /// 客户端进程异常退出后的清理：接管其可能持有的 arena 锁与对象锁，释放其引用与等待者槽位。
     ///
     /// 它持有的互斥体由 wineserver 按线程调用 [`Self::mutex_kill`] 遗弃，与内核驱动一致。
     pub fn cleanup_client(&self, client: u32) -> Result<(), i32> {
@@ -139,11 +155,14 @@ impl Arena {
         let dead_pid = entry.load(Ordering::Relaxed);
         let _g = self.lock.lock_recovering(Some(dead_pid));
         // 先移除等待者，以便按仍存活的对象槽准确递减 waiter_count。
-        self.remove_client_waiters(client);
+        self.remove_client_waiters(client, Some(dead_pid));
         for slot in &self.objects {
-            if !slot.is_free() {
-                slot.clear_refs(client as usize);
-                slot.release_if_unreferenced();
+            if !slot.is_free() || slot.lock.is_owned_by(dead_pid) {
+                let _og = slot.lock.lock_recovering(Some(dead_pid));
+                if !slot.is_free() {
+                    slot.clear_refs(client as usize);
+                    slot.release_if_unreferenced();
+                }
             }
         }
         entry.store(0, Ordering::Relaxed);
@@ -159,10 +178,13 @@ impl Arena {
             let index = (start + i) % MAX_OBJECTS;
             let slot = &self.objects[index];
             if slot.is_free() {
-                let generation = slot.activate(state, GENERATION_MASK);
-                self.alloc_hint
-                    .store(((index + 1) % MAX_OBJECTS) as u32, Ordering::Relaxed);
-                return Ok(Self::encode_handle(index, generation));
+                let _og = slot.lock.lock();
+                if slot.is_free() {
+                    let generation = slot.activate(state, GENERATION_MASK);
+                    self.alloc_hint
+                        .store(((index + 1) % MAX_OBJECTS) as u32, Ordering::Relaxed);
+                    return Ok(Self::encode_handle(index, generation));
+                }
             }
         }
         Err(abi::ENOMEM)
@@ -199,25 +221,38 @@ impl Arena {
         })
     }
 
-    /// 客户端获得对象时增加引用（相当于内核驱动中持有对象 fd）。
+    /// 客户端获得对象时增加引用（仅锁本对象）。
     pub fn acquire_client_ref(&self, handle: i32, client: u32) -> Result<(), i32> {
-        let _g = self.lock.lock();
-        self.slot(handle)?.add_ref(client as usize)
+        let (idx, generation) = Self::decode_handle(handle)?;
+        let slot = &self.objects[idx];
+        let _og = slot.lock.lock();
+        if !slot.matches(generation) {
+            return Err(abi::EBADF);
+        }
+        slot.add_ref(client as usize)
     }
 
-    /// 客户端不再使用对象时释放引用（相当于 close 对象 fd）。
+    /// 客户端不再使用对象时释放引用（仅锁本对象）。
     pub fn release_client_ref(&self, handle: i32, client: u32) -> Result<(), i32> {
-        let _g = self.lock.lock();
-        let slot = self.slot(handle)?;
+        let (idx, generation) = Self::decode_handle(handle)?;
+        let slot = &self.objects[idx];
+        let _og = slot.lock.lock();
+        if !slot.matches(generation) {
+            return Err(abi::EBADF);
+        }
         slot.drop_ref(client as usize)?;
         slot.release_if_unreferenced();
         Ok(())
     }
 
-    /// wineserver 销毁对象；所有客户端引用释放后槽位才会被回收。
+    /// wineserver 销毁对象；所有客户端引用释放后槽位才会被回收（仅锁本对象）。
     pub fn server_destroy(&self, handle: i32) -> Result<(), i32> {
-        let _g = self.lock.lock();
-        let slot = self.slot(handle)?;
+        let (idx, generation) = Self::decode_handle(handle)?;
+        let slot = &self.objects[idx];
+        let _og = slot.lock.lock();
+        if !slot.matches(generation) {
+            return Err(abi::EBADF);
+        }
         slot.mark_server_destroyed();
         slot.release_if_unreferenced();
         Ok(())
@@ -225,25 +260,44 @@ impl Arena {
 
     // ---- 对象操作 ----
 
-    fn modify<R>(&self, handle: i32, f: impl FnOnce(&mut ObjState) -> Result<R, i32>) -> Result<R, i32> {
-        let _g = self.lock.lock();
-        let (slot, mut state) = self.state(handle)?;
-        let ret = f(&mut state)?;
-        slot.store(state);
-        if slot.waiter_count() > 0 {
+    fn modify<R>(
+        &self,
+        handle: i32,
+        may_wake: bool,
+        f: impl FnOnce(&mut ObjState) -> Result<R, i32>,
+    ) -> Result<R, i32> {
+        let (idx, generation) = Self::decode_handle(handle)?;
+        let slot = &self.objects[idx];
+        let (ret, needs_wake) = {
+            let _og = slot.lock.lock();
+            if !slot.matches(generation) {
+                return Err(abi::EBADF);
+            }
+            let mut state = slot.load().ok_or(abi::EBADF)?;
+            let ret = f(&mut state)?;
+            slot.store(state);
+            (ret, may_wake && slot.waiter_count() > 0)
+        };
+        if needs_wake {
+            let _g = self.lock.lock();
             self.wake_waiters();
         }
         Ok(ret)
     }
 
     fn read(&self, handle: i32) -> Result<ObjState, i32> {
-        let _g = self.lock.lock();
-        Ok(self.state(handle)?.1)
+        let (idx, generation) = Self::decode_handle(handle)?;
+        let slot = &self.objects[idx];
+        let _og = slot.lock.lock();
+        if !slot.matches(generation) {
+            return Err(abi::EBADF);
+        }
+        slot.load().ok_or(abi::EBADF)
     }
 
     /// 释放信号量 `count` 次，返回释放前的计数。
     pub fn sem_release(&self, handle: i32, count: u32) -> Result<u32, i32> {
-        self.modify(handle, |s| object::sem_release(s, count))
+        self.modify(handle, true, |s| object::sem_release(s, count))
     }
 
     /// 读取信号量。
@@ -256,27 +310,54 @@ impl Arena {
 
     /// 设置事件，返回之前的状态。
     pub fn event_set(&self, handle: i32) -> Result<bool, i32> {
-        self.modify(handle, |s| object::event_store(s, true))
+        self.modify(handle, true, |s| object::event_store(s, true))
     }
 
-    /// 复位事件，返回之前的状态。
+    /// 复位事件，返回之前的状态（不会唤醒任何等待者，绝不触碰 arena 锁）。
     pub fn event_reset(&self, handle: i32) -> Result<bool, i32> {
-        self.modify(handle, |s| object::event_store(s, false))
+        self.modify(handle, false, |s| object::event_store(s, false))
     }
 
     /// 脉冲事件：置位、满足当前所有可满足的等待者、再复位。返回之前的状态。
     pub fn event_pulse(&self, handle: i32) -> Result<bool, i32> {
-        let _g = self.lock.lock();
-        let (slot, mut state) = self.state(handle)?;
-        let prev = object::event_store(&mut state, true)?;
-        slot.store(state);
-        if slot.waiter_count() > 0 {
-            self.wake_waiters();
+        let (idx, generation) = Self::decode_handle(handle)?;
+        let slot = &self.objects[idx];
+        // 无等待者快路径：仅锁本对象，完成校验并复位。
+        {
+            let _og = slot.lock.lock();
+            if !slot.matches(generation) {
+                return Err(abi::EBADF);
+            }
+            if slot.waiter_count() == 0 {
+                let mut state = slot.load().ok_or(abi::EBADF)?;
+                let prev = object::event_store(&mut state, true)?;
+                object::event_store(&mut state, false)?;
+                slot.store(state);
+                return Ok(prev);
+            }
         }
-        // 等待者可能已经消费了信号（自动复位事件），重新读取后再复位。
-        let mut state = slot.load().ok_or(abi::EBADF)?;
-        object::event_store(&mut state, false)?;
-        slot.store(state);
+        // 存在等待者：持 arena 锁串行化置位→唤醒→复位。
+        let _g = self.lock.lock();
+        let prev = {
+            let _og = slot.lock.lock();
+            if !slot.matches(generation) {
+                return Err(abi::EBADF);
+            }
+            let mut state = slot.load().ok_or(abi::EBADF)?;
+            let prev = object::event_store(&mut state, true)?;
+            slot.store(state);
+            prev
+        };
+        self.wake_waiters();
+        {
+            let _og = slot.lock.lock();
+            if slot.matches(generation)
+                && let Some(mut state) = slot.load()
+            {
+                let _ = object::event_store(&mut state, false);
+                slot.store(state);
+            }
+        }
         Ok(prev)
     }
 
@@ -293,12 +374,12 @@ impl Arena {
 
     /// 线程 `owner` 释放互斥体一次，返回释放前的递归计数。
     pub fn mutex_unlock(&self, handle: i32, owner: u32) -> Result<u32, i32> {
-        self.modify(handle, |s| object::mutex_unlock(s, owner))
+        self.modify(handle, true, |s| object::mutex_unlock(s, owner))
     }
 
     /// 遗弃线程 `tid` 持有的互斥体。
     pub fn mutex_kill(&self, handle: i32, tid: u32) -> Result<(), i32> {
-        self.modify(handle, |s| object::mutex_kill(s, tid))
+        self.modify(handle, true, |s| object::mutex_kill(s, tid))
     }
 
     /// 读取互斥体；被遗弃时返回 `(args, true)`，FFI 层据此返回 `EOWNERDEAD`。
