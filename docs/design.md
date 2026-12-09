@@ -21,7 +21,7 @@ Bionic 提供 Android 的 C 库和动态链接器。为了把 Wine 作为 APK �
 
 Android 以 ARM64 骁龙设备为目标，首批在多个品牌上采样 8 Gen 2 和 8 Gen 3。记录 SoC、GPU、系统 API 级别、内核页大小、Vulkan 驱动与实际支持的特性。品牌和型号用于标识测试记录，后端依据实际能力选择。其他骁龙代际按同一套样本逐项验证，再列入兼容清单。
 
-**Wine 与运行时体积。** Android 上 PE 映像一律经 `pread` 读入匿名内存，不共享文件页，因此 PE 以 512 字节文件对齐链接；winegcc 默认给 ARM64 和 ARM64EC 模块按 64 KiB 填充磁盘上的各段。wineboot 会把内置模块复制进每个 prefix，这项设置同时减小运行时目录与每个 prefix。模块裁剪通过 `tools/wine_prune.py` 维护的白名单与自动 `IMPORTS` 传递闭包在 `configure` 阶段关闭所有游戏会话无关的模块（同时启用 `--disable-win16`、`--disable-po` 关闭 16 位模块与 49 语种资源目录，不删除上游源码目录），缺失模块由 wine.inf 的伪 DLL 安装跳过。Wine 默认以 `-Os` 编译，FFmpeg 启用 `--enable-small`，FreeType、DXVK（仅保留 `d3d9`/`d3d11`/`dxgi`）与 Turnip 使用 `minsize`/`MinSizeRel`，Rust 发布产物启用 `opt-level = "s"` 与符号裁剪（`strip = "symbols"` + `llvm-strip`），FEX 保持 `-O3` 运行性能并仅做 `llvm-strip`。保留 ARM64EC 以支持 x64 游戏；把 x64 部分拆成按需安装的扩展包，待设备验证本轮裁剪后另行评估。
+**Wine 与运行时体积。** Android 上 PE 映像一律经 `pread` 读入匿名内存，不共享文件页，因此 PE 以 512 字节文件对齐链接；winegcc 默认给 ARM64 和 ARM64EC 模块按 64 KiB 填充磁盘上的各段。wineboot 会把内置模块复制进每个 prefix，这项设置同时减小运行时目录与每个 prefix。模块裁剪通过 `tools/wine_prune.py` 维护的白名单与自动 `IMPORTS` 传递闭包在 `configure` 阶段关闭所有游戏会话无关的模块（同时启用 `--disable-win16`、`--disable-po` 关闭 16 位模块与 49 语种资源目录，不删除上游源码目录）；VC6–VS2008 旧版 CRT 仅构建 `i386`（`--enable-<mod>=i386`），`shell32`/`user32` 图标资源精简为 16×16 单帧，NLS 仅保留区域/排序/规范化及常用 ANSI/CJK/OEM 代码页，缺失模块由 wine.inf 的伪 DLL 安装跳过。Wine 默认以 `-Os` 编译，FFmpeg 启用 `--enable-small`，FreeType、DXVK（仅保留 `d3d9`/`d3d11`/`dxgi`）与 Turnip 使用 `minsize`/`MinSizeRel`，Rust 发布产物启用 `opt-level = "s"` 与符号裁剪（`strip = "symbols"` + `llvm-strip`），FEX 保持 `-O3` 运行性能并仅做 `llvm-strip`。保留 ARM64EC 以支持 x64 游戏；把 x64 部分拆成按需安装的扩展包，待设备验证本轮裁剪后另行评估。
 
 **prefix 共享模块。** wineboot 会把每个内置模块完整复制进 prefix，每款游戏各有一个 prefix，副本随游戏数量成倍增加。prefix 初始化后，宿主把 `drive_c/windows` 中与 `WINE_DLL_DIR` 模块逐字节相同的文件换成指向共享模块的符号链接，并删除指向已不存在模块的旧链接。Wine 每次更新 prefix 都会改写 `.update-timestamp`，下次启动时宿主再链接一次。游戏和安装程序常会覆盖 `system32` 中的文件，因此 wineserver 以写方式打开指向 `WINE_DLL_DIR` 的链接前，先换成私有副本；宿主只在 wineserver 带有这项保护的标记时才建立链接。fakedll 遇到内容与内置模块一致的文件时只读比较、保留链接，不再重写。各游戏的 prefix 仍分别用自己的区域设置运行 wineboot，宿主钩子不变；共用的预制模板要按区域设置区分，另行评估。经链接修改的文件时间、只读属性和扩展属性落在共享模块上，内容写入不受影响。
 
@@ -71,6 +71,6 @@ Kotlin 外壳负责 SurfaceView、系统回调、SAF 与输入。Rust 宿主负�
 
 `umeshu-profile` 根据 PE 位数、引擎文件和汉化特征生成配置。保留编码、字体替代、启动参数及代理 DLL 加载顺序。后续支持按游戏和补丁版本覆盖引擎通用规则，优先处理实际样本中的冲突。音频首版要求语音、音乐与音频焦点恢复正确；评估现有后端，按需接入 AAudio。视频按样本区分 DirectShow、Media Foundation 和游戏自带解码器，先验证 Wine 可复用的媒体实现，再判断是否需要 FFmpeg 或 MediaCodec。
 
-Android 的 winmm 与 DirectMusic 在 Wine Unix 侧通过 `dlopen` 使用 `libumeshu_midi.so`。`python3 tools/upstream.py fetch --component fluidr3mono` 校验 FluidR3Mono GM 音色库与 MIT 声明，Gradle 将两者打入 APK。运行时提取音色库并通过 `UMESHU_MIDI_SOUNDFONT` 传递路径。每个句柄在创建时独立解码一份 SF2/SF3，所有通道组复用这份音色库，句柄销毁时释放。crates.io 的 OxiSynth 0.1.0 在处理 note-on 时可能在音频回调中分配内存。每个通道组有独立的 16 个 MIDI 通道和主音量，消息经有界队列进入音频回调。
+Android 的 winmm 与 DirectMusic 在 Wine Unix 侧通过 `dlopen` 使用 `libumeshu_midi.so`。`python3 tools/upstream.py fetch --component timgm6mb` 校验紧凑型 General MIDI 音色库 `TimGM6mb.sf2` 与 GPL-2.0 许可声明，由 `runtime-bundle` 打入单一 AAR/APK。运行时自动解压并通过 `UMESHU_MIDI_SOUNDFONT` 传递路径（同时兼容手动覆盖安装的 `.sf2`/`.sf3`）。每个句柄在创建时独立解码一份音色库，所有通道组复用这份音色库，句柄销毁时释放。crates.io 的 OxiSynth 0.1.0 在处理 note-on 时可能在音频回调中分配内存。每个通道组有独立的 16 个 MIDI 通道和主音量，消息经有界队列进入音频回调。
 
 Umeshu 采用 AGPL-3.0。上游组件按各自许可分发：Wine 在独立 fork 中维护并以 git submodule 引入 `upstream/wine`，其余上游组件的修改以补丁存放于 `upstream/<名称>/patches/`。三端优先验证视觉小说和轻量 Unity 游戏。实施顺序与验收方法见[阶段计划](stage.md)。

@@ -153,7 +153,7 @@ class RuntimeComponentManager(
         FEX_ARM64EC -> "libarm64ecfex.dll"
         CNC_DDRAW -> "ddraw.dll"
         TURNIP -> "libvulkan_freedreno.so"
-        MIDI_SOUNDFONT -> "2.312/FluidR3Mono_GM.sf3"
+        MIDI_SOUNDFONT -> "TimGM6mb.sf2"
         else -> throw IllegalArgumentException("${kind.id} requires a directory or archive")
     }
 
@@ -173,7 +173,10 @@ class RuntimeComponentManager(
     private fun payload(kind: RuntimeComponentKind, dir: File): File? = when (kind) {
         WINE_PE -> File(dir, "lib/wine/aarch64-windows/ntdll.dll").takeIf { it.isFile }?.let { dir }
         DXVK_X86, DXVK_X64 -> dir.takeIf { StagedRuntime.DXVK_CORE_DLLS.all { name -> File(dir, name).isFile } }
-        MIDI_SOUNDFONT -> listOf(primaryName(kind), "FluidR3Mono_GM.sf3").map { File(dir, it) }.find { it.isFile }
+        MIDI_SOUNDFONT -> listOf(primaryName(kind), "2.312/FluidR3Mono_GM.sf3", "FluidR3Mono_GM.sf3")
+            .map { File(dir, it) }.find { it.isFile }
+            ?: dir.walkTopDown().onEnter { !Files.isSymbolicLink(it.toPath()) }
+                .firstOrNull { it.isFile && (it.extension.equals("sf2", true) || it.extension.equals("sf3", true)) }
         TURNIP -> listOf(primaryName(kind), "libvulkan_turnip.so").map { File(dir, it) }.find { it.isFile }
         FEX_WOW64, FEX_ARM64EC, CNC_DDRAW -> dir.walkTopDown().onEnter {
             !Files.isSymbolicLink(it.toPath()) && (kind != CNC_DDRAW || it == dir || it.name !in reservedRuntimeDirs)
@@ -607,7 +610,7 @@ class RuntimeComponentManager(
                         .filter { it.name.equals(primaryName(kind), ignoreCase = kind == CNC_DDRAW) }
                         .mapTo(names) { it.relativeTo(root).path }
                     DXVK_X86, DXVK_X64 -> names.addAll(StagedRuntime.DXVK_DLLS)
-                    MIDI_SOUNDFONT -> names.addAll(listOf(primaryName(kind), "FluidR3Mono_GM.sf3"))
+                    MIDI_SOUNDFONT -> names.addAll(listOf(primaryName(kind), "COPYING.txt", "2.312/FluidR3Mono_GM.sf3", "FluidR3Mono_GM.sf3"))
                     TURNIP -> names.addAll(listOf(primaryName(kind), "libvulkan_turnip.so"))
                     WINE_PE -> {
                         // Preserve a legacy wine/bin launcher and Unix-side libraries.

@@ -261,6 +261,56 @@ SEED_KEEP_GROUPS: dict[str, tuple[str, ...]] = {
     ),
 }
 
+# Legacy VC6-VS2008 C/C++ runtimes are only needed by older 32-bit x86 visual
+# novels and never by 64-bit x64 Unity titles. Building them for i386 only
+# avoids ~11.8 MiB of unused hybrid ARM64+ARM64EC PE DLLs.
+I386_ONLY_MODULES: tuple[str, ...] = (
+    "dlls/msvcp60",
+    "dlls/msvcp71",
+    "dlls/msvcp80",
+    "dlls/msvcp90",
+    "dlls/msvcr71",
+    "dlls/msvcr80",
+    "dlls/msvcr90",
+)
+
+# Essential Wine NLS files (locale/collation/normalization + Windows ANSI,
+# CJK Shift-JIS/GBK/Korean/Big5/EUC-JP, common OEM and ISO-8859 codepages).
+# Drops ~45 obsolete EBCDIC, classic Mac, and rare DOS codepage tables.
+KEEP_NLS_FILES: tuple[str, ...] = (
+    "locale.nls",
+    "sortdefault.nls",
+    "l_intl.nls",
+    "normidna.nls",
+    "normnfc.nls",
+    "normnfd.nls",
+    "normnfkc.nls",
+    "normnfkd.nls",
+    "c_437.nls",
+    "c_850.nls",
+    "c_852.nls",
+    "c_866.nls",
+    "c_874.nls",
+    "c_932.nls",
+    "c_936.nls",
+    "c_949.nls",
+    "c_950.nls",
+    "c_1250.nls",
+    "c_1251.nls",
+    "c_1252.nls",
+    "c_1253.nls",
+    "c_1254.nls",
+    "c_1255.nls",
+    "c_1256.nls",
+    "c_1257.nls",
+    "c_1258.nls",
+    "c_20127.nls",
+    "c_20866.nls",
+    "c_20932.nls",
+    "c_28591.nls",
+    "c_28605.nls",
+)
+
 # Explicit Android configure flags that turn off desktop/enterprise host features
 # and multi-language .po resource catalogs (49 languages / ~24 MB source).
 EXTRA_CONFIGURE_FLAGS: tuple[str, ...] = (
@@ -443,6 +493,21 @@ def resolve_profile(wine_dir: Path = WINE_DIR) -> dict:
     if collisions:
         raise RuntimeError(f"Configure --disable-<name> collision between kept and disabled modules: {collisions}")
 
+    # Verify i386-only modules are in keep and not hard-imported by any 64-bit kept module
+    i386_only = set(I386_ONLY_MODULES)
+    bad_i386_only = sorted(i386_only - keep)
+    if bad_i386_only:
+        raise RuntimeError(f"I386_ONLY_MODULES not in keep set: {bad_i386_only}")
+    broken_64_deps: list[tuple[str, str]] = []
+    for mod in sorted(keep - i386_only):
+        for imp in meta[mod]["imports"]:
+            target = mod_by_name.get(imp.lower())
+            if target in i386_only:
+                broken_64_deps.append((mod, target))
+    if broken_64_deps:
+        raise RuntimeError(f"64-bit kept modules hard-import i386-only modules: {broken_64_deps}")
+    i386_only_names = sorted(meta[m]["base"] for m in i386_only)
+
     total_src = sum(meta[m]["src_bytes"] for m in all_mods)
     kept_src = sum(meta[m]["src_bytes"] for m in keep)
     cut_src = total_src - kept_src
@@ -460,6 +525,9 @@ def resolve_profile(wine_dir: Path = WINE_DIR) -> dict:
         "disabled_dlls": sorted(m for m in disabled_mods if m.startswith("dlls/")),
         "disabled_programs": sorted(m for m in disabled_mods if m.startswith("programs/")),
         "disabled_names": disabled_names,
+        "i386_only_modules": sorted(i386_only),
+        "i386_only_names": i386_only_names,
+        "keep_nls_files": list(KEEP_NLS_FILES),
         "dangling_forwarders": dangling_forwarders,
         "kept_unixlibs": sorted(meta[m]["unixlib"] for m in keep if meta[m]["unixlib"]),
         "total_unixlibs": sum(1 for m in all_mods if meta[m]["unixlib"]),
@@ -476,8 +544,14 @@ def main() -> int:
     rep = sub.add_parser("report", help="print pruning summary and cut breakdown")
     rep.add_argument("--json", action="store_true")
     sub.add_parser("flags", help="print configure flags one per line")
+    sub.add_parser("nls-keep", help="print kept NLS filenames one per line")
     sub.add_parser("verify", help="verify allowlist validity and zero dangling dependencies")
     args = parser.parse_args()
+
+    if args.command == "nls-keep":
+        for name in KEEP_NLS_FILES:
+            print(name)
+        return 0
 
     profile = resolve_profile()
     if args.command == "verify":
@@ -485,7 +559,8 @@ def main() -> int:
             print(f"ERROR: dangling .spec forwarders: {profile['dangling_forwarders']}", file=sys.stderr)
             return 1
         print(
-            f"OK: {len(profile['keep_modules'])}/{profile['total_modules']} modules kept, "
+            f"OK: {len(profile['keep_modules'])}/{profile['total_modules']} modules kept "
+            f"({len(profile['i386_only_modules'])} i386-only), "
             f"{len(profile['disabled_modules']) + len(profile['win16_modules'])} cut "
             f"(0 dangling IMPORTS, 0 dangling .spec forwarders)"
         )
@@ -493,6 +568,8 @@ def main() -> int:
     if args.command == "flags":
         for flag in profile["extra_configure_flags"]:
             print(flag)
+        for name in profile["i386_only_names"]:
+            print(f"--enable-{name}=i386")
         for name in profile["disabled_names"]:
             print(f"--disable-{name}")
         return 0

@@ -615,7 +615,19 @@ jobs:
             alignment="$(od -An -t u4 -j $((lfanew + 60)) -N 4 "${pe}" | tr -d ' ')"
             test "${alignment}" = 512 || { echo "::error::${pe} FileAlignment is ${alignment} after strip, expected 512"; exit 1; }
           done
-          du -sh "${WINE_WORK}/install" "${WINE_WORK}/install/lib/wine/"*
+          # Prune obsolete EBCDIC/classic-Mac/rare-DOS NLS codepage tables.
+          NLS_DIR="${WINE_WORK}/install/share/wine/nls"
+          if [ -d "${NLS_DIR}" ]; then
+            KEEP_NLS="$(python3 tools/wine_prune.py nls-keep)"
+            for nls in "${NLS_DIR}"/*.nls; do
+              [ -f "${nls}" ] || continue
+              base="$(basename "${nls}")"
+              if ! printf '%s\n' "${KEEP_NLS}" | grep -Fqx "${base}"; then
+                rm -f "${nls}"
+              fi
+            done
+          fi
+          du -sh "${WINE_WORK}/install" "${WINE_WORK}/install/lib/wine/"* "${WINE_WORK}/install/share/wine/"*
           tar -C "${WINE_WORK}/install" -cf - . | xz -T0 -9 > target/android-artifacts/wine/wine-android-arm64-v8a.tar.xz
           ls -lh target/android-artifacts/wine/ target/android-artifacts/wine/jniLibs/arm64-v8a/
 
@@ -768,7 +780,7 @@ jobs:
           cp "$src"/libwine_*.so "$src/libwineserver.so" "$src/libfreetype.so" "$src"/libav*.so "$dest/"
 
       - name: Fetch verified MIDI bank and license
-        run: python3 tools/upstream.py fetch --component fluidr3mono
+        run: python3 tools/upstream.py fetch --component timgm6mb
 
       - name: Assemble embedded all-in-one runtime bundle
         run: |
@@ -843,8 +855,8 @@ jobs:
               b_entries = set(bz.namelist())
           expected_bundle = {
               "runtime/ddraw.dll",
-              "runtime/midi/2.312/FluidR3Mono_GM.sf3",
-              "runtime/midi/2.312/FluidR3Mono_License.md",
+              "runtime/midi/TimGM6mb.sf2",
+              "runtime/midi/COPYING.txt",
           }
           expected_bundle.update(
               f"runtime/dxvk/{arch}/{dll}.dll" for arch in ("x32", "x64") for dll in ("d3d9", "d3d11", "dxgi")
@@ -1044,7 +1056,8 @@ jobs:
           maven_tar = out / f"umeshu-maven-repo-{tag}.tar.gz"
           with tarfile.open(maven_tar, "w:gz") as tf:
               for item in sorted(maven_root.rglob("*")):
-                  tf.add(item, arcname=item.relative_to(maven_root).as_posix())
+                  if item.is_file():
+                      tf.add(item, arcname=item.relative_to(maven_root).as_posix())
           copy_asset(find_file(inputs / "aar", "umeshu-release.aar"), f"umeshu-runtime-{tag}.aar")
 
           # 2. Self-contained Android APKs (plugin + demo mobile)

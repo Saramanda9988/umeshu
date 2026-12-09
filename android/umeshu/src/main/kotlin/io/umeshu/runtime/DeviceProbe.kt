@@ -72,10 +72,14 @@ internal class StagedRuntime(
     fun ensureCncDdraw(): File? = findCncDdraw() ?: extractAsset("runtime/ddraw.dll", File(runtimeDir, "ddraw.dll"))
 
     fun ensureMidiSoundfont(): File? {
-        val name = "FluidR3Mono_GM.sf3"
-        val target = File(runtimeDir, "midi/2.312/$name")
-        return listOf(target, File(runtimeDir, "midi/$name")).firstOrNull { it.isFile }
-            ?: extractAsset("runtime/midi/$name", target)
+        val midiDir = File(runtimeDir, "midi")
+        val primary = File(midiDir, "TimGM6mb.sf2")
+        return listOf(
+            primary,
+            File(midiDir, "2.312/FluidR3Mono_GM.sf3"),
+            File(midiDir, "FluidR3Mono_GM.sf3"),
+        ).firstOrNull { it.isFile }
+            ?: extractAsset("runtime/midi/TimGM6mb.sf2", primary)
     }
 
     fun ensureDxvk(arch: String): Map<String, File> {

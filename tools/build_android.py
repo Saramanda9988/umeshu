@@ -682,6 +682,8 @@ for arch in $(printf '%s' "${WINE_ARCHS:-i386,aarch64,arm64ec}" | tr ',' ' '); d
     grep "^${arch}_LDFLAGS = " Makefile | grep -Fq -- "$pe_ldflags"
 done
 disabled_dirs=$(sed -n 's/^DISABLED_SUBDIRS = //p' Makefile | tr ' ' '\n')
+a64_disabled_dirs=$(sed -n 's/^aarch64_DISABLED_SUBDIRS = //p' Makefile | tr ' ' '\n')
+ec_disabled_dirs=$(sed -n 's/^arm64ec_DISABLED_SUBDIRS = //p' Makefile | tr ' ' '\n')
 printf '%s\n' "$disabled_dirs" | grep -Fqx "po"
 for flag in $prune_flags; do
     case "$flag" in
@@ -689,6 +691,12 @@ for flag in $prune_flags; do
         --disable-*)
             module=${flag#--disable-}
             printf '%s\n' "$disabled_dirs" | grep -Fqx -e "dlls/$module" -e "programs/$module"
+            ;;
+        --enable-*=i386)
+            module=${flag#--enable-}
+            module=${module%=i386}
+            printf '%s\n' "$a64_disabled_dirs" | grep -Fqx -e "dlls/$module" -e "programs/$module"
+            printf '%s\n' "$ec_disabled_dirs" | grep -Fqx -e "dlls/$module" -e "programs/$module"
             ;;
     esac
 done
@@ -850,13 +858,20 @@ def runtime_bundle(args):
                     components["cnc-ddraw"] = versions["cnc-ddraw"]["version"]
 
             if args.midi_dir and args.midi_dir.is_dir():
-                sf = args.midi_dir / "FluidR3Mono_GM.sf3"
-                if sf.is_file():
-                    add_bytes(zf, "runtime/midi/2.312/FluidR3Mono_GM.sf3", sf.read_bytes(), "midi-soundfont")
+                sf_timgm = args.midi_dir / "TimGM6mb.sf2"
+                sf_fluid = args.midi_dir / "FluidR3Mono_GM.sf3"
+                if sf_timgm.is_file():
+                    add_bytes(zf, "runtime/midi/TimGM6mb.sf2", sf_timgm.read_bytes(), "midi-soundfont")
+                    notice = args.midi_dir / "COPYING.txt"
+                    if notice.is_file():
+                        add_bytes(zf, "runtime/midi/COPYING.txt", notice.read_bytes(), "midi-soundfont")
+                    components["midi-soundfont"] = versions["timgm6mb"]["version"]
+                elif sf_fluid.is_file():
+                    add_bytes(zf, "runtime/midi/2.312/FluidR3Mono_GM.sf3", sf_fluid.read_bytes(), "midi-soundfont")
                     notice = args.midi_dir / "FluidR3Mono_License.md"
                     if notice.is_file():
                         add_bytes(zf, "runtime/midi/2.312/FluidR3Mono_License.md", notice.read_bytes(), "midi-soundfont")
-                    components["midi-soundfont"] = versions["fluidr3mono"]["version"]
+                    components["midi-soundfont"] = versions.get("fluidr3mono", {}).get("version", "2.312")
 
         if not components:
             raise RuntimeError("No runtime components found to package into runtime bundle")
@@ -951,7 +966,7 @@ def main():
     bundle.add_argument("--fex-dir", type=Path, default=TARGET / "android-artifacts/fex", help="directory with FEX DLLs")
     bundle.add_argument("--dxvk-dir", type=Path, default=TARGET / "dxvk", help="directory with DXVK x32/x64 DLLs")
     bundle.add_argument("--ddraw-dir", type=Path, default=TARGET / "cnc-ddraw", help="directory with ddraw.dll")
-    bundle.add_argument("--midi-dir", type=Path, default=ROOT / "upstream/src/fluidr3mono", help="directory with FluidR3Mono_GM.sf3")
+    bundle.add_argument("--midi-dir", type=Path, default=ROOT / "upstream/src/timgm6mb", help="directory with TimGM6mb.sf2")
     bundle.add_argument("--out-dir", type=Path, default=TARGET / "runtime-bundle", help="output directory (default: target/runtime-bundle)")
     bundle.set_defaults(run=runtime_bundle)
     evidence = commands.add_parser("collect-device", aliases=["collect-evidence"], help="pull device reports via adb")
