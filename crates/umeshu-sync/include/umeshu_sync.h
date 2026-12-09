@@ -20,9 +20,12 @@
 extern "C" {
 #endif
 
+#define UMESHU_NTSYNC_ABI_VERSION     1u
 #define UMESHU_NTSYNC_WAIT_REALTIME   0x1u
 #define UMESHU_NTSYNC_MAX_WAIT_COUNT  64u
-#define UMESHU_NTSYNC_MAX_CLIENTS     16u
+#define UMESHU_NTSYNC_MAX_CLIENTS     32u
+#define UMESHU_NTSYNC_MAX_OBJECTS     16384u
+#define UMESHU_NTSYNC_MAX_WAITERS     512u
 
 /* Explicit negative status codes matching Linux errno semantics */
 #define UMESHU_SYNC_OK           0
@@ -30,6 +33,7 @@ extern "C" {
 #define UMESHU_SYNC_EBADF       (-9)
 #define UMESHU_SYNC_ENOMEM      (-12)
 #define UMESHU_SYNC_EINVAL      (-22)
+#define UMESHU_SYNC_ENOSYS      (-38)
 #define UMESHU_SYNC_EOVERFLOW   (-75)
 #define UMESHU_SYNC_ETIMEDOUT   (-110)
 #define UMESHU_SYNC_EOWNERDEAD  (-130)
@@ -62,6 +66,9 @@ struct umeshu_ntsync_wait_args {
     uint32_t pad;
 };
 
+/* Return C ABI version (1). */
+uint32_t umeshu_ntsync_abi_version(void);
+
 /* Return exact byte size of `struct umeshu_sync_arena` for memfd / mmap sizing. */
 size_t umeshu_ntsync_arena_size(void);
 
@@ -76,6 +83,12 @@ int32_t umeshu_ntsync_memfd_create(int *out_fd, struct umeshu_sync_arena **out_a
 
 /* Map an inherited memfd (`ntdll.so`) into the current process. */
 int32_t umeshu_ntsync_memfd_map(int fd, struct umeshu_sync_arena **out_arena);
+
+/* Unmap an arena previously mapped by `memfd_create` or `memfd_map`. */
+int32_t umeshu_ntsync_memfd_unmap(struct umeshu_sync_arena *arena);
+
+/* Bind a client slot to its host process PID for dead-lock recovery (`wineserver`). */
+int32_t umeshu_ntsync_client_bind(struct umeshu_sync_arena *arena, uint32_t client_idx, uint32_t pid);
 
 /* Object creation (`wineserver`): returns positive 31-bit object handle or negative error. */
 int32_t umeshu_ntsync_create_sem(struct umeshu_sync_arena *arena, const struct umeshu_ntsync_sem_args *args);

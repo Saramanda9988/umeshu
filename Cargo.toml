@@ -10,6 +10,7 @@ default-members = [
     "crates/umeshu-midi",
     "crates/umeshu-profile",
     "crates/umeshu-protocol",
+    "crates/umeshu-sync",
 ]
 
 [workspace.package]

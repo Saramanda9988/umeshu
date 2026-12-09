@@ -8,11 +8,13 @@ pub const WAIT_REALTIME: u32 = 0x1;
 /// 单次等待最多的对象数（与内核 `NTSYNC_MAX_WAIT_COUNT` 相同）。
 pub const MAX_WAIT_COUNT: usize = 64;
 /// 同时挂接到一个 arena 的客户端进程上限。
-pub const MAX_CLIENTS: usize = 16;
-/// 一个 arena 内同时存活的同步对象上限。
-pub const MAX_OBJECTS: usize = 4096;
-/// 同时处于阻塞等待中的线程上限。
-pub const MAX_WAITERS: usize = 256;
+pub const MAX_CLIENTS: usize = 32;
+/// 一个 arena 内同时存活的同步对象上限（14 位索引 + 14 位代数 = 28 位正句柄）。
+pub const MAX_OBJECTS: usize = 16384;
+/// 同时处于阻塞等待中的线程上限（8 × 64 位活跃等待者位图）。
+pub const MAX_WAITERS: usize = 512;
+/// C ABI 版本号。
+pub const ABI_VERSION: u32 = 1;
 /// 表示“无限等待”的超时值。
 pub const TIMEOUT_INFINITE: u64 = u64::MAX;
 

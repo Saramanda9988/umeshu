@@ -106,36 +106,82 @@ impl Arena {
         None
     }
 
-    /// 对象状态变化后，代替已登记的等待者完成获取并唤醒它们（调用方持锁）。
-    ///
-    /// TODO(phase2): 目前按槽位顺序扫描，不保证 FIFO 公平性；按 stage.md Phase 2
-    /// 跑 Wine ntsync 测试后再决定是否需要按登记顺序排队。
+    /// 登记等待者占用的位图与每个被监听对象的 waiter_count（调用方持锁）。
+    fn register_waiter(&self, slot_idx: usize, client: u32, req: &Request) {
+        let slot = &self.waiters[slot_idx];
+        slot.store_request(client, req);
+        slot.state.store(SLOT_WAITING, Ordering::Relaxed);
+        let word = slot_idx / 64;
+        let bit = 1u64 << (slot_idx % 64);
+        let prev = self.waiter_mask[word].load(Ordering::Relaxed);
+        self.waiter_mask[word].store(prev | bit, Ordering::Relaxed);
+        self.active_waiters.fetch_add(1, Ordering::Relaxed);
+        for &h in &req.objs[..req.count] {
+            if let Ok(obj) = self.slot(h) {
+                obj.inc_waiters();
+            }
+        }
+        if req.alert != 0
+            && let Ok(obj) = self.slot(req.alert)
+        {
+            obj.inc_waiters();
+        }
+    }
+
+    /// 解除等待者的位图占位与每个被监听对象的 waiter_count（调用方持锁）。
+    fn unregister_waiter(&self, slot_idx: usize, req: &Request) {
+        let word = slot_idx / 64;
+        let bit = 1u64 << (slot_idx % 64);
+        let prev = self.waiter_mask[word].load(Ordering::Relaxed);
+        self.waiter_mask[word].store(prev & !bit, Ordering::Relaxed);
+        self.active_waiters.fetch_sub(1, Ordering::Relaxed);
+        for &h in &req.objs[..req.count] {
+            if let Ok(obj) = self.slot(h) {
+                obj.dec_waiters();
+            }
+        }
+        if req.alert != 0
+            && let Ok(obj) = self.slot(req.alert)
+        {
+            obj.dec_waiters();
+        }
+    }
+
+    /// 对象状态变化后，通过活跃位图仅扫描等待中的槽位，代替等待者完成获取并唤醒它们（调用方持锁）。
     pub(crate) fn wake_waiters(&self) {
         if self.active_waiters.load(Ordering::Relaxed) == 0 {
             return;
         }
-        for w in &self.waiters {
-            if w.state.load(Ordering::Relaxed) != SLOT_WAITING {
-                continue;
-            }
-            let req = w.load_request();
-            if let Some(sat) = self.try_satisfy(&req) {
-                w.index.store(sat.index, Ordering::Relaxed);
-                w.owner_dead.store(u32::from(sat.owner_dead), Ordering::Relaxed);
-                w.state.store(SLOT_DONE, Ordering::Release);
-                self.active_waiters.fetch_sub(1, Ordering::Relaxed);
-                futex::wake(&w.state, 1);
+        for (word_idx, mask_word) in self.waiter_mask.iter().enumerate() {
+            let mut bits = mask_word.load(Ordering::Relaxed);
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let slot_idx = word_idx * 64 + tz;
+                let w = &self.waiters[slot_idx];
+                if w.state.load(Ordering::Relaxed) != SLOT_WAITING {
+                    continue;
+                }
+                let req = w.load_request();
+                if let Some(sat) = self.try_satisfy(&req) {
+                    self.unregister_waiter(slot_idx, &req);
+                    w.index.store(sat.index, Ordering::Relaxed);
+                    w.owner_dead.store(u32::from(sat.owner_dead), Ordering::Relaxed);
+                    w.state.store(SLOT_DONE, Ordering::Release);
+                    futex::wake(&w.state, 1);
+                }
             }
         }
     }
 
     /// 清理某个客户端的等待者槽位（调用方持锁）。
     pub(crate) fn remove_client_waiters(&self, client: u32) {
-        for w in &self.waiters {
+        for (slot_idx, w) in self.waiters.iter().enumerate() {
             let state = w.state.load(Ordering::Relaxed);
             if state != SLOT_FREE && w.client.load(Ordering::Relaxed) == client {
                 if state == SLOT_WAITING {
-                    self.active_waiters.fetch_sub(1, Ordering::Relaxed);
+                    let req = w.load_request();
+                    self.unregister_waiter(slot_idx, &req);
                 }
                 w.state.store(SLOT_FREE, Ordering::Release);
             }
@@ -209,7 +255,7 @@ impl Arena {
         };
         let deadline = (args.timeout != TIMEOUT_INFINITE).then_some(args.timeout);
 
-        let slot = {
+        let (slot_idx, slot) = {
             let _g = self.lock.lock();
             self.validate_request(&req)?;
             if let Some(sat) = self.try_satisfy(&req) {
@@ -218,28 +264,30 @@ impl Arena {
             if deadline.is_some_and(|d| futex::now_ns(clock) >= d) {
                 return Err(abi::ETIMEDOUT);
             }
-            let slot = self
+            let slot_idx = self
                 .waiters
                 .iter()
-                .find(|w| w.state.load(Ordering::Acquire) == SLOT_FREE)
+                .position(|w| w.state.load(Ordering::Acquire) == SLOT_FREE)
                 .ok_or(abi::ENOMEM)?;
-            slot.store_request(client, &req);
-            slot.state.store(SLOT_WAITING, Ordering::Relaxed);
-            self.active_waiters.fetch_add(1, Ordering::Relaxed);
-            slot
+            self.register_waiter(slot_idx, client, &req);
+            (slot_idx, &self.waiters[slot_idx])
         };
 
         loop {
-            if slot.state.load(Ordering::Acquire) == SLOT_DONE {
-                return finish(args, slot.take_result());
+            match slot.state.load(Ordering::Acquire) {
+                SLOT_DONE => return finish(args, slot.take_result()),
+                SLOT_FREE => return Err(abi::ETIMEDOUT),
+                _ => {}
             }
             if futex::wait(&slot.state, SLOT_WAITING, deadline, clock) == WaitOutcome::TimedOut {
                 let _g = self.lock.lock();
                 if slot.state.load(Ordering::Acquire) == SLOT_DONE {
                     return finish(args, slot.take_result());
                 }
+                if slot.state.load(Ordering::Relaxed) == SLOT_WAITING {
+                    self.unregister_waiter(slot_idx, &req);
+                }
                 slot.state.store(SLOT_FREE, Ordering::Release);
-                self.active_waiters.fetch_sub(1, Ordering::Relaxed);
                 return Err(abi::ETIMEDOUT);
             }
         }

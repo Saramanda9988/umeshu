@@ -467,6 +467,7 @@ def rust_android(args):
             "-p", "umeshu-audio",
             "-p", "umeshu-midi",
             "-p", "umeshu-media",
+            "-p", "umeshu-sync",
             "--target", ANDROID_TARGET,
             "--target-dir", TARGET,
         ],
@@ -476,7 +477,7 @@ def rust_android(args):
     )
     jni_dir = ROOT / "android/umeshu/src/main/jniLibs/arm64-v8a"
     strip = linker.parent / "llvm-strip"
-    for library in ("libumeshu_host.so", "libumeshu_audio.so", "libumeshu_midi.so", "libumeshu_media.so"):
+    for library in ("libumeshu_host.so", "libumeshu_audio.so", "libumeshu_midi.so", "libumeshu_media.so", "libumeshu_sync.so"):
         staged = jni_dir / library
         stage_file(TARGET / ANDROID_TARGET / "release" / library, staged)
         if strip.is_file() and os.access(strip, os.X_OK):

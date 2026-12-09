@@ -6,7 +6,7 @@
 //! 持有者进程的 pid 记录在 `owner_pid` 中：客户端在持锁期间被强杀时，wineserver 调用
 //! `cleanup_client` 可以接管这把锁（见 [`ArenaLock::lock_recovering`]）。
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering, fence};
 
 use crate::futex::{self, Clock};
 
@@ -36,7 +36,15 @@ impl Drop for LockGuard<'_> {
 }
 
 fn current_pid() -> u32 {
-    std::process::id()
+    #[cfg(unix)]
+    {
+        // SAFETY: getpid() is always safe, async-signal-safe, and does not allocate.
+        unsafe { libc::getpid() as u32 }
+    }
+    #[cfg(not(unix))]
+    {
+        std::process::id()
+    }
 }
 
 impl ArenaLock {
@@ -62,7 +70,8 @@ impl ArenaLock {
                     && self.owner_pid.load(Ordering::Relaxed) == dead
                 {
                     // 锁仍处于持有状态，直接把所有权转给自己，同时标记为有竞争以免遗漏唤醒。
-                    self.state.store(CONTENDED, Ordering::Acquire);
+                    fence(Ordering::Acquire);
+                    self.state.store(CONTENDED, Ordering::Release);
                     break;
                 }
                 if self.state.swap(CONTENDED, Ordering::Acquire) == UNLOCKED {

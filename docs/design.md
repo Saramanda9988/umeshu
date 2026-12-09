@@ -67,7 +67,7 @@ Kotlin 外壳负责 SurfaceView、系统回调、SAF 与输入。Rust 宿主负�
 
 阅读静止文本时，先分辨游戏是否重复绘制、是否提交新帧，以及线程是否持续轮询时钟。GDI 场景优先利用脏区跳过提交；D3D 场景先用游戏或 DXVK 的帧率限制。无触摸期间仍可能播放动画或语音。只有在实际内容与时序允许时才降低目标帧率，并记录输入到显示的延迟。屏幕刷新率请求与游戏帧率是两个独立控制量，需记录面板实际刷新率。[Android 刷新率接口](https://developer.android.com/ndk/reference/group/a-native-window#anativewindow_setframerate)
 
-默认使用 Wine 支持的同步机制，以 wineserver 等待作为对照。采样显示同步等待或忙等占用显著后，再分别试验用户态 ntsync、按游戏启用的计时调控。同步实验须通过多对象等待、互斥体持有者退出及跨进程清理测试。GPU 帧摘要只能在渲染后识别重复图像，自身也消耗算力。自建 AHardwareBuffer 交换链、宿主合成、超分和 ADPF 均以具体样本和测量结果决定是否引入。
+Android 缺少内核 `/dev/ntsync` 驱动，Wine 11 的 `inproc_sync` 路径在 `wineserver` 与 `ntdll.so` 中通过运行时 `dlopen("libumeshu_sync.so")` 接入用户态 `umeshu-sync`（共享 `memfd` + 跨进程 futex，零堆分配、不安装信号处理器、不改 `server/protocol.def`），将事件、信号量、互斥体等待与唤醒留在用户态完成；可通过 `UMESHU_SYNC=0` 回退至经典 wineserver 等待作为对照（宿主机存在 `/dev/ntsync` 时默认优先使用内核驱动，设为 `UMESHU_SYNC=1` 可强制对照用户态实现）。同步实现须覆盖多对象原子等待（`WaitAll`/`WaitAny`）、互斥体持有者退出遗弃（`EOWNERDEAD`）及异常进程退出清理。GPU 帧摘要只能在渲染后识别重复图像，自身也消耗算力。自建 AHardwareBuffer 交换链、宿主合成、超分和 ADPF 均以具体样本和测量结果决定是否引入。
 
 `umeshu-profile` 根据 PE 位数、引擎文件和汉化特征生成配置。保留编码、字体替代、启动参数及代理 DLL 加载顺序。后续支持按游戏和补丁版本覆盖引擎通用规则，优先处理实际样本中的冲突。音频首版要求语音、音乐与音频焦点恢复正确；评估现有后端，按需接入 AAudio。视频按样本区分 DirectShow、Media Foundation 和游戏自带解码器，先验证 Wine 可复用的媒体实现，再判断是否需要 FFmpeg 或 MediaCodec。
 

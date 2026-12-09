@@ -17,19 +17,36 @@ pub enum Clock {
 
 /// 读取指定时钟的当前时间（纳秒）。
 pub fn now_ns(clock: Clock) -> u64 {
-    let id = match clock {
-        Clock::Monotonic => libc::CLOCK_MONOTONIC,
-        Clock::Realtime => libc::CLOCK_REALTIME,
-    };
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `ts` 是有效的可写 timespec；clock_gettime 不分配内存、可在信号上下文调用。
-    unsafe { libc::clock_gettime(id, &mut ts) };
-    (ts.tv_sec as u64)
-        .saturating_mul(1_000_000_000)
-        .saturating_add(ts.tv_nsec as u64)
+    #[cfg(unix)]
+    {
+        let id = match clock {
+            Clock::Monotonic => libc::CLOCK_MONOTONIC,
+            Clock::Realtime => libc::CLOCK_REALTIME,
+        };
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `ts` 是有效的可写 timespec；clock_gettime 不分配内存、可在信号上下文调用。
+        unsafe { libc::clock_gettime(id, &mut ts) };
+        (ts.tv_sec as u64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(ts.tv_nsec as u64)
+    }
+    #[cfg(not(unix))]
+    {
+        match clock {
+            Clock::Monotonic => {
+                use std::sync::OnceLock;
+                use std::time::Instant;
+                static EPOCH: OnceLock<Instant> = OnceLock::new();
+                EPOCH.get_or_init(Instant::now).elapsed().as_nanos() as u64
+            }
+            Clock::Realtime => std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos() as u64),
+        }
+    }
 }
 
 /// 等待结果。

@@ -33,6 +33,7 @@ internal class StagedRuntime(
     val ffmpegStaged get() = listOf("libavutil.so", "libavcodec.so", "libavformat.so").all { File(nativeDir, it).isFile }
     val umeshuAudioLib get() = File(nativeDir, "libumeshu_audio.so").takeIf { it.isFile }
     val umeshuMediaLib get() = File(nativeDir, "libumeshu_media.so").takeIf { it.isFile }
+    val umeshuSyncLib get() = File(nativeDir, "libumeshu_sync.so").takeIf { it.isFile }
 
     private fun driverPresent(name: String): Boolean = File(nativeDir, "libwine_$name.so").isFile ||
         wineDir.walkTopDown().onEnter { !Files.isSymbolicLink(it.toPath()) }.any { it.name == "$name.so" && it.isFile }
@@ -178,6 +179,7 @@ object DeviceProbe {
             put("ffmpegStaged", staged.ffmpegStaged)
             put("umeshuAudioStaged", staged.umeshuAudioLib != null && staged.wineDsoundPresent)
             put("umeshuMediaStaged", staged.umeshuMediaLib != null && staged.wineGstreamerPresent)
+            put("umeshuSyncStaged", staged.umeshuSyncLib != null)
             put("cncDdrawStaged", runCatching { staged.ensureCncDdraw() != null }.getOrDefault(false))
             put("dxvkX86Staged", runCatching { staged.ensureDxvk("x86").keys.containsAll(StagedRuntime.DXVK_CORE_DLLS) }.getOrDefault(false))
             put("dxvkX64Staged", runCatching { staged.ensureDxvk("x64").keys.containsAll(StagedRuntime.DXVK_CORE_DLLS) }.getOrDefault(false))

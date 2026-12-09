@@ -6,7 +6,7 @@
 //! 句柄编码：`(generation << 12) | slot_index`，generation 从 1 开始、19 位回绕，
 //! 保证句柄为正的 31 位整数，并能拒绝已释放后被复用的槽位上的过期句柄。
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::abi::{self, EventArgs, MAX_CLIENTS, MAX_OBJECTS, MAX_WAITERS, MutexArgs, SemArgs};
 use crate::lock::ArenaLock;
@@ -16,12 +16,16 @@ use crate::wait::WaiterSlot;
 /// arena 魔数 `"UMSY"`。
 const ARENA_MAGIC: u32 = 0x5953_4D55;
 /// arena 布局版本；任何布局变化都要递增，wineserver 与 ntdll 必须来自同一次构建。
-const ARENA_VERSION: u32 = 1;
+const ARENA_VERSION: u32 = 2;
 
-const INDEX_BITS: u32 = 12;
+const INDEX_BITS: u32 = 14;
 const INDEX_MASK: u32 = (1 << INDEX_BITS) - 1;
-const GENERATION_MASK: u32 = (1 << (31 - INDEX_BITS)) - 1;
+/// 14 位代数 + 14 位索引 = 28 位正句柄（`< 1 << 28`），便于 Wine 在 31 位整数中附带类型标签。
+const GENERATION_MASK: u32 = (1 << 14) - 1;
+/// 活跃等待者位图字数（每个 `AtomicU64` 覆盖 64 个等待槽）。
+pub(crate) const WAITER_MASK_WORDS: usize = MAX_WAITERS / 64;
 const _: () = assert!(MAX_OBJECTS == 1 << INDEX_BITS);
+const _: () = assert!(MAX_WAITERS == WAITER_MASK_WORDS * 64);
 
 /// 共享内存中的 arena。
 #[repr(C)]
@@ -32,6 +36,7 @@ pub struct Arena {
     pub(crate) lock: ArenaLock,
     alloc_hint: AtomicU32,
     pub(crate) active_waiters: AtomicU32,
+    pub(crate) waiter_mask: [AtomicU64; WAITER_MASK_WORDS],
     clients: [AtomicU32; MAX_CLIENTS],
     objects: [ObjectSlot; MAX_OBJECTS],
     pub(crate) waiters: [WaiterSlot; MAX_WAITERS],
@@ -133,13 +138,14 @@ impl Arena {
         let entry = self.clients.get(client as usize).ok_or(abi::EINVAL)?;
         let dead_pid = entry.load(Ordering::Relaxed);
         let _g = self.lock.lock_recovering(Some(dead_pid));
+        // 先移除等待者，以便按仍存活的对象槽准确递减 waiter_count。
+        self.remove_client_waiters(client);
         for slot in &self.objects {
             if !slot.is_free() {
                 slot.clear_refs(client as usize);
                 slot.release_if_unreferenced();
             }
         }
-        self.remove_client_waiters(client);
         entry.store(0, Ordering::Relaxed);
         Ok(())
     }
@@ -224,7 +230,9 @@ impl Arena {
         let (slot, mut state) = self.state(handle)?;
         let ret = f(&mut state)?;
         slot.store(state);
-        self.wake_waiters();
+        if slot.waiter_count() > 0 {
+            self.wake_waiters();
+        }
         Ok(ret)
     }
 
@@ -262,7 +270,9 @@ impl Arena {
         let (slot, mut state) = self.state(handle)?;
         let prev = object::event_store(&mut state, true)?;
         slot.store(state);
-        self.wake_waiters();
+        if slot.waiter_count() > 0 {
+            self.wake_waiters();
+        }
         // 等待者可能已经消费了信号（自动复位事件），重新读取后再复位。
         let mut state = slot.load().ok_or(abi::EBADF)?;
         object::event_store(&mut state, false)?;

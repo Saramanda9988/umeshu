@@ -167,6 +167,7 @@ pub struct ObjectSlot {
     a: AtomicU32,
     b: AtomicU32,
     flags: AtomicU32,
+    waiters: AtomicU32,
     refs: [AtomicU32; MAX_CLIENTS],
 }
 
@@ -237,8 +238,26 @@ impl ObjectSlot {
             r.store(0, Ordering::Relaxed);
         }
         self.flags.store(FLAG_SERVER_ALIVE, Ordering::Relaxed);
+        self.waiters.store(0, Ordering::Relaxed);
         self.store(state);
         generation
+    }
+
+    /// 当前阻塞在此对象上的等待者数量（调用方持锁）。
+    pub fn waiter_count(&self) -> u32 {
+        self.waiters.load(Ordering::Relaxed)
+    }
+
+    /// 登记一个等待者（调用方持锁）。
+    pub fn inc_waiters(&self) {
+        let cur = self.waiters.load(Ordering::Relaxed);
+        self.waiters.store(cur.saturating_add(1), Ordering::Relaxed);
+    }
+
+    /// 移除一个等待者（调用方持锁）。
+    pub fn dec_waiters(&self) {
+        let cur = self.waiters.load(Ordering::Relaxed);
+        self.waiters.store(cur.saturating_sub(1), Ordering::Relaxed);
     }
 
     /// 增加客户端引用。
@@ -286,6 +305,7 @@ impl ObjectSlot {
         }
         self.kind.store(KIND_FREE, Ordering::Relaxed);
         self.flags.store(0, Ordering::Relaxed);
+        self.waiters.store(0, Ordering::Relaxed);
         true
     }
 }
