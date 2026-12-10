@@ -159,7 +159,7 @@ fn overrides_merge_grouped_dlls_files_commands_and_presentation() {
     let overrides = json!({"prefix_id":"romance","extra_args":["--new"],"env_overrides":{"K":"V","WINEDLLOVERRIDES":"a,b=d;c=n,b"},
         "dll_overrides":{"A":"b","C,d":"n"},"extra_stage_files":[{"asset_id":"file:/tmp/font","target_in_prefix":"font","mode":"copy","optional":true}],
         "extra_write_files":[{"target_in_prefix":"extra/ddraw.ini","contents":" MAXFPS = 60\r\n","overwrite":true}],
-        "extra_pre_commands":[["setup.exe","--init"]],"scaling":"integer","frame_rate_cap":45});
+        "extra_pre_commands":[["setup.exe","--init"]],"scaling":"integer","touch_mode":"trackpad","fast_forward_mode":"toggle","frame_rate_cap":45});
     let path = g.root.join("overrides");
     let args = [
         "plan",
@@ -176,6 +176,8 @@ fn overrides_merge_grouped_dlls_files_commands_and_presentation() {
     assert_eq!(p["env"]["K"], "V");
     assert_eq!(p["prefix_id"], "romance");
     assert_eq!(p["presentation"]["scaling"], "integer");
+    assert_eq!(p["presentation"]["touch_mode"], "trackpad");
+    assert_eq!(p["presentation"]["fast_forward_mode"], "toggle");
     assert_eq!(p["live_controls"]["initial_target_fps"], 45);
     assert_eq!(p["args"], json!(["--new"]));
     assert_eq!(p["stage_files"][0]["target_in_prefix"], "font");

@@ -76,11 +76,15 @@ internal class GameSession(
             if (request.stopRequested || stateSnapshot is GameState.Exited || stateSnapshot is GameState.Failed) {
                 return Result.failure(IllegalStateException("Game session is not active"))
             }
-            patch.scaling?.let { mode ->
-                val scalingResult = runCatching {
-                    runOnMainSync { surfaceView.setScalingMode(mode) }
+            if (patch.scaling != null || patch.touchMode != null || patch.fastForwardMode != null) {
+                val viewResult = runCatching {
+                    runOnMainSync {
+                        patch.scaling?.let(surfaceView::setScalingMode)
+                        patch.touchMode?.let(surfaceView::setTouchMode)
+                        patch.fastForwardMode?.let(surfaceView::setFastForwardMode)
+                    }
                 }
-                if (scalingResult.isFailure) return scalingResult
+                if (viewResult.isFailure) return viewResult
             }
             patch.frameRateCap?.let { fps ->
                 val activePrefix = prefix
@@ -256,6 +260,8 @@ internal class GameSession(
                 surfaceView.setBackend(planAfterHook.surfaceBackend)
                 surfaceView.setUseTurnip(planAfterHook.useTurnip)
                 surfaceView.setScalingMode(planAfterHook.presentation.scaling)
+                surfaceView.setTouchMode(planAfterHook.presentation.touchMode)
+                surfaceView.setFastForwardMode(planAfterHook.presentation.fastForwardMode)
                 surfaceView.attachSession(hostHandle)
             }
             request.checkActive()

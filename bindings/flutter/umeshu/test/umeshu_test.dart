@@ -258,7 +258,12 @@ void main() {
       );
       final pending = api.launch(request);
       await api.updateLiveSettings('s1', frameRateCap: 30, scaling: 'integer');
-      await api.updateLiveSettings('s1', scaling: 'stretch');
+      await api.updateLiveSettings(
+        's1',
+        scaling: 'stretch',
+        touchMode: 'trackpad',
+        fastForwardMode: 'toggle',
+      );
       await api.stop('s1');
       expect(host.calls, [
         [
@@ -281,7 +286,11 @@ void main() {
         [
           'update',
           's1',
-          {'scaling': 'stretch'},
+          {
+            'scaling': 'stretch',
+            'touch_mode': 'trackpad',
+            'fast_forward_mode': 'toggle',
+          },
         ],
         ['stop', 's1'],
       ]);

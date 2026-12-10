@@ -143,6 +143,19 @@ fn host_decodes_c_client_handshake_and_surface_packets() {
     );
     check_packet(
         &mut stream,
+        InputEventPayload {
+            window_id: 1,
+            x: 0,
+            y: 0,
+            code: 0x3042,
+            value: 1,
+            kind: InputEventKind::UnicodeChar as u8,
+            reserved: [0; 7],
+        },
+        0,
+    );
+    check_packet(
+        &mut stream,
         LifecycleCmdPayload {
             command: LifecycleCommand::PrepareBackground as u32,
             epoch: 17,

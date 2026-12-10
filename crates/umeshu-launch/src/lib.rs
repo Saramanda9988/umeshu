@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 use umeshu_profile::{
-    EngineKind, ExecutableArch, GameFacts, GameSettings, GraphicsPath, Orientation,
-    PROFILE_SCHEMA_VERSION, ScalingMode, TouchMode, TriState, UpscalerMode, WindowMode,
+    EngineKind, ExecutableArch, FastForwardMode, GameFacts, GameSettings, GraphicsPath,
+    Orientation, PROFILE_SCHEMA_VERSION, ScalingMode, TouchMode, TriState, UpscalerMode, WindowMode,
 };
 
 pub use schema::{
@@ -255,6 +255,9 @@ pub struct PresentationPlan {
     pub orientation: Orientation,
     /// 触控输入模式。
     pub touch_mode: TouchMode,
+    /// 视觉小说快进快捷键触发模式。
+    #[serde(default)]
+    pub fast_forward_mode: FastForwardMode,
 }
 
 /// 宿主 `SurfaceView` / 呈现层后端类型。
@@ -491,6 +494,7 @@ pub fn plan(
         upscaler: settings.upscaler,
         orientation: settings.orientation,
         touch_mode: settings.touch_mode,
+        fast_forward_mode: settings.fast_forward_mode,
     };
 
     // 9. 用户自定义环境变量覆盖（最后生效）
@@ -1339,5 +1343,36 @@ mod tests {
         // 确保整体可序列化为 JSON
         let json = serde_json::to_string(&schema).unwrap();
         assert!(json.contains("\"frame_rate_cap\""));
+    }
+
+    #[test]
+    fn presentation_plan_propagates_touch_and_fast_forward_modes() {
+        let facts = base_facts(
+            EngineKind::Kirikiri,
+            ExecutableArch::X86,
+            GraphicsPath::CncDdraw,
+        );
+        let settings = GameSettings {
+            touch_mode: TouchMode::Trackpad,
+            fast_forward_mode: FastForwardMode::Toggle,
+            ..GameSettings::default()
+        };
+        let planned = plan(&facts, &settings, &android_caps()).unwrap();
+        assert_eq!(planned.presentation.touch_mode, TouchMode::Trackpad);
+        assert_eq!(
+            planned.presentation.fast_forward_mode,
+            FastForwardMode::Toggle
+        );
+
+        // 旧版不含 fast_forward_mode 的 JSON 仍可向后兼容反序列化为默认 hold
+        let legacy = serde_json::json!({
+            "scaling": "fit",
+            "upscaler": "off",
+            "orientation": "auto",
+            "touch_mode": "trackpad"
+        });
+        let decoded: PresentationPlan = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded.touch_mode, TouchMode::Trackpad);
+        assert_eq!(decoded.fast_forward_mode, FastForwardMode::Hold);
     }
 }

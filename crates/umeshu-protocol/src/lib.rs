@@ -530,6 +530,8 @@ pub enum InputEventKind {
     KeyDown = 5,
     /// 虚拟键码抬起（`code` 为 Win32 `VK_*`）。
     KeyUp = 6,
+    /// Unicode / IME 字符输入（`code` 为 Unicode 标量值 `U+0001..=U+10FFFF`，不含代理项）。
+    UnicodeChar = 7,
 }
 
 /// 宿主发往游戏进程的输入事件负载。
@@ -923,6 +925,17 @@ mod tests {
         };
         let bytes = evt.as_wire_bytes();
         assert_eq!(InputEventPayload::from_wire_bytes(bytes), Ok(evt));
+
+        let ime = InputEventPayload {
+            window_id: 1,
+            x: 0,
+            y: 0,
+            code: 'あ' as u32,
+            value: 1,
+            kind: InputEventKind::UnicodeChar as u8,
+            reserved: [0; 7],
+        };
+        assert_eq!(InputEventPayload::from_wire_bytes(ime.as_wire_bytes()), Ok(ime));
     }
 
     #[test]

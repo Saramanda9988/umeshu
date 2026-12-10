@@ -50,6 +50,9 @@ int main(void)
     const struct umeshu_input_event_payload key = {
         .window_id = 0, .x = 0, .y = 0, .code = 0x20, .value = 1, .kind = UMESHU_INPUT_KEY_DOWN,
     };
+    const struct umeshu_input_event_payload ime = {
+        .window_id = 1, .x = 0, .y = 0, .code = 0x3042u, .value = 1, .kind = UMESHU_INPUT_UNICODE_CHAR,
+    };
     const struct umeshu_lifecycle_cmd_payload lifecycle = {
         .command = UMESHU_LIFECYCLE_PREPARE_BACKGROUND, .epoch = 17,
     };
@@ -92,6 +95,7 @@ int main(void)
            write_packet(UMESHU_MSG_WINDOW_GEOMETRY, 0, &geometry, sizeof geometry) ||
            write_packet(UMESHU_MSG_INPUT_EVENT, 0, &mouse, sizeof mouse) ||
            write_packet(UMESHU_MSG_INPUT_EVENT, 0, &key, sizeof key) ||
+           write_packet(UMESHU_MSG_INPUT_EVENT, 0, &ime, sizeof ime) ||
            write_packet(UMESHU_MSG_LIFECYCLE_CMD, 0, &lifecycle, sizeof lifecycle) ||
            write_packet(UMESHU_MSG_SURFACE_DELIVERED, 0, &delivered, sizeof delivered) ||
            write_packet(UMESHU_MSG_SURFACE_RELEASE, 0, &release, sizeof release) ||

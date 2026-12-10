@@ -134,10 +134,17 @@ class Umeshu {
     String sessionId, {
     int? frameRateCap,
     String? scaling,
+    String? touchMode,
+    String? fastForwardMode,
   }) => _call(
     () => _host.updateLiveSettings(
       sessionId,
-      jsonEncode({'frame_rate_cap': ?frameRateCap, 'scaling': ?scaling}),
+      jsonEncode({
+        'frame_rate_cap': ?frameRateCap,
+        'scaling': ?scaling,
+        'touch_mode': ?touchMode,
+        'fast_forward_mode': ?fastForwardMode,
+      }),
     ),
   );
   Future<void> stop(String sessionId) => _call(() => _host.stop(sessionId));

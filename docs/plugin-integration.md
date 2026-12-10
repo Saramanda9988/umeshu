@@ -110,7 +110,7 @@ fun updateDisplay(handle: GameHandle) =
     handle.updateLiveSettings(LiveSettingsPatch(frameRateCap = 45, scaling = ScalingMode.INTEGER))
 ```
 
-`applyOverrides` 会验证合并后的计划。`launch` 异步准备 prefix 并返回句柄。管理器通过 `UmeshuHooks`（支持 `onDetected`、`beforePrefixInit`、`afterPrefixInit`、`beforeLaunch`、`afterLaunch`、`onLifecycle`、`onFrame`、`onExit`）介入准备流程并更新界面。`LiveSettingsPatch` 当前支持运行期热调整 `scaling`（`fit` / `integer` / `stretch`）与 `frameRateCap`（取决于计划中的控制文件，当前 DXVK + Turnip 路径默认支持），界面应检查 `updateLiveSettings` 返回的 `Result`。用户退出时调用 `handle.stop()`。旧版配置可通过 `rt.migrateLegacyProfile(json)` 迁移。管理器释放运行时实例时调用 `rt.close()`。
+`applyOverrides` 会验证合并后的计划。`launch` 异步准备 prefix 并返回句柄。管理器通过 `UmeshuHooks`（支持 `onDetected`、`beforePrefixInit`、`afterPrefixInit`、`beforeLaunch`、`afterLaunch`、`onLifecycle`、`onFrame`、`onExit`）介入准备流程并更新界面。`LiveSettingsPatch` 当前支持运行期热调整 `scaling`（`fit` / `integer` / `stretch`）、`touchMode`（`direct` / `trackpad`）、`fastForwardMode`（`hold` / `toggle`）与 `frameRateCap`（取决于计划中的控制文件，当前 DXVK + Turnip 路径默认支持），界面应检查 `updateLiveSettings` 返回的 `Result`。用户退出时调用 `handle.stop()`。旧版配置可通过 `rt.migrateLegacyProfile(json)` 迁移。管理器释放运行时实例时调用 `rt.close()`。
 
 **Prefix 管理。** `rt.prefixes.listPrefixes()` 返回各 prefix 的标识、初始化状态和大小。`getPrefix(id)` 查看单项，`discoverSaveDirs(id)` 返回可供备份的存档目录，`listLogDirs()` 枚举日志。游戏退出并备份存档后，`resetPrefix(id).getOrThrow()` 清空内容并保留空目录供下次启动初始化。`deletePrefix(id).getOrThrow()` 删除整个目录。这些方法均属于 `rt.prefixes`。
 

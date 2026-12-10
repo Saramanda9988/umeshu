@@ -56,6 +56,26 @@ enum class ScalingMode(val wire: String, val nativeId: Int) {
     }
 }
 
+enum class TouchMode(val wire: String) {
+    DIRECT("direct"),
+    TRACKPAD("trackpad");
+
+    companion object {
+        fun fromWire(value: String?): TouchMode =
+            entries.firstOrNull { it.wire.equals(value?.trim(), ignoreCase = true) } ?: DIRECT
+    }
+}
+
+enum class FastForwardMode(val wire: String) {
+    HOLD("hold"),
+    TOGGLE("toggle");
+
+    companion object {
+        fun fromWire(value: String?): FastForwardMode =
+            entries.firstOrNull { it.wire.equals(value?.trim(), ignoreCase = true) } ?: HOLD
+    }
+}
+
 data class Resolution(
     val width: Int,
     val height: Int,
@@ -563,20 +583,23 @@ data class PresentationPlan(
     val scaling: ScalingMode = ScalingMode.FIT,
     val upscaler: String = "off",
     val orientation: String = "auto",
-    val touchMode: String = "direct",
+    val touchMode: TouchMode = TouchMode.DIRECT,
+    val fastForwardMode: FastForwardMode = FastForwardMode.HOLD,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("scaling", scaling.wire)
         .put("upscaler", upscaler)
         .put("orientation", orientation)
-        .put("touch_mode", touchMode)
+        .put("touch_mode", touchMode.wire)
+        .put("fast_forward_mode", fastForwardMode.wire)
 
     companion object {
         fun fromJson(obj: JSONObject): PresentationPlan = PresentationPlan(
             scaling = ScalingMode.fromWire(obj.optNullableString("scaling")),
             upscaler = obj.optStringOrDefault("upscaler", "off"),
             orientation = obj.optStringOrDefault("orientation", "auto"),
-            touchMode = obj.optStringOrDefault("touch_mode", "direct"),
+            touchMode = TouchMode.fromWire(obj.optNullableString("touch_mode")),
+            fastForwardMode = FastForwardMode.fromWire(obj.optNullableString("fast_forward_mode")),
         )
     }
 }
@@ -804,19 +827,27 @@ data class SettingsSchema(
  *
  * @property frameRateCap Target FPS limit (`0` for unlimited, `15..120` for a cap, `null` unchanged).
  * @property scaling Host viewport scaling mode (`null` unchanged).
+ * @property touchMode Touchscreen pointer mapping mode (`null` unchanged).
+ * @property fastForwardMode Visual novel fast-forward trigger mode (`null` unchanged).
  */
 data class LiveSettingsPatch(
     val frameRateCap: Int? = null,
     val scaling: ScalingMode? = null,
+    val touchMode: TouchMode? = null,
+    val fastForwardMode: FastForwardMode? = null,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("frame_rate_cap", frameRateCap ?: JSONObject.NULL)
         .put("scaling", scaling?.wire ?: JSONObject.NULL)
+        .put("touch_mode", touchMode?.wire ?: JSONObject.NULL)
+        .put("fast_forward_mode", fastForwardMode?.wire ?: JSONObject.NULL)
 
     companion object {
         fun fromJson(obj: JSONObject): LiveSettingsPatch = LiveSettingsPatch(
             frameRateCap = obj.optNullableInt("frame_rate_cap"),
             scaling = obj.optNullableString("scaling")?.let(ScalingMode::fromWire),
+            touchMode = obj.optNullableString("touch_mode")?.let(TouchMode::fromWire),
+            fastForwardMode = obj.optNullableString("fast_forward_mode")?.let(FastForwardMode::fromWire),
         )
 
         fun fromJson(json: String): LiveSettingsPatch = fromJson(JSONObject(json))

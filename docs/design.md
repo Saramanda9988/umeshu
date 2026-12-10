@@ -65,7 +65,7 @@ flowchart LR
 
 **三维游戏（DXVK / Vulkan）。** `wineandroid.drv` 导出 Vulkan 表面创建与更新接口，结合运行在游戏进程内的轻量 ICD 加载器与 WSI 垫片 `libumeshu_vk_loader.so`（不安装信号处理器、无额外运行时依赖）加载 Mesa Turnip（`libvulkan_freedreno.so`）或系统 Vulkan 驱动。交换链使用线性 `AHardwareBuffer` 跨进程传递给宿主 `ASurfaceControl` 显示；在 Turnip 路径上默认注入 `TU_DEBUG=sysmem,noubwc` 规避 Adreno 7xx 场景切换黑格，并在 `libumeshu_vk_loader.so` 中通过原生 ARM64 `clock_nanosleep` 周期读取 `UMESHU_TARGET_FPS_FILE`，支持运行期实时切换目标帧率（`0` 不限帧或 `15..=120`）。
 
-**窗口、输入与生命周期。** 单 View 约束 Android 侧游戏画面数量；Windows 侧保留 HWND、焦点和窗口所有权。`umeshu_bridge.c` 跟踪顶层前台窗口并在焦点切换时更新主窗口几何与 `input_epoch`，丢弃旧代输入。宿主为每次窗口附着分配递增代号（generation），Surface 销毁、旋转或退后台时协调释放并在重建后触发整幅重绘。当前已实现绝对触控左键、基础实体键、Surface 旋转/重建与会话异常退出清理重开；右键/滚轮手势、触控板模式、软键盘/IME、切后台暂停音频与音频焦点管理、多弹窗边界等仍列为首版待补齐项（见[阶段计划](stage.md)）。
+**窗口、输入与生命周期。** 单 View 约束 Android 侧游戏画面数量；Windows 侧保留 HWND、焦点和窗口所有权。`umeshu_bridge.c` 跟踪顶层前台窗口并在焦点切换时更新主窗口几何与 `input_epoch`，丢弃旧代输入。宿主为每次窗口附着分配递增代号（generation），Surface 销毁、旋转或退后台时协调释放并在重建后触发整幅重绘。输入侧已实现直点/相对触控板双模式、双指轻点右键与双指滑动滚轮、外接鼠标悬停/滚轮/右键、软键盘与 IME Unicode 字符输入（`UMESHU_INPUT_UNICODE_CHAR` → `KEYEVENTF_UNICODE`）、完整修饰键/功能键映射以及 `hold` / `toggle` 快进键（退后台或切模式自动释放）；切后台暂停音频与音频焦点管理、多弹窗边界等仍列为首版待补齐项（见[阶段计划](stage.md)）。
 
 ## 宿主、钩子与协议
 

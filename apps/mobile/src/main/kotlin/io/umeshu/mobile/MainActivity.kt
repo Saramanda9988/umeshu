@@ -12,6 +12,7 @@ import android.os.BatteryManager
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
@@ -27,6 +28,7 @@ import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import io.umeshu.runtime.DefaultUmeshuRuntime
 import io.umeshu.runtime.DeviceProbe
+import io.umeshu.runtime.FastForwardMode
 import io.umeshu.runtime.GameFacts
 import io.umeshu.runtime.GameHandle
 import io.umeshu.runtime.GameSettings
@@ -36,6 +38,7 @@ import io.umeshu.runtime.LiveSettingsPatch
 import io.umeshu.runtime.Resolution
 import io.umeshu.runtime.RuntimeProbeRunner
 import io.umeshu.runtime.ScalingMode
+import io.umeshu.runtime.TouchMode
 import io.umeshu.runtime.UmeshuHooks
 import io.umeshu.runtime.UmeshuRuntime
 import io.umeshu.runtime.UmeshuSurfaceView
@@ -51,6 +54,9 @@ class MainActivity : Activity() {
     private lateinit var library: GameLibraryStore
     private lateinit var surfaceView: UmeshuSurfaceView
     private lateinit var menuButton: Button
+    private lateinit var quickControls: LinearLayout
+    private lateinit var ffOverlayButton: Button
+    private lateinit var kbOverlayButton: Button
     private lateinit var hudOverlay: TextView
     private lateinit var scrim: View
     private lateinit var drawer: ScrollView
@@ -67,7 +73,10 @@ class MainActivity : Activity() {
     private lateinit var gamesButton: Button
     private lateinit var fpsButton: Button
     private lateinit var scaleButton: Button
+    private lateinit var touchButton: Button
+    private lateinit var ffModeButton: Button
     private lateinit var hudButton: Button
+    private lateinit var keyboardButton: Button
     private lateinit var testButton: Button
     private var activeHandle: GameHandle? = null
     private var currentState: GameState = GameState.Idle
@@ -75,6 +84,8 @@ class MainActivity : Activity() {
     private var batteryManager: BatteryManager? = null
     private var targetFps = 60
     private var currentScaling = ScalingMode.FIT
+    private var currentTouchMode = TouchMode.DIRECT
+    private var currentFastForwardMode = FastForwardMode.HOLD
     private var hudEnabled = false
     private var drawerOpen = true
     private var gameRunning = false
@@ -103,6 +114,11 @@ class MainActivity : Activity() {
                 activeHandle = handle
                 currentScaling = plan.presentation.scaling
                 scaleButton.text = scaleButtonLabel()
+                currentTouchMode = plan.presentation.touchMode
+                touchButton.text = touchButtonLabel()
+                currentFastForwardMode = plan.presentation.fastForwardMode
+                ffModeButton.text = ffModeButtonLabel()
+                updateFfOverlayLabel()
                 val initialFps = plan.liveControls.initialTargetFps
                 if (initialFps != null) {
                     targetFps = initialFps
@@ -139,16 +155,20 @@ class MainActivity : Activity() {
         targetFps = prefs.getInt("target_fps", 60)
             .takeIf { it in FPS_PRESETS } ?: 60
         currentScaling = ScalingMode.fromWire(prefs.getString("scaling_mode", ScalingMode.FIT.wire))
+        currentTouchMode = TouchMode.fromWire(prefs.getString("touch_mode", TouchMode.DIRECT.wire))
+        currentFastForwardMode = FastForwardMode.fromWire(prefs.getString("fast_forward_mode", FastForwardMode.HOLD.wire))
         hudEnabled = prefs.getBoolean("power_hud_enabled", false)
         surfaceView.setScalingMode(currentScaling)
+        surfaceView.setTouchMode(currentTouchMode)
+        surfaceView.setFastForwardMode(currentFastForwardMode)
 
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
         }
         root.addView(surfaceView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
 
-        menuButton = Button(this).apply {
-            text = "Menu"
+        fun floatingChip(label: String): Button = Button(this).apply {
+            text = label
             isAllCaps = false
             setTextColor(Color.WHITE)
             textSize = 13f
@@ -162,12 +182,49 @@ class MainActivity : Activity() {
                 cornerRadius = dp(8).toFloat()
                 setStroke(dp(1), Color.argb(90, 255, 255, 255))
             }
+        }
+
+        menuButton = floatingChip("Menu").apply {
             setOnClickListener { setDrawerOpen(!drawerOpen) }
+        }
+        ffOverlayButton = floatingChip("FF").apply {
+            setOnTouchListener { view, event ->
+                if (currentFastForwardMode != FastForwardMode.HOLD) return@setOnTouchListener false
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        surfaceView.setFastForwardActive(true)
+                        updateFfOverlayLabel()
+                        true
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        surfaceView.setFastForwardActive(false)
+                        updateFfOverlayLabel()
+                        if (event.actionMasked == MotionEvent.ACTION_UP) view.performClick()
+                        true
+                    }
+                    else -> false
+                }
+            }
+            setOnClickListener {
+                if (currentFastForwardMode == FastForwardMode.TOGGLE) {
+                    surfaceView.toggleFastForward()
+                    updateFfOverlayLabel()
+                }
+            }
+        }
+        kbOverlayButton = floatingChip("KB").apply {
+            setOnClickListener { surfaceView.toggleSoftKeyboard() }
+        }
+        quickControls = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(menuButton)
+            addView(ffOverlayButton, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = dp(6) })
+            addView(kbOverlayButton, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = dp(6) })
         }
         val menuParams = FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.START).apply {
             setMargins(dp(12), dp(12), 0, 0)
         }
-        root.addView(menuButton, menuParams)
+        root.addView(quickControls, menuParams)
 
         hudOverlay = TextView(this).apply {
             setTextColor(Color.argb(235, 230, 242, 255))
@@ -236,6 +293,8 @@ class MainActivity : Activity() {
         importButton = button("Import Game") { pickGame() }
         fpsButton = button(fpsButtonLabel()) { cycleTargetFps() }
         scaleButton = button(scaleButtonLabel()) { cycleScalingMode() }
+        touchButton = button(touchButtonLabel()) { cycleTouchMode() }
+        ffModeButton = button(ffModeButtonLabel()) { cycleFastForwardMode() }
         stopButton = button("Stop") {
             launchToken++
             val handle = activeHandle
@@ -246,6 +305,10 @@ class MainActivity : Activity() {
             }
         }
         hudButton = button(hudButtonLabel()) { toggleHud() }
+        keyboardButton = button("Keyboard") {
+            setDrawerOpen(false)
+            surfaceView.showSoftKeyboard()
+        }
         x86Button = button("GDI x86") {
             launchToken++
             activeHandle = runtime.launchGdiProbe("x86", 640, 480, surfaceView, sessionHooks)
@@ -267,9 +330,11 @@ class MainActivity : Activity() {
             addView(message, MATCH_PARENT, WRAP_CONTENT)
             addView(buttonRow(gamesButton, importButton), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
             addView(buttonRow(fpsButton, scaleButton), MATCH_PARENT, WRAP_CONTENT)
+            addView(buttonRow(touchButton, ffModeButton), MATCH_PARENT, WRAP_CONTENT)
             addView(buttonRow(stopButton, hudButton), MATCH_PARENT, WRAP_CONTENT)
+            addView(buttonRow(keyboardButton, refreshButton), MATCH_PARENT, WRAP_CONTENT)
             addView(buttonRow(x86Button, x64Button), MATCH_PARENT, WRAP_CONTENT)
-            addView(buttonRow(testButton, refreshButton), MATCH_PARENT, WRAP_CONTENT)
+            addView(testButton, MATCH_PARENT, WRAP_CONTENT)
         }
 
         drawer = ScrollView(this).apply {
@@ -283,11 +348,11 @@ class MainActivity : Activity() {
 
         root.setOnApplyWindowInsetsListener { _, insets ->
             val safe = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
-            (menuButton.layoutParams as FrameLayout.LayoutParams).apply {
+            (quickControls.layoutParams as FrameLayout.LayoutParams).apply {
                 leftMargin = safe.left + dp(12)
                 topMargin = safe.top + dp(12)
             }
-            menuButton.requestLayout()
+            quickControls.requestLayout()
             (hudOverlay.layoutParams as FrameLayout.LayoutParams).apply {
                 rightMargin = safe.right + dp(28)
                 topMargin = safe.top + dp(14)
@@ -305,7 +370,10 @@ class MainActivity : Activity() {
         setContentView(root)
         window.insetsController?.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         surfaceView.isFocusableInTouchMode = true
-        surfaceView.onSnapshot = { if (drawerOpen) updateTelemetry() }
+        surfaceView.onSnapshot = {
+            updateFfOverlayLabel()
+            if (drawerOpen) updateTelemetry()
+        }
         setDrawerOpen(savedInstanceState?.getBoolean("drawerOpen", true) ?: true)
         showState(GameState.Idle)
         refreshStatus()
@@ -330,11 +398,19 @@ class MainActivity : Activity() {
         val vis = if (open) View.VISIBLE else View.GONE
         scrim.visibility = vis
         drawer.visibility = vis
-        menuButton.visibility = if (open) View.GONE else View.VISIBLE
-        menuButton.alpha = if (gameRunning) 0.45f else 0.85f
+        quickControls.visibility = if (open) View.GONE else View.VISIBLE
+        val chipAlpha = if (gameRunning) 0.45f else 0.85f
+        menuButton.alpha = chipAlpha
+        ffOverlayButton.alpha = chipAlpha
+        kbOverlayButton.alpha = chipAlpha
+        val gameVis = if (gameRunning) View.VISIBLE else View.GONE
+        ffOverlayButton.visibility = gameVis
+        kbOverlayButton.visibility = gameVis
         hudOverlay.visibility = if (hudEnabled && !open) View.VISIBLE else View.GONE
         syncBackCallback(open)
         if (open) {
+            surfaceView.setFastForwardActive(false)
+            surfaceView.hideSoftKeyboard()
             window.insetsController?.show(WindowInsets.Type.systemBars())
             updateTelemetry()
         } else {
@@ -380,7 +456,12 @@ class MainActivity : Activity() {
                 notifyUser(listOfNotNull(state.summary, state.logDir?.path).joinToString("\n"))
                 setDrawerOpen(true)
             }
-            else -> menuButton.alpha = 0.85f
+            else -> {
+                menuButton.alpha = 0.85f
+                ffOverlayButton.visibility = View.GONE
+                kbOverlayButton.visibility = View.GONE
+                updateFfOverlayLabel()
+            }
         }
         val active = state is GameState.Preparing || state is GameState.Running
         stopButton.isEnabled = active
@@ -391,7 +472,8 @@ class MainActivity : Activity() {
     private fun updateTelemetry() {
         val s = surfaceView.snapshot
         telemetry.text = "Frame ${s.frame} · Content ${s.contentWidth}×${s.contentHeight} · View ${s.width}×${s.height}" +
-            " · Scale ${s.scalingMode.wire} · Peers ${s.peerCount} · Renderer PID ${s.rendererPid ?: "—"}" +
+            " · Scale ${s.scalingMode.wire} · Touch ${s.touchMode.wire} · FF ${s.fastForwardMode.wire}" +
+            " · Peers ${s.peerCount} · Renderer PID ${s.rendererPid ?: "—"}" +
             " · ${s.deliveryReason ?: "Awaiting surface delivery"}" +
             "\n$lastPowerDrawerText"
     }
@@ -613,6 +695,8 @@ class MainActivity : Activity() {
         if (textLocale != null) parts += "Locale: ${formatLocale(textLocale)}"
         if (turnip != "auto") parts += "Turnip: ${formatTriState(turnip)}"
         if (fexTso != "auto") parts += "TSO: ${formatTriState(fexTso)}"
+        if (touchMode != TouchMode.DIRECT.wire) parts += "Touch: ${formatTouchMode(TouchMode.fromWire(touchMode))}"
+        if (fastForwardMode != FastForwardMode.HOLD.wire) parts += "FF: ${formatFastForwardMode(FastForwardMode.fromWire(fastForwardMode))}"
         if (executable != null && executable != facts?.primaryExecutable) parts += "Exe: $executable"
         return parts.joinToString(" · ")
     }
@@ -746,6 +830,24 @@ class MainActivity : Activity() {
                 )
                 pickOption("FEX TSO", options, s.fexTso) { value ->
                     saveGameSettings(entry, s.copy(fexTso = value)) { showGameSettings(it) }
+                }
+            },
+            "Touch Mode: ${formatTouchMode(TouchMode.fromWire(s.touchMode))}" to {
+                val options = listOf(
+                    "Direct Touch" to TouchMode.DIRECT.wire,
+                    "Relative Trackpad" to TouchMode.TRACKPAD.wire,
+                )
+                pickOption("Touch Mode", options, s.touchMode) { value ->
+                    saveGameSettings(entry, s.copy(touchMode = value)) { showGameSettings(it) }
+                }
+            },
+            "Fast-Forward: ${formatFastForwardMode(FastForwardMode.fromWire(s.fastForwardMode))}" to {
+                val options = listOf(
+                    "Hold" to FastForwardMode.HOLD.wire,
+                    "Toggle" to FastForwardMode.TOGGLE.wire,
+                )
+                pickOption("Fast-Forward", options, s.fastForwardMode) { value ->
+                    saveGameSettings(entry, s.copy(fastForwardMode = value)) { showGameSettings(it) }
                 }
             },
         )
@@ -911,6 +1013,14 @@ class MainActivity : Activity() {
 
     private fun scaleButtonLabel() = "Scale: ${formatScalingMode(currentScaling)}"
 
+    private fun touchButtonLabel() = "Touch: ${formatTouchMode(currentTouchMode)}"
+
+    private fun ffModeButtonLabel() = "FF: ${formatFastForwardMode(currentFastForwardMode)}"
+
+    private fun updateFfOverlayLabel() {
+        ffOverlayButton.text = if (surfaceView.snapshot.fastForwardActive) "FF ●" else "FF"
+    }
+
     private fun cycleTargetFps() {
         val nextIndex = (FPS_PRESETS.indexOf(targetFps).takeIf { it >= 0 } ?: 0) + 1
         targetFps = FPS_PRESETS[nextIndex % FPS_PRESETS.size]
@@ -955,6 +1065,56 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun cycleTouchMode() {
+        val modes = TouchMode.entries
+        val nextIndex = (modes.indexOf(currentTouchMode).takeIf { it >= 0 } ?: 0) + 1
+        currentTouchMode = modes[nextIndex % modes.size]
+        touchButton.text = touchButtonLabel()
+        getSharedPreferences("umeshu_prefs", MODE_PRIVATE).edit()
+            .putString("touch_mode", currentTouchMode.wire)
+            .apply()
+        val handle = activeHandle
+        if (handle != null && (currentState is GameState.Running || currentState is GameState.Preparing)) {
+            handle.updateLiveSettings(LiveSettingsPatch(touchMode = currentTouchMode))
+                .onSuccess {
+                    if (drawerOpen) updateTelemetry()
+                    notifyUser("Touch mode switched to ${formatTouchMode(currentTouchMode)} (live)")
+                }
+                .onFailure {
+                    notifyUser("Touch mode update failed (${it.localizedMessage ?: it})")
+                }
+        } else {
+            surfaceView.setTouchMode(currentTouchMode)
+            if (drawerOpen) updateTelemetry()
+        }
+    }
+
+    private fun cycleFastForwardMode() {
+        val modes = FastForwardMode.entries
+        val nextIndex = (modes.indexOf(currentFastForwardMode).takeIf { it >= 0 } ?: 0) + 1
+        currentFastForwardMode = modes[nextIndex % modes.size]
+        ffModeButton.text = ffModeButtonLabel()
+        getSharedPreferences("umeshu_prefs", MODE_PRIVATE).edit()
+            .putString("fast_forward_mode", currentFastForwardMode.wire)
+            .apply()
+        val handle = activeHandle
+        if (handle != null && (currentState is GameState.Running || currentState is GameState.Preparing)) {
+            handle.updateLiveSettings(LiveSettingsPatch(fastForwardMode = currentFastForwardMode))
+                .onSuccess {
+                    updateFfOverlayLabel()
+                    if (drawerOpen) updateTelemetry()
+                    notifyUser("Fast-forward switched to ${formatFastForwardMode(currentFastForwardMode)} (live)")
+                }
+                .onFailure {
+                    notifyUser("Fast-forward update failed (${it.localizedMessage ?: it})")
+                }
+        } else {
+            surfaceView.setFastForwardMode(currentFastForwardMode)
+            updateFfOverlayLabel()
+            if (drawerOpen) updateTelemetry()
+        }
+    }
+
     private fun formatResolution(resolution: Resolution?): String =
         resolution?.let { "${it.width}×${it.height}" } ?: "Auto"
 
@@ -962,6 +1122,16 @@ class MainActivity : Activity() {
         ScalingMode.FIT -> "Fit"
         ScalingMode.INTEGER -> "Integer"
         ScalingMode.STRETCH -> "Stretch"
+    }
+
+    private fun formatTouchMode(mode: TouchMode): String = when (mode) {
+        TouchMode.DIRECT -> "Direct"
+        TouchMode.TRACKPAD -> "Trackpad"
+    }
+
+    private fun formatFastForwardMode(mode: FastForwardMode): String = when (mode) {
+        FastForwardMode.HOLD -> "Hold"
+        FastForwardMode.TOGGLE -> "Toggle"
     }
 
     private fun formatFpsValue(fps: Int): String = if (fps == 0) "Unlim" else "$fps"

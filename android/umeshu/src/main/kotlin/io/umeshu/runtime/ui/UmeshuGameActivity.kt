@@ -6,6 +6,7 @@ import android.content.Intent
 import android.graphics.Color
 import android.os.Bundle
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.ViewGroup.LayoutParams
 import android.view.WindowInsets
 import android.view.WindowInsetsController
@@ -17,6 +18,7 @@ import android.widget.Toast
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import io.umeshu.runtime.ui.UmeshuSessions.Session
+import io.umeshu.runtime.FastForwardMode
 import io.umeshu.runtime.GameSettings
 import io.umeshu.runtime.GameState
 import io.umeshu.runtime.LaunchOverrides
@@ -24,6 +26,7 @@ import io.umeshu.runtime.LaunchPlan
 import io.umeshu.runtime.LiveSettingsPatch
 import io.umeshu.runtime.ScalingMode
 import io.umeshu.runtime.SurfaceSnapshot
+import io.umeshu.runtime.TouchMode
 import io.umeshu.runtime.UmeshuHooks
 import io.umeshu.runtime.UmeshuSurfaceView
 import java.io.File
@@ -175,6 +178,41 @@ class UmeshuGameActivity : Activity() {
                 ?.onSuccess { button.text = "Scale: ${next.wire}" }
                 ?.onFailure { Toast.makeText(this, it.message, Toast.LENGTH_SHORT).show() }
         }
+        button("Touch: ${plan.presentation.touchMode.wire}") { button ->
+            val modes = TouchMode.entries
+            val next = modes[(surfaceView.snapshot.touchMode.ordinal + 1) % modes.size]
+            owner.handle?.updateLiveSettings(LiveSettingsPatch(touchMode = next))
+                ?.onSuccess { button.text = "Touch: ${next.wire}" }
+                ?.onFailure { Toast.makeText(this, it.message, Toast.LENGTH_SHORT).show() }
+        }
+        val ffButton = Button(this).apply {
+            text = "FF"
+            setOnTouchListener { view, event ->
+                if (surfaceView.snapshot.fastForwardMode != FastForwardMode.HOLD) return@setOnTouchListener false
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        surfaceView.setFastForwardActive(true)
+                        text = if (surfaceView.snapshot.fastForwardActive) "FF ●" else "FF"
+                        true
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        surfaceView.setFastForwardActive(false)
+                        text = "FF"
+                        if (event.actionMasked == MotionEvent.ACTION_UP) view.performClick()
+                        true
+                    }
+                    else -> false
+                }
+            }
+            setOnClickListener {
+                if (surfaceView.snapshot.fastForwardMode == FastForwardMode.TOGGLE) {
+                    surfaceView.toggleFastForward()
+                    text = if (surfaceView.snapshot.fastForwardActive) "FF ●" else "FF"
+                }
+            }
+        }
+        bar.addView(ffButton)
+        button("KB") { surfaceView.toggleSoftKeyboard() }
         button("Exit") { confirmStop() }
         root.addView(bar, FrameLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.END))
     }

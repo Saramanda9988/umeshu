@@ -1101,7 +1101,11 @@ extern "C" JNIEXPORT jint JNICALL HOST(nativeSendProducerSwitch)(JNIEnv *, jobje
     return transmit(h, UMESHU_MSG_PRODUCER_SWITCH, umeshu_producer_switch_payload{1, uint32_t(gen), uint32_t(backend), uint32_t(flags), 0});
 }
 extern "C" JNIEXPORT jint JNICALL HOST(nativeSendInputEvent)(JNIEnv *, jobject, jlong h, jint kind, jint x, jint y, jint code, jint value) {
-    if (kind < UMESHU_INPUT_POINTER_MOVE || kind > UMESHU_INPUT_KEY_UP) return -EINVAL;
+    if (kind < UMESHU_INPUT_POINTER_MOVE || kind > UMESHU_INPUT_UNICODE_CHAR) return -EINVAL;
+    if (kind == UMESHU_INPUT_UNICODE_CHAR) {
+        const uint32_t cp = uint32_t(code);
+        if (cp == 0 || cp > 0x10ffffu || (cp >= 0xd800u && cp <= 0xdfffu)) return -EINVAL;
+    }
     return transmit(h, UMESHU_MSG_INPUT_EVENT, umeshu_input_event_payload{1, x, y, uint32_t(code), value, uint8_t(kind), {}});
 }
 extern "C" JNIEXPORT jint JNICALL HOST(nativeSendLifecycleCmd)(JNIEnv *, jobject, jlong h, jint command, jint epoch) {

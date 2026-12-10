@@ -39,16 +39,14 @@ Cargo 默认构建除 `umeshu-wsi` 外的全部 9 个生产 crate。当前已完
 
 按对首版可用性的影响分为 5 个部分，优先落地第 1、2 部分，再推进第 3–5 部分。
 
-### 1. 输入与触控交互
+### 1. 输入与触控交互（代码已落地，待真机验收）
 
-**现状。** 协议（`umeshu_protocol.h`）与 Wine 桥接（`wineandroid.drv/umeshu_bridge.c`）已具备左/中/右键和滚轮事件通道，但 `UmeshuSurfaceView.onTouchEvent` 硬编码仅发送左键；`GameSettings.touch_mode` 虽已进入 `LaunchPlan.presentation`，视图层尚未消费；软键盘与 IME 文本输入缺失；`fast_forward_mode` 尚未进入 `LaunchPlan` 与悬浮控制栏。
+**已实现内容：**
+- **右键、滚轮与触控板模式**：`TouchInputController` 与 `UmeshuSurfaceView` 已实现直点模式（`direct`，带短时多指防误触窗口）与相对触控板模式（`trackpad`，单指移动、单击左键、双击按住拖拽），两种模式均支持双指轻点右键、双指上下滑动滚轮及外接鼠标悬停/滚轮/右键，并支持通过 `LiveSettingsPatch` 与悬浮栏运行期切换 `direct` / `trackpad`。
+- **软键盘与 IME 文本输入**：`umeshu-protocol`（Rust + C 头文件 + `wineandroid.drv`）已新增 `UMESHU_INPUT_UNICODE_CHAR = 7`（兼容既有 32 字节 `umeshu_input_event_payload` 布局，通过 `KEYEVENTF_UNICODE` 注入含辅助平面代理对在内的完整 Unicode 字符）；`UmeshuSurfaceView` 已实现 `onCreateInputConnection`、软键盘显隐入口（`showSoftKeyboard`/`hideSoftKeyboard`/`toggleSoftKeyboard`），并补齐修饰键、F1–F12、导航/编辑键、小键盘及常用标点映射。
+- **视觉小说快进快捷键（`fast_forward_mode`）**：`PresentationPlan`、`LaunchOverrides` 与 `LiveSettingsPatch`（含 Android AAR 与 Flutter 绑定）均已透传 `fast_forward_mode`（`hold` / `toggle`）；`UmeshuGameActivity` 与 `:mobile` 已提供快进按钮（默认映射 `VK_CONTROL`，可配置）与键盘入口，且在切后台、切模式或会话销毁时自动释放按住的按键与鼠标状态。
 
-**待实现项：**
-- **右键、滚轮与触控板模式**：在 `UmeshuSurfaceView` 补齐常用触控手势（如双指轻点右键、双指滑动滚轮）以及 `touch_mode = trackpad` 相对光标模式，并支持通过 `LiveSettingsPatch` 运行期切换 `direct` / `trackpad`。
-- **软键盘与 IME 文本输入**：在 `UmeshuSurfaceView` 实现 `onCreateInputConnection` 与软键盘显隐入口；在 `umeshu-protocol` 中新增 Unicode/IME 文本输入消息（不兼容变更时递增 `PROTOCOL_VERSION`），在 `wineandroid.drv` 注入对应键盘/字符输入，并补齐常用修饰键与功能键映射。
-- **视觉小说快进快捷键（`fast_forward_mode`）**：将 `fast_forward_mode`（`hold` / `toggle`）透传至 `LaunchPlan.presentation`，在游戏界面/悬浮栏提供快进触发控件（默认映射 Ctrl 或可配置按键），并支持运行期切换触发模式。
-
-**通过依据：**
+**真机验收通过依据：**
 - 在 GDI 探针与真实 32 位视觉小说中，可稳定触发右键打开菜单、滚轮翻看历史对话，并可在触控直点与触控板模式间热切换；
 - 在游戏命名或存档备注框中呼出系统输入法并输入 ASCII 与中文/日文字符，游戏内正确显示；
 - `hold` 模式下松手即停、`toggle` 模式下点击启停快进，切后台或退出会话时自动释放按住的按键状态。

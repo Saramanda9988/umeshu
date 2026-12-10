@@ -13,6 +13,8 @@ data class LaunchOverrides(
     val extraWriteFiles: List<WriteFile> = emptyList(),
     val extraPreCommands: List<List<String>> = emptyList(),
     val scaling: ScalingMode? = null,
+    val touchMode: TouchMode? = null,
+    val fastForwardMode: FastForwardMode? = null,
     val frameRateCap: Int? = null,
 ) {
     fun toJson(): JSONObject = JSONObject()
@@ -25,6 +27,8 @@ data class LaunchOverrides(
         .put("extra_write_files", JSONArray(extraWriteFiles.map { it.toJson() }))
         .put("extra_pre_commands", JSONArray(extraPreCommands.map { JSONArray(it) }))
         .put("scaling", scaling?.wire ?: JSONObject.NULL)
+        .put("touch_mode", touchMode?.wire ?: JSONObject.NULL)
+        .put("fast_forward_mode", fastForwardMode?.wire ?: JSONObject.NULL)
         .put("frame_rate_cap", frameRateCap ?: JSONObject.NULL)
 
     fun applyTo(plan: LaunchPlan): LaunchPlan {
@@ -68,6 +72,11 @@ data class LaunchOverrides(
                 file.copy(contents = contents)
             }
         }
+        val updatedPresentation = plan.presentation.copy(
+            scaling = scaling ?: plan.presentation.scaling,
+            touchMode = touchMode ?: plan.presentation.touchMode,
+            fastForwardMode = fastForwardMode ?: plan.presentation.fastForwardMode,
+        )
         return plan.copy(
             prefixId = prefixId ?: plan.prefixId,
             args = plan.args + extraArgs,
@@ -75,7 +84,7 @@ data class LaunchOverrides(
             stageFiles = plan.stageFiles + extraStageFiles,
             writeFiles = writes,
             preCommands = plan.preCommands + extraPreCommands,
-            presentation = scaling?.let { plan.presentation.copy(scaling = it) } ?: plan.presentation,
+            presentation = updatedPresentation,
             liveControls = controls,
         )
     }
@@ -96,6 +105,8 @@ data class LaunchOverrides(
                     List(command.length()) { command.getString(it) }
                 },
                 scaling = obj.optNullableString("scaling")?.let(ScalingMode::fromWire),
+                touchMode = obj.optNullableString("touch_mode")?.let(TouchMode::fromWire),
+                fastForwardMode = obj.optNullableString("fast_forward_mode")?.let(FastForwardMode::fromWire),
                 frameRateCap = obj.optNullableInt("frame_rate_cap"),
             )
         }

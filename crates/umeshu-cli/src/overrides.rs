@@ -2,7 +2,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use umeshu_launch::{LaunchError, LaunchPlan, StageFile, WriteFile, validate_plan};
-use umeshu_profile::ScalingMode;
+use umeshu_profile::{FastForwardMode, ScalingMode, TouchMode};
 
 /// Additional launch settings supplied by the external game manager.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,6 +26,10 @@ pub struct LaunchOverrides {
     pub extra_pre_commands: Vec<Vec<String>>,
     /// Replacement presentation scaling mode.
     pub scaling: Option<ScalingMode>,
+    /// Replacement touchscreen input mapping mode.
+    pub touch_mode: Option<TouchMode>,
+    /// Replacement visual novel fast-forward trigger mode.
+    pub fast_forward_mode: Option<FastForwardMode>,
     /// Startup FPS cap, with zero denoting unlimited.
     pub frame_rate_cap: Option<u32>,
 }
@@ -41,6 +45,8 @@ impl Default for LaunchOverrides {
             extra_write_files: vec![],
             extra_pre_commands: vec![],
             scaling: None,
+            touch_mode: None,
+            fast_forward_mode: None,
             frame_rate_cap: None,
         }
     }
@@ -95,6 +101,12 @@ pub fn apply_overrides(
     }
     if let Some(mode) = overrides.scaling {
         plan.presentation.scaling = mode;
+    }
+    if let Some(mode) = overrides.touch_mode {
+        plan.presentation.touch_mode = mode;
+    }
+    if let Some(mode) = overrides.fast_forward_mode {
+        plan.presentation.fast_forward_mode = mode;
     }
     plan.write_files
         .extend_from_slice(&overrides.extra_write_files);
