@@ -86,6 +86,7 @@ SEED_KEEP_GROUPS: dict[str, tuple[str, ...]] = {
         "dlls/dbghelp",
         "dlls/imagehlp",
         "dlls/setupapi",
+        "dlls/newdev",
         "dlls/cfgmgr32",
         "dlls/userenv",
         "dlls/profapi",
@@ -253,6 +254,7 @@ SEED_KEEP_GROUPS: dict[str, tuple[str, ...]] = {
         "programs/start",
         "programs/rpcss",
         "programs/reg",
+        "programs/regedit",
         "programs/regsvr32",
         "programs/dllhost",
         "programs/svchost",
@@ -476,6 +478,14 @@ def resolve_profile(wine_dir: Path = WINE_DIR) -> dict:
             if target and target not in keep:
                 dangling_forwarders.append((mod, target))
 
+    # Verify wineboot DELAYIMPORTS are all kept (wineboot --init calls them unconditionally)
+    missing_wineboot_delayimports: list[str] = []
+    if "programs/wineboot" in meta:
+        for di in meta["programs/wineboot"]["delayimports"]:
+            target = mod_by_name.get(di.lower())
+            if target and target not in keep:
+                missing_wineboot_delayimports.append(target)
+
     win16_mods = sorted(m for m in all_mods if meta[m]["is_win16"])
     non16_mods = sorted(m for m in all_mods if not meta[m]["is_win16"])
     disabled_mods = sorted(set(non16_mods) - keep)
@@ -529,6 +539,7 @@ def resolve_profile(wine_dir: Path = WINE_DIR) -> dict:
         "i386_only_names": i386_only_names,
         "keep_nls_files": list(KEEP_NLS_FILES),
         "dangling_forwarders": dangling_forwarders,
+        "missing_wineboot_delayimports": sorted(missing_wineboot_delayimports),
         "kept_unixlibs": sorted(meta[m]["unixlib"] for m in keep if meta[m]["unixlib"]),
         "total_unixlibs": sum(1 for m in all_mods if meta[m]["unixlib"]),
         "total_src_bytes": total_src,
@@ -538,6 +549,57 @@ def resolve_profile(wine_dir: Path = WINE_DIR) -> dict:
     }
 
 
+def prune_installed_nls(install_dir: Path) -> tuple[int, int]:
+    """Prune non-essential .nls files and sync [NlsFiles] in share/wine/wine.inf."""
+    keep_set = set(KEEP_NLS_FILES)
+    share_wine = install_dir / "share" / "wine"
+    nls_dir = share_wine / "nls"
+    wine_inf = share_wine / "wine.inf"
+
+    removed_files = 0
+    if nls_dir.is_dir():
+        for nls in sorted(nls_dir.glob("*.nls")):
+            if nls.name not in keep_set:
+                nls.unlink()
+                removed_files += 1
+
+    removed_inf_entries = 0
+    if wine_inf.is_file():
+        existing_nls = {p.name.lower() for p in nls_dir.glob("*.nls")} if nls_dir.is_dir() else set()
+        out_lines: list[str] = []
+        in_nls = False
+        for line in wine_inf.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True):
+            stripped = line.strip()
+            if stripped.startswith("[") and stripped.endswith("]"):
+                in_nls = stripped.lower() == "[nlsfiles]"
+                out_lines.append(line)
+                continue
+            if in_nls and stripped and not stripped.startswith(";"):
+                entry_name = stripped.split(",", 1)[0].strip().lower()
+                if entry_name.endswith(".nls") and entry_name not in existing_nls:
+                    removed_inf_entries += 1
+                    continue
+            out_lines.append(line)
+        wine_inf.write_text("".join(out_lines), encoding="utf-8")
+
+        # Sanity-check that no [NlsFiles] entry points to a missing file.
+        in_nls = False
+        missing: list[str] = []
+        for line in out_lines:
+            stripped = line.strip()
+            if stripped.startswith("[") and stripped.endswith("]"):
+                in_nls = stripped.lower() == "[nlsfiles]"
+                continue
+            if in_nls and stripped and not stripped.startswith(";"):
+                entry_name = stripped.split(",", 1)[0].strip()
+                if entry_name.lower().endswith(".nls") and not (nls_dir / entry_name).is_file():
+                    missing.append(entry_name)
+        if missing:
+            raise RuntimeError(f"wine.inf [NlsFiles] still references missing files: {missing}")
+
+    return removed_files, removed_inf_entries
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -545,6 +607,8 @@ def main() -> int:
     rep.add_argument("--json", action="store_true")
     sub.add_parser("flags", help="print configure flags one per line")
     sub.add_parser("nls-keep", help="print kept NLS filenames one per line")
+    p_nls = sub.add_parser("prune-nls", help="prune NLS files in an installed Wine tree and sync wine.inf")
+    p_nls.add_argument("install_dir", type=Path, help="path to Wine install prefix containing share/wine")
     sub.add_parser("verify", help="verify allowlist validity and zero dangling dependencies")
     args = parser.parse_args()
 
@@ -552,11 +616,21 @@ def main() -> int:
         for name in KEEP_NLS_FILES:
             print(name)
         return 0
+    if args.command == "prune-nls":
+        removed_files, removed_entries = prune_installed_nls(args.install_dir)
+        print(f"Pruned {removed_files} NLS files and {removed_entries} [NlsFiles] entries in wine.inf")
+        return 0
 
     profile = resolve_profile()
     if args.command == "verify":
         if profile["dangling_forwarders"]:
             print(f"ERROR: dangling .spec forwarders: {profile['dangling_forwarders']}", file=sys.stderr)
+            return 1
+        if profile["missing_wineboot_delayimports"]:
+            print(
+                f"ERROR: wineboot DELAYIMPORTS pruned: {profile['missing_wineboot_delayimports']}",
+                file=sys.stderr,
+            )
             return 1
         print(
             f"OK: {len(profile['keep_modules'])}/{profile['total_modules']} modules kept "

@@ -616,18 +616,8 @@ jobs:
             alignment="$(od -An -t u4 -j $((lfanew + 60)) -N 4 "${pe}" | tr -d ' ')"
             test "${alignment}" = 512 || { echo "::error::${pe} FileAlignment is ${alignment} after strip, expected 512"; exit 1; }
           done
-          # Prune obsolete EBCDIC/classic-Mac/rare-DOS NLS codepage tables.
-          NLS_DIR="${WINE_WORK}/install/share/wine/nls"
-          if [ -d "${NLS_DIR}" ]; then
-            KEEP_NLS="$(python3 tools/wine_prune.py nls-keep)"
-            for nls in "${NLS_DIR}"/*.nls; do
-              [ -f "${nls}" ] || continue
-              base="$(basename "${nls}")"
-              if ! printf '%s\n' "${KEEP_NLS}" | grep -Fqx "${base}"; then
-                rm -f "${nls}"
-              fi
-            done
-          fi
+          # Prune obsolete EBCDIC/classic-Mac/rare-DOS NLS codepage tables and sync wine.inf [NlsFiles].
+          python3 tools/wine_prune.py prune-nls "${WINE_WORK}/install"
           du -sh "${WINE_WORK}/install" "${WINE_WORK}/install/lib/wine/"* "${WINE_WORK}/install/share/wine/"*
           tar -C "${WINE_WORK}/install" -cf - . | xz -T0 -9 > target/android-artifacts/wine/wine-android-arm64-v8a.tar.xz
           ls -lh target/android-artifacts/wine/ target/android-artifacts/wine/jniLibs/arm64-v8a/

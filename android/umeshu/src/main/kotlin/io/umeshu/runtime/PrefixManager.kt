@@ -406,9 +406,16 @@ internal class PrefixManager(
         val reg = File(prefix, "umeshu-setup.reg")
         reg.writeText(0xfeff.toChar() + text.replace("\n", "\r\n"), Charsets.UTF_16LE)
         val log = File(logDir, "regedit.log")
+        val regPath = "Z:" + reg.absolutePath.replace('/', '\\')
+        val hasRegedit = File(staged.wineDir, "lib/wine/aarch64-windows/regedit.exe").isFile
+        val cmd = if (hasRegedit) {
+            listOf(env.getValue("WINELOADER"), "regedit", "/S", regPath)
+        } else {
+            listOf(env.getValue("WINELOADER"), "reg", "import", regPath)
+        }
         return try {
             runCommand(
-                listOf(env.getValue("WINELOADER"), "regedit", "/S", "Z:" + reg.absolutePath.replace('/', '\\')),
+                cmd,
                 env,
                 prefix,
                 log,
