@@ -264,10 +264,12 @@ def dxvk(args):
         raise RuntimeError("Missing meson or ninja. Install meson and ninja-build")
     if not (shutil.which("glslangValidator") or shutil.which("glslang")):
         raise RuntimeError("Missing glslangValidator. Install glslang-tools")
-    targets = (
+    all_targets = (
         ("x32", "i686", "x86", 0x014c),
         ("x64", "x86_64", "x86_64", 0x8664),
     )
+    arch_filter = getattr(args, "arch", "all")
+    targets = tuple(t for t in all_targets if arch_filter == "all" or t[0] == arch_filter)
     toolchains = {subdir: find_dxvk_toolchain(cpu) for subdir, cpu, _, _ in targets}
     required_dlls = ("d3d9.dll", "d3d11.dll", "dxgi.dll")
 
@@ -302,12 +304,24 @@ def dxvk(args):
             )
             build_dir = scratch_dir / f"build-{subdir}"
             install_dir = scratch_dir / f"install-{subdir}"
+            meson_opts = []
+            opts_file = next(
+                (p for p in (src / "meson.options", src / "meson_options.txt") if p.is_file()),
+                None,
+            )
+            if opts_file is not None:
+                opts_text = opts_file.read_text(encoding="utf-8", errors="replace")
+                if "'enable_d3d8'" in opts_text or '"enable_d3d8"' in opts_text:
+                    meson_opts.append("-Denable_d3d8=false")
+                if "'enable_d3d10'" in opts_text or '"enable_d3d10"' in opts_text:
+                    meson_opts.append("-Denable_d3d10=false")
             subprocess.run(
                 [
                     meson, "setup",
                     "--buildtype", "minsize",
                     "--strip",
                     "-Db_ndebug=true",
+                    *meson_opts,
                     "--cross-file", str(cross_file),
                     "--prefix", str(install_dir),
                     "--bindir", "bin",
@@ -954,6 +968,7 @@ def main():
     ddraw.add_argument("--out-dir", type=Path, default=TARGET / "cnc-ddraw", help="destination (default: target/cnc-ddraw)")
     ddraw.set_defaults(run=cnc_ddraw)
     dxvk_cmd = commands.add_parser("dxvk", help="build pinned x32 and x64 DXVK DLLs")
+    dxvk_cmd.add_argument("--arch", choices=("all", "x32", "x64"), default="all", help="architecture to build (default: all)")
     dxvk_cmd.add_argument("--out-dir", type=Path, default=TARGET / "dxvk", help="destination (default: target/dxvk)")
     dxvk_cmd.set_defaults(run=dxvk)
     turnip_cmd = commands.add_parser("turnip", help="build pinned Mesa Turnip Vulkan driver for Android arm64-v8a")

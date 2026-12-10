@@ -66,6 +66,11 @@ jobs:
       publish_release: ${{ steps.meta.outputs.publish_release }}
       llvm_mingw_tag: ${{ steps.meta.outputs.llvm_mingw_tag }}
       wine_rev: ${{ steps.meta.outputs.wine_rev }}
+      dxvk_rev: ${{ steps.meta.outputs.dxvk_rev }}
+      mesa_rev: ${{ steps.meta.outputs.mesa_rev }}
+      fex_rev: ${{ steps.meta.outputs.fex_rev }}
+      freetype_rev: ${{ steps.meta.outputs.freetype_rev }}
+      ffmpeg_rev: ${{ steps.meta.outputs.ffmpeg_rev }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -88,6 +93,7 @@ jobs:
           import os
           import re
           import subprocess
+          import tomllib
 
           event = os.environ["EVENT_NAME"]
           if event == "push":
@@ -138,6 +144,8 @@ jobs:
               ["git", "rev-parse", "HEAD:upstream/wine"],
               text=True,
           ).strip()
+          with open("upstream/versions.toml", "rb") as vf:
+              versions = tomllib.load(vf)
 
           outputs = {
               "channel": channel,
@@ -152,6 +160,11 @@ jobs:
               "publish_release": publish_release,
               "llvm_mingw_tag": llvm_mingw_tag,
               "wine_rev": wine_rev,
+              "dxvk_rev": versions["dxvk"]["rev"],
+              "mesa_rev": versions["mesa"]["rev"],
+              "fex_rev": versions["fex"]["rev"],
+              "freetype_rev": versions["freetype"]["rev"],
+              "ffmpeg_rev": versions["ffmpeg"]["rev"],
           }
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
               for key, value in outputs.items():
@@ -211,43 +224,47 @@ jobs:
           if-no-files-found: error
 
   dxvk-pe:
-    name: Build DXVK DLLs (x32 & x64)
+    name: Build DXVK DLLs (${{ matrix.arch }})
     needs: [prepare]
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x32
+            mingw_pkg: gcc-mingw-w64-i686-posix g++-mingw-w64-i686-posix
+          - arch: x64
+            mingw_pkg: gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix
     steps:
       - uses: actions/checkout@v4
 
-      - name: Cache DXVK DLLs (x32 & x64)
+      - name: Cache DXVK DLLs (${{ matrix.arch }})
         id: dxvk-cache
         uses: actions/cache@v4
         with:
-          path: target/dxvk
-          key: dxvk-pe-${{ hashFiles('upstream/versions.toml', 'upstream/dxvk/patches/**', 'tools/build_android.py') }}
+          path: target/dxvk/${{ matrix.arch }}
+          key: dxvk-pe-v2-${{ matrix.arch }}-${{ needs.prepare.outputs.dxvk_rev }}-${{ hashFiles('upstream/dxvk/patches/**') }}
 
-      - name: Install Meson, glslang and MinGW-w64 POSIX compilers
+      - name: Install Meson, glslang and MinGW-w64 POSIX compiler (${{ matrix.arch }})
         if: steps.dxvk-cache.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            meson ninja-build glslang-tools \
-            gcc-mingw-w64-i686-posix g++-mingw-w64-i686-posix \
-            gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix
+            meson ninja-build glslang-tools ${{ matrix.mingw_pkg }}
 
-      - name: Fetch pinned DXVK source and build x32/x64 DLLs
+      - name: Fetch pinned DXVK source and build ${{ matrix.arch }} DLLs
         if: steps.dxvk-cache.outputs.cache-hit != 'true'
         run: |
           python3 tools/upstream.py fetch --component dxvk
           python3 tools/upstream.py verify-pins
-          python3 tools/build_android.py dxvk --out-dir target/dxvk
-          ls -lh target/dxvk/x32 target/dxvk/x64
+          python3 tools/build_android.py dxvk --arch ${{ matrix.arch }} --out-dir target/dxvk
+          ls -lh target/dxvk/${{ matrix.arch }}
 
-      - name: Upload DXVK DLLs
+      - name: Upload DXVK DLLs (${{ matrix.arch }})
         uses: actions/upload-artifact@v4
         with:
-          name: umeshu-dxvk
-          path: |
-            target/dxvk/x32/*.dll
-            target/dxvk/x64/*.dll
+          name: umeshu-dxvk-${{ matrix.arch }}
+          path: target/dxvk/${{ matrix.arch }}/*.dll
           if-no-files-found: error
 
   turnip-arm64:
@@ -262,7 +279,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: target/turnip/libvulkan_freedreno.so
-          key: turnip-${{ env.ANDROID_NDK_VERSION }}-${{ hashFiles('upstream/versions.toml', 'upstream/mesa/patches/**', 'tools/build_android.py') }}
+          key: turnip-v2-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.mesa_rev }}-${{ hashFiles('upstream/mesa/patches/**') }}
 
       - name: Install Mesa Turnip build dependencies
         if: steps.turnip-cache.outputs.cache-hit != 'true'
@@ -413,7 +430,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: target/android-artifacts/fex
-          key: fex-pe-${{ hashFiles('upstream/versions.toml', 'upstream/fex/patches/**', 'tools/build_android.py') }}
+          key: fex-pe-v2-${{ needs.prepare.outputs.fex_rev }}-${{ hashFiles('upstream/fex/patches/**') }}
 
       - name: Install build tools
         if: steps.fex-cache.outputs.cache-hit != 'true'
@@ -542,9 +559,10 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: /tmp/wine-ccache
-          key: wine-ccache-${{ env.ANDROID_NDK_VERSION }}-${{ steps.mingw.outputs.tag }}-${{ needs.prepare.outputs.wine_rev }}-${{ hashFiles('upstream/versions.toml') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: wine-ccache-${{ env.ANDROID_NDK_VERSION }}-${{ steps.mingw.outputs.tag }}-${{ needs.prepare.outputs.wine_rev }}-${{ needs.prepare.outputs.freetype_rev }}-${{ needs.prepare.outputs.ffmpeg_rev }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            wine-ccache-${{ env.ANDROID_NDK_VERSION }}-${{ steps.mingw.outputs.tag }}-${{ needs.prepare.outputs.wine_rev }}-${{ hashFiles('upstream/versions.toml') }}-
+            wine-ccache-${{ env.ANDROID_NDK_VERSION }}-${{ steps.mingw.outputs.tag }}-${{ needs.prepare.outputs.wine_rev }}-${{ needs.prepare.outputs.freetype_rev }}-${{ needs.prepare.outputs.ffmpeg_rev }}-
+            wine-ccache-${{ env.ANDROID_NDK_VERSION }}-${{ steps.mingw.outputs.tag }}-
             wine-ccache-${{ env.ANDROID_NDK_VERSION }}-${{ steps.mingw.outputs.tag }}-${{ hashFiles('upstream/versions.toml') }}-
             wine-ccache-${{ env.ANDROID_NDK_VERSION }}-${{ steps.mingw.outputs.tag }}-
 
@@ -635,7 +653,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: /tmp/wine-ccache
-          key: wine-ccache-${{ env.ANDROID_NDK_VERSION }}-${{ steps.mingw.outputs.tag }}-${{ needs.prepare.outputs.wine_rev }}-${{ hashFiles('upstream/versions.toml') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: wine-ccache-${{ env.ANDROID_NDK_VERSION }}-${{ steps.mingw.outputs.tag }}-${{ needs.prepare.outputs.wine_rev }}-${{ needs.prepare.outputs.freetype_rev }}-${{ needs.prepare.outputs.ffmpeg_rev }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Save Wine jniLibs cache for fast APK-only rebuilds
         uses: actions/cache/save@v4
@@ -704,11 +722,17 @@ jobs:
           name: umeshu-cnc-ddraw
           path: target/cnc-ddraw
 
-      - name: Download DXVK DLLs
+      - name: Download DXVK DLLs (x32)
         uses: actions/download-artifact@v4
         with:
-          name: umeshu-dxvk
-          path: target/dxvk
+          name: umeshu-dxvk-x32
+          path: target/dxvk/x32
+
+      - name: Download DXVK DLLs (x64)
+        uses: actions/download-artifact@v4
+        with:
+          name: umeshu-dxvk-x64
+          path: target/dxvk/x64
 
       - name: Download Turnip Vulkan driver (arm64-v8a)
         uses: actions/download-artifact@v4
