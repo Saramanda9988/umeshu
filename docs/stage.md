@@ -1,77 +1,141 @@
 # Umeshu 实施与验收
 
-Android 的首个里程碑是在一个 SurfaceView 中游玩带汉化补丁的 32 位视觉小说和使用 D3D11 的 64 位轻量 Unity 游戏。Linux 与 macOS 使用相同的游戏样本，各自通过桌面验收。组件版本以 [versions.toml](../upstream/versions.toml) 为准，技术取舍见[运行时设计](design.md)。
+Umeshu 首版目标是在 Android（骁龙与 Adreno）的单个 `SurfaceView` 中流畅游玩带汉化补丁的 32 位视觉小说和使用 D3D11 的 64 位轻量 Unity 游戏，并在 Linux 与 macOS 上以相同样本完成桌面验收。组件版本以 [versions.toml](../upstream/versions.toml) 为准，架构与技术取舍见[运行时设计](design.md)，管理器接入见[插件接入指南](plugin-integration.md)。
 
-## 仓库职责
+## 仓库职责与当前基线
 
-| 位置 | 当前内容 | 首次接入时的职责 |
+| 位置 | 当前内容 | 职责 |
 | --- | --- | --- |
-| `crates/umeshu-profile` | PE 位数、引擎与汉化特征识别，启动配置与桌面测试 | 生成位数、代码页、DLL 加载顺序和 Unity 参数，供各宿主选择执行环境 |
-| `crates/umeshu-protocol` | v1 消息定义、编解码与 C 头文件 | 管理握手、窗口状态、输入和生命周期；统一定义窗口交付所需的控制消息 |
-| `crates/umeshu-host` | 等比视口计算和坐标测试，另有尚待接入的 socket 传输源文件 | 监管游戏进程，对接 Android 窗口生命周期、焦点和输入 |
-| `crates/umeshu-wsi`、`crates/umeshu-sync` | 实验源文件，尚待接入 Wine | 分别用于验证共享缓冲呈现和用户态同步，按实验单独构建 |
-| `upstream/` | 固定版本清单，本地检出的源码供检查与构建 | 对现有 Wine 驱动和其他上游组件的修改均保存为补丁 |
-| `tools/` | 桌面验证入口与报告 | 随原型加入构建与打包命令 |
-| 计划中的 `android/` | 随首个原型建立 | Kotlin AAR 和测试应用 |
+| `crates/umeshu-profile` | PE 位数、7 类常见引擎、编码、代理 DLL、随包字体与光盘镜像识别，旧配置迁移 | 输出只读 `GameFacts` 与用户 `GameSettings`（均带 `schema_version`） |
+| `crates/umeshu-launch` | 跨平台启动规划器、校验器与 `SettingsSchema` | 合并 `GameFacts`、`GameSettings`、`DeviceCaps`，产出无分支可落地的 `LaunchPlan` |
+| `crates/umeshu-protocol` | v2 跨进程控制协议与同步维护的 C 头文件 | 定义握手、窗口几何、输入、生命周期、Surface 交付与确认消息 |
+| `crates/umeshu-host` | 宿主会话、等比/整数/拉伸视口与触控坐标、prefix 共享模块符号链接 | 供 Android JNI 复用视口计算与 prefix 共享模块链接 |
+| `crates/umeshu-cli` | 桌面后端可执行程序 `umeshu-backend`（CLI + NDJSON `serve`） | 供 Linux / macOS 游戏管理器探测环境、准备 prefix 与监管游戏进程 |
+| `crates/umeshu-audio` | 原生 DirectSound 混音、NEON 重采样与浮点归一化 | 通过 Wine Unix 侧提升 2D/视觉小说音频混音效率并消除爆音 |
+| `crates/umeshu-midi` | 基于 OxiSynth + `TimGM6mb.sf2` 的原生 MIDI 合成库 | 供 `wineaaudio`（winmm）与 `dmsynth`（DirectMusic）离线/低延迟合成 |
+| `crates/umeshu-media` | 原生 ARM64 视频解码（Android MediaCodec）与色彩空间转换 | 配合裁剪版 FFmpeg 供 `winedmo` / `winegstreamer` 播放游戏影片 |
+| `crates/umeshu-sync` | 零堆分配跨进程 `memfd` + futex 用户态 `ntsync` | 供 `wineserver` 与 `ntdll.so` 在缺少 `/dev/ntsync` 时降低同步开销 |
+| `crates/umeshu-wsi` | 早期共享缓冲 Vulkan 层实验 | 已标记废弃，不在生产路径中；Android 呈现由 `umeshu_vk_loader.cpp` 负责 |
+| `android/umeshu/` | 单一全量运行时 AAR（`io.umeshu:umeshu-runtime`）：Kotlin API、钩子、JNI、Vulkan WSI/Turnip、内置运行时包 | 提供 `UmeshuRuntime`、`UmeshuSurfaceView` 与 `UmeshuGameActivity` |
+| `apps/plugin-android/`、`apps/mobile/`、`bindings/flutter/umeshu/` | 独立 AIDL 插件 APK、Android 示例应用、Flutter 插件 | 分别服务第三方 Android 管理器、开发真机验收与 LunaBox 手机端 |
+| `upstream/`、`tests/`、`tools/` | `upstream/wine` 子模块、其余上游版本清单与补丁、x86/x64 PE 与 GDI 探针、验证与打包脚本 | 维护上游版本固定、Wine 裁剪、`verify.py` 宿主校验与 Release CI 打包 |
 
-Cargo 默认构建 host、profile 和 protocol。全工作区检查覆盖五个包的当前 crate 入口；实验目录中尚未从入口引用的源文件需要在各自接入时单独验收。
+Cargo 默认构建除 `umeshu-wsi` 外的全部 9 个生产 crate。当前已完成原阶段 0（Bionic Wine + FEX 执行与跨进程 Surface 交付）、阶段 1A–1C 主干（`wineandroid.drv` 桥接、GDI 脏区、`cnc-ddraw`、DXVK + Turnip 线性 AHB 呈现与原生 `clock_nanosleep` 帧率控制、AAudio/MIDI/FFmpeg/`umeshu-sync` 接入）以及全量单包分发骨架；以下 5 个部分为首版剩余待补齐的基础功能与验收项。
 
 ## 如何判断一次修改是否正确
 
-| 要验证的行为 | 输入与通过依据 | 当前执行方式 |
+| 要验证的行为 | 输入与通过依据 | 执行方式 |
 | --- | --- | --- |
-| 游戏识别、视口、控制协议 | 已知 PE 头、引擎文件名、屏幕与内容尺寸；分别断言启动配置和坐标。用 C 头文件生成握手字节，在 Rust 端核对版本、消息类型、进程号与角色 | `python3 tools/verify.py host`，也在 Linux 与 macOS CI 执行 |
-| 桌面 Wine 的两种位数 | 创建独立 prefix，读取两个 cmd.exe 的 PE 机器类型，分别执行并核对退出码和进程报告的架构 | `python3 tools/verify.py wine`，使用开发机的 Wine，作为比较 Umeshu 启动器时的对照 |
-| Android 显示与输入 | 自制小程序按点击位置切换带编号的色块；比较预期色块、触点与帧号，保存重建前后截图、绘图进程号与 Surface 代号 | 待显示原型接入后在骁龙设备运行 |
-| 真实游戏与能耗 | 固定存档、操作顺序、游戏和补丁版本；区分启动、标题可交互、语音、存读档和章节完成。设备记录延迟与耗能，人工核验语音中断和操作手感 | 待平台运行时接入，使用本地游戏副本及阶段 2 的测量方法 |
+| 识别、规划、协议、原生多媒体与同步 | 已知 PE 头、目录特征、设置项、C/Rust 结构体与边界用例；核对 `GameFacts`、`LaunchPlan`、线协议编解码、混音/MIDI/色彩转换/用户态同步语义 | `python3 tools/verify.py host`（同时在 Linux 与 macOS CI 运行） |
+| 桌面 Wine 两种位数对照 | 独立临时 prefix，校验 32/64 位 `cmd.exe` PE 架构、退出码与进程架构输出 | `python3 tools/verify.py wine` |
+| Android 探针与显示/输入闭环 | `pe_probe`、`gdi_probe`（x86/x64）；核对色块点击、右键/滚轮、旋转重建、后台恢复与旧代丢弃 | 真机运行 `:mobile` 探针，并用 `python3 tools/build_android.py collect-device` 导出报告 |
+| 真实游戏与能耗 | 固定游戏与补丁版本、存档与操作脚本；核对启动、标题可交互、语音/视频、存读档、前后台切换与功耗/帧时序 | 真机样本实测 + 阶段 2 对照记录（真实游戏素材留在仓库外） |
 
-协议检查当前覆盖 C 与 Rust 的握手边界。随新消息接入，添加两端交互对应的测试。桌面 Wine 对照覆盖控制台程序，后续将同一公开样本交给 Umeshu 会话入口，比较启动结果、输出与退出状态。真实游戏素材留在仓库外。
+修复行为差异时，先记录最小输入与预期可观察结果，再用相同输入比较修改前后的构建并保留日志或报告。性能与节电改动须同时记录机制计数（如静止阅读期间的提交帧数、CPU 唤醒次数）和同设备耗能数据。场景设计参考 [Hitode 场景约定](https://github.com/hitode-project/hitode/blob/5c261179e24f8f6cdf3d359113b40c43ad5447b9/docs/spec/README.md#scenarios)。
 
-对于具体缺陷，在修改前后的构建上执行相同场景，保存输入、判定条件和两份运行结果。性能修改还要记录机制对应的计数，例如相同阅读区间的提交帧数；评价节电效果需要同设备的耗能记录。Hitode 采用自制程序与主分支构建比较，对 Umeshu 的场景设计有参考价值。[Hitode 场景约定](https://github.com/hitode-project/hitode/blob/5c261179e24f8f6cdf3d359113b40c43ad5447b9/docs/spec/README.md#scenarios)
+---
 
-## 桌面验证
+## 初版剩余基础功能计划
 
-Linux x86-64 先用现有 Wine 建立对照，记录发行版、Wine 版本、窗口与音频驱动。macOS 首批验证 Apple Silicon，记录系统版本、Wine 构建架构、Rosetta 可用性与图形后端。在各自环境分别启动 32 位与 64 位测试 PE，然后用同一组游戏验证汉化 DLL、显示、音频、输入与存读档。Unity 样本须完成 D3D11 场景切换。Windows 启动器拉起子进程后，检查游戏退出与再次启动。
+按对首版可用性的影响分为 5 个部分，优先落地第 1、2 部分，再推进第 3–5 部分。
 
-将通过的宿主架构、系统版本和游戏样本分别登记。Linux AArch64 另行验证原生 Wine 与 FEX，macOS 后续版本独立验证翻译器。桌面验收可以与 Android 原型并行开展。桌面专属代码随首个可运行的宿主入口加入仓库。
+### 1. 输入与触控交互
 
-## Android 阶段 0　执行与显示原型
+**现状。** 协议（`umeshu_protocol.h`）与 Wine 桥接（`wineandroid.drv/umeshu_bridge.c`）已具备左/中/右键和滚轮事件通道，但 `UmeshuSurfaceView.onTouchEvent` 硬编码仅发送左键；`GameSettings.touch_mode` 虽已进入 `LaunchPlan.presentation`，视图层尚未消费；软键盘与 IME 文本输入缺失；`fast_forward_mode` 尚未进入 `LaunchPlan` 与悬浮控制栏。
 
-**执行试验。** 首批测试覆盖骁龙 8 Gen 2、8 Gen 3 和至少两个品牌，记录 SoC、Adreno 型号、Vulkan 驱动、系统 API 级别、页大小、NDK、Wine 与 FEX 版本及实际加载的模块。先验证 NDK 构建的 Wine Unix 加载器与 wineserver 能在 APK 环境启动，再分别运行输出可核对结果的 x86 和 x64 控制台 PE，检查子进程及所需宿主库的装载。区分启动失败、模块位数错误和翻译异常。
+**待实现项：**
+- **右键、滚轮与触控板模式**：在 `UmeshuSurfaceView` 补齐常用触控手势（如双指轻点右键、双指滑动滚轮）以及 `touch_mode = trackpad` 相对光标模式，并支持通过 `LiveSettingsPatch` 运行期切换 `direct` / `trackpad`。
+- **软键盘与 IME 文本输入**：在 `UmeshuSurfaceView` 实现 `onCreateInputConnection` 与软键盘显隐入口；在 `umeshu-protocol` 中新增 Unicode/IME 文本输入消息（不兼容变更时递增 `PROTOCOL_VERSION`），在 `wineandroid.drv` 注入对应键盘/字符输入，并补齐常用修饰键与功能键映射。
+- **视觉小说快进快捷键（`fast_forward_mode`）**：将 `fast_forward_mode`（`hold` / `toggle`）透传至 `LaunchPlan.presentation`，在游戏界面/悬浮栏提供快进触发控件（默认映射 Ctrl 或可配置按键），并支持运行期切换触发模式。
 
-**显示试验。** 宿主创建一个 SurfaceView。由独立原生进程取得生产端，分别用 GDI 所需的 CPU 缓冲接口和 Vulkan 交换链显示有序号的色块。验证触点与画面坐标、生产者切换、旋转后重建、后台恢复及旧代停止提交。API 34 及以上验证 Binder 建连与原生窗口传递；Android 13 单独记录可用方法。如果窗口交付失败，先查明是连接、窗口有效期还是驱动所致，再用共享缓冲实验比较。仅在同进程显示的色块不能验收跨进程呈现。
+**通过依据：**
+- 在 GDI 探针与真实 32 位视觉小说中，可稳定触发右键打开菜单、滚轮翻看历史对话，并可在触控直点与触控板模式间热切换；
+- 在游戏命名或存档备注框中呼出系统输入法并输入 ASCII 与中文/日文字符，游戏内正确显示；
+- `hold` 模式下松手即停、`toggle` 模式下点击启停快进，切后台或退出会话时自动释放按住的按键状态。
 
-**通过条件。** 两代目标机均有两种 PE 的输出、绘图进程身份和两种生产者的可见图像记录。标明测试覆盖的 Android 版本、Vulkan 驱动及组合限制。驱动缺失必要特性时，以同一示例比较 Turnip。
+---
 
-## Android 阶段 1　两款游戏
+### 2. 前后台生命周期与音频焦点
 
-先接入 32 位 GDI 或 DirectDraw 视觉小说。完成游戏导入、prefix 准备、窗口移交、汉化 DLL 加载、点击推进、语音播放和存读档。静止文本期间记录脏区和实际提交次数，重建窗口后确认文字与背景完整。
+**现状。** `UmeshuGameActivity.onPause` 仅通知 `wineandroid.drv` 收到 `UMESHU_LIFECYCLE_PREPARE_BACKGROUND`，后者只将 `foreground = FALSE` 并递增 `input_epoch`；Android 宿主未申请/监听 `AudioManager` 音频焦点，`wineaaudio.drv` 也未接入 `UMESHU_HOST_SOCKET`（协议中的 `UMESHU_ROLE_WINEAAUDIO_DRV` 尚未启用）。
 
-再以 64 位 Unity 游戏验证 DXVK。先通过 Win32 Vulkan 示例验证 Wine 的 Android 表面适配，再加载 D3D11 游戏，核对实际使用的 DXVK 模块架构、驱动、纹理格式和显示模式。测试启动器、模态窗口、场景切换、连续触控及音频焦点变化。
+**待实现项：**
+- **音频焦点与后台暂停音频**：在 Android 宿主侧接入 `AudioManager` 音频焦点请求与丢失/恢复回调；让 `wineaaudio.drv`（含 MIDI 渲染流）连接 `UMESHU_HOST_SOCKET`（`UMESHU_ROLE_WINEAAUDIO_DRV`）或响应宿主生命周期/焦点状态，在切后台、来电或失去音频焦点时暂停 AAudio 输出，返回前台并重获焦点后无缝恢复，避免爆音或卡死。
+- **后台降载 / 暂停游戏工作**：评估并补齐切后台时向目标窗口发送失焦状态及可选的渲染/主循环节流或挂起机制，防止游戏在后台持续空转耗电；恢复前台后重建 Surface 并恢复输入与呈现。
 
-里程碑 1A：打通 Wine 显示与触控闭环（wineandroid.drv ↔ UmeshuSurfaceView）
-在 upstream/wine/patches/ 编写 0003-wineandroid-umeshu-surface-bridge.patch：让独立运行的 Wine 进程（无 JavaVM）通过 Umeshu 控制 socket + Binder AParcel（ANativeWindow）连接宿主 UmeshuSurfaceView，把 Win32 窗口 GDI 画面直接提交到 ANativeWindow，并把宿主传来的 UMESHU_MSG_INPUT_EVENT 注入 Wine 鼠标/点击事件。
-在 tests/ 新增一个极简 Win32 GDI 窗口探针（tests/gdi-probe/），先脱离版权游戏验证「真机上 Wine Win32 窗口 → 出图到 UmeshuSurfaceView → 点击响应 → 旋转/后台恢复」。
-里程碑 1B：接入 umeshu-profile + 游戏会话管理 + cnc-ddraw + 字体/音频
-把 Rust umeshu-profile 通过 JNI 暴露给 :umeshu，实现游戏目录扫描、PE 位数/引擎/汉化 DLL 识别、PrefixManager 与 GameSession 启动监管（含异常退出清理和重开）。
-在 apps/mobile 加上选择/导入游戏目录并启动的最小界面，补齐中文字体映射、cnc-ddraw（GDI 后端）和 Wine Android 音频输出。
-里程碑 1C：64 位 Unity + DXVK（Vulkan）
-补齐 wineandroid.drv Vulkan surface 桥接（vkCreateAndroidSurfaceKHR 走同一 ANativeWindow）与 DXVK 打包，跑通 64 位 Unity 游戏。
+**通过依据：**
+- 播放语音与 BGM 期间按 Home 切后台、锁屏或被其他媒体应用抢占焦点时，声音在可感知延迟内静音/暂停；返回游戏后音频与画面正常续播、无爆音和死锁；
+- 切后台静止 1 分钟内无多余帧提交，后台 CPU 占用明显下降，恢复前台后可继续正常交互与存读档。
 
-**通过条件。** 两款游戏均从 Android 测试应用进入同一个游戏视图，能按正确坐标交互，切至后台再返回后能继续操作。记录一次游戏子进程异常退出后的资源释放与再次启动。保存样本版本、补丁版本和日志，供后续对照。
+---
 
-## Android 阶段 2　测量与节能
+### 3. 已声明配置项落地
 
-使用同一游戏存档、分辨率、亮度、音量和温度起点，分别测静止阅读、自动播放含语音的文本、Unity 持续动画及后台恢复。对同一时长的场景重复测量；固定其他条件，每次只改变一项设置。
+**现状。** `GameSettings` 与 `SettingsSchema` 中已声明多项基础设置，但部分字段仅停留在规划或序列化层，尚未在执行器与呈现层闭环生效。
+
+**待实现项：**
+- **光盘镜像挂载（`disc_images`）**：在 `umeshu-launch`、`PrefixManager`（Android）与 `umeshu-cli`（桌面）中实现 `disc_images` 消费方案，为需要检测光盘的视觉小说在 prefix 内建立可访问的虚拟光驱目录/盘符映射与注册表驱动器类型声明（绝不修改 `gameDir`）。
+- **屏幕方向控制（`orientation`）**：在 `UmeshuGameActivity` 与 `LiveSettingsPatch` 中消费 `LaunchPlan.presentation.orientation`（`auto` / `landscape` / `portrait`），启动时设置并支持运行期热切换 `requestedOrientation`。
+- **非 Turnip 路径的帧率限制与屏幕刷新率请求**：
+  - 修复 `umeshu-launch` 中 [dxvk.rs](../crates/umeshu-launch/src/graphics/dxvk.rs) 仅在 `use_turnip == true` 时应用 `frame_rate_cap` 的限制：在 Android 系统 Vulkan（`turnip=off`）及 Linux / macOS 桌面端，根据 `frame_rate_cap` 正确写入 `dxvk.conf`（`d3d9.maxFrameRate` / `dxgi.maxFrameRate`）；评估为纯 GDI 通路补齐帧率上限。
+  - 在 Android 呈现层按 `frame_rate_cap` 与面板能力接入 `ANativeWindow_setFrameRate`，验证面板刷新率随目标帧率降低的实际效果。
+- **超分辨率滤镜（`upscaler`）**：保持接口预留，待阶段 2 实测画质与功耗收益后再决定具体引入的滤镜类型（如轻量空间锐化/双边上采样）。
+
+**通过依据：**
+- `umeshu-launch` 单元测试覆盖 `disc_images` 规划与非 Turnip / 桌面端 `dxvk.conf` 帧率写入；
+- 真机上切换 `orientation` 立即按指定方向锁定，且 Surface 重建后画面与触控坐标准确；
+- 在需要光盘检查的视觉小说样本上挂载镜像后可通过校验进入游戏；在系统 Vulkan / 桌面 DXVK 样本上 `frame_rate_cap = 30/60` 实际生效。
+
+---
+
+### 4. 多窗口边界与桌面端适配
+
+**现状。** `wineandroid.drv` 当前采用单主窗口切换模型（`primary` 随焦点切换）；桌面端 `umeshu-backend` 已打通探测、规划、准备、启动与 NDJSON 控制，但部分显示配置与平台后端尚未完全落地和验证。
+
+**待实现项：**
+- **多窗口与复杂弹窗兼容**：收集使用启动器移交主窗口、独立工具栏、保存确认弹窗或双窗口渲染的样本，完善 `umeshu_bridge.c` 对模态弹窗焦点归属、尺寸变化与关闭回退的处理，按需评估小弹窗叠层呈现。
+- **桌面端虚拟桌面配置落地**：在 `umeshu-launch` / `umeshu-cli` 中，当桌面平台显式设置了 `virtual_desktop` 时将其转换为 Wine 虚拟桌面参数或注册表项，避免该配置在桌面端静默失效。
+- **macOS 与 Linux AArch64 平台适配**：
+  - **macOS（Apple Silicon）**：完成基于 Rosetta + x86-64 WoW64 Wine 构建的启动器验证，梳理 32 位视觉小说（GDI / `cnc-ddraw`）与 64 位 Unity（DXVK + MoltenVK 特性匹配）的可用组合与限制。
+  - **Linux AArch64**：在原生 ARM64 发行版上验证 Wine + FEX（WoW64 / ARM64EC）链路并补齐 `umeshu-cli` 对应探测与暂存逻辑。
+
+**通过依据：**
+- 启动器拉起子进程、弹窗确认及关闭后，主游戏窗口恢复显示且触控/键盘焦点不丢失；
+- Linux x86-64 与 macOS Apple Silicon 分别用 `umeshu-backend` 跑通 32 位汉化视觉小说与 64 位 Unity D3D11 样本，完成显示、音频、输入、存读档与二次启动，并将宿主系统、Wine/驱动版本和样本结果归档记录。
+
+---
+
+### 5. 兼容规则扩展与首版验收
+
+**现状。** `umeshu-profile` 目前仅有 7 类引擎的通用启发式识别；`umeshu-sync` 与裁剪版 FFmpeg / `umeshu-media` 已合入代码并进入构建，但跨机型、跨系统版本及阶段 2 量化能耗对照仍待补齐。
+
+**待实现项：**
+- **按游戏 / 补丁版本的规则覆盖机制**：在 `umeshu-profile` 或 `umeshu-launch` 中设计轻量、声明式的按游戏指纹/补丁特征覆盖规则层（覆盖编码、DLL 顺序、图形通路、字体或特定环境变量），优先解决真实样本中与通用引擎规则冲突的个案，不把一次性特判硬编码到 Android 执行器中。
+- **跨设备与系统版本兼容矩阵**：按目标范围完成多品牌骁龙 8 Gen 2、8 Gen 3 以及 Android 13（API 33）与 Android 14+（API 34+）的真机验证，记录 SoC、Adreno 型号、内核页大小、系统 Vulkan vs Turnip 能力差异及 Surface 交付方式（AParcel / Java Surface / 共享 AHB 回退）。
+- **新近合入核心子系统的真机回归**：在真实视觉小说（含 OP/ED 影片、语音、MIDI）和 64 位 Unity 游戏上专项验证 `umeshu-sync`（对比 `UMESHU_SYNC=1` 与 `UMESHU_SYNC=0` 的稳定性与退出清理）以及 FFmpeg / `umeshu-media` 解码与色彩转换。
+
+**通过依据：**
+- 至少覆盖 2 个以上品牌的骁龙 8 Gen 2 / 8 Gen 3 设备及 Android 13 样本，保留导出的 `collect-device` 报告、会话日志与异常退出重开记录；
+- `umeshu-sync` 开启状态下多款样本长时间运行与异常终止无死锁、无句柄泄漏，对比关闭状态有可复现的同步开销下降或持平表现。
+
+---
+
+## Android 阶段 2：测量与节能
+
+使用同一游戏存档、分辨率、亮度、音量和温度起点，分别测量静止阅读、自动播放含语音文本、Unity 持续动画及后台恢复。对同一时长场景重复测量；固定其余变量，每次只改变一项开关。
 
 | 要判断的问题 | 记录方法与取舍 |
 | --- | --- |
-| 省了多少电 | 记录整机平均功率或固定时长耗能、测量来源与重复测量的波动；优先使用功率计或设备支持的电量计。CPU 占用只用于定位原因 |
-| 少做了哪些工作 | 用 Perfetto 与帧计数比较绘制次数、队列提交次数、CPU 唤醒以及可获得的 GPU 活跃时间，同时记录实际刷新率 |
-| 游戏体验是否受影响 | 比较帧间隔中位数与 P95、触摸到首个画面变化的延迟，检查语音连续性、动画节奏与热降频 |
+| 省了多少电 | 记录整机平均功率或固定时长耗能、测量来源与重复波动；优先使用功率计或设备电量计，CPU 占用仅用于定位原因 |
+| 少做了哪些工作 | 用 Perfetto 与帧计数比较绘制次数、队列提交次数、CPU 唤醒、GPU 活跃时间以及面板实际刷新率 |
+| 游戏体验是否受影响 | 比较帧间隔中位数与 P95、触摸到首个画面变化的延迟，人工核验语音连续性、动画节奏与热降频 |
 
-先测 GDI 脏区、DXVK 帧率限制和刷新率请求。观察到明显轮询或同步开销后再启用对应实验。仅在耗能改善超过测量波动、帧时序与交互符合该样本要求时采用新设置。共享缓冲、帧摘要、超分和用户态 ntsync 分别与首版配置比较；记录改善、退化和适用游戏。
+优先验证 GDI 脏区、DXVK 帧率限制、屏幕刷新率请求（`ANativeWindow_setFrameRate`）与用户态同步（`umeshu-sync`）。仅在耗能改善超过测量波动、且帧时序与交互满足样本要求时设为默认策略；超分辨率、帧摘要和 ADPF 等进阶项均以实测数据决定是否引入。
 
-## 三端兼容性与 LunaBox 接入
+## 三端回归与管理器接入
 
-扩大带汉化补丁的视觉小说与轻量 Unity 样本集，按失败样本补充字体映射、IME、影片解码与按游戏覆盖的配置规则。向 LunaBox 提供启动、暂停、恢复、退出及存档目录接口，每次升级使用各端通过验收的样本回归测试。Android 按 SoC、系统及驱动组合扩充设备清单。
+面向 LunaBox（Android AAR / Flutter 插件与桌面 `umeshu-backend`）及第三方 Android 管理器（独立插件 APK），每次发布或升级上游组件版本前须执行：
+
+1. `python3 tools/verify.py host` 全部通过（含 `wine_prune.py verify`、全工作区 clippy 与 C ABI / 协议单测）；
+2. Linux x86-64 与 macOS Apple Silicon 使用 `verify.py wine` 及 `umeshu-backend` 回归 32 位视觉小说与 64 位 Unity 样本；
+3. Android 在登记设备清单上完成单包 AAR / 插件 APK 的冷启动解压、导入、启动、实时调参（缩放/帧率/触控/方向）、前后台切换与异常退出恢复回归。

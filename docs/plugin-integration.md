@@ -8,13 +8,13 @@
 | 第三方 Android 管理器安装插件 APK | 通过包管理器发现服务，以 AIDL 查询和控制，通过 Activity 启动游戏 | 插件导出 AAR 的游戏 Activity，持有自己的 prefix 和日志 |
 | LunaBox 桌面端调用 `umeshu-backend` | 执行本机程序，使用 JSON 查询，使用逐行 JSON（NDJSON）控制进程 | Wine 提供桌面窗口，管理器指定游戏目录和 prefix 根目录 |
 
-Android CI 将单一全量运行时模块归入 `umeshu-aar-arm64-v8a`（对应唯一 Maven 产物 `io.umeshu:umeshu-runtime`），将自包含独立插件和移动示例分别归入 `umeshu-plugin-apk-arm64-v8a` 和 `umeshu-mobile-arm64-v8a`。两个 APK 归档各带一份 debug 包内容清单，供管理器核对组件。
+Android CI 将单一全量运行时模块归入 `umeshu-aar-arm64-v8a`（对应唯一 Maven 产物 `io.umeshu:umeshu-runtime`），将自包含独立插件和移动示例分别归入 `umeshu-plugin-apk-arm64-v8a` 和 `umeshu-mobile-arm64-v8a`。GitHub Release 同时发布 `umeshu-maven-repo-<tag>.tar.gz`、`umeshu-runtime-<tag>.aar`、独立插件与示例 APK、桌面端 `umeshu-desktop-linux-x86_64-*.tar.gz` / `umeshu-desktop-macos-arm64-*.tar.gz` 以及 `SHA256SUMS.txt`；两个 APK 归档各带一份包内容清单，供管理器核对组件。
 
-**Android 开箱即用的单包结构。** 系统对可写目录中的本机可执行文件施加执行限制。单一 AAR（`io.umeshu:umeshu-runtime`）在 `jni/arm64-v8a/` 中内置宿主 Rust 库、JNI、`libumeshu_vk_loader.so`、Turnip（`libvulkan_freedreno.so`）以及 Wine 的 `libwine_unix.so`、`libwineserver.so`、`libwine_*.so`、FreeType 与 FFmpeg，随 APK 安装到 `applicationInfo.nativeLibraryDir`。同时在 `assets/runtime/umeshu-runtime-bundle.zip` 中内置 Wine PE、FEX（x86/x64）、DXVK（x32/x64）、cnc-ddraw 和 MIDI 音色库。首次调用 `backendInfo()`、`deviceCaps()` 或启动游戏时，运行时自动按版本戳将内嵌归档原子解压到 `wineDir`、`fexDir` 和 `runtimeDir`，宿主管理器无需自行下载或拼装组件；如需替换单个组件（例如自定义 Turnip 驱动），仍可通过 `rt.components` 覆盖安装。
+**Android 开箱即用的单包结构。** 系统对可写目录中的本机可执行文件施加执行限制。单一 AAR（`io.umeshu:umeshu-runtime`）在 `jni/arm64-v8a/` 中内置 5 个 Rust 原生库（`libumeshu_host.so`、`libumeshu_audio.so`、`libumeshu_midi.so`、`libumeshu_media.so`、`libumeshu_sync.so`）、JNI（`libumeshu_android_jni.so`）、`libumeshu_vk_loader.so`、Turnip（`libvulkan_freedreno.so`）以及 Wine 的 `libwine_unix.so`、`libwineserver.so`、`libwine_*.so`、FreeType 与裁剪版 FFmpeg，随 APK 安装到 `applicationInfo.nativeLibraryDir`。同时在 `assets/runtime/` 中内置 `umeshu-runtime-bundle.zip` 与 `umeshu-runtime-bundle.json`（含 Wine PE、FEX x86/x64、DXVK x32/x64、cnc-ddraw 和 `TimGM6mb.sf2` MIDI 音色库）。首次调用 `backendInfo()`、`deviceCaps()` 或启动游戏时，运行时自动按版本戳将内嵌归档原子解压到 `wineDir`、`fexDir` 和 `runtimeDir`，宿主管理器无需自行下载或拼装组件；如需替换单个组件（例如自定义 Turnip 驱动或音色库），仍可通过 `rt.components` 覆盖安装。
 
 ## 1. Android AAR 嵌入接入（LunaBox 手机端）
 
-在 Umeshu 的 `android/` 目录执行下列命令，将单一全量 release AAR 发布到本机 Maven 仓库。发布前按 CI 的步骤准备 `:umeshu` 的原生库与 `target/runtime-bundle/`。消费方在 Gradle 设置的 `dependencyResolutionManagement.repositories` 中加入 `mavenLocal()`。
+在 Umeshu 的 `android/` 目录执行下列命令，将单一全量 release AAR 发布到本机 Maven 仓库（默认版本 `0.1.0`，可用 `-PumeshuVersion=<ver>` 指定）。发布前按 CI 的步骤准备 `:umeshu` 的原生库与 `target/runtime-bundle/`。消费方在 Gradle 设置的 `dependencyResolutionManagement.repositories` 中加入 `mavenLocal()`。
 
 ```sh
 ./gradlew :umeshu:publishToMavenLocal
@@ -49,7 +49,7 @@ android {
 
 将 `android:extractNativeLibs="true"` 设在宿主清单的 `<application>` 上，使系统在安装时提取原生库，供 Wine 按文件名启动加载器和 wineserver。
 
-**使用全屏 Activity。** AAR 提供 `io.umeshu.runtime.ui.UmeshuGameActivity`，其清单默认仅允许宿主应用启动该窗口。宿主可在 `Application.onCreate` 中调用 `UmeshuSessions.configure` 设置组件和 prefix 目录。首次调用 `runtime(context)` 时创建进程共享的运行时，组件安装也使用该实例。
+**使用全屏 Activity。** AAR 提供 `io.umeshu.runtime.ui.UmeshuGameActivity`（默认保持屏幕常亮并适配全面屏刘海区域），其清单默认仅允许宿主应用启动该窗口。宿主可在 `Application.onCreate` 中调用 `UmeshuSessions.configure` 设置组件和 prefix 目录。首次调用 `runtime(context)` 时创建进程共享的运行时，组件安装也使用该实例。
 
 ```kotlin
 UmeshuSessions.configure { app ->
@@ -110,7 +110,7 @@ fun updateDisplay(handle: GameHandle) =
     handle.updateLiveSettings(LiveSettingsPatch(frameRateCap = 45, scaling = ScalingMode.INTEGER))
 ```
 
-`applyOverrides` 会验证合并后的计划。`launch` 异步准备 prefix 并返回句柄。管理器通过 `UmeshuHooks.onLifecycle`、`onFrame` 和 `onExit` 更新界面。实时帧率取决于计划中的控制文件，界面应检查 `updateLiveSettings` 返回的 `Result`。用户退出时调用 `handle.stop()`。管理器释放运行时实例时调用 `rt.close()`。
+`applyOverrides` 会验证合并后的计划。`launch` 异步准备 prefix 并返回句柄。管理器通过 `UmeshuHooks`（支持 `onDetected`、`beforePrefixInit`、`afterPrefixInit`、`beforeLaunch`、`afterLaunch`、`onLifecycle`、`onFrame`、`onExit`）介入准备流程并更新界面。`LiveSettingsPatch` 当前支持运行期热调整 `scaling`（`fit` / `integer` / `stretch`）与 `frameRateCap`（取决于计划中的控制文件，当前 DXVK + Turnip 路径默认支持），界面应检查 `updateLiveSettings` 返回的 `Result`。用户退出时调用 `handle.stop()`。旧版配置可通过 `rt.migrateLegacyProfile(json)` 迁移。管理器释放运行时实例时调用 `rt.close()`。
 
 **Prefix 管理。** `rt.prefixes.listPrefixes()` 返回各 prefix 的标识、初始化状态和大小。`getPrefix(id)` 查看单项，`discoverSaveDirs(id)` 返回可供备份的存档目录，`listLogDirs()` 枚举日志。游戏退出并备份存档后，`resetPrefix(id).getOrThrow()` 清空内容并保留空目录供下次启动初始化。`deletePrefix(id).getOrThrow()` 删除整个目录。这些方法均属于 `rt.prefixes`。
 
@@ -178,6 +178,8 @@ val bound = context.bindService(bindIntent, connection, Context.BIND_AUTO_CREATE
 | 控制会话 | `getActiveSessionJson()`、`updateLiveSettingsJson(sessionId, patchJson)`、`stopSessionJson(sessionId)` |
 | 订阅事件 | `registerCallback(cb)`、`unregisterCallback(cb)` |
 
+组件接口接受的可覆盖 `componentKind` 标识为 `wine-pe`、`fex-wow64`、`fex-arm64ec`、`dxvk-x86`、`dxvk-x64`、`cnc-ddraw`、`turnip` 和 `midi-soundfont`；随 APK 打包的 `wine-unix` 与 `vk-loader` 不允许通过接口替换或移除（返回 `unsupported` 错误）。
+
 **从服务切换到游戏窗口。** 插件在自己的清单中导出 AAR 提供的游戏 Activity，供第三方管理器通过 `io.umeshu.action.LAUNCH_GAME` 启动。启动前的修改使用声明式 `LaunchOverrides`。例如，`{"schema_version":1,"prefix_id":"novel-jp","scaling":"fit","frame_rate_cap":60}` 指定 prefix、缩放与初始帧率。`extra_args` 是参数数组，`env_overrides` 与 `dll_overrides` 是字符串映射。下例在规划阶段应用修改，将最终计划交给 Activity，避免重复追加参数。示例中的 `launcher` 使用 `ActivityResultContracts.StartActivityForResult()` 注册。
 
 ```kotlin
@@ -213,13 +215,13 @@ launcher.launch(launch)
 | `io.umeshu.extra.RESULT_LOG_DIR` | 字符串，记录日志目录，可能为空 |
 | `io.umeshu.extra.RESULT_SUMMARY` | 字符串，供界面展示会话摘要 |
 
-Activity 完成时，结果 Intent 同时带有 `io.umeshu.extra.SESSION_ID`。管理器可用该标识将 Activity 结果与 `onExit` 回调归入同一会话，并在收到任一退出报告时更新界面。
+Activity 完成时，结果 Intent 同时带有 `io.umeshu.extra.SESSION_ID` 与 `io.umeshu.extra.TITLE`。管理器可用该标识将 Activity 结果与 `onExit` 回调归入同一会话，并在收到任一退出报告时更新界面。
 
 **存储边界。** `GAME_DIR`、组件文件与 ZIP 参数均为插件进程能读取的文件系统名称。管理器应使用双方均获准访问的游戏目录，或经导入将游戏放入插件可访问的位置。管理器自己的私有目录以及仅向管理器授权的 SAF URI 均只在管理器的访问范围内。prefix 保留在插件私有 `filesDir` 下，以支持 Wine 使用的 POSIX 符号链接。管理器通过服务操作 prefix。读取结果中标识的日志仍需相应的文件访问权限。
 
 ## 3. 桌面端后端插件接入（LunaBox 桌面端 · Linux 与 macOS）
 
-在目标宿主上执行 `cargo build --release -p umeshu-cli`，生成 `target/release/umeshu-backend`。管理器启动适合本机架构的程序，通过 `info` 检查 `backend_id`、`protocol_version`、`ready` 和 `missing_components`。`ready` 表示找到可执行的 Wine 与 wineserver。游戏位数与图形能力还取决于所用 Wine 构建和宿主。工具可通过 `--wine`、`--wineserver`、`--runtime-dir` 指定，也可使用 `UMESHU_WINE`、`WINESERVER`、`UMESHU_RUNTIME_DIR`。Wine 探测还支持 `WINELOADER` 和 `PATH`，macOS 另检查常见 Wine 应用目录。
+在目标宿主上执行 `cargo build --release -p umeshu-cli`，生成 `target/release/umeshu-backend`（也可直接下载 GitHub Release 中的 `umeshu-desktop-linux-x86_64-*.tar.gz` 或 `umeshu-desktop-macos-arm64-*.tar.gz`）。管理器启动适合本机架构的程序，通过 `info` 检查 `backend_id`、`protocol_version`、`ready` 和 `missing_components`。`ready` 表示找到可执行的 Wine 与 wineserver。游戏位数与图形能力还取决于所用 Wine 构建和宿主。工具可通过 `--wine`、`--wineserver`、`--runtime-dir` 指定，也可使用 `UMESHU_WINE`、`WINESERVER`、`UMESHU_RUNTIME_DIR`。Wine 探测还支持 `WINELOADER` 和 `PATH`，macOS 另检查常见 Wine 应用目录。CLI 调用出错时在 stderr 输出 JSON 错误（`{"error":{"code":"usage_error"|"runtime_error","message":"..."}}`），退出码 `2` 表示参数错误、`1` 表示运行时错误。
 
 | CLI 命令与必需参数 | 输出与用途 |
 | --- | --- |
@@ -321,4 +323,4 @@ func QueryCaps(ctx context.Context, bin string) (json.RawMessage, error) {
 }
 ```
 
-`serve` 接受 `info`、`caps`、`schema`、`detect`、`plan`、`validate`、`prefix.list`、`prefix.info`、`prefix.saves`、`prefix.reset`、`prefix.delete` 和 `live.set_fps`。`detect` 使用 `params.game_dir`。`plan` 可接收 `facts`、`settings`、`caps`、`overrides` 对象。`validate` 和 `live.set_fps` 接受 `plan` 或 `plan_file`。后者还需要 `fps` 以及请求中或服务启动时指定的 `prefix_root`。准备和启动游戏分别创建 `prepare` 和 `launch` 子进程。停止指令发给所属 `launch` 进程的 stdin。
+`serve` 接受 `info`、`caps`、`schema`、`detect`、`plan`、`validate`、`prefix.list`、`prefix.info`、`prefix.saves`、`prefix.reset`、`prefix.delete` 和 `live.set_fps`。`detect` 使用 `params.game_dir`。`plan` 可接收 `game_dir`、`facts`、`settings`、`caps`、`overrides` 对象（或对应 `*_file` 路径）。`prefix.*` 单项操作接受 `id` 或 `prefix_id`。`validate` 和 `live.set_fps` 接受 `plan` 或 `plan_file`。后者还需要 `fps` 以及请求中或服务启动时指定的 `prefix_root`；仅当计划中的 `live_controls.supports_live_fps` 为 `true` 时生效（当前桌面默认非 Turnip 计划会返回 `control_error` / `request_error`）。准备和启动游戏分别创建 `prepare` 和 `launch` 子进程。停止指令发给所属 `launch` 进程的 stdin。

@@ -1,76 +1,92 @@
 # Umeshu 运行时设计
 
-Umeshu 面向 Android、Linux 和 macOS，目标是从游戏目录启动带汉化 DLL 的 32 位视觉小说和使用 D3D11 的 64 位轻量 Unity 游戏。LunaBox 负责游戏库和元数据，Umeshu 管理启动配置、会话和存档。
+Umeshu 面向 Android、Linux 和 macOS，目标是从游戏目录启动带汉化 DLL 的 32 位视觉小说和使用 D3D11 的 64 位轻量 Unity 游戏。游戏管理器（如 LunaBox）负责游戏库、界面与元数据，Umeshu 负责识别游戏、生成启动方案、管理 prefix、监管会话并呈现画面。
 
 ## 各平台的执行环境
 
-| 首批验证环境 | 执行 Windows 程序 | 窗口与图形 |
+| 目标环境 | 执行 Windows 程序 | 窗口与图形 |
 | --- | --- | --- |
-| Android，ARM64 骁龙与 Adreno | Wine 的 Unix 侧面向 Bionic；两种位数分别接入 FEX | 单个 SurfaceView；GDI 使用窗口缓冲，D3D 使用 DXVK，按 Vulkan 特性与格式选择驱动 |
-| Linux，x86-64 | 使用发行版 Wine 与 WoW64，x86 指令由处理器执行 | 复用 Wine 的 Wayland 或 X11 驱动，先验证 GDI，再验证 DXVK 与系统 Vulkan |
-| Linux，AArch64，后续验证 | 评估原生 Wine 与 FEX 的 WoW64、ARM64EC 模块；Unix 库采用目标发行版的 ABI | 沿用 Linux 窗口驱动，按设备验证 Vulkan |
-| macOS，Apple Silicon | 在支持 Rosetta 的系统上先验证面向 x86-64 macOS 的 Wine 构建；32 位 PE 另需该构建支持 WoW64 | 从 Wine 的 macOS 窗口驱动与 CoreAudio 起步；Unity 的 D3D11 后端单独选型，DXVK 与 MoltenVK 的特性匹配列入试验 |
+| Android，ARM64 骁龙与 Adreno | Wine Unix 侧面向 Bionic；32 位经新式 WoW64 + FEX，64 位经 ARM64EC + FEX | 单个 `SurfaceView`；GDI / `cnc-ddraw` 走共享内存脏区呈现，D3D9 / D3D11 经 DXVK + `libumeshu_vk_loader.so` 走 Turnip 或系统 Vulkan 交换链 |
+| Linux，x86-64 | 复用宿主 Wine 与 WoW64，通过 `umeshu-backend` 规划与监管 | 复用 Wine 的 Wayland / X11 驱动，支持 GDI、`cnc-ddraw` 与 DXVK + 系统 Vulkan |
+| Linux，AArch64（后续验证） | 原生 Wine 与 FEX（WoW64 / ARM64EC）；Unix 库采用目标发行版 ABI | 沿用 Linux 窗口驱动，按设备验证 Vulkan |
+| macOS，Apple Silicon（验证中） | 在支持 Rosetta 的系统上配合 x86-64 WoW64 Wine 构建，通过 `umeshu-backend` 启动 | 从 Wine 的 macOS 窗口驱动与 CoreAudio 起步；Unity 的 D3D11 后端需结合 DXVK 与 MoltenVK 特性匹配验证 |
 
-Rosetta 翻译 Intel Mac 程序，Windows PE 的装载和 Win32 API 仍由 Wine 提供。Apple 公布自 macOS 28 起，仅为部分依赖 Intel 框架的旧游戏保留 Rosetta 功能，因此该方案用于限定系统版本的验证。面向后续系统的 Wine 与翻译器组合作为独立研究项。MoltenVK 将一部分 Vulkan 接口映射到 Metal，验证时需核对所选 DXVK 版本的必要特性。[Apple 的 Rosetta 支持范围](https://support.apple.com/en-us/102527) · [MoltenVK 项目说明](https://github.com/KhronosGroup/MoltenVK)
+Rosetta 翻译 Intel Mac 程序，Windows PE 的装载和 Win32 API 仍由 Wine 提供。Apple 公布自 macOS 28 起仅为部分依赖 Intel 框架的旧游戏保留 Rosetta 功能，因此该方案面向限定系统版本，后续系统的 Wine 与翻译器组合作为独立研究项。MoltenVK 将一部分 Vulkan 接口映射到 Metal，验证时需核对所选 DXVK 版本的必要特性。[Apple 的 Rosetta 支持范围](https://support.apple.com/en-us/102527) · [MoltenVK 项目说明](https://github.com/KhronosGroup/MoltenVK)
 
-**共享范围。** 游戏识别和汉化规则描述主程序、PE 位数、DLL 加载顺序、编码及字体。宿主再结合 CPU、Wine 构建和设备能力选择执行与图形后端。FEX 内存序选项仅用于启用 FEX 的会话，Turnip 选项属于 Android 驱动选择。每个平台独立管理 Wine prefix 和本机依赖，共用游戏样本及存读档验收方法。桌面首版使用 Wine 自身的游戏窗口；Android 的 Surface、Binder 与生命周期由 Android 宿主负责。
+**共享范围与配置分层。** 与平台无关的识别和启动计算全部放在 Rust 侧，桌面与 Android 复用同一套规则：
+- `umeshu-profile` 扫描游戏目录，输出带 `schema_version` 的只读 `GameFacts`（主程序与候选列表、PE 位数、引擎家族、编码、推荐图形通路、代理 DLL、随包字体、既有图形配置与光盘镜像候选），并定义可序列化的用户设置 `GameSettings`（含旧版配置迁移）。
+- `umeshu-launch` 将 `GameFacts`、`GameSettings` 与宿主探测的 `DeviceCaps` 合并为确定性的 `LaunchPlan`（含命令参数、环境变量、`prefix_env_paths`、暂存文件、写入配置、注册表项、显示与呈现参数、运行期控制通道与告警），并提供 `validate_plan` 与供管理器渲染界面的 `SettingsSchema`。
+- 各平台执行器（Android 侧 `PrefixManager` / `GameSession`，桌面侧 `umeshu-cli`）仅按 `LaunchPlan` 落地文件、注册表与进程，不再分散硬编码图形或引擎分支，也绝不向游戏目录 `gameDir` 写回生成配置。FEX 内存序、Turnip 参数等仅在对应平台和架构生效；每个平台独立管理 Wine prefix 和本机依赖。
 
-## Android 原生构建与设备范围
+## Android 原生构建、打包与设备范围
 
-Bionic 提供 Android 的 C 库和动态链接器。为了把 Wine 作为 APK 的原生组件运行，先以固定版本 Wine 的 Android 支持为起点，用 NDK 构建并验证 ARM64 Unix 加载器、wineserver、驱动及其宿主侧依赖。遇到缺失接口或装载差异时，先查可复用的 Android 补丁，再将实际需要的修改按组件保存。FEX 的 Windows DLL 与 DXVK 的 PE DLL 分别使用 Windows 目标工具链。Linux 和 macOS 各自使用本机的系统库及装载器。另一种 Android 方案是附带 glibc 用户空间运行 Wine，它需要另行解决系统库、图形与输入互通；当前优先验证 NDK 构建。[Android Bionic 说明](https://android.googlesource.com/platform/bionic/+/refs/heads/main/README.md) · [FEX 构建说明](https://wiki.fex-emu.com/index.php/Development:ARM64EC)
+Bionic 提供 Android 的 C 库和动态链接器。Wine 在独立 fork（`upstream/wine` 子模块，分支 `umeshu-11.0`）中面向 NDK/Bionic 构建，FEX 与 DXVK 的 PE DLL 分别采用 Windows 目标交叉工具链构建，其余组件（FreeType、裁剪版 FFmpeg 7.1.6、`cnc-ddraw`、Mesa Turnip）按 [versions.toml](../upstream/versions.toml) 固定版本并仅以 `upstream/<名称>/patches/` 维护补丁。
 
-Android 以 ARM64 骁龙设备为目标，首批在多个品牌上采样 8 Gen 2 和 8 Gen 3。记录 SoC、GPU、系统 API 级别、内核页大小、Vulkan 驱动与实际支持的特性。品牌和型号用于标识测试记录，后端依据实际能力选择。其他骁龙代际按同一套样本逐项验证，再列入兼容清单。
+**单一全量包结构。** 受 Android 可写目录执行限制，单一运行时 AAR（`io.umeshu:umeshu-runtime`）及独立插件 APK 将全部本机可执行与共享库打入 `jni/arm64-v8a/`（由宿主开启 `extractNativeLibs="true"` 释放到 `nativeLibraryDir`），包括：
+- 宿主与游戏进程内 Rust 库：`libumeshu_host.so`、`libumeshu_audio.so`、`libumeshu_midi.so`、`libumeshu_media.so`、`libumeshu_sync.so`；
+- JNI 与图形桥接：`libumeshu_android_jni.so`、`libumeshu_vk_loader.so`、Mesa Turnip（`libvulkan_freedreno.so`）；
+- Wine Unix 侧及本机依赖：`libwine_unix.so`、`libwineserver.so`、`libwine_*.so`、FreeType 与裁剪版 FFmpeg。
 
-**Wine 与运行时体积。** Android 上 PE 映像一律经 `pread` 读入匿名内存，不共享文件页，因此 PE 以 512 字节文件对齐链接；winegcc 默认给 ARM64 和 ARM64EC 模块按 64 KiB 填充磁盘上的各段。wineboot 会把内置模块复制进每个 prefix，这项设置同时减小运行时目录与每个 prefix。模块裁剪通过 `tools/wine_prune.py` 维护的白名单与自动 `IMPORTS` 传递闭包在 `configure` 阶段关闭所有游戏会话无关的模块（同时启用 `--disable-win16`、`--disable-po` 关闭 16 位模块与 49 语种资源目录，不删除上游源码目录）；VC6–VS2008 旧版 CRT 仅构建 `i386`（`--enable-<mod>=i386`），`shell32`/`user32` 图标资源精简为 16×16 单帧，NLS 仅保留区域/排序/规范化及常用 ANSI/CJK/OEM 代码页，缺失模块由 wine.inf 的伪 DLL 安装跳过。Wine 默认以 `-Os` 编译，FFmpeg 启用 `--enable-small`，FreeType、DXVK（仅保留 `d3d9`/`d3d11`/`dxgi`）与 Turnip 使用 `minsize`/`MinSizeRel`，Rust 发布产物启用 `opt-level = "s"` 与符号裁剪（`strip = "symbols"` + `llvm-strip`），FEX 保持 `-O3` 运行性能并仅做 `llvm-strip`。保留 ARM64EC 以支持 x64 游戏；把 x64 部分拆成按需安装的扩展包，待设备验证本轮裁剪后另行评估。
+同时将 Wine PE、`libwow64fex.dll`、`libarm64ecfex.dll`、DXVK（x32 / x64）、`cnc-ddraw` 与 MIDI 音色库打包为 `assets/runtime/umeshu-runtime-bundle.zip`（附 `umeshu-runtime-bundle.json` 清单），首次查询状态或启动游戏时由 `RuntimeComponentManager` 按版本戳原子解压到应用私有目录，并保留按组件覆盖安装（如自定义 Turnip 驱动）的能力。
 
-**prefix 共享模块。** wineboot 会把每个内置模块完整复制进 prefix，每款游戏各有一个 prefix，副本随游戏数量成倍增加。prefix 初始化后，宿主把 `drive_c/windows` 中与 `WINE_DLL_DIR` 模块逐字节相同的文件换成指向共享模块的符号链接，并删除指向已不存在模块的旧链接。Wine 每次更新 prefix 都会改写 `.update-timestamp`，下次启动时宿主再链接一次。游戏和安装程序常会覆盖 `system32` 中的文件，因此 wineserver 以写方式打开指向 `WINE_DLL_DIR` 的链接前，先换成私有副本；宿主只在 wineserver 带有这项保护的标记时才建立链接。fakedll 遇到内容与内置模块一致的文件时只读比较、保留链接，不再重写。各游戏的 prefix 仍分别用自己的区域设置运行 wineboot，宿主钩子不变；共用的预制模板要按区域设置区分，另行评估。经链接修改的文件时间、只读属性和扩展属性落在共享模块上，内容写入不受影响。
+Android 以 ARM64 骁龙设备为目标，首批在多个品牌上覆盖骁龙 8 Gen 2 和 8 Gen 3，要求 Android 13（API 33）及以上。运行时探测并记录 SoC、GPU、系统 API 级别、内核页大小（支持 4 KiB / 16 KiB）、`/dev/kgsl-3d0` 可访问性、系统 Vulkan 与 Turnip 能力，按实际能力而非机型白名单选择后端。[Android Bionic 说明](https://android.googlesource.com/platform/bionic/+/refs/heads/main/README.md) · [FEX 构建说明](https://wiki.fex-emu.com/index.php/Development:ARM64EC)
+
+**Wine 与运行时体积。** Android 上 PE 映像一律经 `pread` 读入匿名内存，不共享文件页，因此 PE 以 512 字节文件对齐链接；winegcc 默认给 ARM64 和 ARM64EC 模块按 64 KiB 填充磁盘上的各段。wineboot 会把内置模块复制进每个 prefix，这项设置同时减小运行时目录与每个 prefix。模块裁剪通过 `tools/wine_prune.py` 维护的白名单与自动 `IMPORTS` 传递闭包在 `configure` 阶段关闭所有游戏会话无关的模块（同时启用 `--disable-win16`、`--disable-po` 关闭 16 位模块与 49 语种资源目录，不删除上游源码目录）；VC6–VS2008 旧版 CRT 仅构建 `i386`（`--enable-<mod>=i386`），`shell32`/`user32` 图标资源精简为 16×16 单帧，NLS 仅保留区域/排序/规范化及常用 ANSI/CJK/OEM 代码页，缺失模块由 wine.inf 的伪 DLL 安装跳过。Wine 默认以 `-Os` 编译，FFmpeg 启用 `--enable-small`，FreeType、DXVK（核心保留 `d3d9`/`d3d11`/`dxgi`）与 Turnip 使用 `minsize`/`MinSizeRel`，Rust 发布产物启用 `opt-level = "s"`、薄 LTO 与符号裁剪（`strip = "symbols"` + `llvm-strip`），FEX 保持 `-O3` 运行性能并仅做 `llvm-strip`。保留 ARM64EC 以支持 x64 游戏；按需拆分 x64 扩展包待后续设备与体积评估。
+
+**prefix 共享模块。** wineboot 会把每个内置模块完整复制进 prefix，每款游戏各有一个 prefix，副本随游戏数量成倍增加。prefix 初始化后，宿主通过 `umeshu-host` 把 `drive_c/windows` 中与 `WINE_DLL_DIR` 模块逐字节相同的文件换成指向共享模块的符号链接，并删除指向已不存在模块的旧链接。Wine 每次更新 prefix 都会改写 `.update-timestamp`，下次启动时宿主再链接一次。游戏和安装程序常会覆盖 `system32` 中的文件，因此 wineserver 以写方式打开指向 `WINE_DLL_DIR` 的链接前，先换成私有副本；宿主只在 wineserver 带有这项保护的标记时才建立链接。fakedll 遇到内容与内置模块一致的文件时只读比较、保留链接，不再重写。各游戏的 prefix 仍分别用自己的区域设置运行 wineboot，宿主钩子不变；经链接修改的文件时间、只读属性和扩展属性落在共享模块上，内容写入不受影响。
 
 ## Android 上的两种游戏位数
 
-| 游戏程序 | Wine 与 FEX 的分工 | 首批兼容性检查 |
+| 游戏程序 | Wine 与 FEX 的分工 | prefix 暂存位置与控制 |
 | --- | --- | --- |
-| 32 位 x86 PE | 新式 WoW64 衔接 64 位 Wine。FEX 的 `libwow64fex.dll` 执行 x86 游戏代码及 i386 PE 模块 | 汉化启动器拉起游戏子进程，加载同位数代理 DLL，显示译文并读写存档 |
-| 64 位 x86-64 PE | ARM64EC 是允许 ARM 原生模块与 x64 模块互调的 ABI。FEX 的 `libarm64ecfex.dll` 执行 x64 代码，编译为 ARM64EC 的 Wine 模块执行 ARM 指令 | Unity 加载原生插件，完成场景切换并播放音频；涉及函数入口的补丁逐款测试 |
+| 32 位 x86 PE | 新式 WoW64 衔接 64 位 Wine。FEX 的 `libwow64fex.dll` 执行 x86 游戏代码及 i386 PE 模块 | 暂存为 `drive_c/windows/system32/xtajit.dll`；默认开启 `FEX_X87REDUCEDPRECISION=1`（可配置） |
+| 64 位 x86-64 PE | ARM64EC 允许 ARM 原生模块与 x64 模块互调。FEX 的 `libarm64ecfex.dll` 执行 x64 代码，编译为 ARM64EC 的 Wine 模块执行 ARM 指令 | 暂存为 `drive_c/windows/system32/xtajit64.dll`；`wineboot` 后重新覆盖 Wine 内置副本 |
 
-在 Wine 中使用 FEX 的 PE 模块可省去 x86 Linux 根文件系统。FEX 提供两种 PE 模块的构建方法，Android 打包仍需验证 Wine 版本、交叉工具链、依赖和装载位置。64 位 DXVK 可试编 ARM64EC 版本，以同版本 x64 DLL 作对照；32 位 D3D 游戏使用与进程兼容的 i386 DLL。Proton 的组件集成可供参照，首版以仓库固定的上游版本构建。[FEX 构建与 ABI 说明](https://wiki.fex-emu.com/index.php/Development:ARM64EC) · [上游版本清单](../upstream/versions.toml)
+在 Wine 中使用 FEX 的 PE 模块省去了 x86 Linux 根文件系统。`FEX_TSOENABLED` 由 `umeshu-launch` 按引擎和用户 `fex_tso` 设置控制（Artemis、Kirikiri、BGI、CatSystem2 默认关闭以降低开销，其余及 Unity 默认开启）。DXVK 分别打包 x32 与 x64 PE DLL，并按目标架构暂存至 `syswow64`/`system32` 及 `umeshu-overrides`。
 
-Android 应用持有 View、输入焦点和会话状态。每个会话有独立的原生游戏进程与 wineserver，Wine 负责 Windows 子进程。游戏进程与 ART 隔离；在目标系统检查 32 位地址空间、实际页大小、APK 原生可执行文件的启动方式以及各厂商系统的前后台管理。游戏导入使用 SAF 和应用私有目录，每款游戏单独管理 prefix 与存档。
+Android 应用持有 `SurfaceView`、输入焦点和会话状态。每个会话运行独立的原生游戏进程与私有 `wineserver`，与 ART 进程隔离；prefix 位于支持 POSIX 符号链接的应用私有目录中，每款游戏按 `prefix_id` 隔离管理 prefix 与日志。
 
-## Android 游戏视图
+## Android 游戏视图与呈现链路
 
 ```mermaid
 flowchart LR
-    UI["应用 · SurfaceView"] -->|"创建或重建时交付 Surface"| W["绘图进程 · ANativeWindow"]
-    G["GDI 或 cnc-ddraw 的 GDI 后端"] -->|"更新变化区域"| W
-    D["D3D9 或 D3D11"] --> DX["DXVK"]
-    DX --> WV["winevulkan 与 Wine Android 显示驱动"]
-    WV -->|"Android Vulkan surface 与交换链"| W
-    W --> Q["系统 BufferQueue"]
-    Q --> SF["SurfaceFlinger"]
+    UI["应用 · UmeshuSurfaceView"] <-->|"控制 socket (协议 v2)"| BR["wineandroid.drv · umeshu_bridge"]
+    G["GDI / cnc-ddraw (GDI 后端)"] -->|"4 槽位共享内存 + 脏区"| HJ["宿主 · host_jni (ANativeWindow)"]
+    D["D3D9 / D3D11"] --> DX["DXVK"]
+    DX --> VK["winevulkan + libumeshu_vk_loader.so"]
+    VK -->|"Turnip / 系统 Vulkan · 线性 AHB"| SC["宿主 · host_jni (ASurfaceControl)"]
+    HJ --> SF["SurfaceFlinger"]
+    SC --> SF
 ```
 
-**窗口交付是首要验证项。** SurfaceView 提供的 Surface 代表缓冲队列的生产端。宿主持有 View，实际绘图进程需要取得本进程有效的 ANativeWindow 引用。API 34 起可通过 Binder 的 AParcel 传递原生窗口；普通 Unix socket 传递的文件描述符不能代表这个 Binder 对象。原型需验证在应用权限内，宿主如何同 exec 启动的进程建立 Binder 连接并交付窗口。Android 13 需单独验证，可先评估 Wine 现有窗口代理的 GDI 支持；Vulkan 需要驱动能够使用的真实窗口。无法取得时，记录受影响的系统与后端，再评估共享缓冲呈现。[Android NDK 原生窗口接口](https://developer.android.com/ndk/reference/group/a-native-window)
+**无 JavaVM 桥接与 Surface 交付。** 独立拉起的 Wine 进程不持有 JavaVM。`wineandroid.drv` 中的 `umeshu_bridge.c` 启动时通过环境变量 `UMESHU_HOST_SOCKET` 连接宿主 `host_jni.cpp`，完成协议 v2 握手并接收虚拟桌面尺寸与刷新率。宿主同时保留 API 34+ Binder `AParcel` 与 Java `Surface` 交付接口（供外置渲染器/探针路径使用），正常游戏会话统一通过宿主托管的共享内存/AHB 与 `ASurfaceControl` 通道隔离渲染进程与 `SurfaceView` 生命周期。早期实验 crate `crates/umeshu-wsi` 已标记废弃，不在生产路径中。
 
-**二维游戏。** 从 Wine 的 `wineandroid.drv` 复用窗口表面与脏区计算。GDI 有变化时锁定窗口缓冲，按 `ANativeWindow_lock` **返回的**矩形更新像素并提交，该矩形可能比调用时请求的范围大。首次显示和窗口重建时重绘整幅画面。DirectDraw 先试用 cnc-ddraw 的 GDI 后端，记录静止画面期间整屏更新的来源，再决定是否修改主表面跟踪。软件绘制仍可能复制像素。[Wine 11 窗口表面实现](https://github.com/wine-mirror/wine/blob/wine-11.0/dlls/wineandroid.drv/window.c) · [NDK 脏区约定](https://developer.android.com/ndk/reference/group/a-native-window#anativewindow_lock)
+**二维游戏（GDI / `cnc-ddraw`）。** `umeshu_bridge.c` 维护 4 槽位持久共享内存环形缓冲并追踪脏区矩形，仅在内容变化时向宿主发送增量脏区；宿主 `host_jni.cpp` 合并待提交脏区，按 `Fit`（内容 1:1 分辨率交由 HWC 硬件缩放）、`Integer`（整数倍居中）或 `Stretch` 模式在 `ANativeWindow` 上提交像素，并支持运行期热切换缩放模式。DirectDraw 游戏由 `umeshu-launch` 暂存 `cnc-ddraw`（GDI 渲染器），在 prefix 内生成 `ddraw.ini`（默认强制 `singlecpu=false` 避免大核/小核绑死在小核，合并游戏自带 `ddraw.ini` 且不写回 `gameDir`）。
 
-**三维游戏。** DXVK 将 D3D 转为 Vulkan。补齐 Wine Android 显示驱动的 `pVulkanInit`、表面创建与销毁，以及 Win32 与 Android 表面扩展的映射。用 `vkCreateAndroidSurfaceKHR` 从窗口建立 VkSurfaceKHR，由选定驱动管理标准交换链。先测系统 Vulkan 驱动，再用同一程序比较固定版本的 Turnip，检查 DXVK 所需特性、纹理格式、呈现和耗电。保留在特定游戏上选用 Turnip 的能力。[Wine 11 窗口系统 Vulkan 接口](https://github.com/wine-mirror/wine/blob/wine-11.0/dlls/win32u/vulkan.c) · [Khronos Android 表面扩展](https://docs.vulkan.org/refpages/latest/refpages/source/VK_KHR_android_surface.html)
+**三维游戏（DXVK / Vulkan）。** `wineandroid.drv` 导出 Vulkan 表面创建与更新接口，结合运行在游戏进程内的轻量 ICD 加载器与 WSI 垫片 `libumeshu_vk_loader.so`（不安装信号处理器、无额外运行时依赖）加载 Mesa Turnip（`libvulkan_freedreno.so`）或系统 Vulkan 驱动。交换链使用线性 `AHardwareBuffer` 跨进程传递给宿主 `ASurfaceControl` 显示；在 Turnip 路径上默认注入 `TU_DEBUG=sysmem,noubwc` 规避 Adreno 7xx 场景切换黑格，并在 `libumeshu_vk_loader.so` 中通过原生 ARM64 `clock_nanosleep` 周期读取 `UMESHU_TARGET_FPS_FILE`，支持运行期实时切换目标帧率（`0` 不限帧或 `15..=120`）。
 
-**窗口与输入。** 单 View 约束的是 Android 游戏画面的数量；Windows 侧保留 HWND、焦点和窗口所有权。先显示主窗口客户区。启动器移交主窗口或模态对话框取得焦点时，切换当前可交互窗口，关闭后恢复。需要同时可见的子窗口或弹窗列入兼容样本。每次仅允许一个生产者占用队列，GDI 与 Vulkan 切换时须解除原有连接，必要时重新创建 Surface。显示与触控共用等比缩放和黑边坐标计算，键盘及后续 IME 输入发给当前焦点窗口。
+**窗口、输入与生命周期。** 单 View 约束 Android 侧游戏画面数量；Windows 侧保留 HWND、焦点和窗口所有权。`umeshu_bridge.c` 跟踪顶层前台窗口并在焦点切换时更新主窗口几何与 `input_epoch`，丢弃旧代输入。宿主为每次窗口附着分配递增代号（generation），Surface 销毁、旋转或退后台时协调释放并在重建后触发整幅重绘。当前已实现绝对触控左键、基础实体键、Surface 旋转/重建与会话异常退出清理重开；右键/滚轮手势、触控板模式、软键盘/IME、切后台暂停音频与音频焦点管理、多弹窗边界等仍列为首版待补齐项（见[阶段计划](stage.md)）。
 
-**生命周期。** Activity 前后台与 Surface 有各自的生命周期。宿主为每次窗口交付分配代号。销毁时协调绘图线程停止提交，释放旧交换链和窗口引用，丢弃迟到的旧代事件；重建后恢复窗口、交换链与输入映射。切后台还要暂停音频、停止游戏工作，恢复后再接受输入。测试覆盖 Surface 丢失、旋转、锁屏和游戏异常退出。[SurfaceView 生命周期](https://source.android.com/docs/core/graphics/arch-sv-glsv)
+## 宿主、钩子与协议
 
-## 宿主与协议
+- **Kotlin 宿主与生命周期钩子（`android/umeshu/`）**：对外暴露 `UmeshuRuntime`、`GameHandle`、`UmeshuSessions` 与 `UmeshuGameActivity`。支持嵌入模式（Kotlin `UmeshuHooks`：`onDetected`、`beforePrefixInit`、`afterPrefixInit`、`beforeLaunch`、`afterLaunch`、`onFrame`、`onLifecycle`、`onExit`）与独立插件模式（AIDL 服务 + 声明式 `LaunchOverrides`）。钩子仅运行在管理器或宿主进程中，不进入游戏进程；经 `beforeLaunch` 或 `LaunchOverrides` 修改后的 `LaunchPlan` 均须重新通过 `umeshu-launch::validate_plan` 校验。
+- **Rust 宿主与桌面执行器**：`umeshu-host` 提供 JNI 复用的视口/触控映射、C ABI 桥接与 prefix 模块符号链接；`umeshu-cli`（`umeshu-backend`）复用同一套 `umeshu-profile` 与 `umeshu-launch` 为 Linux / macOS 管理器提供 JSON CLI 与 NDJSON 常驻查询服务。
+- **跨进程线协议（`umeshu-protocol` v2）**：当前版本为 `UMESHU_PROTOCOL_VERSION = 2`，严格同步维护 Rust 定义与 `umeshu_protocol.h`（不引入序列化运行时依赖）。包含握手、缓冲注册与帧提交（含脏区列表）、窗口几何、输入事件、输入活跃度、生命周期控制、性能报告，以及 Surface 交付、释放、确认与生产者切换消息。后续若新增不兼容消息布局（如 IME 文本事件）须递增 `PROTOCOL_VERSION`。
 
-Kotlin 外壳负责 SurfaceView、系统回调、SAF 与输入。Rust 宿主负责会话监管、视口计算与控制通信。协议 v1 包含握手、窗口几何、输入、生命周期和性能报告；已有的缓冲注册与帧提交消息保留给共享缓冲实验。标准呈现时，GPU 同步由交换链和 Android 缓冲队列处理。窗口代号、交付及释放确认的消息格式应在实现时统一定义于 `umeshu-protocol`，同步维护 C 头文件，遇到不兼容变更时递增 `PROTOCOL_VERSION`。
+## 功耗、同步与多媒体子系统
 
-## 功耗与兼容性
+**帧率控制与节能。** 2D 场景依靠 GDI 脏区跳过静止帧提交，`cnc-ddraw` 通过 `ddraw.ini` 的 `maxfps` 控帧；3D Turnip 场景由 `libumeshu_vk_loader.so` 内原生 `clock_nanosleep` pacer 按 `UMESHU_TARGET_FPS_FILE` 控帧。非 Turnip 路径的 DXVK 帧率配置统一化及 `ANativeWindow_setFrameRate` 屏幕刷新率请求列为首版补齐项；超分、GPU 帧摘要与 ADPF 均以阶段 2 实测耗能收益决定是否引入。
 
-阅读静止文本时，先分辨游戏是否重复绘制、是否提交新帧，以及线程是否持续轮询时钟。GDI 场景优先利用脏区跳过提交；D3D 场景先用游戏或 DXVK 的帧率限制。无触摸期间仍可能播放动画或语音。只有在实际内容与时序允许时才降低目标帧率，并记录输入到显示的延迟。屏幕刷新率请求与游戏帧率是两个独立控制量，需记录面板实际刷新率。[Android 刷新率接口](https://developer.android.com/ndk/reference/group/a-native-window#anativewindow_setframerate)
+**用户态同步（`umeshu-sync`）。** Android 缺少内核 `/dev/ntsync` 驱动，Wine 11 的 `inproc_sync` 路径在 `wineserver` 与 `ntdll.so` 中通过运行时 `dlopen("libumeshu_sync.so")` 接入用户态 `umeshu-sync`（共享 `memfd` + 跨进程 futex，零堆分配、不安装信号处理器、不改 `server/protocol.def`），将事件、信号量、互斥体等待与唤醒留在用户态完成，覆盖多对象原子等待（`WaitAll`/`WaitAny`）、互斥体持有者退出遗弃（`EOWNERDEAD`）与异常进程退出清理。宿主机存在 `/dev/ntsync` 时默认优先使用内核驱动；可通过 `UMESHU_SYNC=0` 回退至经典 wineserver 等待，或设 `UMESHU_SYNC=1` 强制对照用户态实现。
 
-Android 缺少内核 `/dev/ntsync` 驱动，Wine 11 的 `inproc_sync` 路径在 `wineserver` 与 `ntdll.so` 中通过运行时 `dlopen("libumeshu_sync.so")` 接入用户态 `umeshu-sync`（共享 `memfd` + 跨进程 futex，零堆分配、不安装信号处理器、不改 `server/protocol.def`），将事件、信号量、互斥体等待与唤醒留在用户态完成；可通过 `UMESHU_SYNC=0` 回退至经典 wineserver 等待作为对照（宿主机存在 `/dev/ntsync` 时默认优先使用内核驱动，设为 `UMESHU_SYNC=1` 可强制对照用户态实现）。同步实现须覆盖多对象原子等待（`WaitAll`/`WaitAny`）、互斥体持有者退出遗弃（`EOWNERDEAD`）及异常进程退出清理。GPU 帧摘要只能在渲染后识别重复图像，自身也消耗算力。自建 AHardwareBuffer 交换链、宿主合成、超分和 ADPF 均以具体样本和测量结果决定是否引入。
+**原生音频（`wineaaudio.drv` + `umeshu-audio`）。** Android 端使用自研 `wineaaudio.drv` 直接输出至 AAudio，支持功耗优先模式与可配周期（`UMESHU_AUDIO_PERIOD_MS`，默认 15 ms）、采样率（`UMESHU_AUDIO_RATE`）与性能模式（`UMESHU_AUDIO_MODE`）。DirectSound 侧在 Wine Unix 层接入原生 ARM64 库 `libumeshu_audio.so`（NEON 160 相位重采样、混音与浮点归一化），降低转译混音开销并消除爆音。Android 音频焦点与切后台自动暂停音频待接入。
 
-`umeshu-profile` 根据 PE 位数、引擎文件和汉化特征生成配置。保留编码、字体替代、启动参数及代理 DLL 加载顺序。后续支持按游戏和补丁版本覆盖引擎通用规则，优先处理实际样本中的冲突。音频首版要求语音、音乐与音频焦点恢复正确；评估现有后端，按需接入 AAudio。视频按样本区分 DirectShow、Media Foundation 和游戏自带解码器，先验证 Wine 可复用的媒体实现，再判断是否需要 FFmpeg 或 MediaCodec。
+**原生 MIDI（`umeshu-midi`）。** Android 的 winmm（`wineaaudio.drv`）与 DirectMusic（`dmsynth`）在 Wine Unix 侧通过 `dlopen` 加载 `libumeshu_midi.so`。`python3 tools/upstream.py fetch --component timgm6mb` 校验紧凑型 General MIDI 音色库 `TimGM6mb.sf2` 与 GPL-2.0 许可声明，随 `runtime-bundle` 打入单一 AAR/APK。运行时自动解压并通过 `UMESHU_MIDI_SOUNDFONT` 传递路径（兼容手动覆盖安装的 `.sf2`/`.sf3`）。每个句柄独立解码音色库并由各通道组复用，消息经有界队列进入音频回调，句柄销毁时释放（已知 OxiSynth 0.1.0 在 note-on 时可能于音频回调中分配内存）。
 
-Android 的 winmm 与 DirectMusic 在 Wine Unix 侧通过 `dlopen` 使用 `libumeshu_midi.so`。`python3 tools/upstream.py fetch --component timgm6mb` 校验紧凑型 General MIDI 音色库 `TimGM6mb.sf2` 与 GPL-2.0 许可声明，由 `runtime-bundle` 打入单一 AAR/APK。运行时自动解压并通过 `UMESHU_MIDI_SOUNDFONT` 传递路径（同时兼容手动覆盖安装的 `.sf2`/`.sf3`）。每个句柄在创建时独立解码一份音色库，所有通道组复用这份音色库，句柄销毁时释放。crates.io 的 OxiSynth 0.1.0 在处理 note-on 时可能在音频回调中分配内存。每个通道组有独立的 16 个 MIDI 通道和主音量，消息经有界队列进入音频回调。
+**原生视频解码（`umeshu-media` + 裁剪版 FFmpeg）。** Wine 的 `winedmo` 与 `winegstreamer` 通过自研 Unix 桥接（`HAVE_UMESHU_MEDIA`）接入原生 ARM64 库 `libumeshu_media.so`（封装 Android MediaCodec 硬件解码与原生色彩空间转换）以及裁剪版 LGPL FFmpeg 7.1.6（`libavutil` / `libavcodec` / `libavformat`）解封装与软件解码回退，不依赖完整的 Android GStreamer 运行时。
 
-Umeshu 采用 AGPL-3.0。上游组件按各自许可分发：Wine 在独立 fork 中维护并以 git submodule 引入 `upstream/wine`，其余上游组件的修改以补丁存放于 `upstream/<名称>/patches/`。三端优先验证视觉小说和轻量 Unity 游戏。实施顺序与验收方法见[阶段计划](stage.md)。
+**字体与区域。** `umeshu-launch` 按 `TextLocale`（`ja_jp_sjis` / `zh_cn_gbk` / `zh_tw_big5` / `utf8`）设置 `LC_ALL` 与代码页（含 Android Bionic ntdll 区域回退），自动暂存游戏随包字体并映射设备系统 CJK / Latin 字体至 `FontSubstitutes` 与 `FontLink\SystemLink`，支持 `font_map` 与 `font_smoothing`；按游戏/补丁版本规则覆盖表与光盘镜像挂载列为首版补齐项。
+
+## 许可与上游管理
+
+Umeshu 采用 AGPL-3.0。上游组件按各自许可分发：Wine 在独立 fork 中维护并以 git submodule 固定在 `upstream/wine`，其余上游组件的修改以补丁存放于 `upstream/<名称>/patches/`，版本与校验信息统一记录在 [versions.toml](../upstream/versions.toml)。实施优先级、剩余功能清单与验收方法见[阶段计划](stage.md)。
