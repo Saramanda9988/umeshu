@@ -198,6 +198,7 @@ class RuntimeComponentManager(
         if (!stamp.optString("sha256").equals(expectedSha, ignoreCase = true)) return false
         val comps = manifest.optJSONObject("components") ?: return true
         if (comps.has(WINE_PE.id) && payload(WINE_PE, config.wineDir) == null) return false
+        if (comps.has("prefix-template") && !File(config.wineDir, "prefix-template/system.reg").isFile) return false
         if (comps.has(FEX_WOW64.id) && payload(FEX_WOW64, config.fexDir) == null) return false
         if (comps.has(FEX_ARM64EC.id) && payload(FEX_ARM64EC, config.fexDir) == null) return false
         return true
@@ -295,6 +296,8 @@ class RuntimeComponentManager(
                     }
                     val oldShareWine = File(wineRoot, "share/wine")
                     if (oldShareWine.exists()) deleteTree(oldShareWine)
+                    val oldTemplate = File(wineRoot, "prefix-template")
+                    if (oldTemplate.exists()) deleteTree(oldTemplate)
                     moveStageTree(stageWine, wineRoot)
                     writeBundledStamp(WINE_PE, wineRoot, components.optNullableString(WINE_PE.id) ?: bundleVersion, wineFiles)
                 }

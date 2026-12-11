@@ -844,6 +844,22 @@ def runtime_bundle(args):
                 if "wine-pe" in stats:
                     components["wine-pe"] = versions["wine"]["version"]
 
+            if args.prefix_template and args.prefix_template.is_file():
+                with tarfile.open(args.prefix_template, "r:*") as tf:
+                    members = sorted(
+                        (m for m in tf.getmembers() if m.isfile()),
+                        key=lambda m: m.name,
+                    )
+                    for member in members:
+                        rel = member.name.removeprefix("./").lstrip("/")
+                        if not rel:
+                            continue
+                        extracted = tf.extractfile(member)
+                        if extracted is not None:
+                            add_bytes(zf, f"wine/prefix-template/{rel}", extracted.read(), "prefix-template")
+                if "prefix-template" in stats:
+                    components["prefix-template"] = versions["wine"]["version"]
+
             if args.fex_dir and args.fex_dir.is_dir():
                 for comp_id, dll_name in (
                     ("fex-wow64", "libwow64fex.dll"),
@@ -979,6 +995,7 @@ def main():
     bundle = commands.add_parser("runtime-bundle", help="package Wine PE, FEX, DXVK, cnc-ddraw and MIDI into one bundle archive")
     bundle.add_argument("--version", default="0.1.0", help="bundle version string (default: 0.1.0)")
     bundle.add_argument("--wine-tar", type=Path, help="path to wine-android-arm64-v8a.tar.xz")
+    bundle.add_argument("--prefix-template", type=Path, help="path to prebuilt prefix-template.tar.xz")
     bundle.add_argument("--fex-dir", type=Path, default=TARGET / "android-artifacts/fex", help="directory with FEX DLLs")
     bundle.add_argument("--dxvk-dir", type=Path, default=TARGET / "dxvk", help="directory with DXVK x32/x64 DLLs")
     bundle.add_argument("--ddraw-dir", type=Path, default=TARGET / "cnc-ddraw", help="directory with ddraw.dll")
