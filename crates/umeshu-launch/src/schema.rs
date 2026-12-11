@@ -363,7 +363,7 @@ pub fn settings_schema() -> SettingsSchema {
                 options: tri_state_options(),
                 default_value: json!("auto"),
                 requires_restart: true,
-                description: "Controls FEX_TSOENABLED on Android ARM64; auto disables for 32-bit VN engines.".to_string(),
+                description: "Controls FEX_TSOENABLED on Android ARM64; auto enables TSO to avoid weak-memory lock stalls.".to_string(),
             },
             SettingFieldSchema {
                 key: "fex_x87_reduced_precision".to_string(),

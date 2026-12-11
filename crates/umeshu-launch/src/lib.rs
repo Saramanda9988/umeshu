@@ -544,7 +544,7 @@ fn resolve_arch(facts: &GameFacts, settings: &GameSettings) -> ExecutableArch {
 }
 
 fn apply_android_fex(
-    facts: &GameFacts,
+    _facts: &GameFacts,
     settings: &GameSettings,
     caps: &DeviceCaps,
     arch: ExecutableArch,
@@ -552,13 +552,11 @@ fn apply_android_fex(
     stage_files: &mut Vec<StageFile>,
     warnings: &mut Vec<String>,
 ) {
+    // 即使 2D 视觉小说在 Wine 中也存在主线程、加载线程、音频混音与 DXVK 多线程争抢 32 位 heap.cs；
+    // 关闭 TSO 会导致 ARM64 弱内存序下 RtlWaitOnAddress 丢唤醒，因此 Auto 默认开启 TSO。
     let tso_enabled = match settings.fex_tso {
-        TriState::On => true,
+        TriState::On | TriState::Auto => true,
         TriState::Off => false,
-        TriState::Auto => !matches!(
-            facts.engine,
-            EngineKind::Artemis | EngineKind::Kirikiri | EngineKind::Bgi | EngineKind::CatSystem2
-        ),
     };
     env.insert(
         "FEX_TSOENABLED".to_string(),
@@ -873,7 +871,7 @@ mod tests {
         let p = plan(&facts, &settings, &android_caps()).unwrap();
         assert_eq!(p.graphics, GraphicsPath::CncDdraw);
         assert_eq!(p.surface_backend, SurfaceBackendKind::Cpu);
-        assert_eq!(p.env.get("FEX_TSOENABLED").map(String::as_str), Some("0"));
+        assert_eq!(p.env.get("FEX_TSOENABLED").map(String::as_str), Some("1"));
         assert_eq!(
             p.env.get("WINEDLLOVERRIDES").map(String::as_str),
             Some("version=n,b;ddraw=n,b;mscoree,mshtml,winemenubuilder.exe=d")
