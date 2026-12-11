@@ -553,7 +553,8 @@ fn apply_android_fex(
     warnings: &mut Vec<String>,
 ) {
     // 即使 2D 视觉小说在 Wine 中也存在主线程、加载线程、音频混音与 DXVK 多线程争抢 32 位 heap.cs；
-    // 关闭 TSO 会导致 ARM64 弱内存序下 RtlWaitOnAddress 丢唤醒，因此 Auto 默认开启 TSO。
+    // 关闭 TSO 会导致 ARM64 弱内存序下 RtlWaitOnAddress 丢唤醒，因此 Auto 默认开启 TSO，
+    // 同时配合 ARMv8.3+ 半屏障 TSO 与关闭向量/memcpy TSO、开启 Multiblock 兼顾图像解码性能。
     let tso_enabled = match settings.fex_tso {
         TriState::On | TriState::Auto => true,
         TriState::Off => false,
@@ -562,6 +563,12 @@ fn apply_android_fex(
         "FEX_TSOENABLED".to_string(),
         if tso_enabled { "1" } else { "0" }.to_string(),
     );
+    env.insert("FEX_MULTIBLOCK".to_string(), "1".to_string());
+    if tso_enabled {
+        env.insert("FEX_HALFBARRIERTSOENABLED".to_string(), "1".to_string());
+        env.insert("FEX_VECTORTSOENABLED".to_string(), "0".to_string());
+        env.insert("FEX_MEMCPYSETTSOENABLED".to_string(), "0".to_string());
+    }
 
     match settings.fex_x87_reduced_precision {
         TriState::On => {
@@ -842,6 +849,19 @@ mod tests {
             Some("version=n,b;mscoree,mshtml,winemenubuilder.exe=d")
         );
         assert_eq!(plan.env.get("FEX_TSOENABLED").map(String::as_str), Some("1"));
+        assert_eq!(
+            plan.env.get("FEX_HALFBARRIERTSOENABLED").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            plan.env.get("FEX_VECTORTSOENABLED").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            plan.env.get("FEX_MEMCPYSETTSOENABLED").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(plan.env.get("FEX_MULTIBLOCK").map(String::as_str), Some("1"));
         assert_eq!(
             plan.env.get("FEX_X87REDUCEDPRECISION").map(String::as_str),
             Some("1")
