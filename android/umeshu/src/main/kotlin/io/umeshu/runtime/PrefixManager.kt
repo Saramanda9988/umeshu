@@ -65,7 +65,13 @@ internal class PrefixManager(
             }
 
             for ((key, relPath) in plan.prefixEnvPaths) {
-                put(key, resolveTargetInPrefix(prefix, relPath).path)
+                val unixPath = resolveTargetInPrefix(prefix, relPath).path
+                val value = if (key == "DXVK_CONFIG_FILE" || key == "DXVK_STATE_CACHE_PATH") {
+                    "Z:" + unixPath.replace('/', '\\')
+                } else {
+                    unixPath
+                }
+                put(key, value)
             }
 
             putAll(plan.env)
