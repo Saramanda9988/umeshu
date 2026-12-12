@@ -993,6 +993,18 @@ mod tests {
             Some("mesa-cache")
         );
         assert_eq!(
+            p.env.get("MESA_SHADER_CACHE_DISABLE").map(String::as_str),
+            Some("false")
+        );
+        assert_eq!(
+            p.env.get("MESA_DISK_CACHE_SINGLE_FILE").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            p.env.get("MESA_SHADER_CACHE_MAX_SIZE").map(String::as_str),
+            Some("256M")
+        );
+        assert_eq!(
             p.prefix_env_paths
                 .get("UMESHU_TARGET_FPS_FILE")
                 .map(String::as_str),

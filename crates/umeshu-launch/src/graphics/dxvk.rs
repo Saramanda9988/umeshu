@@ -81,6 +81,20 @@ pub(crate) fn plan_dxvk(
             "MESA_SHADER_CACHE_DIR".to_string(),
             "mesa-cache".to_string(),
         );
+        // Mesa hardcodes shader disk cache off by default on DETECT_OS_ANDROID;
+        // explicitly enable it with single-file Fossilize storage inside the prefix.
+        env.insert(
+            "MESA_SHADER_CACHE_DISABLE".to_string(),
+            "false".to_string(),
+        );
+        env.insert(
+            "MESA_DISK_CACHE_SINGLE_FILE".to_string(),
+            "true".to_string(),
+        );
+        env.insert(
+            "MESA_SHADER_CACHE_MAX_SIZE".to_string(),
+            "256M".to_string(),
+        );
         prefix_env_paths.insert(
             "UMESHU_TARGET_FPS_FILE".to_string(),
             "umeshu-target-fps".to_string(),

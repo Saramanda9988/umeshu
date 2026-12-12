@@ -117,7 +117,10 @@ internal class PrefixManager(
 
         val stamp = File(prefix, ".umeshu-prefix-v2")
         val fontStamp = File(prefix, ".umeshu-fonts-v3")
-        val servicesStamp = File(prefix, ".umeshu-services-pruned-v1")
+        val servicesStamp = File(prefix, ".umeshu-services-pruned-v2")
+        val runtimeSyncStamp = File(prefix, ".umeshu-runtime-sync-v1")
+        val wineInf = File(runtime.wineDir, "share/wine/wine.inf")
+        val expectedRuntimeSync = if (wineInf.isFile) "${wineInf.lastModified() / 1000L}\n" else "v1\n"
         val expectedFontStamp = "${plan.fontStampKey}\n"
         val systemReg = File(prefix, "system.reg")
         val syswow64Kernel32 = File(prefix, "drive_c/windows/syswow64/kernel32.dll")
@@ -129,6 +132,7 @@ internal class PrefixManager(
             Files.deleteIfExists(stamp.toPath())
             Files.deleteIfExists(fontStamp.toPath())
             Files.deleteIfExists(servicesStamp.toPath())
+            Files.deleteIfExists(runtimeSyncStamp.toPath())
             Files.deleteIfExists(File(prefix, ".update-timestamp").toPath())
             hooks.beforePrefixInit(prefix, plan)
             checkCancelled()
@@ -147,13 +151,11 @@ internal class PrefixManager(
                     WineRegistryPatcher.applyEntries(prefix, plan.registry)
                 }
                 check(systemReg.isFile) { "Template clone did not create $systemReg" }
+                disableWineAutoUpdate(prefix)
                 stamp.writeText("2\n")
-                servicesStamp.writeText("1\n")
+                servicesStamp.writeText("2\n")
                 fontStamp.writeText(expectedFontStamp)
-                val updateKey = runCatching { File(prefix, ".update-timestamp").readText() }.getOrNull()
-                if (!updateKey.isNullOrBlank()) {
-                    runCatching { writeTextAtomically(File(prefix, ".umeshu-module-links-v1"), updateKey) }
-                }
+                writeTextAtomically(runtimeSyncStamp, expectedRuntimeSync)
             } else {
                 val env = buildWineEnv(prefix, plan)
                 onProgress("Initializing Wine prefix")
@@ -190,17 +192,28 @@ internal class PrefixManager(
                 if (plan.registry.isNotEmpty()) {
                     WineRegistryPatcher.applyEntries(prefix, plan.registry)
                 }
+                linkBuiltinModules(prefix, runtime, logDir, onProgress)
+                disableWineAutoUpdate(prefix)
                 stamp.writeText("2\n")
-                servicesStamp.writeText("1\n")
+                servicesStamp.writeText("2\n")
                 fontStamp.writeText(expectedFontStamp)
+                writeTextAtomically(runtimeSyncStamp, expectedRuntimeSync)
             }
         } else {
             onProgress("Checking Wine prefix")
-            stageEntries(prefix, gameDir, runtime, fexStages, forceCopy = false)
-            stageEntries(prefix, gameDir, runtime, otherStages, forceCopy = false)
+            disableWineAutoUpdate(prefix)
+            val currentRuntimeSync = if (runtimeSyncStamp.isFile) runCatching { runtimeSyncStamp.readText() }.getOrNull() else null
+            val runtimeChanged = currentRuntimeSync != expectedRuntimeSync
+            if (runtimeChanged) {
+                onProgress("Updating Wine module links")
+                syncRuntimeLinks(prefix, runtime)
+                writeTextAtomically(runtimeSyncStamp, expectedRuntimeSync)
+            }
+            stageEntries(prefix, gameDir, runtime, fexStages, forceCopy = runtimeChanged)
+            stageEntries(prefix, gameDir, runtime, otherStages, forceCopy = runtimeChanged)
             if (!servicesStamp.isFile) {
                 WineRegistryPatcher.pruneDesktopServices(prefix)
-                servicesStamp.writeText("1\n")
+                servicesStamp.writeText("2\n")
             }
             val currentFontStamp = if (fontStamp.isFile) runCatching { fontStamp.readText() }.getOrNull() else null
             if (plan.registry.isNotEmpty() && currentFontStamp != expectedFontStamp) {
@@ -210,7 +223,6 @@ internal class PrefixManager(
             }
         }
 
-        linkBuiltinModules(prefix, runtime, logDir, onProgress)
         cleanupStaleGameFonts(prefix, plan.stageFiles)
         preparePrefixEnvDirs(prefix, plan)
         writePlannedFiles(prefix, plan.writeFiles)
@@ -378,6 +390,39 @@ internal class PrefixManager(
         ensureSymlink("/", File(dosdevices, "z:"))
 
         // 3. Populate system32, syswow64, drivers, explorer.exe, NLS, and WinMD from shared runtime.
+        syncRuntimeLinks(prefix, runtime)
+
+        // 4. Copy base registry hives from template.
+        for (hive in listOf("system.reg", "user.reg", "userdef.reg")) {
+            val src = File(templateDir, hive)
+            if (src.isFile) {
+                copyAtomically(src, File(prefix, hive))
+            }
+        }
+
+        // 5. Permanently disable Wine's automatic wine.inf prefix upgrade so Umeshu owns prefix state.
+        disableWineAutoUpdate(prefix)
+    }
+
+    /**
+     * Writes `disable` to `.update-timestamp`, which Wine's `wineboot.c:update_timestamp()`
+     * treats as an explicit opt-out from automatic `rundll32 DefaultInstall` prefix upgrades.
+     */
+    private fun disableWineAutoUpdate(prefix: File) {
+        val stamp = File(prefix, ".update-timestamp")
+        val current = if (stamp.isFile) runCatching { stamp.readText() }.getOrNull() else null
+        if (current != "disable\n") {
+            writeTextAtomically(stamp, "disable\n")
+        }
+    }
+
+    /**
+     * Symlinks (or copies) Wine PE modules, drivers, NLS tables, and WinMD metadata from the
+     * active runtime into `prefix/drive_c/windows`. Used both when cloning a new prefix and
+     * when refreshing an existing prefix after an Umeshu runtime upgrade.
+     */
+    private fun syncRuntimeLinks(prefix: File, runtime: StagedRuntime) {
+        val dstDriveC = File(prefix, "drive_c")
         val wineLib = File(runtime.wineDir, "lib/wine")
         val aarch64Win = File(wineLib, "aarch64-windows")
         val i386Win = File(wineLib, "i386-windows")
@@ -421,19 +466,6 @@ internal class PrefixManager(
                     symlinkOrCopy(winmd, File(wow64Winmd, winmd.name))
                 }
         }
-
-        // 4. Copy base registry hives from template.
-        for (hive in listOf("system.reg", "user.reg", "userdef.reg")) {
-            val src = File(templateDir, hive)
-            if (src.isFile) {
-                copyAtomically(src, File(prefix, hive))
-            }
-        }
-
-        // 5. Write .update-timestamp matching wine.inf mtime so wineboot skips update_wineprefix().
-        val wineInf = File(runtime.wineDir, "share/wine/wine.inf")
-        val stampValue = if (wineInf.isFile) "${wineInf.lastModified() / 1000L}\n" else "disable\n"
-        writeTextAtomically(File(prefix, ".update-timestamp"), stampValue)
     }
 
     private fun copyDirectoryTree(srcRoot: File, dstRoot: File) {
