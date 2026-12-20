@@ -9,7 +9,14 @@ use std::collections::BTreeMap;
 use umeshu_profile::{ExecutableArch, GameSettings, TriState};
 
 const DXVK_CORE_DLLS: &[&str] = &["d3d9.dll", "d3d11.dll", "dxgi.dll"];
-const DXVK_NATIVE_PROXY_DLLS: &[&str] = &["d3d11.dll", "dxgi.dll"];
+const DXVK_NATIVE_REQUIRED_DLLS: &[&str] = &["dxgi.dll", "d3d11.dll"];
+const DXVK_NATIVE_OPTIONAL_DLLS: &[&str] = &[
+    "d3d10core.dll",
+    "d3d10.dll",
+    "d3d10_1.dll",
+    "d3d9.dll",
+    "d3d8.dll",
+];
 const DXVK_OPTIONAL_DLLS: &[&str] = &["d3d10core.dll"];
 
 /// 生成 DXVK Vulkan 通路的 DLL 暂存、环境变量、`dxvk.conf` 与 Turnip 控制计划。
@@ -27,11 +34,7 @@ pub(crate) fn plan_dxvk(
 
     let use_x86_native = select_x86_native(caps);
     if use_x86_native {
-        stage_x86_native_set(
-            caps.available_components.dxvk_x86,
-            arch == ExecutableArch::X86,
-            &mut stage_files,
-        );
+        stage_x86_native_set(arch == ExecutableArch::X86, &mut stage_files);
         env.insert("DXVK_WSI_DRIVER".to_string(), "Umeshu".to_string());
     } else if caps.available_components.dxvk_x86 {
         stage_dxvk_set(
@@ -57,8 +60,22 @@ pub(crate) fn plan_dxvk(
     };
 
     if target_dxvk_available {
-        for dll in ["d3d9", "d3d11", "dxgi", "d3d10core"] {
-            backend_dll_overrides.push((dll.to_string(), "n,b".to_string()));
+        if arch == ExecutableArch::X86 && use_x86_native {
+            for dll in [
+                "d3d8",
+                "d3d9",
+                "d3d10core",
+                "d3d10",
+                "d3d10_1",
+                "d3d11",
+                "dxgi",
+            ] {
+                backend_dll_overrides.push((dll.to_string(), "n".to_string()));
+            }
+        } else {
+            for dll in ["d3d9", "d3d11", "dxgi", "d3d10core"] {
+                backend_dll_overrides.push((dll.to_string(), "n,b".to_string()));
+            }
         }
     } else {
         warnings.push(format!(
@@ -159,11 +176,7 @@ fn select_x86_native(caps: &DeviceCaps) -> bool {
         && caps.available_components.dxvk_x86_native
 }
 
-fn stage_x86_native_set(
-    has_x32_fallback: bool,
-    copy_to_overrides: bool,
-    out: &mut Vec<StageFile>,
-) {
+fn stage_x86_native_set(copy_to_overrides: bool, out: &mut Vec<StageFile>) {
     let mut push_dll = |asset_id: String, dll: &str, optional: bool| {
         out.push(StageFile {
             asset_id: asset_id.clone(),
@@ -181,15 +194,11 @@ fn stage_x86_native_set(
         }
     };
 
-    for dll in DXVK_NATIVE_PROXY_DLLS {
+    for dll in DXVK_NATIVE_REQUIRED_DLLS {
         push_dll(format!("dxvk/x32-native/{dll}"), dll, false);
     }
-    // Stage 1/2 native proxy covers D3D11 + DXGI; keep x32 d3d9/d3d10core when staged.
-    if has_x32_fallback {
-        push_dll("dxvk/x32/d3d9.dll".to_string(), "d3d9.dll", false);
-        for dll in DXVK_OPTIONAL_DLLS {
-            push_dll(format!("dxvk/x32/{dll}"), dll, true);
-        }
+    for dll in DXVK_NATIVE_OPTIONAL_DLLS {
+        push_dll(format!("dxvk/x32-native/{dll}"), dll, true);
     }
 }
 

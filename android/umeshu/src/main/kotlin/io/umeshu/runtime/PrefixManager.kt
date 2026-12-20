@@ -74,6 +74,9 @@ internal class PrefixManager(
             if (plan.env["DXVK_WSI_DRIVER"] == "Umeshu") {
                 put("UMESHU_DXVK_NATIVE_DXGI_SO", File(runtime.nativeDir, "libdxvk_dxgi.so").path)
                 put("UMESHU_DXVK_NATIVE_D3D11_SO", File(runtime.nativeDir, "libdxvk_d3d11.so").path)
+                put("UMESHU_DXVK_NATIVE_D3D10CORE_SO", File(runtime.nativeDir, "libdxvk_d3d10core.so").path)
+                put("UMESHU_DXVK_NATIVE_D3D9_SO", File(runtime.nativeDir, "libdxvk_d3d9.so").path)
+                put("UMESHU_DXVK_NATIVE_D3D8_SO", File(runtime.nativeDir, "libdxvk_d3d8.so").path)
             }
 
             for ((key, relPath) in plan.prefixEnvPaths) {

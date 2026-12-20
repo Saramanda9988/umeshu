@@ -25,6 +25,29 @@ HARNESS = TARGET / "harness"
 ANDROID_TARGET = "aarch64-linux-android"
 NDK_CC = "aarch64-linux-android33-clang"
 PROBES = {"x86": ("i686", 0x014c), "x64": ("x86_64", 0x8664)}
+DXVK_NATIVE_ARM64_LIBS = (
+    "libdxvk_dxgi.so",
+    "libdxvk_d3d11.so",
+    "libdxvk_d3d10core.so",
+    "libdxvk_d3d9.so",
+    "libdxvk_d3d8.so",
+)
+DXVK_NATIVE_PROXY_DLLS = (
+    "dxgi.dll",
+    "d3d11.dll",
+    "d3d10core.dll",
+    "d3d10.dll",
+    "d3d10_1.dll",
+    "d3d9.dll",
+    "d3d8.dll",
+)
+DXVK_PROBES = (
+    "dxvk_probe_d3d11.exe",
+    "dxvk_probe_d3d10.exe",
+    "dxvk_probe_d3d9.exe",
+    "dxvk_probe_d3d8.exe",
+)
+WINE_BUILTIN_SIG = b"Wine builtin DLL" + b"\x00" * 16
 ASSETS = ROOT / "apps/mobile/src/main/assets/probes"
 REPORTS = "/sdcard/Android/data/io.umeshu.mobile/files/reports"
 
@@ -184,6 +207,15 @@ def check_pe_any(path, machines):
         if machine not in machines:
             values = ", ".join(f"{value:#06x}" for value in machines)
             raise RuntimeError(f"Expected PE machine in ({values}), got {machine:#06x} in {path}")
+
+
+def check_wine_builtin_stamp(path):
+    """Verify the 32-byte Wine builtin DLL DOS stub signature at offset 0x40."""
+    with path.open("rb") as image:
+        image.seek(0x40)
+        stamp = image.read(len(WINE_BUILTIN_SIG))
+    if stamp != WINE_BUILTIN_SIG:
+        raise RuntimeError(f"Missing Wine builtin DLL stamp in {path}")
 
 
 def build_probes(args):
@@ -383,7 +415,7 @@ def dxvk(args):
 
 
 def dxvk_native(args):
-    """Build ARM64 native DXVK backend (.so) and x86 PE proxy DLLs (dxgi/d3d11 + Wine bridge)."""
+    """Build ARM64 native DXVK backend (.so) and x86 PE proxy DLLs (dxgi/d3d11/d3d10/d3d9/d3d8 + Wine bridge)."""
     component = "dxvk"
     revision = upstream.load_versions()[component]["rev"]
     checkout = upstream.UPSTREAM / "src" / component
@@ -452,9 +484,9 @@ def dxvk_native(args):
                 "--buildtype", "minsize",
                 "--strip",
                 "-Db_ndebug=true",
-                "-Denable_d3d8=false",
-                "-Denable_d3d9=false",
-                "-Denable_d3d10=false",
+                "-Denable_d3d8=true",
+                "-Denable_d3d9=true",
+                "-Denable_d3d10=true",
                 "-Denable_dxgi=true",
                 "-Denable_d3d11=true",
                 "-Dnative_umeshu=enabled",
@@ -480,7 +512,7 @@ def dxvk_native(args):
                 raise RuntimeError(f"{path.name} unexpectedly depends on libc++_shared.so")
 
         unix_out = args.out_dir / "arm64-v8a"
-        for libname in ("libdxvk_dxgi.so", "libdxvk_d3d11.so"):
+        for libname in DXVK_NATIVE_ARM64_LIBS:
             so = next((p for p in install_dir.rglob(libname) if p.is_file()), None)
             if not so:
                 raise RuntimeError(f"Native ARM64 DXVK build did not produce {libname}")
@@ -511,14 +543,15 @@ def dxvk_native(args):
             ],
             check=True,
         )
-        for dll_name, dest in (
-            ("dxvk_native.dll", args.out_dir / "i386-windows" / "dxvk_native.dll"),
-            ("dxgi.dll", args.out_dir / "x32-native" / "dxgi.dll"),
-            ("d3d11.dll", args.out_dir / "x32-native" / "d3d11.dll"),
-        ):
+        bridge_dll = bridge_out / "dxvk_native.dll"
+        check_pe(bridge_dll, 0x014c)
+        check_wine_builtin_stamp(bridge_dll)
+        stage_file(bridge_dll, args.out_dir / "i386-windows" / "dxvk_native.dll")
+
+        for dll_name in DXVK_NATIVE_PROXY_DLLS:
             dll = bridge_out / dll_name
             check_pe(dll, 0x014c)
-            stage_file(dll, dest)
+            stage_file(dll, args.out_dir / "x32-native" / dll_name)
     return 0
 
 
@@ -532,9 +565,13 @@ def build_dxvk_probes(args):
     env["CC_X86"] = compiler
     with tempfile.TemporaryDirectory(prefix="dxvk-probe-") as scratch:
         subprocess.run(["make", "-C", source, f"OUT_DIR={scratch}", "x86"], env=env, check=True)
-        image = Path(scratch) / "dxvk_probe_d3d11.exe"
-        check_pe(image, 0x014c)
-        stage_file(image, destination / image.name)
+        images = []
+        for name in DXVK_PROBES:
+            image = Path(scratch) / name
+            check_pe(image, 0x014c)
+            images.append(image)
+        for image in images:
+            stage_file(image, destination / image.name)
     return 0
 
 
@@ -1078,7 +1115,11 @@ def runtime_bundle(args):
                     if not sub.is_dir():
                         continue
                     staged_any = False
-                    for dll in sorted(sub.glob("*.dll")):
+                    if subdir == "x32-native":
+                        dlls = [sub / name for name in sorted(DXVK_NATIVE_PROXY_DLLS) if (sub / name).is_file()]
+                    else:
+                        dlls = sorted(sub.glob("*.dll"))
+                    for dll in dlls:
                         add_bytes(zf, f"runtime/dxvk/{subdir}/{dll.name}", dll.read_bytes(), comp_id)
                         staged_any = True
                     if staged_any:
@@ -1201,14 +1242,17 @@ def main():
     dxvk_cmd.set_defaults(run=dxvk)
     dxvk_native_cmd = commands.add_parser(
         "dxvk-native",
-        help="build ARM64 native DXVK (.so) and x86 PE proxy DLLs (dxvk_native/dxgi/d3d11)",
+        help="build ARM64 native DXVK (.so) and x86 PE proxy DLLs (dxvk_native/dxgi/d3d11/d3d10/d3d9/d3d8)",
     )
     dxvk_native_cmd.add_argument(
         "--out-dir", type=Path, default=TARGET / "dxvk-native-dist",
         help="destination (default: target/dxvk-native-dist)",
     )
     dxvk_native_cmd.set_defaults(run=dxvk_native)
-    dxvk_probes_cmd = commands.add_parser("dxvk-probes", help="build x86 DXVK D3D11 probe executable")
+    dxvk_probes_cmd = commands.add_parser(
+        "dxvk-probes",
+        help="build x86 DXVK D3D11/D3D10/D3D9/D3D8 probe executables",
+    )
     dxvk_probes_cmd.add_argument("--out-dir", type=Path, help="destination (default: target/dxvk-probe)")
     dxvk_probes_cmd.set_defaults(run=build_dxvk_probes)
     turnip_cmd = commands.add_parser("turnip", help="build pinned Mesa Turnip Vulkan driver for Android arm64-v8a")

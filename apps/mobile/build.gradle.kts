@@ -27,7 +27,12 @@ android {
 val stageProbeAssets by tasks.registering(Sync::class) {
     val peProbes = listOf("pe_probe_x86.exe", "pe_probe_x64.exe")
     val gdiProbes = listOf("gdi_probe_x86.exe", "gdi_probe_x64.exe")
-    val dxvkProbes = listOf("dxvk_probe_d3d11.exe")
+    val dxvkProbes = listOf(
+        "dxvk_probe_d3d11.exe",
+        "dxvk_probe_d3d10.exe",
+        "dxvk_probe_d3d9.exe",
+        "dxvk_probe_d3d8.exe",
+    )
     val bundled = file("src/main/assets")
     inputs.files(fileTree(bundled) {
         include((peProbes + gdiProbes + dxvkProbes).map { "probes/$it" })

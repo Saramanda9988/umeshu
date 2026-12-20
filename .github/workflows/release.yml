@@ -192,7 +192,7 @@ jobs:
       - name: Build and verify x86/x64 GDI probes
         run: python3 tools/build_android.py gdi-probes --out-dir target/gdi-probe
 
-      - name: Build and verify x86 DXVK D3D11 probe
+      - name: Build and verify x86 DXVK D3D11/D3D10/D3D9/D3D8 probes
         run: python3 tools/build_android.py dxvk-probes --out-dir target/dxvk-probe
 
       - name: Fetch pinned cnc-ddraw source and build x86 DirectDraw DLL
@@ -209,6 +209,9 @@ jobs:
             target/gdi-probe/gdi_probe_x86.exe \
             target/gdi-probe/gdi_probe_x64.exe \
             target/dxvk-probe/dxvk_probe_d3d11.exe \
+            target/dxvk-probe/dxvk_probe_d3d10.exe \
+            target/dxvk-probe/dxvk_probe_d3d9.exe \
+            target/dxvk-probe/dxvk_probe_d3d8.exe \
             target/cnc-ddraw/ddraw.dll; do
             test -s "${f}"
           done
@@ -222,6 +225,9 @@ jobs:
             target/gdi-probe/gdi_probe_x86.exe
             target/gdi-probe/gdi_probe_x64.exe
             target/dxvk-probe/dxvk_probe_d3d11.exe
+            target/dxvk-probe/dxvk_probe_d3d10.exe
+            target/dxvk-probe/dxvk_probe_d3d9.exe
+            target/dxvk-probe/dxvk_probe_d3d8.exe
             target/cnc-ddraw/ddraw.dll
           key: handoff-${{ github.run_id }}-pe-probes-${{ github.run_attempt }}
 
@@ -286,7 +292,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: target/dxvk-native-dist
-          key: dxvk-native-v1-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.dxvk_rev }}-${{ hashFiles('upstream/dxvk/patches/**', 'dxvk-native/**') }}
+          key: dxvk-native-v2-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.dxvk_rev }}-${{ hashFiles('upstream/dxvk/patches/**', 'dxvk-native/**') }}
 
       - name: Install Meson, glslang and i686 MinGW cross compiler
         if: steps.dxvk-native-cache.outputs.cache-hit != 'true'
@@ -316,9 +322,17 @@ jobs:
           for f in \
             target/dxvk-native-dist/arm64-v8a/libdxvk_dxgi.so \
             target/dxvk-native-dist/arm64-v8a/libdxvk_d3d11.so \
+            target/dxvk-native-dist/arm64-v8a/libdxvk_d3d10core.so \
+            target/dxvk-native-dist/arm64-v8a/libdxvk_d3d9.so \
+            target/dxvk-native-dist/arm64-v8a/libdxvk_d3d8.so \
             target/dxvk-native-dist/arm64-v8a/libwine_dxvk_native.so \
             target/dxvk-native-dist/x32-native/dxgi.dll \
             target/dxvk-native-dist/x32-native/d3d11.dll \
+            target/dxvk-native-dist/x32-native/d3d10core.dll \
+            target/dxvk-native-dist/x32-native/d3d10.dll \
+            target/dxvk-native-dist/x32-native/d3d10_1.dll \
+            target/dxvk-native-dist/x32-native/d3d9.dll \
+            target/dxvk-native-dist/x32-native/d3d8.dll \
             target/dxvk-native-dist/i386-windows/dxvk_native.dll; do
             test -s "${f}"
           done
@@ -936,6 +950,9 @@ jobs:
             target/gdi-probe/gdi_probe_x86.exe
             target/gdi-probe/gdi_probe_x64.exe
             target/dxvk-probe/dxvk_probe_d3d11.exe
+            target/dxvk-probe/dxvk_probe_d3d10.exe
+            target/dxvk-probe/dxvk_probe_d3d9.exe
+            target/dxvk-probe/dxvk_probe_d3d8.exe
             target/cnc-ddraw/ddraw.dll
           key: handoff-${{ github.run_id }}-pe-probes-${{ github.run_attempt }}
           restore-keys: |
@@ -974,10 +991,18 @@ jobs:
           mkdir -p android/umeshu/src/main/jniLibs/arm64-v8a target/dxvk/x32-native target/dxvk/i386-windows
           cp target/dxvk-native-dist/arm64-v8a/libdxvk_dxgi.so \
              target/dxvk-native-dist/arm64-v8a/libdxvk_d3d11.so \
+             target/dxvk-native-dist/arm64-v8a/libdxvk_d3d10core.so \
+             target/dxvk-native-dist/arm64-v8a/libdxvk_d3d9.so \
+             target/dxvk-native-dist/arm64-v8a/libdxvk_d3d8.so \
              target/dxvk-native-dist/arm64-v8a/libwine_dxvk_native.so \
              android/umeshu/src/main/jniLibs/arm64-v8a/
           cp target/dxvk-native-dist/x32-native/dxgi.dll \
              target/dxvk-native-dist/x32-native/d3d11.dll \
+             target/dxvk-native-dist/x32-native/d3d10core.dll \
+             target/dxvk-native-dist/x32-native/d3d10.dll \
+             target/dxvk-native-dist/x32-native/d3d10_1.dll \
+             target/dxvk-native-dist/x32-native/d3d9.dll \
+             target/dxvk-native-dist/x32-native/d3d8.dll \
              target/dxvk/x32-native/
           cp target/dxvk-native-dist/i386-windows/dxvk_native.dll \
              target/dxvk/i386-windows/
@@ -1125,7 +1150,8 @@ jobs:
               "libumeshu_host.so", "libumeshu_audio.so", "libumeshu_midi.so",
               "libumeshu_media.so", "libumeshu_sync.so", "libumeshu_android_jni.so",
               "libumeshu_vk_loader.so", "libvulkan_freedreno.so",
-              "libdxvk_dxgi.so", "libdxvk_d3d11.so", "libwine_dxvk_native.so",
+              "libdxvk_dxgi.so", "libdxvk_d3d11.so", "libdxvk_d3d10core.so",
+              "libdxvk_d3d9.so", "libdxvk_d3d8.so", "libwine_dxvk_native.so",
           }
           wine = {file.name for file in jni_dir.glob("*.so") if file.name not in native}
           if wine:
@@ -1156,8 +1182,13 @@ jobs:
               f"runtime/dxvk/{arch}/{dll}.dll" for arch in ("x32", "x64") for dll in ("d3d9", "d3d11", "dxgi")
           )
           expected_bundle.update({
-              "runtime/dxvk/x32-native/d3d11.dll",
               "runtime/dxvk/x32-native/dxgi.dll",
+              "runtime/dxvk/x32-native/d3d11.dll",
+              "runtime/dxvk/x32-native/d3d10core.dll",
+              "runtime/dxvk/x32-native/d3d10.dll",
+              "runtime/dxvk/x32-native/d3d10_1.dll",
+              "runtime/dxvk/x32-native/d3d9.dll",
+              "runtime/dxvk/x32-native/d3d8.dll",
               "wine/lib/wine/i386-windows/dxvk_native.dll",
           })
           if "wine-pe" in bundle_comps:
@@ -1178,7 +1209,12 @@ jobs:
 
           mobile_probes = {f"assets/probes/{probe}_{arch}.exe"
                            for probe in ("pe_probe", "gdi_probe") for arch in ("x86", "x64")}
-          mobile_probes.add("assets/probes/dxvk_probe_d3d11.exe")
+          mobile_probes.update({
+              "assets/probes/dxvk_probe_d3d11.exe",
+              "assets/probes/dxvk_probe_d3d10.exe",
+              "assets/probes/dxvk_probe_d3d9.exe",
+              "assets/probes/dxvk_probe_d3d8.exe",
+          })
           mobile_probes.add("lib/arm64-v8a/libumeshu_exec_probe.so")
 
           for app, report, extra in [("mobile", "apk-contents.txt", mobile_probes),

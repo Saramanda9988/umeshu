@@ -80,7 +80,7 @@ pub struct AvailableComponents {
     pub cnc_ddraw: bool,
     /// 是否已暂存 32 位 DXVK 核心 DLL。
     pub dxvk_x86: bool,
-    /// 是否已暂存 ARM64 原生 DXVK 后端及 32 位 x86 PE 代理 DLL（`dxgi`/`d3d11`）。
+    /// 是否已暂存 ARM64 原生 DXVK 后端及 32 位 x86 PE 代理 DLL（`dxgi`/`d3d11`/`d3d10`/`d3d9`/`d3d8`）。
     pub dxvk_x86_native: bool,
     /// 是否已暂存 64 位 DXVK 核心 DLL。
     pub dxvk_x64: bool,
@@ -1396,21 +1396,61 @@ mod tests {
         let mut caps = android_caps();
         caps.available_components.dxvk_x86_native = true;
 
+        let assert_native_plan = |p: &LaunchPlan| {
+            assert_eq!(p.env.get("DXVK_WSI_DRIVER").map(String::as_str), Some("Umeshu"));
+            for dll in ["dxgi.dll", "d3d11.dll"] {
+                assert!(p.stage_files.iter().any(|s| {
+                    s.asset_id == format!("dxvk/x32-native/{dll}")
+                        && s.target_in_prefix == format!("drive_c/windows/syswow64/{dll}")
+                        && !s.optional
+                }));
+                assert!(p.stage_files.iter().any(|s| {
+                    s.asset_id == format!("dxvk/x32-native/{dll}")
+                        && s.target_in_prefix == format!("umeshu-overrides/{dll}")
+                        && !s.optional
+                }));
+            }
+            for dll in ["d3d10core.dll", "d3d10.dll", "d3d10_1.dll", "d3d9.dll", "d3d8.dll"] {
+                assert!(p.stage_files.iter().any(|s| {
+                    s.asset_id == format!("dxvk/x32-native/{dll}")
+                        && s.target_in_prefix == format!("drive_c/windows/syswow64/{dll}")
+                        && s.optional
+                }));
+                assert!(p.stage_files.iter().any(|s| {
+                    s.asset_id == format!("dxvk/x32-native/{dll}")
+                        && s.target_in_prefix == format!("umeshu-overrides/{dll}")
+                        && s.optional
+                }));
+            }
+            assert!(!p.stage_files.iter().any(|s| s.asset_id.starts_with("dxvk/x32/")));
+
+            let overrides = p.env.get("WINEDLLOVERRIDES").unwrap();
+            for dll in [
+                "d3d8",
+                "d3d9",
+                "d3d10core",
+                "d3d10",
+                "d3d10_1",
+                "d3d11",
+                "dxgi",
+            ] {
+                assert!(
+                    overrides.split(';').any(|entry| entry == format!("{dll}=n")),
+                    "expected {dll}=n in WINEDLLOVERRIDES: {overrides}"
+                );
+            }
+        };
+
         let p = plan(&facts, &GameSettings::default(), &caps).unwrap();
-        assert_eq!(p.env.get("DXVK_WSI_DRIVER").map(String::as_str), Some("Umeshu"));
-        assert!(p.stage_files.iter().any(|s| {
-            s.asset_id == "dxvk/x32-native/d3d11.dll"
-                && s.target_in_prefix == "drive_c/windows/syswow64/d3d11.dll"
-        }));
-        assert!(p.stage_files.iter().any(|s| {
-            s.asset_id == "dxvk/x32-native/dxgi.dll"
-                && s.target_in_prefix == "umeshu-overrides/dxgi.dll"
-        }));
-        assert!(p.stage_files.iter().any(|s| {
-            s.asset_id == "dxvk/x32/d3d9.dll"
-                && s.target_in_prefix == "drive_c/windows/syswow64/d3d9.dll"
-        }));
-        assert!(!p.stage_files.iter().any(|s| s.asset_id == "dxvk/x32/d3d11.dll"));
+        assert_native_plan(&p);
+
+        // ARM64 Linux also uses the x32-native proxy set and native-only overrides.
+        let mut linux_arm64_caps = caps.clone();
+        linux_arm64_caps.platform = Platform::Linux;
+        linux_arm64_caps.available_components.turnip = false;
+        linux_arm64_caps.available_components.vk_loader = false;
+        let lp = plan(&facts, &GameSettings::default(), &linux_arm64_caps).unwrap();
+        assert_native_plan(&lp);
 
         // macOS Apple Silicon must not opt into the Android/Linux x32-native path.
         let mut mac_caps = caps;
@@ -1420,6 +1460,11 @@ mod tests {
         let mp = plan(&facts, &GameSettings::default(), &mac_caps).unwrap();
         assert!(!mp.env.contains_key("DXVK_WSI_DRIVER"));
         assert!(mp.stage_files.iter().any(|s| s.asset_id == "dxvk/x32/d3d11.dll"));
+        assert!(
+            mp.env
+                .get("WINEDLLOVERRIDES")
+                .is_some_and(|v| v.contains("d3d11=n,b"))
+        );
     }
 
     #[test]

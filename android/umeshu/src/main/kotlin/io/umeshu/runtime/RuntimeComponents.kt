@@ -175,7 +175,7 @@ class RuntimeComponentManager(
     private fun payload(kind: RuntimeComponentKind, dir: File): File? = when (kind) {
         WINE_PE -> File(dir, "lib/wine/aarch64-windows/ntdll.dll").takeIf { it.isFile }?.let { dir }
         DXVK_X86, DXVK_X64 -> dir.takeIf { StagedRuntime.DXVK_CORE_DLLS.all { name -> File(dir, name).isFile } }
-        DXVK_X86_NATIVE -> dir.takeIf { StagedRuntime.DXVK_NATIVE_PROXY_DLLS.all { name -> File(dir, name).isFile } }
+        DXVK_X86_NATIVE -> dir.takeIf { StagedRuntime.DXVK_NATIVE_REQUIRED_DLLS.all { name -> File(dir, name).isFile } }
         MIDI_SOUNDFONT -> listOf(primaryName(kind), "2.312/FluidR3Mono_GM.sf3", "FluidR3Mono_GM.sf3")
             .map { File(dir, it) }.find { it.isFile }
             ?: dir.walkTopDown().onEnter { !Files.isSymbolicLink(it.toPath()) }
@@ -391,7 +391,7 @@ class RuntimeComponentManager(
         BackendReadiness(
             readyForX86 = x86.isEmpty(),
             readyForX64 = x64.isEmpty(),
-            readyForDxvkX86 = x86.isEmpty() && installed(DXVK_X86),
+            readyForDxvkX86 = x86.isEmpty() && (installed(DXVK_X86) || installed(DXVK_X86_NATIVE)),
             readyForDxvkX64 = x64.isEmpty() && installed(DXVK_X64),
             readyForCncDdraw = x86.isEmpty() && installed(CNC_DDRAW),
             readyForTurnip = installed(TURNIP) && installed(VK_LOADER) && staged.wineVulkanUnix != null,
@@ -621,6 +621,7 @@ class RuntimeComponentManager(
                         .filter { it.name.equals(primaryName(kind), ignoreCase = kind == CNC_DDRAW) }
                         .mapTo(names) { it.relativeTo(root).path }
                     DXVK_X86, DXVK_X64 -> names.addAll(StagedRuntime.DXVK_DLLS)
+                    // Includes all 7 x32-native proxy DLLs (dxgi, d3d11, d3d10core, d3d10, d3d10_1, d3d9, d3d8).
                     DXVK_X86_NATIVE -> names.addAll(StagedRuntime.DXVK_NATIVE_PROXY_DLLS)
                     MIDI_SOUNDFONT -> names.addAll(listOf(primaryName(kind), "COPYING.txt", "2.312/FluidR3Mono_GM.sf3", "FluidR3Mono_GM.sf3"))
                     TURNIP -> names.addAll(listOf(primaryName(kind), "libvulkan_turnip.so"))

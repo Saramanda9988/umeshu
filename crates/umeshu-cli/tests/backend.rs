@@ -221,8 +221,13 @@ fn probe_respects_overrides_and_complete_component_sets() {
         "dxvk/x32/d3d9.dll",
         "dxvk/x32/d3d11.dll",
         "dxvk/x32/dxgi.dll",
-        "dxvk/x32-native/d3d11.dll",
         "dxvk/x32-native/dxgi.dll",
+        "dxvk/x32-native/d3d11.dll",
+        "dxvk/x32-native/d3d10core.dll",
+        "dxvk/x32-native/d3d10.dll",
+        "dxvk/x32-native/d3d10_1.dll",
+        "dxvk/x32-native/d3d9.dll",
+        "dxvk/x32-native/d3d8.dll",
         "libwine_dxvk_native.so",
         "dxvk/x64/d3d9.dll",
         "dxvk/x64/d3d11.dll",
@@ -249,6 +254,70 @@ fn probe_respects_overrides_and_complete_component_sets() {
     assert_eq!(a["fex_arm64ec"], false);
     assert!(c["page_size"].as_u64().unwrap().is_power_of_two());
     assert_eq!(c["platform"], std::env::consts::OS);
+}
+
+#[test]
+fn plan_stages_all_x32_native_dxvk_proxies_and_overrides_on_arm64() {
+    let g = Game::new(0x14c);
+    fs::write(
+        g.root.join("arm64-caps.json"),
+        json!({
+            "platform": "android",
+            "host_arch": "aarch64",
+            "available_components": {
+                "dxvk_x86": true,
+                "dxvk_x86_native": true
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let plan = g.json(&[
+        "plan",
+        "--game-dir",
+        "game",
+        "--caps-file",
+        "arm64-caps.json",
+        "--settings-json",
+        r#"{"graphics_override":"dxvk"}"#,
+    ]);
+    assert_eq!(plan["env"]["DXVK_WSI_DRIVER"], "Umeshu");
+    let overrides = plan["env"]["WINEDLLOVERRIDES"].as_str().unwrap();
+    for dll in [
+        "d3d8",
+        "d3d9",
+        "d3d10core",
+        "d3d10",
+        "d3d10_1",
+        "d3d11",
+        "dxgi",
+    ] {
+        assert!(
+            overrides.split(';').any(|entry| entry == format!("{dll}=n")),
+            "expected {dll}=n in {overrides}"
+        );
+    }
+    let staged = plan["stage_files"].as_array().unwrap();
+    for (dll, optional) in [
+        ("dxgi.dll", false),
+        ("d3d11.dll", false),
+        ("d3d10core.dll", true),
+        ("d3d10.dll", true),
+        ("d3d10_1.dll", true),
+        ("d3d9.dll", true),
+        ("d3d8.dll", true),
+    ] {
+        assert!(staged.iter().any(|s| {
+            s["asset_id"] == format!("dxvk/x32-native/{dll}")
+                && s["target_in_prefix"] == format!("drive_c/windows/syswow64/{dll}")
+                && s["optional"] == optional
+        }));
+    }
+    assert!(!staged.iter().any(|s| {
+        s["asset_id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("dxvk/x32/"))
+    }));
 }
 
 #[test]

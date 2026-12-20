@@ -1,16 +1,27 @@
 #include "umeshu_dxvk_abi.h"
+#include "umeshu_dxvk_d3d10_abi.h"
+#include "umeshu_dxvk_d3d9_abi.h"
+#include "umeshu_dxvk_d3d8_abi.h"
 
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
 
 int main(void) {
-    /* Handle packing / unpacking roundtrip */
-    umeshu_dxvk_handle_t h = umeshu_dxvk_make_handle(0x12345u, UMESHU_DXVK_KIND_D3D11_TEXTURE2D, 0xABCDEF01u);
-    assert(umeshu_dxvk_handle_slot(h) == 0x12345u);
-    assert(umeshu_dxvk_handle_kind(h) == UMESHU_DXVK_KIND_D3D11_TEXTURE2D);
-    assert(umeshu_dxvk_handle_gen(h) == 0xABCDEF01u);
-    assert(h != UMESHU_DXVK_HANDLE_INVALID);
+    /* Handle packing / unpacking roundtrip across all API families */
+    const uint32_t kinds[] = {
+        UMESHU_DXVK_KIND_D3D11_TEXTURE2D,
+        UMESHU_DXVK_KIND_D3D10_DEVICE,
+        UMESHU_DXVK_KIND_D3D9_DEVICE,
+        UMESHU_DXVK_KIND_D3D8_DEVICE,
+    };
+    for (size_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
+        umeshu_dxvk_handle_t h = umeshu_dxvk_make_handle(0x12345u + (uint32_t)i, kinds[i], 0xABCDEF01u);
+        assert(umeshu_dxvk_handle_slot(h) == 0x12345u + (uint32_t)i);
+        assert(umeshu_dxvk_handle_kind(h) == kinds[i]);
+        assert(umeshu_dxvk_handle_gen(h) == 0xABCDEF01u);
+        assert(h != UMESHU_DXVK_HANDLE_INVALID);
+    }
 
     /* ABI header & struct layout runtime verification */
     assert(sizeof(umeshu_dxvk_call_header_t) == 16);
@@ -31,7 +42,7 @@ int main(void) {
     assert(offsetof(umeshu_d3d11_ctx_map_params_t, bounce_ptr) == 48);
     assert(offsetof(umeshu_d3d11_ctx_map_params_t, direct_ptr) == 64);
 
-    printf("test_abi_layout: OK (ABI v%u, host_ptr_bits=%zu)\n",
+    printf("test_abi_layout: OK (ABI v%u, D3D11+D3D10+D3D9+D3D8, host_ptr_bits=%zu)\n",
            UMESHU_DXVK_ABI_VERSION, sizeof(void*) * 8u);
     return 0;
 }
