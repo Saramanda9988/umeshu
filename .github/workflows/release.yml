@@ -189,39 +189,11 @@ jobs:
           python3 tools/build_android.py pe-probes --out-dir target/pe-probe
           ls -la target/pe-probe
 
-      - name: Upload PE probes
-        uses: actions/upload-artifact@v4
-        with:
-          name: umeshu-pe-probes
-          path: |
-            target/pe-probe/pe_probe_x86.exe
-            target/pe-probe/pe_probe_x64.exe
-          if-no-files-found: error
-          retention-days: 1
-
       - name: Build and verify x86/x64 GDI probes
         run: python3 tools/build_android.py gdi-probes --out-dir target/gdi-probe
 
-      - name: Upload GDI probes
-        uses: actions/upload-artifact@v4
-        with:
-          name: umeshu-gdi-probes
-          path: |
-            target/gdi-probe/gdi_probe_x86.exe
-            target/gdi-probe/gdi_probe_x64.exe
-          if-no-files-found: error
-          retention-days: 1
-
       - name: Build and verify x86 DXVK D3D11 probe
         run: python3 tools/build_android.py dxvk-probes --out-dir target/dxvk-probe
-
-      - name: Upload DXVK D3D11 probe
-        uses: actions/upload-artifact@v4
-        with:
-          name: umeshu-dxvk-probes
-          path: target/dxvk-probe/dxvk_probe_d3d11.exe
-          if-no-files-found: error
-          retention-days: 1
 
       - name: Fetch pinned cnc-ddraw source and build x86 DirectDraw DLL
         run: |
@@ -229,13 +201,29 @@ jobs:
           python3 tools/upstream.py verify-pins
           python3 tools/build_android.py cnc-ddraw --out-dir target/cnc-ddraw
 
-      - name: Upload cnc-ddraw
-        uses: actions/upload-artifact@v4
+      - name: Verify PE probes and cnc-ddraw outputs
+        run: |
+          for f in \
+            target/pe-probe/pe_probe_x86.exe \
+            target/pe-probe/pe_probe_x64.exe \
+            target/gdi-probe/gdi_probe_x86.exe \
+            target/gdi-probe/gdi_probe_x64.exe \
+            target/dxvk-probe/dxvk_probe_d3d11.exe \
+            target/cnc-ddraw/ddraw.dll; do
+            test -s "${f}"
+          done
+
+      - name: Save PE probes and cnc-ddraw to run handoff cache
+        uses: actions/cache/save@v4
         with:
-          name: umeshu-cnc-ddraw
-          path: target/cnc-ddraw/ddraw.dll
-          if-no-files-found: error
-          retention-days: 1
+          path: |
+            target/pe-probe/pe_probe_x86.exe
+            target/pe-probe/pe_probe_x64.exe
+            target/gdi-probe/gdi_probe_x86.exe
+            target/gdi-probe/gdi_probe_x64.exe
+            target/dxvk-probe/dxvk_probe_d3d11.exe
+            target/cnc-ddraw/ddraw.dll
+          key: handoff-${{ github.run_id }}-pe-probes-${{ github.run_attempt }}
 
   dxvk-pe:
     name: Build DXVK DLLs (${{ matrix.arch }})
@@ -274,13 +262,17 @@ jobs:
           python3 tools/build_android.py dxvk --arch ${{ matrix.arch }} --out-dir target/dxvk
           ls -lh target/dxvk/${{ matrix.arch }}
 
-      - name: Upload DXVK DLLs (${{ matrix.arch }})
-        uses: actions/upload-artifact@v4
+      - name: Verify DXVK DLLs (${{ matrix.arch }})
+        run: |
+          for dll in d3d9.dll d3d11.dll dxgi.dll; do
+            test -s "target/dxvk/${{ matrix.arch }}/${dll}"
+          done
+
+      - name: Save DXVK DLLs (${{ matrix.arch }}) to run handoff cache
+        uses: actions/cache/save@v4
         with:
-          name: umeshu-dxvk-${{ matrix.arch }}
-          path: target/dxvk/${{ matrix.arch }}/*.dll
-          if-no-files-found: error
-          retention-days: 1
+          path: target/dxvk/${{ matrix.arch }}
+          key: handoff-${{ github.run_id }}-dxvk-${{ matrix.arch }}-${{ github.run_attempt }}
 
   dxvk-native-arm64:
     name: Build ARM64 native DXVK backend and x86 PE proxies
@@ -306,7 +298,7 @@ jobs:
       - name: Install Android NDK ${{ env.ANDROID_NDK_VERSION }}
         if: steps.dxvk-native-cache.outputs.cache-hit != 'true'
         run: |
-          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/sdkmanager"
+          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
           (yes || true) | "${SDKMANAGER}" --licenses >/dev/null || true
           "${SDKMANAGER}" "ndk;${ANDROID_NDK_VERSION}"
           echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}" >> "${GITHUB_ENV}"
@@ -319,13 +311,23 @@ jobs:
           python3 tools/build_android.py dxvk-native --out-dir target/dxvk-native-dist
           ls -lh target/dxvk-native-dist/arm64-v8a target/dxvk-native-dist/x32-native target/dxvk-native-dist/i386-windows
 
-      - name: Upload ARM64 native DXVK artifacts
-        uses: actions/upload-artifact@v4
+      - name: Verify ARM64 native DXVK outputs
+        run: |
+          for f in \
+            target/dxvk-native-dist/arm64-v8a/libdxvk_dxgi.so \
+            target/dxvk-native-dist/arm64-v8a/libdxvk_d3d11.so \
+            target/dxvk-native-dist/arm64-v8a/libwine_dxvk_native.so \
+            target/dxvk-native-dist/x32-native/dxgi.dll \
+            target/dxvk-native-dist/x32-native/d3d11.dll \
+            target/dxvk-native-dist/i386-windows/dxvk_native.dll; do
+            test -s "${f}"
+          done
+
+      - name: Save ARM64 native DXVK outputs to run handoff cache
+        uses: actions/cache/save@v4
         with:
-          name: umeshu-dxvk-native-arm64
           path: target/dxvk-native-dist
-          if-no-files-found: error
-          retention-days: 1
+          key: handoff-${{ github.run_id }}-dxvk-native-arm64-${{ github.run_attempt }}
 
   turnip-arm64:
     name: Build Mesa Turnip Vulkan driver (arm64-v8a)
@@ -368,13 +370,14 @@ jobs:
           python3 tools/build_android.py turnip --out-dir target/turnip
           ls -lh target/turnip/libvulkan_freedreno.so
 
-      - name: Upload Turnip Vulkan driver (arm64-v8a)
-        uses: actions/upload-artifact@v4
+      - name: Verify Turnip Vulkan driver (arm64-v8a)
+        run: test -s target/turnip/libvulkan_freedreno.so
+
+      - name: Save Turnip Vulkan driver (arm64-v8a) to run handoff cache
+        uses: actions/cache/save@v4
         with:
-          name: umeshu-turnip-arm64
           path: target/turnip/libvulkan_freedreno.so
-          if-no-files-found: error
-          retention-days: 1
+          key: handoff-${{ github.run_id }}-turnip-arm64-${{ github.run_attempt }}
 
   rust-host-arm64:
     name: Build umeshu-host (arm64-v8a)
@@ -420,18 +423,16 @@ jobs:
             readelf -h "${SO}" | grep -q "AArch64"
           done
 
-      - name: Upload native Rust libraries (arm64-v8a)
-        uses: actions/upload-artifact@v4
+      - name: Save native Rust libraries (arm64-v8a) to run handoff cache
+        uses: actions/cache/save@v4
         with:
-          name: umeshu-host-arm64-v8a
           path: |
             android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_host.so
             android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_audio.so
             android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_midi.so
             android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_media.so
             android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_sync.so
-          if-no-files-found: error
-          retention-days: 1
+          key: handoff-${{ github.run_id }}-rust-host-arm64-${{ github.run_attempt }}
 
   desktop-backend:
     name: Build desktop backend (${{ matrix.target }})
@@ -468,17 +469,17 @@ jobs:
       - name: Build umeshu-backend (${{ matrix.target }})
         run: |
           cargo build --release --locked -p umeshu-cli --bin umeshu-backend
-          mkdir -p target/desktop-release
-          tar -C target/release -czf "target/desktop-release/umeshu-backend-${{ needs.prepare.outputs.tag }}-${{ matrix.target }}.tar.gz" umeshu-backend
-          ls -lh target/desktop-release/
+          OUT_DIR="target/release-inputs/desktop/${{ matrix.target }}"
+          mkdir -p "${OUT_DIR}"
+          tar -C target/release -czf "${OUT_DIR}/umeshu-backend-${{ needs.prepare.outputs.tag }}-${{ matrix.target }}.tar.gz" umeshu-backend
+          ls -lh "${OUT_DIR}/"
 
-      - name: Upload desktop backend (${{ matrix.target }})
-        uses: actions/upload-artifact@v4
+      - name: Save desktop backend (${{ matrix.target }}) to run handoff cache
+        uses: actions/cache/save@v4
         with:
-          name: umeshu-desktop-${{ matrix.target }}
-          path: target/desktop-release/*.tar.gz
-          if-no-files-found: error
-          retention-days: 1
+          path: target/release-inputs/desktop/${{ matrix.target }}
+          key: handoff-${{ github.run_id }}-desktop-${{ matrix.target }}-${{ github.run_attempt }}
+          enableCrossOsArchive: true
 
   fex-pe-arm64:
     name: Build FEX PE DLLs (WoW64 & ARM64EC)
@@ -549,15 +550,18 @@ jobs:
           cp target/android-build/fex.*/arm64ecfex/Bin/libarm64ecfex.dll target/android-artifacts/fex/
           ls -lh target/android-artifacts/fex/
 
-      - name: Upload FEX PE DLLs
-        uses: actions/upload-artifact@v4
+      - name: Verify FEX PE DLLs
+        run: |
+          test -s target/android-artifacts/fex/libwow64fex.dll
+          test -s target/android-artifacts/fex/libarm64ecfex.dll
+
+      - name: Save FEX PE DLLs to run handoff cache
+        uses: actions/cache/save@v4
         with:
-          name: umeshu-fex-pe-arm64
           path: |
             target/android-artifacts/fex/libwow64fex.dll
             target/android-artifacts/fex/libarm64ecfex.dll
-          if-no-files-found: error
-          retention-days: 1
+          key: handoff-${{ github.run_id }}-fex-pe-arm64-${{ github.run_attempt }}
 
   wine-android-arm64:
     name: Build Android Bionic Wine (arm64-v8a)
@@ -732,15 +736,13 @@ jobs:
           path: target/android-artifacts/wine/wine-android-arm64-v8a.tar.xz
           key: wine-pe-archive-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.wine_rev }}-${{ hashFiles('upstream/versions.toml', 'upstream/freetype/patches/**', 'upstream/ffmpeg/patches/**', 'tools/wine_prune.py', 'tools/build_android.py') }}-${{ github.run_id }}-${{ github.run_attempt }}
 
-      - name: Upload Wine Android arm64-v8a artifacts
-        uses: actions/upload-artifact@v4
+      - name: Save Wine Android arm64-v8a outputs to run handoff cache
+        uses: actions/cache/save@v4
         with:
-          name: umeshu-wine-android-arm64
           path: |
-            target/android-artifacts/wine/jniLibs/arm64-v8a/*.so
+            target/android-artifacts/wine/jniLibs/arm64-v8a
             target/android-artifacts/wine/wine-android-arm64-v8a.tar.xz
-          if-no-files-found: error
-          retention-days: 1
+          key: handoff-${{ github.run_id }}-wine-android-arm64-${{ github.run_attempt }}
 
   wine-prefix-template:
     name: Prebuild Android ARM64 Wine prefix template
@@ -891,13 +893,11 @@ jobs:
           python3 tools/build_prefix_template.py verify target/prefix-template/prefix-template.tar.xz
           ls -lh target/prefix-template/prefix-template.tar.xz
 
-      - name: Upload prebuilt prefix template
-        uses: actions/upload-artifact@v4
+      - name: Save prebuilt prefix template to run handoff cache
+        uses: actions/cache/save@v4
         with:
-          name: umeshu-prefix-template
           path: target/prefix-template/prefix-template.tar.xz
-          if-no-files-found: error
-          retention-days: 1
+          key: handoff-${{ github.run_id }}-prefix-template-${{ github.run_attempt }}
 
   android-packages:
     name: Build Android AARs, Maven repo, plugin APK and mobile APK (arm64-v8a)
@@ -927,47 +927,47 @@ jobs:
       - name: Setup Gradle cache
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Download PE probes
-        uses: actions/download-artifact@v4
+      - name: Restore PE probes and cnc-ddraw from run handoff cache
+        uses: actions/cache/restore@v4
         with:
-          name: umeshu-pe-probes
-          path: target/pe-probe
+          path: |
+            target/pe-probe/pe_probe_x86.exe
+            target/pe-probe/pe_probe_x64.exe
+            target/gdi-probe/gdi_probe_x86.exe
+            target/gdi-probe/gdi_probe_x64.exe
+            target/dxvk-probe/dxvk_probe_d3d11.exe
+            target/cnc-ddraw/ddraw.dll
+          key: handoff-${{ github.run_id }}-pe-probes-${{ github.run_attempt }}
+          restore-keys: |
+            handoff-${{ github.run_id }}-pe-probes-
+          fail-on-cache-miss: true
 
-      - name: Download GDI probes
-        uses: actions/download-artifact@v4
+      - name: Restore DXVK DLLs (x32) from run handoff cache
+        uses: actions/cache/restore@v4
         with:
-          name: umeshu-gdi-probes
-          path: target/gdi-probe
-
-      - name: Download DXVK D3D11 probe
-        uses: actions/download-artifact@v4
-        with:
-          name: umeshu-dxvk-probes
-          path: target/dxvk-probe
-
-      - name: Download cnc-ddraw
-        uses: actions/download-artifact@v4
-        with:
-          name: umeshu-cnc-ddraw
-          path: target/cnc-ddraw
-
-      - name: Download DXVK DLLs (x32)
-        uses: actions/download-artifact@v4
-        with:
-          name: umeshu-dxvk-x32
           path: target/dxvk/x32
+          key: handoff-${{ github.run_id }}-dxvk-x32-${{ github.run_attempt }}
+          restore-keys: |
+            handoff-${{ github.run_id }}-dxvk-x32-
+          fail-on-cache-miss: true
 
-      - name: Download DXVK DLLs (x64)
-        uses: actions/download-artifact@v4
+      - name: Restore DXVK DLLs (x64) from run handoff cache
+        uses: actions/cache/restore@v4
         with:
-          name: umeshu-dxvk-x64
           path: target/dxvk/x64
+          key: handoff-${{ github.run_id }}-dxvk-x64-${{ github.run_attempt }}
+          restore-keys: |
+            handoff-${{ github.run_id }}-dxvk-x64-
+          fail-on-cache-miss: true
 
-      - name: Download ARM64 native DXVK artifacts
-        uses: actions/download-artifact@v4
+      - name: Restore ARM64 native DXVK outputs from run handoff cache
+        uses: actions/cache/restore@v4
         with:
-          name: umeshu-dxvk-native-arm64
           path: target/dxvk-native-dist
+          key: handoff-${{ github.run_id }}-dxvk-native-arm64-${{ github.run_attempt }}
+          restore-keys: |
+            handoff-${{ github.run_id }}-dxvk-native-arm64-
+          fail-on-cache-miss: true
 
       - name: Stage ARM64 native DXVK libraries and x86 proxies
         run: |
@@ -982,37 +982,61 @@ jobs:
           cp target/dxvk-native-dist/i386-windows/dxvk_native.dll \
              target/dxvk/i386-windows/
 
-      - name: Download Turnip Vulkan driver (arm64-v8a)
-        uses: actions/download-artifact@v4
+      - name: Restore Turnip Vulkan driver (arm64-v8a) from run handoff cache
+        uses: actions/cache/restore@v4
         with:
-          name: umeshu-turnip-arm64
-          path: target/turnip
+          path: target/turnip/libvulkan_freedreno.so
+          key: handoff-${{ github.run_id }}-turnip-arm64-${{ github.run_attempt }}
+          restore-keys: |
+            handoff-${{ github.run_id }}-turnip-arm64-
+          fail-on-cache-miss: true
 
-      - name: Download libumeshu_host.so (arm64-v8a)
-        uses: actions/download-artifact@v4
+      - name: Restore native Rust libraries (arm64-v8a) from run handoff cache
+        uses: actions/cache/restore@v4
         with:
-          name: umeshu-host-arm64-v8a
-          path: android/umeshu/src/main/jniLibs/arm64-v8a
+          path: |
+            android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_host.so
+            android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_audio.so
+            android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_midi.so
+            android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_media.so
+            android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_sync.so
+          key: handoff-${{ github.run_id }}-rust-host-arm64-${{ github.run_attempt }}
+          restore-keys: |
+            handoff-${{ github.run_id }}-rust-host-arm64-
+          fail-on-cache-miss: true
 
-      - name: Download FEX PE DLLs (when built)
+      - name: Restore FEX PE DLLs (when built)
         if: ${{ needs.fex-pe-arm64.result == 'success' }}
-        uses: actions/download-artifact@v4
+        uses: actions/cache/restore@v4
         with:
-          name: umeshu-fex-pe-arm64
-          path: target/android-artifacts/fex
+          path: |
+            target/android-artifacts/fex/libwow64fex.dll
+            target/android-artifacts/fex/libarm64ecfex.dll
+          key: handoff-${{ github.run_id }}-fex-pe-arm64-${{ github.run_attempt }}
+          restore-keys: |
+            handoff-${{ github.run_id }}-fex-pe-arm64-
+          fail-on-cache-miss: true
 
-      - name: Download Wine arm64-v8a binaries (when built)
+      - name: Restore Wine arm64-v8a binaries (when built)
         if: ${{ needs.wine-android-arm64.result == 'success' }}
-        uses: actions/download-artifact@v4
+        uses: actions/cache/restore@v4
         with:
-          name: umeshu-wine-android-arm64
-          path: target/wine-download
+          path: |
+            target/android-artifacts/wine/jniLibs/arm64-v8a
+            target/android-artifacts/wine/wine-android-arm64-v8a.tar.xz
+          key: handoff-${{ github.run_id }}-wine-android-arm64-${{ github.run_attempt }}
+          restore-keys: |
+            handoff-${{ github.run_id }}-wine-android-arm64-
+          fail-on-cache-miss: true
 
-      - name: Download prebuilt Wine prefix template
-        uses: actions/download-artifact@v4
+      - name: Restore prebuilt Wine prefix template from run handoff cache
+        uses: actions/cache/restore@v4
         with:
-          name: umeshu-prefix-template
-          path: target/prefix-template
+          path: target/prefix-template/prefix-template.tar.xz
+          key: handoff-${{ github.run_id }}-prefix-template-${{ github.run_attempt }}
+          restore-keys: |
+            handoff-${{ github.run_id }}-prefix-template-
+          fail-on-cache-miss: true
 
       - name: Restore cached Wine jniLibs (when build_wine is false)
         if: ${{ needs.wine-android-arm64.result != 'success' }}
@@ -1035,9 +1059,7 @@ jobs:
 
       - name: Stage Wine Unix libraries into the single runtime AAR
         run: |
-          if [ "${{ needs.wine-android-arm64.result }}" = "success" ]; then
-            src=target/wine-download/jniLibs/arm64-v8a
-          elif [ -d target/android-artifacts/wine/jniLibs/arm64-v8a ]; then
+          if [ -d target/android-artifacts/wine/jniLibs/arm64-v8a ]; then
             src=target/android-artifacts/wine/jniLibs/arm64-v8a
           else
             echo "::warning::Wine native binaries were neither built nor cached"
@@ -1054,9 +1076,7 @@ jobs:
       - name: Assemble embedded all-in-one runtime bundle
         run: |
           WINE_TAR=""
-          if [ -f target/wine-download/wine-android-arm64-v8a.tar.xz ]; then
-            WINE_TAR="target/wine-download/wine-android-arm64-v8a.tar.xz"
-          elif [ -f target/android-artifacts/wine/wine-android-arm64-v8a.tar.xz ]; then
+          if [ -f target/android-artifacts/wine/wine-android-arm64-v8a.tar.xz ]; then
             WINE_TAR="target/android-artifacts/wine/wine-android-arm64-v8a.tar.xz"
           fi
           ARGS=(tools/build_android.py runtime-bundle --version "${{ needs.prepare.outputs.version }}")
@@ -1194,46 +1214,30 @@ jobs:
           print(f"Verified single AAR ({published.stat().st_size / (1024 * 1024):.2f} MiB) with components: {bundle_comps}")
           PY
 
-      - name: Upload Maven repository
-        uses: actions/upload-artifact@v4
-        with:
-          name: umeshu-maven-repo
-          path: android/build/maven-repo
-          if-no-files-found: error
-          retention-days: 1
+      - name: Stage Android deliverables for release handoff
+        run: |
+          rm -rf target/release-inputs
+          mkdir -p target/release-inputs/aar target/release-inputs/plugin-apk target/release-inputs/mobile-apk
+          cp -a android/build/maven-repo target/release-inputs/maven-repo
+          cp android/umeshu/build/outputs/aar/umeshu-debug.aar \
+             android/umeshu/build/outputs/aar/umeshu-release.aar \
+             target/runtime-bundle/umeshu-runtime-bundle.json \
+             target/release-inputs/aar/
+          cp apps/plugin-android/build/outputs/apk/debug/plugin-android-debug.apk \
+             apps/plugin-android/build/outputs/apk/release/plugin-android-release-unsigned.apk \
+             target/plugin-apk-contents.txt \
+             target/release-inputs/plugin-apk/
+          cp apps/mobile/build/outputs/apk/debug/mobile-debug.apk \
+             apps/mobile/build/outputs/apk/release/mobile-release-unsigned.apk \
+             target/apk-contents.txt \
+             target/release-inputs/mobile-apk/
+          du -sh target/release-inputs/*
 
-      - name: Upload all-in-one runtime AAR (arm64-v8a)
-        uses: actions/upload-artifact@v4
+      - name: Save Android deliverables to run handoff cache
+        uses: actions/cache/save@v4
         with:
-          name: umeshu-aar-arm64-v8a
-          path: |
-            android/umeshu/build/outputs/aar/umeshu-debug.aar
-            android/umeshu/build/outputs/aar/umeshu-release.aar
-            target/runtime-bundle/umeshu-runtime-bundle.json
-          if-no-files-found: error
-          retention-days: 1
-
-      - name: Upload plugin APKs (arm64-v8a)
-        uses: actions/upload-artifact@v4
-        with:
-          name: umeshu-plugin-apk-arm64-v8a
-          path: |
-            apps/plugin-android/build/outputs/apk/debug/plugin-android-debug.apk
-            apps/plugin-android/build/outputs/apk/release/plugin-android-release-unsigned.apk
-            target/plugin-apk-contents.txt
-          if-no-files-found: error
-          retention-days: 1
-
-      - name: Upload mobile APKs (arm64-v8a)
-        uses: actions/upload-artifact@v4
-        with:
-          name: umeshu-mobile-arm64-v8a
-          path: |
-            apps/mobile/build/outputs/apk/debug/mobile-debug.apk
-            apps/mobile/build/outputs/apk/release/mobile-release-unsigned.apk
-            target/apk-contents.txt
-          if-no-files-found: error
-          retention-days: 1
+          path: target/release-inputs
+          key: handoff-${{ github.run_id }}-android-deliverables-${{ github.run_attempt }}
 
   publish-release:
     name: Publish GitHub Release (${{ needs.prepare.outputs.release_title }})
@@ -1252,38 +1256,37 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Download Android and desktop deliverables
+      - name: Prepare release asset directories
         run: mkdir -p target/release-inputs target/release-assets
 
-      - uses: actions/download-artifact@v4
+      - name: Restore Android deliverables from run handoff cache
+        uses: actions/cache/restore@v4
         with:
-          name: umeshu-maven-repo
-          path: target/release-inputs/maven-repo
+          path: target/release-inputs
+          key: handoff-${{ github.run_id }}-android-deliverables-${{ github.run_attempt }}
+          restore-keys: |
+            handoff-${{ github.run_id }}-android-deliverables-
+          fail-on-cache-miss: true
 
-      - uses: actions/download-artifact@v4
+      - name: Restore desktop backend (linux-x86_64) from run handoff cache
+        uses: actions/cache/restore@v4
         with:
-          name: umeshu-aar-arm64-v8a
-          path: target/release-inputs/aar
+          path: target/release-inputs/desktop/linux-x86_64
+          key: handoff-${{ github.run_id }}-desktop-linux-x86_64-${{ github.run_attempt }}
+          restore-keys: |
+            handoff-${{ github.run_id }}-desktop-linux-x86_64-
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
 
-      - uses: actions/download-artifact@v4
+      - name: Restore desktop backend (macos-arm64) from run handoff cache
+        uses: actions/cache/restore@v4
         with:
-          name: umeshu-plugin-apk-arm64-v8a
-          path: target/release-inputs/plugin-apk
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: umeshu-mobile-arm64-v8a
-          path: target/release-inputs/mobile-apk
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: umeshu-desktop-linux-x86_64
-          path: target/release-inputs/desktop
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: umeshu-desktop-macos-arm64
-          path: target/release-inputs/desktop
+          path: target/release-inputs/desktop/macos-arm64
+          key: handoff-${{ github.run_id }}-desktop-macos-arm64-${{ github.run_attempt }}
+          restore-keys: |
+            handoff-${{ github.run_id }}-desktop-macos-arm64-
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
 
       - name: Assemble all-in-one release assets, checksums and notes
         env:
@@ -1420,13 +1423,14 @@ jobs:
             gh "${ARGS[@]}"
           fi
 
-  cleanup-artifacts:
-    name: Delete temporary workflow artifacts
+  cleanup-handoff-caches:
+    name: Delete temporary run handoff caches
     runs-on: ubuntu-24.04
     needs:
       - prepare
       - pe-probes
       - dxvk-pe
+      - dxvk-native-arm64
       - turnip-arm64
       - rust-host-arm64
       - desktop-backend
@@ -1439,12 +1443,12 @@ jobs:
     permissions:
       actions: write
     steps:
-      - name: Delete artifacts uploaded by this run
+      - name: Delete run-scoped handoff caches (unless keeping for failed-job rerun)
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
-          KEEP_DELIVERABLES: ${{ needs.prepare.outputs.publish_release != 'true' || needs.publish-release.result != 'success' }}
+          SHOULD_CLEANUP: ${{ cancelled() || needs.publish-release.result == 'success' || (needs.prepare.outputs.publish_release != 'true' && needs.android-packages.result == 'success' && needs.desktop-backend.result == 'success') }}
         run: |
           python3 - <<'PY'
           import json
@@ -1453,30 +1457,26 @@ jobs:
 
           repo = os.environ["REPO"]
           run_id = os.environ["RUN_ID"]
-          keep_deliverables = os.environ["KEEP_DELIVERABLES"].lower() == "true"
-          deliverables = {
-              "umeshu-maven-repo",
-              "umeshu-aar-arm64-v8a",
-              "umeshu-plugin-apk-arm64-v8a",
-              "umeshu-mobile-arm64-v8a",
-              "umeshu-desktop-linux-x86_64",
-              "umeshu-desktop-macos-arm64",
-          }
+          should_cleanup = os.environ["SHOULD_CLEANUP"].lower() == "true"
+          prefix = f"handoff-{run_id}-"
+
+          if not should_cleanup:
+              print(f"Preserving {prefix}* caches so 'Re-run failed jobs' can reuse upstream outputs.")
+              raise SystemExit(0)
 
           resp = subprocess.check_output(
-              ["gh", "api", f"repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100"],
+              ["gh", "api", f"repos/{repo}/actions/caches?key={prefix}&per_page=100"],
               text=True,
           )
-          artifacts = json.loads(resp).get("artifacts", [])
-          for art in artifacts:
-              name = art["name"]
-              art_id = art["id"]
-              if keep_deliverables and name in deliverables:
-                  print(f"Keeping deliverable artifact: {name} ({art_id})")
+          caches = json.loads(resp).get("actions_caches", [])
+          for cache in caches:
+              key = cache.get("key", "")
+              if not key.startswith(prefix):
                   continue
-              print(f"Deleting temporary artifact: {name} ({art_id})")
+              cache_id = cache["id"]
+              print(f"Deleting temporary handoff cache: {key} (id={cache_id})")
               subprocess.run(
-                  ["gh", "api", "-X", "DELETE", f"repos/{repo}/actions/artifacts/{art_id}"],
+                  ["gh", "api", "-X", "DELETE", f"repos/{repo}/actions/caches/{cache_id}"],
                   check=False,
               )
           PY
