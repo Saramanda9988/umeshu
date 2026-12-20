@@ -57,13 +57,47 @@ def require(*names):
 
 
 def host(run):
-    require("cargo", "rustc", "cc", "mktemp")
+    require("cargo", "rustc", "cc", "c++", "make", "mktemp")
     run.command(
         "python-syntax",
-        [sys.executable, "-m", "py_compile", "tools/build_android.py", "tools/upstream.py", "tools/wine_prune.py", "tools/verify.py"],
+        [
+            sys.executable, "-m", "py_compile",
+            "tools/build_android.py", "tools/upstream.py", "tools/wine_prune.py", "tools/verify.py",
+            "dxvk-native/pe/stamp_wine_builtin.py",
+        ],
     )
     if (ROOT / "upstream/wine/configure.ac").is_file():
         run.command("wine-prune-verify", [sys.executable, "tools/wine_prune.py", "verify"])
+    if (ROOT / "dxvk-native/Makefile").is_file():
+        run.command("dxvk-native-host", ["make", "-C", "dxvk-native", "host-test"])
+        run.command(
+            "dxvk-native-stamp",
+            [
+                sys.executable, "-c",
+                "import struct, tempfile; from pathlib import Path; "
+                "import sys; sys.path.insert(0, 'dxvk-native/pe'); "
+                "import stamp_wine_builtin as s; "
+                "img = bytearray(0x80); img[0:2] = b'MZ'; struct.pack_into('<I', img, 0x3c, 0x60); "
+                "img[0x60:0x66] = b'PE\\x00\\x00' + struct.pack('<H', 0x014c); "
+                "td = tempfile.TemporaryDirectory(); p = Path(td.name) / 'dxvk_native.dll'; "
+                "p.write_bytes(img); s.stamp_pe(p, 0x014c); "
+                "out = p.read_bytes(); assert out[0x40:0x60] == s.BUILTIN_SIG; td.cleanup()",
+            ],
+        )
+    if (ROOT / "upstream/src/dxvk/.git").exists():
+        run.command(
+            "dxvk-patch-check",
+            [
+                sys.executable, "-c",
+                "import tempfile, sys\n"
+                "from pathlib import Path\n"
+                "sys.path.insert(0, 'tools')\n"
+                "import upstream\n"
+                "rev = upstream.load_versions()['dxvk']['rev']\n"
+                "with tempfile.TemporaryDirectory() as d:\n"
+                "    upstream.prepare_tree(Path(d) / 'dxvk', upstream.UPSTREAM / 'src' / 'dxvk', rev, upstream.patches('dxvk'))\n",
+            ],
+        )
     run.command("rust-version", ["rustc", "-Vv"])
     run.command("check", ["cargo", "check", "--workspace", "--locked"])
     run.command("clippy", ["cargo", "clippy", "--workspace", "--all-targets", "--locked"])

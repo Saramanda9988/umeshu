@@ -1,0 +1,4 @@
+LIBRARY dxvk_native.dll
+EXPORTS
+    umeshu_dxvk_bridge_init
+    umeshu_dxvk_bridge_call

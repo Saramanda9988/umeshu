@@ -221,6 +221,9 @@ fn probe_respects_overrides_and_complete_component_sets() {
         "dxvk/x32/d3d9.dll",
         "dxvk/x32/d3d11.dll",
         "dxvk/x32/dxgi.dll",
+        "dxvk/x32-native/d3d11.dll",
+        "dxvk/x32-native/dxgi.dll",
+        "libwine_dxvk_native.so",
         "dxvk/x64/d3d9.dll",
         "dxvk/x64/d3d11.dll",
         "dxvk/x64/dxgi.dll",
@@ -238,6 +241,7 @@ fn probe_respects_overrides_and_complete_component_sets() {
     let a = &c["available_components"];
     assert_eq!(a["cnc_ddraw"], true);
     assert_eq!(a["dxvk_x86"], true);
+    assert_eq!(a["dxvk_x86_native"], true);
     assert_eq!(a["dxvk_x64"], true);
     assert_eq!(a["dxvk_arm64ec"], true);
     assert_eq!(a["wine_vulkan"], true);

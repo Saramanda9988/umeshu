@@ -1,0 +1,1415 @@
+#include "proxy_common.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct ProxyD3d11Object {
+    UmeshuProxyBase base;
+    UINT flags;
+    UINT feature_level;
+    UINT context_type;
+    UMESHU_D3D11_BUFFER_DESC buf_desc;
+    UMESHU_D3D11_TEXTURE2D_DESC tex2d_desc;
+    UMESHU_D3D11_RENDER_TARGET_VIEW_DESC rtv_desc;
+    UMESHU_D3D11_DEPTH_STENCIL_VIEW_DESC dsv_desc;
+    UMESHU_D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc;
+    UMESHU_D3D11_RASTERIZER_DESC raster_desc;
+    UMESHU_D3D11_BLEND_DESC blend_desc;
+    UMESHU_D3D11_DEPTH_STENCIL_DESC depth_desc;
+    UMESHU_D3D11_SAMPLER_DESC sampler_desc;
+    UMESHU_D3D11_QUERY_DESC query_desc;
+    UINT eviction_priority;
+} ProxyD3d11Object;
+
+static const UmeshuID3D11DeviceVtbl             g_device_vtbl;
+static const UmeshuID3D11DeviceContextVtbl      g_context_vtbl;
+static const UmeshuID3D11BufferVtbl             g_buffer_vtbl;
+static const UmeshuID3D11Texture2DVtbl          g_texture2d_vtbl;
+static const UmeshuID3D11RenderTargetViewVtbl   g_rtv_vtbl;
+static const UmeshuID3D11DepthStencilViewVtbl   g_dsv_vtbl;
+static const UmeshuID3D11ShaderResourceViewVtbl g_srv_vtbl;
+static const UmeshuID3D11DeviceChildVtbl        g_child_vtbl;
+static const UmeshuID3D11RasterizerStateVtbl    g_raster_vtbl;
+static const UmeshuID3D11BlendStateVtbl         g_blend_vtbl;
+static const UmeshuID3D11DepthStencilStateVtbl  g_depth_vtbl;
+static const UmeshuID3D11SamplerStateVtbl       g_sampler_vtbl;
+static const UmeshuID3D11QueryVtbl              g_query_vtbl;
+static const UmeshuID3D11CommandListVtbl        g_cmdlist_vtbl;
+
+static UmeshuIDXGISwapChain* wrap_swapchain_cross_dll(umeshu_dxvk_handle_t handle, UmeshuID3D11Device* dev) {
+#if defined(_WIN32) && !defined(UMESHU_DXVK_HOST_TEST)
+    typedef UmeshuIDXGISwapChain* (__cdecl *pfn_wrap_t)(umeshu_dxvk_handle_t, UmeshuID3D11Device*);
+    HMODULE mod = GetModuleHandleA("dxgi.dll");
+    if (!mod) mod = LoadLibraryA("dxgi.dll");
+    if (!mod) return NULL;
+    pfn_wrap_t fn = (pfn_wrap_t)(void*)GetProcAddress(mod, "umeshu_wrap_dxgi_swapchain");
+    return fn ? fn(handle, dev) : NULL;
+#else
+    return umeshu_wrap_dxgi_swapchain(handle, dev);
+#endif
+}
+
+static ProxyD3d11Object* alloc_d3d11_obj(
+    const void* vtbl, uint32_t kind, umeshu_dxvk_handle_t handle, UmeshuID3D11Device* owner)
+{
+    ProxyD3d11Object* obj = (ProxyD3d11Object*)calloc(1, sizeof(ProxyD3d11Object));
+    if (!obj) return NULL;
+    obj->base.lpVtbl = vtbl;
+    obj->base.magic = UMESHU_PROXY_MAGIC;
+    obj->base.kind = kind;
+    obj->base.refcount = 1;
+    obj->base.handle = handle;
+    obj->base.owner_device = owner;
+    return obj;
+}
+
+static void release_raw_handle(umeshu_dxvk_handle_t h) {
+    if (!h) return;
+    umeshu_dxvk_ref_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.handle = h;
+    umeshu_proxy_call(UMESHU_DXVK_OP_RELEASE, &p, (uint32_t)sizeof(p));
+}
+
+/* ---------- Common IUnknown + ID3D11DeviceChild helpers ---------- */
+
+static ULONG UMESHU_STDCALL common_addref(void* self) {
+    return (ULONG)umeshu_proxy_inc_ref(&((ProxyD3d11Object*)self)->base.refcount);
+}
+
+static ULONG UMESHU_STDCALL common_release(void* self) {
+    return umeshu_proxy_release_base(&((ProxyD3d11Object*)self)->base);
+}
+
+static void UMESHU_STDCALL child_get_device(void* self, UmeshuID3D11Device** ppDevice) {
+    if (!ppDevice) return;
+    UmeshuID3D11Device* dev = (UmeshuID3D11Device*)((ProxyD3d11Object*)self)->base.owner_device;
+    *ppDevice = dev;
+    if (dev) dev->lpVtbl->AddRef(dev);
+}
+
+static HRESULT UMESHU_STDCALL child_get_priv(void* s, UmeshuRefIID g, UINT* sz, void* d) {
+    (void)s; (void)g; (void)sz; (void)d; return DXGI_ERROR_NOT_FOUND;
+}
+static HRESULT UMESHU_STDCALL child_set_priv(void* s, UmeshuRefIID g, UINT sz, const void* d) {
+    (void)s; (void)g; (void)sz; (void)d; return S_OK;
+}
+static HRESULT UMESHU_STDCALL child_set_privi(void* s, UmeshuRefIID g, const void* d) {
+    (void)s; (void)g; (void)d; return S_OK;
+}
+
+static HRESULT UMESHU_STDCALL child_qi(void* self, UmeshuRefIID riid, void** ppv) {
+    if (!ppv) return E_POINTER;
+    *ppv = NULL;
+    ProxyD3d11Object* o = (ProxyD3d11Object*)self;
+    int match = umeshu_guid_eq(riid, &UMESHU_IID_IUnknown) ||
+                umeshu_guid_eq(riid, &UMESHU_IID_ID3D11DeviceChild);
+    switch (o->base.kind) {
+        case UMESHU_DXVK_KIND_D3D11_BUFFER:
+            match = match || umeshu_guid_eq(riid, &UMESHU_IID_ID3D11Resource) || umeshu_guid_eq(riid, &UMESHU_IID_ID3D11Buffer);
+            break;
+        case UMESHU_DXVK_KIND_D3D11_TEXTURE2D:
+            match = match || umeshu_guid_eq(riid, &UMESHU_IID_ID3D11Resource) || umeshu_guid_eq(riid, &UMESHU_IID_ID3D11Texture2D);
+            break;
+        case UMESHU_DXVK_KIND_D3D11_RTV:
+            match = match || umeshu_guid_eq(riid, &UMESHU_IID_ID3D11View) || umeshu_guid_eq(riid, &UMESHU_IID_ID3D11RenderTargetView);
+            break;
+        case UMESHU_DXVK_KIND_D3D11_DSV:
+            match = match || umeshu_guid_eq(riid, &UMESHU_IID_ID3D11View) || umeshu_guid_eq(riid, &UMESHU_IID_ID3D11DepthStencilView);
+            break;
+        case UMESHU_DXVK_KIND_D3D11_SRV:
+            match = match || umeshu_guid_eq(riid, &UMESHU_IID_ID3D11View) || umeshu_guid_eq(riid, &UMESHU_IID_ID3D11ShaderResourceView);
+            break;
+        case UMESHU_DXVK_KIND_D3D11_VERTEX_SHADER:
+            match = match || umeshu_guid_eq(riid, &UMESHU_IID_ID3D11VertexShader);
+            break;
+        case UMESHU_DXVK_KIND_D3D11_PIXEL_SHADER:
+            match = match || umeshu_guid_eq(riid, &UMESHU_IID_ID3D11PixelShader);
+            break;
+        case UMESHU_DXVK_KIND_D3D11_INPUT_LAYOUT:
+            match = match || umeshu_guid_eq(riid, &UMESHU_IID_ID3D11InputLayout);
+            break;
+        case UMESHU_DXVK_KIND_D3D11_RASTER_STATE:
+            match = match || umeshu_guid_eq(riid, &UMESHU_IID_ID3D11RasterizerState);
+            break;
+        case UMESHU_DXVK_KIND_D3D11_BLEND_STATE:
+            match = match || umeshu_guid_eq(riid, &UMESHU_IID_ID3D11BlendState);
+            break;
+        case UMESHU_DXVK_KIND_D3D11_DEPTH_STATE:
+            match = match || umeshu_guid_eq(riid, &UMESHU_IID_ID3D11DepthStencilState);
+            break;
+        case UMESHU_DXVK_KIND_D3D11_SAMPLER_STATE:
+            match = match || umeshu_guid_eq(riid, &UMESHU_IID_ID3D11SamplerState);
+            break;
+        case UMESHU_DXVK_KIND_D3D11_QUERY:
+            match = match || umeshu_guid_eq(riid, &UMESHU_IID_ID3D11Asynchronous) || umeshu_guid_eq(riid, &UMESHU_IID_ID3D11Query);
+            break;
+        case UMESHU_DXVK_KIND_D3D11_COMMAND_LIST:
+            match = match || umeshu_guid_eq(riid, &UMESHU_IID_ID3D11CommandList);
+            break;
+        case UMESHU_DXVK_KIND_D3D11_CONTEXT:
+            match = match || umeshu_guid_eq(riid, &UMESHU_IID_ID3D11DeviceContext);
+            break;
+        default:
+            break;
+    }
+    if (!match) return E_NOINTERFACE;
+    *ppv = self;
+    common_addref(self);
+    return S_OK;
+}
+
+/* ---------- Resource / View / State / Query methods ---------- */
+
+static void UMESHU_STDCALL res_get_type(void* self, UINT* dim) {
+    if (!dim) return;
+    ProxyD3d11Object* o = (ProxyD3d11Object*)self;
+    *dim = (o->base.kind == UMESHU_DXVK_KIND_D3D11_BUFFER)
+        ? UMESHU_D3D11_RESOURCE_DIMENSION_BUFFER
+        : UMESHU_D3D11_RESOURCE_DIMENSION_TEXTURE2D;
+}
+static void UMESHU_STDCALL res_set_evict(void* self, UINT p) { ((ProxyD3d11Object*)self)->eviction_priority = p; }
+static UINT UMESHU_STDCALL res_get_evict(void* self) { return ((ProxyD3d11Object*)self)->eviction_priority; }
+
+static void UMESHU_STDCALL buf_get_desc(UmeshuID3D11Buffer* self, UMESHU_D3D11_BUFFER_DESC* pDesc) {
+    if (!pDesc) return;
+    *pDesc = ((ProxyD3d11Object*)self)->buf_desc;
+}
+
+static void UMESHU_STDCALL tex2d_get_desc(UmeshuID3D11Texture2D* self, UMESHU_D3D11_TEXTURE2D_DESC* pDesc) {
+    if (!pDesc) return;
+    ProxyD3d11Object* o = (ProxyD3d11Object*)self;
+    if (o->tex2d_desc.Width == 0) {
+        umeshu_d3d11_resource_info_params_t p;
+        memset(&p, 0, sizeof(p));
+        p.resource = o->base.handle;
+        if (SUCCEEDED(umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_RESOURCE_GET_INFO, &p, (uint32_t)sizeof(p)))) {
+            o->tex2d_desc.Width = p.texture2d_desc.width;
+            o->tex2d_desc.Height = p.texture2d_desc.height;
+            o->tex2d_desc.MipLevels = p.texture2d_desc.mip_levels;
+            o->tex2d_desc.ArraySize = p.texture2d_desc.array_size;
+            o->tex2d_desc.Format = p.texture2d_desc.format;
+            o->tex2d_desc.SampleDesc.Count = p.texture2d_desc.sample_desc.count;
+            o->tex2d_desc.SampleDesc.Quality = p.texture2d_desc.sample_desc.quality;
+            o->tex2d_desc.Usage = p.texture2d_desc.usage;
+            o->tex2d_desc.BindFlags = p.texture2d_desc.bind_flags;
+            o->tex2d_desc.CPUAccessFlags = p.texture2d_desc.cpu_access_flags;
+            o->tex2d_desc.MiscFlags = p.texture2d_desc.misc_flags;
+        }
+    }
+    *pDesc = o->tex2d_desc;
+}
+
+static void UMESHU_STDCALL view_get_resource(void* s, UmeshuID3D11Resource** r) { (void)s; if (r) *r = NULL; }
+static void UMESHU_STDCALL rtv_get_desc(UmeshuID3D11RenderTargetView* s, UMESHU_D3D11_RENDER_TARGET_VIEW_DESC* d) { if (d) *d = ((ProxyD3d11Object*)s)->rtv_desc; }
+static void UMESHU_STDCALL dsv_get_desc(UmeshuID3D11DepthStencilView* s, UMESHU_D3D11_DEPTH_STENCIL_VIEW_DESC* d) { if (d) *d = ((ProxyD3d11Object*)s)->dsv_desc; }
+static void UMESHU_STDCALL srv_get_desc(UmeshuID3D11ShaderResourceView* s, UMESHU_D3D11_SHADER_RESOURCE_VIEW_DESC* d) { if (d) *d = ((ProxyD3d11Object*)s)->srv_desc; }
+static void UMESHU_STDCALL raster_get_desc(UmeshuID3D11RasterizerState* s, UMESHU_D3D11_RASTERIZER_DESC* d) { if (d) *d = ((ProxyD3d11Object*)s)->raster_desc; }
+static void UMESHU_STDCALL blend_get_desc(UmeshuID3D11BlendState* s, UMESHU_D3D11_BLEND_DESC* d) { if (d) *d = ((ProxyD3d11Object*)s)->blend_desc; }
+static void UMESHU_STDCALL depth_get_desc(UmeshuID3D11DepthStencilState* s, UMESHU_D3D11_DEPTH_STENCIL_DESC* d) { if (d) *d = ((ProxyD3d11Object*)s)->depth_desc; }
+static void UMESHU_STDCALL sampler_get_desc(UmeshuID3D11SamplerState* s, UMESHU_D3D11_SAMPLER_DESC* d) { if (d) *d = ((ProxyD3d11Object*)s)->sampler_desc; }
+static UINT UMESHU_STDCALL query_get_data_size(UmeshuID3D11Query* s) { (void)s; return sizeof(BOOL); }
+static void UMESHU_STDCALL query_get_desc(UmeshuID3D11Query* s, UMESHU_D3D11_QUERY_DESC* d) { if (d) *d = ((ProxyD3d11Object*)s)->query_desc; }
+static UINT UMESHU_STDCALL cmdlist_get_flags(UmeshuID3D11CommandList* s) { return ((ProxyD3d11Object*)s)->flags; }
+
+static const UmeshuID3D11BufferVtbl g_buffer_vtbl = {
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11Buffer*, UmeshuRefIID, void**))child_qi,
+    (ULONG   (UMESHU_STDCALL *)(UmeshuID3D11Buffer*))common_addref,
+    (ULONG   (UMESHU_STDCALL *)(UmeshuID3D11Buffer*))common_release,
+    (void    (UMESHU_STDCALL *)(UmeshuID3D11Buffer*, UmeshuID3D11Device**))child_get_device,
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11Buffer*, UmeshuRefIID, UINT*, void*))child_get_priv,
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11Buffer*, UmeshuRefIID, UINT, const void*))child_set_priv,
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11Buffer*, UmeshuRefIID, const void*))child_set_privi,
+    (void    (UMESHU_STDCALL *)(UmeshuID3D11Buffer*, UINT*))res_get_type,
+    (void    (UMESHU_STDCALL *)(UmeshuID3D11Buffer*, UINT))res_set_evict,
+    (UINT    (UMESHU_STDCALL *)(UmeshuID3D11Buffer*))res_get_evict,
+    buf_get_desc,
+};
+
+static const UmeshuID3D11Texture2DVtbl g_texture2d_vtbl = {
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11Texture2D*, UmeshuRefIID, void**))child_qi,
+    (ULONG   (UMESHU_STDCALL *)(UmeshuID3D11Texture2D*))common_addref,
+    (ULONG   (UMESHU_STDCALL *)(UmeshuID3D11Texture2D*))common_release,
+    (void    (UMESHU_STDCALL *)(UmeshuID3D11Texture2D*, UmeshuID3D11Device**))child_get_device,
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11Texture2D*, UmeshuRefIID, UINT*, void*))child_get_priv,
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11Texture2D*, UmeshuRefIID, UINT, const void*))child_set_priv,
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11Texture2D*, UmeshuRefIID, const void*))child_set_privi,
+    (void    (UMESHU_STDCALL *)(UmeshuID3D11Texture2D*, UINT*))res_get_type,
+    (void    (UMESHU_STDCALL *)(UmeshuID3D11Texture2D*, UINT))res_set_evict,
+    (UINT    (UMESHU_STDCALL *)(UmeshuID3D11Texture2D*))res_get_evict,
+    tex2d_get_desc,
+};
+
+static const UmeshuID3D11RenderTargetViewVtbl g_rtv_vtbl = {
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11RenderTargetView*, UmeshuRefIID, void**))child_qi,
+    (ULONG   (UMESHU_STDCALL *)(UmeshuID3D11RenderTargetView*))common_addref,
+    (ULONG   (UMESHU_STDCALL *)(UmeshuID3D11RenderTargetView*))common_release,
+    (void    (UMESHU_STDCALL *)(UmeshuID3D11RenderTargetView*, UmeshuID3D11Device**))child_get_device,
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11RenderTargetView*, UmeshuRefIID, UINT*, void*))child_get_priv,
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11RenderTargetView*, UmeshuRefIID, UINT, const void*))child_set_priv,
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11RenderTargetView*, UmeshuRefIID, const void*))child_set_privi,
+    (void    (UMESHU_STDCALL *)(UmeshuID3D11RenderTargetView*, UmeshuID3D11Resource**))view_get_resource,
+    rtv_get_desc,
+};
+
+static const UmeshuID3D11DepthStencilViewVtbl g_dsv_vtbl = {
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11DepthStencilView*, UmeshuRefIID, void**))child_qi,
+    (ULONG   (UMESHU_STDCALL *)(UmeshuID3D11DepthStencilView*))common_addref,
+    (ULONG   (UMESHU_STDCALL *)(UmeshuID3D11DepthStencilView*))common_release,
+    (void    (UMESHU_STDCALL *)(UmeshuID3D11DepthStencilView*, UmeshuID3D11Device**))child_get_device,
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11DepthStencilView*, UmeshuRefIID, UINT*, void*))child_get_priv,
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11DepthStencilView*, UmeshuRefIID, UINT, const void*))child_set_priv,
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11DepthStencilView*, UmeshuRefIID, const void*))child_set_privi,
+    (void    (UMESHU_STDCALL *)(UmeshuID3D11DepthStencilView*, UmeshuID3D11Resource**))view_get_resource,
+    dsv_get_desc,
+};
+
+static const UmeshuID3D11ShaderResourceViewVtbl g_srv_vtbl = {
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11ShaderResourceView*, UmeshuRefIID, void**))child_qi,
+    (ULONG   (UMESHU_STDCALL *)(UmeshuID3D11ShaderResourceView*))common_addref,
+    (ULONG   (UMESHU_STDCALL *)(UmeshuID3D11ShaderResourceView*))common_release,
+    (void    (UMESHU_STDCALL *)(UmeshuID3D11ShaderResourceView*, UmeshuID3D11Device**))child_get_device,
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11ShaderResourceView*, UmeshuRefIID, UINT*, void*))child_get_priv,
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11ShaderResourceView*, UmeshuRefIID, UINT, const void*))child_set_priv,
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11ShaderResourceView*, UmeshuRefIID, const void*))child_set_privi,
+    (void    (UMESHU_STDCALL *)(UmeshuID3D11ShaderResourceView*, UmeshuID3D11Resource**))view_get_resource,
+    srv_get_desc,
+};
+
+static const UmeshuID3D11DeviceChildVtbl g_child_vtbl = {
+    child_qi,
+    common_addref,
+    common_release,
+    child_get_device,
+    child_get_priv,
+    child_set_priv,
+    child_set_privi,
+};
+
+static const UmeshuID3D11RasterizerStateVtbl g_raster_vtbl = {
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11RasterizerState*, UmeshuRefIID, void**))child_qi,
+    (ULONG   (UMESHU_STDCALL *)(UmeshuID3D11RasterizerState*))common_addref,
+    (ULONG   (UMESHU_STDCALL *)(UmeshuID3D11RasterizerState*))common_release,
+    (void    (UMESHU_STDCALL *)(UmeshuID3D11RasterizerState*, UmeshuID3D11Device**))child_get_device,
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11RasterizerState*, UmeshuRefIID, UINT*, void*))child_get_priv,
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11RasterizerState*, UmeshuRefIID, UINT, const void*))child_set_priv,
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11RasterizerState*, UmeshuRefIID, const void*))child_set_privi,
+    raster_get_desc,
+};
+
+static const UmeshuID3D11BlendStateVtbl g_blend_vtbl = {
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11BlendState*, UmeshuRefIID, void**))child_qi,
+    (ULONG   (UMESHU_STDCALL *)(UmeshuID3D11BlendState*))common_addref,
+    (ULONG   (UMESHU_STDCALL *)(UmeshuID3D11BlendState*))common_release,
+    (void    (UMESHU_STDCALL *)(UmeshuID3D11BlendState*, UmeshuID3D11Device**))child_get_device,
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11BlendState*, UmeshuRefIID, UINT*, void*))child_get_priv,
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11BlendState*, UmeshuRefIID, UINT, const void*))child_set_priv,
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11BlendState*, UmeshuRefIID, const void*))child_set_privi,
+    blend_get_desc,
+};
+
+static const UmeshuID3D11DepthStencilStateVtbl g_depth_vtbl = {
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11DepthStencilState*, UmeshuRefIID, void**))child_qi,
+    (ULONG   (UMESHU_STDCALL *)(UmeshuID3D11DepthStencilState*))common_addref,
+    (ULONG   (UMESHU_STDCALL *)(UmeshuID3D11DepthStencilState*))common_release,
+    (void    (UMESHU_STDCALL *)(UmeshuID3D11DepthStencilState*, UmeshuID3D11Device**))child_get_device,
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11DepthStencilState*, UmeshuRefIID, UINT*, void*))child_get_priv,
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11DepthStencilState*, UmeshuRefIID, UINT, const void*))child_set_priv,
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11DepthStencilState*, UmeshuRefIID, const void*))child_set_privi,
+    depth_get_desc,
+};
+
+static const UmeshuID3D11SamplerStateVtbl g_sampler_vtbl = {
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11SamplerState*, UmeshuRefIID, void**))child_qi,
+    (ULONG   (UMESHU_STDCALL *)(UmeshuID3D11SamplerState*))common_addref,
+    (ULONG   (UMESHU_STDCALL *)(UmeshuID3D11SamplerState*))common_release,
+    (void    (UMESHU_STDCALL *)(UmeshuID3D11SamplerState*, UmeshuID3D11Device**))child_get_device,
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11SamplerState*, UmeshuRefIID, UINT*, void*))child_get_priv,
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11SamplerState*, UmeshuRefIID, UINT, const void*))child_set_priv,
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11SamplerState*, UmeshuRefIID, const void*))child_set_privi,
+    sampler_get_desc,
+};
+
+static const UmeshuID3D11QueryVtbl g_query_vtbl = {
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11Query*, UmeshuRefIID, void**))child_qi,
+    (ULONG   (UMESHU_STDCALL *)(UmeshuID3D11Query*))common_addref,
+    (ULONG   (UMESHU_STDCALL *)(UmeshuID3D11Query*))common_release,
+    (void    (UMESHU_STDCALL *)(UmeshuID3D11Query*, UmeshuID3D11Device**))child_get_device,
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11Query*, UmeshuRefIID, UINT*, void*))child_get_priv,
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11Query*, UmeshuRefIID, UINT, const void*))child_set_priv,
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11Query*, UmeshuRefIID, const void*))child_set_privi,
+    query_get_data_size,
+    query_get_desc,
+};
+
+static const UmeshuID3D11CommandListVtbl g_cmdlist_vtbl = {
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11CommandList*, UmeshuRefIID, void**))child_qi,
+    (ULONG   (UMESHU_STDCALL *)(UmeshuID3D11CommandList*))common_addref,
+    (ULONG   (UMESHU_STDCALL *)(UmeshuID3D11CommandList*))common_release,
+    (void    (UMESHU_STDCALL *)(UmeshuID3D11CommandList*, UmeshuID3D11Device**))child_get_device,
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11CommandList*, UmeshuRefIID, UINT*, void*))child_get_priv,
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11CommandList*, UmeshuRefIID, UINT, const void*))child_set_priv,
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11CommandList*, UmeshuRefIID, const void*))child_set_privi,
+    cmdlist_get_flags,
+};
+
+UMESHU_DLL_EXPORT UmeshuID3D11Texture2D* umeshu_wrap_d3d11_texture2d(
+    umeshu_dxvk_handle_t handle, UmeshuID3D11Device* device)
+{
+    ProxyD3d11Object* o = alloc_d3d11_obj(&g_texture2d_vtbl, UMESHU_DXVK_KIND_D3D11_TEXTURE2D, handle, device);
+    return (UmeshuID3D11Texture2D*)o;
+}
+
+/* ---------- ID3D11DeviceContext ---------- */
+
+static void UMESHU_STDCALL ctx_set_slots_common(
+    UmeshuID3D11DeviceContext* self, uint32_t opcode, UINT startSlot, UINT count, void* const* objs, uint32_t expected_kind)
+{
+    umeshu_d3d11_ctx_set_slots_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.context = ((ProxyD3d11Object*)self)->base.handle;
+    p.start_slot = startSlot;
+    p.count = count > 16u ? 16u : count;
+    for (uint32_t i = 0; i < p.count; i++) {
+        p.handles[i] = objs ? umeshu_proxy_get_handle(objs[i], expected_kind) : UMESHU_DXVK_HANDLE_INVALID;
+    }
+    umeshu_proxy_call(opcode, &p, (uint32_t)sizeof(p));
+}
+
+static void UMESHU_STDCALL ctx_vs_set_cb(UmeshuID3D11DeviceContext* s, UINT st, UINT n, UmeshuID3D11Buffer* const* b) {
+    ctx_set_slots_common(s, UMESHU_DXVK_OP_D3D11_CTX_VS_SET_CBUFFERS, st, n, (void* const*)b, UMESHU_DXVK_KIND_D3D11_BUFFER);
+}
+static void UMESHU_STDCALL ctx_ps_set_srvs(UmeshuID3D11DeviceContext* s, UINT st, UINT n, UmeshuID3D11ShaderResourceView* const* v) {
+    ctx_set_slots_common(s, UMESHU_DXVK_OP_D3D11_CTX_PS_SET_SRVS, st, n, (void* const*)v, UMESHU_DXVK_KIND_D3D11_SRV);
+}
+static void UMESHU_STDCALL ctx_ps_set_shader(UmeshuID3D11DeviceContext* s, UmeshuID3D11PixelShader* sh, void* const* ci, UINT nci) {
+    (void)ci; (void)nci;
+    umeshu_d3d11_ctx_set_handle_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.context = ((ProxyD3d11Object*)s)->base.handle;
+    p.object = umeshu_proxy_get_handle(sh, UMESHU_DXVK_KIND_D3D11_PIXEL_SHADER);
+    umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_CTX_PS_SET_SHADER, &p, (uint32_t)sizeof(p));
+}
+static void UMESHU_STDCALL ctx_ps_set_samplers(UmeshuID3D11DeviceContext* s, UINT st, UINT n, UmeshuID3D11SamplerState* const* smp) {
+    ctx_set_slots_common(s, UMESHU_DXVK_OP_D3D11_CTX_PS_SET_SAMPLERS, st, n, (void* const*)smp, UMESHU_DXVK_KIND_D3D11_SAMPLER_STATE);
+}
+static void UMESHU_STDCALL ctx_vs_set_shader(UmeshuID3D11DeviceContext* s, UmeshuID3D11VertexShader* sh, void* const* ci, UINT nci) {
+    (void)ci; (void)nci;
+    umeshu_d3d11_ctx_set_handle_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.context = ((ProxyD3d11Object*)s)->base.handle;
+    p.object = umeshu_proxy_get_handle(sh, UMESHU_DXVK_KIND_D3D11_VERTEX_SHADER);
+    umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_CTX_VS_SET_SHADER, &p, (uint32_t)sizeof(p));
+}
+static void UMESHU_STDCALL ctx_draw_indexed(UmeshuID3D11DeviceContext* s, UINT idxCount, UINT startIdx, INT baseVtx) {
+    umeshu_d3d11_ctx_draw_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.context = ((ProxyD3d11Object*)s)->base.handle;
+    p.count = idxCount;
+    p.start_location = startIdx;
+    p.base_vertex_location = baseVtx;
+    umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_CTX_DRAW_INDEXED, &p, (uint32_t)sizeof(p));
+}
+static void UMESHU_STDCALL ctx_draw(UmeshuID3D11DeviceContext* s, UINT vtxCount, UINT startVtx) {
+    umeshu_d3d11_ctx_draw_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.context = ((ProxyD3d11Object*)s)->base.handle;
+    p.count = vtxCount;
+    p.start_location = startVtx;
+    umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_CTX_DRAW, &p, (uint32_t)sizeof(p));
+}
+
+static HRESULT UMESHU_STDCALL ctx_map(
+    UmeshuID3D11DeviceContext* self,
+    UmeshuID3D11Resource* pResource,
+    UINT subresource,
+    UINT mapType,
+    UINT mapFlags,
+    UMESHU_D3D11_MAPPED_SUBRESOURCE* pMappedResource)
+{
+    if (!pResource || !pMappedResource) return E_INVALIDARG;
+    memset(pMappedResource, 0, sizeof(*pMappedResource));
+    umeshu_dxvk_handle_t res_h = umeshu_proxy_get_handle(pResource, UMESHU_DXVK_KIND_NONE);
+    if (!res_h) return E_INVALIDARG;
+
+    /* Pre-size bounce buffer from cached descriptor when available to avoid a round-trip. */
+    ProxyD3d11Object* ro = (ProxyD3d11Object*)pResource;
+    size_t hint_bytes = 0;
+    if (ro->base.kind == UMESHU_DXVK_KIND_D3D11_BUFFER) {
+        hint_bytes = ro->buf_desc.ByteWidth;
+    } else if (ro->base.kind == UMESHU_DXVK_KIND_D3D11_TEXTURE2D && ro->tex2d_desc.Width && ro->tex2d_desc.Height) {
+        hint_bytes = (size_t)ro->tex2d_desc.Width * (size_t)ro->tex2d_desc.Height * 4u;
+    }
+
+    size_t bounce_cap = 0;
+    void* bounce_mem = NULL;
+    if (hint_bytes > 0) {
+        bounce_mem = umeshu_bounce_acquire(res_h, subresource, hint_bytes, &bounce_cap);
+    }
+
+    umeshu_d3d11_ctx_map_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.context = ((ProxyD3d11Object*)self)->base.handle;
+    p.resource = res_h;
+    p.subresource = subresource;
+    p.map_type = mapType;
+    p.map_flags = mapFlags;
+    p.force_bounce = (uint32_t)umeshu_bounce_force_enabled();
+    p.bounce_ptr = (uint64_t)(uintptr_t)bounce_mem;
+    p.bounce_capacity = (uint64_t)bounce_cap;
+
+    HRESULT hr = umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_CTX_MAP, &p, (uint32_t)sizeof(p));
+    if (hr == E_OUTOFMEMORY && p.required_bytes > bounce_cap) {
+        bounce_mem = umeshu_bounce_acquire(res_h, subresource, (size_t)p.required_bytes, &bounce_cap);
+        if (!bounce_mem) return E_OUTOFMEMORY;
+        p.bounce_ptr = (uint64_t)(uintptr_t)bounce_mem;
+        p.bounce_capacity = (uint64_t)bounce_cap;
+        hr = umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_CTX_MAP, &p, (uint32_t)sizeof(p));
+    }
+    if (FAILED(hr)) return hr;
+
+    pMappedResource->pData = p.used_bounce ? bounce_mem : (void*)(uintptr_t)p.direct_ptr;
+    pMappedResource->RowPitch = p.row_pitch;
+    pMappedResource->DepthPitch = p.depth_pitch;
+    return S_OK;
+}
+
+static void UMESHU_STDCALL ctx_unmap(UmeshuID3D11DeviceContext* self, UmeshuID3D11Resource* pResource, UINT subresource) {
+    umeshu_dxvk_handle_t res_h = umeshu_proxy_get_handle(pResource, UMESHU_DXVK_KIND_NONE);
+    if (!res_h) return;
+    umeshu_d3d11_ctx_unmap_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.context = ((ProxyD3d11Object*)self)->base.handle;
+    p.resource = res_h;
+    p.subresource = subresource;
+    umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_CTX_UNMAP, &p, (uint32_t)sizeof(p));
+}
+
+static void UMESHU_STDCALL ctx_ps_set_cb(UmeshuID3D11DeviceContext* s, UINT st, UINT n, UmeshuID3D11Buffer* const* b) {
+    ctx_set_slots_common(s, UMESHU_DXVK_OP_D3D11_CTX_PS_SET_CBUFFERS, st, n, (void* const*)b, UMESHU_DXVK_KIND_D3D11_BUFFER);
+}
+static void UMESHU_STDCALL ctx_ia_set_layout(UmeshuID3D11DeviceContext* s, UmeshuID3D11InputLayout* l) {
+    umeshu_d3d11_ctx_set_handle_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.context = ((ProxyD3d11Object*)s)->base.handle;
+    p.object = umeshu_proxy_get_handle(l, UMESHU_DXVK_KIND_D3D11_INPUT_LAYOUT);
+    umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_CTX_IA_SET_INPUT_LAYOUT, &p, (uint32_t)sizeof(p));
+}
+static void UMESHU_STDCALL ctx_ia_set_vbs(
+    UmeshuID3D11DeviceContext* s, UINT startSlot, UINT numBuffers,
+    UmeshuID3D11Buffer* const* ppVBs, const UINT* pStrides, const UINT* pOffsets)
+{
+    umeshu_d3d11_ctx_ia_set_vb_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.context = ((ProxyD3d11Object*)s)->base.handle;
+    p.start_slot = startSlot;
+    p.num_buffers = numBuffers > 16u ? 16u : numBuffers;
+    for (uint32_t i = 0; i < p.num_buffers; i++) {
+        p.buffers[i] = ppVBs ? umeshu_proxy_get_handle(ppVBs[i], UMESHU_DXVK_KIND_D3D11_BUFFER) : UMESHU_DXVK_HANDLE_INVALID;
+        p.strides[i] = pStrides ? pStrides[i] : 0u;
+        p.offsets[i] = pOffsets ? pOffsets[i] : 0u;
+    }
+    umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_CTX_IA_SET_VERTEX_BUFFERS, &p, (uint32_t)sizeof(p));
+}
+static void UMESHU_STDCALL ctx_ia_set_ib(UmeshuID3D11DeviceContext* s, UmeshuID3D11Buffer* ib, UINT fmt, UINT off) {
+    umeshu_d3d11_ctx_ia_set_ib_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.context = ((ProxyD3d11Object*)s)->base.handle;
+    p.buffer = umeshu_proxy_get_handle(ib, UMESHU_DXVK_KIND_D3D11_BUFFER);
+    p.format = fmt;
+    p.offset = off;
+    umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_CTX_IA_SET_INDEX_BUFFER, &p, (uint32_t)sizeof(p));
+}
+static void UMESHU_STDCALL ctx_ia_set_topology(UmeshuID3D11DeviceContext* s, UINT topo) {
+    umeshu_d3d11_ctx_set_u32_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.context = ((ProxyD3d11Object*)s)->base.handle;
+    p.value = topo;
+    umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_CTX_IA_SET_TOPOLOGY, &p, (uint32_t)sizeof(p));
+}
+static void UMESHU_STDCALL ctx_begin(UmeshuID3D11DeviceContext* s, UmeshuID3D11Query* q) {
+    umeshu_d3d11_ctx_set_handle_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.context = ((ProxyD3d11Object*)s)->base.handle;
+    p.object = umeshu_proxy_get_handle(q, UMESHU_DXVK_KIND_D3D11_QUERY);
+    umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_CTX_BEGIN, &p, (uint32_t)sizeof(p));
+}
+static void UMESHU_STDCALL ctx_end(UmeshuID3D11DeviceContext* s, UmeshuID3D11Query* q) {
+    umeshu_d3d11_ctx_set_handle_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.context = ((ProxyD3d11Object*)s)->base.handle;
+    p.object = umeshu_proxy_get_handle(q, UMESHU_DXVK_KIND_D3D11_QUERY);
+    umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_CTX_END, &p, (uint32_t)sizeof(p));
+}
+static HRESULT UMESHU_STDCALL ctx_get_data(UmeshuID3D11DeviceContext* s, UmeshuID3D11Query* q, void* data, UINT sz, UINT flags) {
+    umeshu_d3d11_ctx_get_data_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.context = ((ProxyD3d11Object*)s)->base.handle;
+    p.async_obj = umeshu_proxy_get_handle(q, UMESHU_DXVK_KIND_D3D11_QUERY);
+    p.data_ptr = (uint64_t)(uintptr_t)data;
+    p.data_size = sz;
+    p.get_data_flags = flags;
+    return umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_CTX_GET_DATA, &p, (uint32_t)sizeof(p));
+}
+static void UMESHU_STDCALL ctx_om_set_rtvs(
+    UmeshuID3D11DeviceContext* s, UINT numViews,
+    UmeshuID3D11RenderTargetView* const* ppRTVs, UmeshuID3D11DepthStencilView* pDSV)
+{
+    umeshu_d3d11_ctx_om_set_rtvs_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.context = ((ProxyD3d11Object*)s)->base.handle;
+    p.num_views = numViews > 8u ? 8u : numViews;
+    for (uint32_t i = 0; i < p.num_views; i++) {
+        p.rtvs[i] = ppRTVs ? umeshu_proxy_get_handle(ppRTVs[i], UMESHU_DXVK_KIND_D3D11_RTV) : UMESHU_DXVK_HANDLE_INVALID;
+    }
+    p.dsv = umeshu_proxy_get_handle(pDSV, UMESHU_DXVK_KIND_D3D11_DSV);
+    umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_CTX_OM_SET_RENDER_TARGETS, &p, (uint32_t)sizeof(p));
+}
+static void UMESHU_STDCALL ctx_om_set_blend(UmeshuID3D11DeviceContext* s, UmeshuID3D11BlendState* b, const FLOAT factor[4], UINT mask) {
+    umeshu_d3d11_ctx_om_set_blend_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.context = ((ProxyD3d11Object*)s)->base.handle;
+    p.blend_state = umeshu_proxy_get_handle(b, UMESHU_DXVK_KIND_D3D11_BLEND_STATE);
+    if (factor) memcpy(p.blend_factor, factor, sizeof(p.blend_factor));
+    else { p.blend_factor[0]=1.0f; p.blend_factor[1]=1.0f; p.blend_factor[2]=1.0f; p.blend_factor[3]=1.0f; }
+    p.sample_mask = mask;
+    umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_CTX_OM_SET_BLEND_STATE, &p, (uint32_t)sizeof(p));
+}
+static void UMESHU_STDCALL ctx_om_set_depth(UmeshuID3D11DeviceContext* s, UmeshuID3D11DepthStencilState* d, UINT ref) {
+    umeshu_d3d11_ctx_om_set_depth_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.context = ((ProxyD3d11Object*)s)->base.handle;
+    p.depth_state = umeshu_proxy_get_handle(d, UMESHU_DXVK_KIND_D3D11_DEPTH_STATE);
+    p.stencil_ref = ref;
+    umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_CTX_OM_SET_DEPTH_STATE, &p, (uint32_t)sizeof(p));
+}
+static void UMESHU_STDCALL ctx_rs_set_state(UmeshuID3D11DeviceContext* s, UmeshuID3D11RasterizerState* r) {
+    umeshu_d3d11_ctx_set_handle_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.context = ((ProxyD3d11Object*)s)->base.handle;
+    p.object = umeshu_proxy_get_handle(r, UMESHU_DXVK_KIND_D3D11_RASTER_STATE);
+    umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_CTX_RS_SET_STATE, &p, (uint32_t)sizeof(p));
+}
+static void UMESHU_STDCALL ctx_rs_set_viewports(UmeshuID3D11DeviceContext* s, UINT n, const UMESHU_D3D11_VIEWPORT* vps) {
+    umeshu_d3d11_ctx_rs_set_viewports_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.context = ((ProxyD3d11Object*)s)->base.handle;
+    p.num_viewports = n > 16u ? 16u : n;
+    for (uint32_t i = 0; i < p.num_viewports && vps; i++) {
+        p.viewports[i].top_left_x = vps[i].TopLeftX;
+        p.viewports[i].top_left_y = vps[i].TopLeftY;
+        p.viewports[i].width = vps[i].Width;
+        p.viewports[i].height = vps[i].Height;
+        p.viewports[i].min_depth = vps[i].MinDepth;
+        p.viewports[i].max_depth = vps[i].MaxDepth;
+    }
+    umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_CTX_RS_SET_VIEWPORTS, &p, (uint32_t)sizeof(p));
+}
+static void UMESHU_STDCALL ctx_rs_set_scissors(UmeshuID3D11DeviceContext* s, UINT n, const RECT* rects) {
+    umeshu_d3d11_ctx_rs_set_scissors_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.context = ((ProxyD3d11Object*)s)->base.handle;
+    p.num_rects = n > 16u ? 16u : n;
+    for (uint32_t i = 0; i < p.num_rects && rects; i++) {
+        p.rects[i].left = rects[i].left;
+        p.rects[i].top = rects[i].top;
+        p.rects[i].right = rects[i].right;
+        p.rects[i].bottom = rects[i].bottom;
+    }
+    umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_CTX_RS_SET_SCISSOR_RECTS, &p, (uint32_t)sizeof(p));
+}
+static void UMESHU_STDCALL ctx_copy_region(
+    UmeshuID3D11DeviceContext* s, UmeshuID3D11Resource* dst, UINT dstSub, UINT dx, UINT dy, UINT dz,
+    UmeshuID3D11Resource* src, UINT srcSub, const UMESHU_D3D11_BOX* box)
+{
+    umeshu_d3d11_ctx_copy_region_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.context = ((ProxyD3d11Object*)s)->base.handle;
+    p.dst_resource = umeshu_proxy_get_handle(dst, UMESHU_DXVK_KIND_NONE);
+    p.src_resource = umeshu_proxy_get_handle(src, UMESHU_DXVK_KIND_NONE);
+    p.dst_subresource = dstSub;
+    p.dst_x = dx; p.dst_y = dy; p.dst_z = dz;
+    p.src_subresource = srcSub;
+    if (box) {
+        p.has_src_box = 1;
+        p.src_box.left = box->left; p.src_box.top = box->top; p.src_box.front = box->front;
+        p.src_box.right = box->right; p.src_box.bottom = box->bottom; p.src_box.back = box->back;
+    }
+    umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_CTX_COPY_SUBRESOURCE_REGION, &p, (uint32_t)sizeof(p));
+}
+static void UMESHU_STDCALL ctx_copy_resource(UmeshuID3D11DeviceContext* s, UmeshuID3D11Resource* dst, UmeshuID3D11Resource* src) {
+    umeshu_d3d11_ctx_copy_resource_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.context = ((ProxyD3d11Object*)s)->base.handle;
+    p.dst_resource = umeshu_proxy_get_handle(dst, UMESHU_DXVK_KIND_NONE);
+    p.src_resource = umeshu_proxy_get_handle(src, UMESHU_DXVK_KIND_NONE);
+    umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_CTX_COPY_RESOURCE, &p, (uint32_t)sizeof(p));
+}
+static void UMESHU_STDCALL ctx_update_subresource(
+    UmeshuID3D11DeviceContext* s, UmeshuID3D11Resource* dst, UINT dstSub,
+    const UMESHU_D3D11_BOX* box, const void* srcData, UINT rowPitch, UINT depthPitch)
+{
+    umeshu_d3d11_ctx_update_subresource_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.context = ((ProxyD3d11Object*)s)->base.handle;
+    p.dst_resource = umeshu_proxy_get_handle(dst, UMESHU_DXVK_KIND_NONE);
+    p.dst_subresource = dstSub;
+    if (box) {
+        p.has_dst_box = 1;
+        p.dst_box.left = box->left; p.dst_box.top = box->top; p.dst_box.front = box->front;
+        p.dst_box.right = box->right; p.dst_box.bottom = box->bottom; p.dst_box.back = box->back;
+    }
+    p.src_data_ptr = (uint64_t)(uintptr_t)srcData;
+    p.src_row_pitch = rowPitch;
+    p.src_depth_pitch = depthPitch;
+    umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_CTX_UPDATE_SUBRESOURCE, &p, (uint32_t)sizeof(p));
+}
+static void UMESHU_STDCALL ctx_clear_rtv(UmeshuID3D11DeviceContext* s, UmeshuID3D11RenderTargetView* rtv, const FLOAT rgba[4]) {
+    if (!rtv || !rgba) return;
+    umeshu_d3d11_ctx_clear_rtv_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.context = ((ProxyD3d11Object*)s)->base.handle;
+    p.rtv = umeshu_proxy_get_handle(rtv, UMESHU_DXVK_KIND_D3D11_RTV);
+    memcpy(p.color, rgba, sizeof(p.color));
+    umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_CTX_CLEAR_RTV, &p, (uint32_t)sizeof(p));
+}
+static void UMESHU_STDCALL ctx_clear_dsv(UmeshuID3D11DeviceContext* s, UmeshuID3D11DepthStencilView* dsv, UINT flags, FLOAT depth, UINT8 stencil) {
+    if (!dsv) return;
+    umeshu_d3d11_ctx_clear_dsv_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.context = ((ProxyD3d11Object*)s)->base.handle;
+    p.dsv = umeshu_proxy_get_handle(dsv, UMESHU_DXVK_KIND_D3D11_DSV);
+    p.clear_flags = flags;
+    p.depth = depth;
+    p.stencil = stencil;
+    umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_CTX_CLEAR_DSV, &p, (uint32_t)sizeof(p));
+}
+static void UMESHU_STDCALL ctx_exec_cmdlist(UmeshuID3D11DeviceContext* s, UmeshuID3D11CommandList* cl, BOOL restore) {
+    umeshu_d3d11_ctx_execute_cmdlist_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.context = ((ProxyD3d11Object*)s)->base.handle;
+    p.command_list = umeshu_proxy_get_handle(cl, UMESHU_DXVK_KIND_D3D11_COMMAND_LIST);
+    p.restore_context_state = restore ? 1u : 0u;
+    umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_CTX_EXECUTE_CMDLIST, &p, (uint32_t)sizeof(p));
+}
+static void UMESHU_STDCALL ctx_clear_state(UmeshuID3D11DeviceContext* s) {
+    umeshu_d3d11_ctx_set_handle_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.context = ((ProxyD3d11Object*)s)->base.handle;
+    umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_CTX_CLEAR_STATE, &p, (uint32_t)sizeof(p));
+}
+static void UMESHU_STDCALL ctx_flush(UmeshuID3D11DeviceContext* s) {
+    umeshu_d3d11_ctx_set_handle_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.context = ((ProxyD3d11Object*)s)->base.handle;
+    umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_CTX_FLUSH, &p, (uint32_t)sizeof(p));
+}
+static UINT UMESHU_STDCALL ctx_get_type(UmeshuID3D11DeviceContext* s) {
+    return ((ProxyD3d11Object*)s)->context_type;
+}
+static UINT UMESHU_STDCALL ctx_get_flags(UmeshuID3D11DeviceContext* s) {
+    return ((ProxyD3d11Object*)s)->flags;
+}
+static HRESULT UMESHU_STDCALL ctx_finish_cmdlist(UmeshuID3D11DeviceContext* s, BOOL restore, UmeshuID3D11CommandList** ppCL) {
+    if (!ppCL) return E_POINTER;
+    *ppCL = NULL;
+    umeshu_d3d11_ctx_finish_cmdlist_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.context = ((ProxyD3d11Object*)s)->base.handle;
+    p.restore_deferred_context_state = restore ? 1u : 0u;
+    HRESULT hr = umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_CTX_FINISH_CMDLIST, &p, (uint32_t)sizeof(p));
+    if (FAILED(hr) || !p.out_command_list) return hr;
+    ProxyD3d11Object* o = alloc_d3d11_obj(&g_cmdlist_vtbl, UMESHU_DXVK_KIND_D3D11_COMMAND_LIST,
+                                          p.out_command_list, (UmeshuID3D11Device*)((ProxyD3d11Object*)s)->base.owner_device);
+    if (!o) { release_raw_handle(p.out_command_list); return E_OUTOFMEMORY; }
+    *ppCL = (UmeshuID3D11CommandList*)o;
+    return S_OK;
+}
+
+static void UMESHU_STDCALL ctx_noop_draw_ii(UmeshuID3D11DeviceContext* s, UINT a, UINT b, UINT c, INT d, UINT e) { (void)s;(void)a;(void)b;(void)c;(void)d;(void)e; }
+static void UMESHU_STDCALL ctx_noop_draw_i(UmeshuID3D11DeviceContext* s, UINT a, UINT b, UINT c, UINT d) { (void)s;(void)a;(void)b;(void)c;(void)d; }
+static void UMESHU_STDCALL ctx_noop_set_cb(UmeshuID3D11DeviceContext* s, UINT a, UINT b, UmeshuID3D11Buffer* const* c) { (void)s;(void)a;(void)b;(void)c; }
+static void UMESHU_STDCALL ctx_noop_set_sh(UmeshuID3D11DeviceContext* s, void* a, void* const* b, UINT c) { (void)s;(void)a;(void)b;(void)c; }
+static void UMESHU_STDCALL ctx_noop_set_arr(UmeshuID3D11DeviceContext* s, UINT a, UINT b, void* const* c) { (void)s;(void)a;(void)b;(void)c; }
+static void UMESHU_STDCALL ctx_noop_pred(UmeshuID3D11DeviceContext* s, void* a, BOOL b) { (void)s;(void)a;(void)b; }
+static void UMESHU_STDCALL ctx_noop_om_uav(UmeshuID3D11DeviceContext* s, UINT a, UmeshuID3D11RenderTargetView* const* b, UmeshuID3D11DepthStencilView* c, UINT d, UINT e, void* const* f, const UINT* g) { (void)s;(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g; }
+static void UMESHU_STDCALL ctx_noop_so(UmeshuID3D11DeviceContext* s, UINT a, UmeshuID3D11Buffer* const* b, const UINT* c) { (void)s;(void)a;(void)b;(void)c; }
+static void UMESHU_STDCALL ctx_noop_auto(UmeshuID3D11DeviceContext* s) { (void)s; }
+static void UMESHU_STDCALL ctx_noop_ind(UmeshuID3D11DeviceContext* s, UmeshuID3D11Buffer* a, UINT b) { (void)s;(void)a;(void)b; }
+static void UMESHU_STDCALL ctx_noop_disp(UmeshuID3D11DeviceContext* s, UINT a, UINT b, UINT c) { (void)s;(void)a;(void)b;(void)c; }
+static void UMESHU_STDCALL ctx_noop_csc(UmeshuID3D11DeviceContext* s, UmeshuID3D11Buffer* a, UINT b, void* c) { (void)s;(void)a;(void)b;(void)c; }
+static void UMESHU_STDCALL ctx_noop_cuav_u(UmeshuID3D11DeviceContext* s, void* a, const UINT b[4]) { (void)s;(void)a;(void)b; }
+static void UMESHU_STDCALL ctx_noop_cuav_f(UmeshuID3D11DeviceContext* s, void* a, const FLOAT b[4]) { (void)s;(void)a;(void)b; }
+static void UMESHU_STDCALL ctx_noop_mips(UmeshuID3D11DeviceContext* s, UmeshuID3D11ShaderResourceView* a) { (void)s;(void)a; }
+static void UMESHU_STDCALL ctx_noop_lod(UmeshuID3D11DeviceContext* s, UmeshuID3D11Resource* a, FLOAT b) { (void)s;(void)a;(void)b; }
+static void UMESHU_STDCALL ctx_noop_res(UmeshuID3D11DeviceContext* s, UmeshuID3D11Resource* a, UINT b, UmeshuID3D11Resource* c, UINT d, UINT e) { (void)s;(void)a;(void)b;(void)c;(void)d;(void)e; }
+static void UMESHU_STDCALL ctx_noop_cs_uav(UmeshuID3D11DeviceContext* s, UINT a, UINT b, void* const* c, const UINT* d) { (void)s;(void)a;(void)b;(void)c;(void)d; }
+
+static const UmeshuID3D11DeviceContextVtbl g_context_vtbl = {
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11DeviceContext*, UmeshuRefIID, void**))child_qi,
+    (ULONG   (UMESHU_STDCALL *)(UmeshuID3D11DeviceContext*))common_addref,
+    (ULONG   (UMESHU_STDCALL *)(UmeshuID3D11DeviceContext*))common_release,
+    (void    (UMESHU_STDCALL *)(UmeshuID3D11DeviceContext*, UmeshuID3D11Device**))child_get_device,
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11DeviceContext*, UmeshuRefIID, UINT*, void*))child_get_priv,
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11DeviceContext*, UmeshuRefIID, UINT, const void*))child_set_priv,
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11DeviceContext*, UmeshuRefIID, const void*))child_set_privi,
+    ctx_vs_set_cb, ctx_ps_set_srvs, ctx_ps_set_shader, ctx_ps_set_samplers, ctx_vs_set_shader,
+    ctx_draw_indexed, ctx_draw, ctx_map, ctx_unmap, ctx_ps_set_cb,
+    ctx_ia_set_layout, ctx_ia_set_vbs, ctx_ia_set_ib, ctx_noop_draw_ii, ctx_noop_draw_i,
+    ctx_noop_set_cb, ctx_noop_set_sh, ctx_ia_set_topology, ctx_noop_set_arr, ctx_noop_set_arr,
+    ctx_begin, ctx_end, ctx_get_data, ctx_noop_pred, ctx_noop_set_arr,
+    ctx_noop_set_arr, ctx_om_set_rtvs, ctx_noop_om_uav, ctx_om_set_blend, ctx_om_set_depth,
+    ctx_noop_so, ctx_noop_auto, ctx_noop_ind, ctx_noop_ind, ctx_noop_disp,
+    ctx_noop_ind, ctx_rs_set_state, ctx_rs_set_viewports, ctx_rs_set_scissors, ctx_copy_region,
+    ctx_copy_resource, ctx_update_subresource, ctx_noop_csc, ctx_clear_rtv, ctx_noop_cuav_u,
+    ctx_noop_cuav_f, ctx_clear_dsv, ctx_noop_mips, ctx_noop_lod, ctx_noop_res,
+    ctx_exec_cmdlist, ctx_noop_set_arr, ctx_noop_set_sh, ctx_noop_set_arr, ctx_noop_set_cb,
+    ctx_noop_set_arr, ctx_noop_set_sh, ctx_noop_set_arr, ctx_noop_set_cb, ctx_noop_set_arr,
+    ctx_noop_cs_uav, ctx_noop_set_sh, ctx_noop_set_arr, ctx_noop_set_cb,
+    { NULL },
+    ctx_clear_state, ctx_flush, ctx_get_type, ctx_get_flags, ctx_finish_cmdlist,
+};
+
+/* ---------- ID3D11Device ---------- */
+
+static HRESULT UMESHU_STDCALL dev_qi(UmeshuID3D11Device* self, UmeshuRefIID riid, void** ppv) {
+    if (!ppv) return E_POINTER;
+    *ppv = NULL;
+    if (umeshu_guid_eq(riid, &UMESHU_IID_IUnknown) ||
+        umeshu_guid_eq(riid, &UMESHU_IID_ID3D11Device)) {
+        *ppv = self;
+        common_addref(self);
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+
+static HRESULT UMESHU_STDCALL dev_create_buffer(
+    UmeshuID3D11Device* self, const UMESHU_D3D11_BUFFER_DESC* pDesc,
+    const UMESHU_D3D11_SUBRESOURCE_DATA* pInit, UmeshuID3D11Buffer** ppBuf)
+{
+    if (!pDesc) return E_INVALIDARG;
+    if (ppBuf) *ppBuf = NULL;
+    umeshu_d3d11_create_buffer_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.device = ((ProxyD3d11Object*)self)->base.handle;
+    p.desc.byte_width = pDesc->ByteWidth;
+    p.desc.usage = pDesc->Usage;
+    p.desc.bind_flags = pDesc->BindFlags;
+    p.desc.cpu_access_flags = pDesc->CPUAccessFlags;
+    p.desc.misc_flags = pDesc->MiscFlags;
+    p.desc.structure_byte_stride = pDesc->StructureByteStride;
+    if (pInit) {
+        p.has_initial_data = 1;
+        p.initial_data.sys_mem_ptr = (uint64_t)(uintptr_t)pInit->pSysMem;
+        p.initial_data.sys_mem_pitch = pInit->SysMemPitch;
+        p.initial_data.sys_mem_slice_pitch = pInit->SysMemSlicePitch;
+    }
+    HRESULT hr = umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_BUFFER, &p, (uint32_t)sizeof(p));
+    if (FAILED(hr) || !p.out_buffer) return hr;
+    if (!ppBuf) { release_raw_handle(p.out_buffer); return S_FALSE; }
+    ProxyD3d11Object* o = alloc_d3d11_obj(&g_buffer_vtbl, UMESHU_DXVK_KIND_D3D11_BUFFER, p.out_buffer, self);
+    if (!o) { release_raw_handle(p.out_buffer); return E_OUTOFMEMORY; }
+    o->buf_desc = *pDesc;
+    *ppBuf = (UmeshuID3D11Buffer*)o;
+    return S_OK;
+}
+
+static HRESULT UMESHU_STDCALL dev_create_tex1d(UmeshuID3D11Device* s, const void* d, const UMESHU_D3D11_SUBRESOURCE_DATA* i, void** o) {
+    (void)s;(void)d;(void)i; if (o) *o = NULL; return E_NOTIMPL;
+}
+
+static HRESULT UMESHU_STDCALL dev_create_tex2d(
+    UmeshuID3D11Device* self, const UMESHU_D3D11_TEXTURE2D_DESC* pDesc,
+    const UMESHU_D3D11_SUBRESOURCE_DATA* pInit, UmeshuID3D11Texture2D** ppTex)
+{
+    if (!pDesc) return E_INVALIDARG;
+    if (ppTex) *ppTex = NULL;
+    umeshu_d3d11_create_texture2d_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.device = ((ProxyD3d11Object*)self)->base.handle;
+    p.desc.width = pDesc->Width;
+    p.desc.height = pDesc->Height;
+    p.desc.mip_levels = pDesc->MipLevels;
+    p.desc.array_size = pDesc->ArraySize;
+    p.desc.format = pDesc->Format;
+    p.desc.sample_desc.count = pDesc->SampleDesc.Count;
+    p.desc.sample_desc.quality = pDesc->SampleDesc.Quality;
+    p.desc.usage = pDesc->Usage;
+    p.desc.bind_flags = pDesc->BindFlags;
+    p.desc.cpu_access_flags = pDesc->CPUAccessFlags;
+    p.desc.misc_flags = pDesc->MiscFlags;
+
+    umeshu_d3d11_subresource_data_t init_stack[16];
+    umeshu_d3d11_subresource_data_t* init_buf = NULL;
+    if (pInit) {
+        uint32_t mips = pDesc->MipLevels ? pDesc->MipLevels : 1u;
+        uint32_t arr = pDesc->ArraySize ? pDesc->ArraySize : 1u;
+        uint32_t total = mips * arr;
+        if (total <= 16u) {
+            init_buf = init_stack;
+        } else {
+            init_buf = (umeshu_d3d11_subresource_data_t*)calloc(total, sizeof(*init_buf));
+            if (!init_buf) return E_OUTOFMEMORY;
+        }
+        for (uint32_t i = 0; i < total; i++) {
+            init_buf[i].sys_mem_ptr = (uint64_t)(uintptr_t)pInit[i].pSysMem;
+            init_buf[i].sys_mem_pitch = pInit[i].SysMemPitch;
+            init_buf[i].sys_mem_slice_pitch = pInit[i].SysMemSlicePitch;
+        }
+        p.initial_data_count = total;
+        p.initial_data_ptr = (uint64_t)(uintptr_t)init_buf;
+    }
+
+    HRESULT hr = umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_TEXTURE2D, &p, (uint32_t)sizeof(p));
+    if (init_buf && init_buf != init_stack) free(init_buf);
+    if (FAILED(hr) || !p.out_texture) return hr;
+    if (!ppTex) { release_raw_handle(p.out_texture); return S_FALSE; }
+    ProxyD3d11Object* o = alloc_d3d11_obj(&g_texture2d_vtbl, UMESHU_DXVK_KIND_D3D11_TEXTURE2D, p.out_texture, self);
+    if (!o) { release_raw_handle(p.out_texture); return E_OUTOFMEMORY; }
+    o->tex2d_desc = *pDesc;
+    *ppTex = (UmeshuID3D11Texture2D*)o;
+    return S_OK;
+}
+
+static HRESULT UMESHU_STDCALL dev_create_tex3d(UmeshuID3D11Device* s, const void* d, const UMESHU_D3D11_SUBRESOURCE_DATA* i, void** o) {
+    (void)s;(void)d;(void)i; if (o) *o = NULL; return E_NOTIMPL;
+}
+
+static HRESULT UMESHU_STDCALL dev_create_srv(
+    UmeshuID3D11Device* self, UmeshuID3D11Resource* res,
+    const UMESHU_D3D11_SHADER_RESOURCE_VIEW_DESC* desc, UmeshuID3D11ShaderResourceView** ppSRV)
+{
+    if (!res) return E_INVALIDARG;
+    if (ppSRV) *ppSRV = NULL;
+    umeshu_d3d11_create_srv_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.device = ((ProxyD3d11Object*)self)->base.handle;
+    p.resource = umeshu_proxy_get_handle(res, UMESHU_DXVK_KIND_NONE);
+    if (desc) {
+        p.has_desc = 1;
+        p.desc.format = desc->Format;
+        p.desc.view_dimension = desc->ViewDimension;
+        p.desc.param0 = desc->Param0; p.desc.param1 = desc->Param1;
+        p.desc.param2 = desc->Param2; p.desc.param3 = desc->Param3;
+    }
+    HRESULT hr = umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_SRV, &p, (uint32_t)sizeof(p));
+    if (FAILED(hr) || !p.out_srv) return hr;
+    if (!ppSRV) { release_raw_handle(p.out_srv); return S_FALSE; }
+    ProxyD3d11Object* o = alloc_d3d11_obj(&g_srv_vtbl, UMESHU_DXVK_KIND_D3D11_SRV, p.out_srv, self);
+    if (!o) { release_raw_handle(p.out_srv); return E_OUTOFMEMORY; }
+    if (desc) o->srv_desc = *desc;
+    *ppSRV = (UmeshuID3D11ShaderResourceView*)o;
+    return S_OK;
+}
+
+static HRESULT UMESHU_STDCALL dev_create_uav(UmeshuID3D11Device* s, UmeshuID3D11Resource* r, const void* d, void** o) {
+    (void)s;(void)r;(void)d; if (o) *o = NULL; return E_NOTIMPL;
+}
+
+static HRESULT UMESHU_STDCALL dev_create_rtv(
+    UmeshuID3D11Device* self, UmeshuID3D11Resource* res,
+    const UMESHU_D3D11_RENDER_TARGET_VIEW_DESC* desc, UmeshuID3D11RenderTargetView** ppRTV)
+{
+    if (!res) return E_INVALIDARG;
+    if (ppRTV) *ppRTV = NULL;
+    umeshu_d3d11_create_rtv_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.device = ((ProxyD3d11Object*)self)->base.handle;
+    p.resource = umeshu_proxy_get_handle(res, UMESHU_DXVK_KIND_NONE);
+    if (desc) {
+        p.has_desc = 1;
+        p.desc.format = desc->Format;
+        p.desc.view_dimension = desc->ViewDimension;
+        p.desc.param0 = desc->Param0; p.desc.param1 = desc->Param1; p.desc.param2 = desc->Param2;
+    }
+    HRESULT hr = umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_RTV, &p, (uint32_t)sizeof(p));
+    if (FAILED(hr) || !p.out_rtv) return hr;
+    if (!ppRTV) { release_raw_handle(p.out_rtv); return S_FALSE; }
+    ProxyD3d11Object* o = alloc_d3d11_obj(&g_rtv_vtbl, UMESHU_DXVK_KIND_D3D11_RTV, p.out_rtv, self);
+    if (!o) { release_raw_handle(p.out_rtv); return E_OUTOFMEMORY; }
+    if (desc) o->rtv_desc = *desc;
+    *ppRTV = (UmeshuID3D11RenderTargetView*)o;
+    return S_OK;
+}
+
+static HRESULT UMESHU_STDCALL dev_create_dsv(
+    UmeshuID3D11Device* self, UmeshuID3D11Resource* res,
+    const UMESHU_D3D11_DEPTH_STENCIL_VIEW_DESC* desc, UmeshuID3D11DepthStencilView** ppDSV)
+{
+    if (!res) return E_INVALIDARG;
+    if (ppDSV) *ppDSV = NULL;
+    umeshu_d3d11_create_dsv_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.device = ((ProxyD3d11Object*)self)->base.handle;
+    p.resource = umeshu_proxy_get_handle(res, UMESHU_DXVK_KIND_NONE);
+    if (desc) {
+        p.has_desc = 1;
+        p.desc.format = desc->Format;
+        p.desc.view_dimension = desc->ViewDimension;
+        p.desc.flags = desc->Flags;
+        p.desc.param0 = desc->Param0; p.desc.param1 = desc->Param1; p.desc.param2 = desc->Param2;
+    }
+    HRESULT hr = umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_DSV, &p, (uint32_t)sizeof(p));
+    if (FAILED(hr) || !p.out_dsv) return hr;
+    if (!ppDSV) { release_raw_handle(p.out_dsv); return S_FALSE; }
+    ProxyD3d11Object* o = alloc_d3d11_obj(&g_dsv_vtbl, UMESHU_DXVK_KIND_D3D11_DSV, p.out_dsv, self);
+    if (!o) { release_raw_handle(p.out_dsv); return E_OUTOFMEMORY; }
+    if (desc) o->dsv_desc = *desc;
+    *ppDSV = (UmeshuID3D11DepthStencilView*)o;
+    return S_OK;
+}
+
+static HRESULT UMESHU_STDCALL dev_create_input_layout(
+    UmeshuID3D11Device* self, const UMESHU_D3D11_INPUT_ELEMENT_DESC* pElems, UINT numElems,
+    const void* bytecode, SIZE_T len, UmeshuID3D11InputLayout** ppLayout)
+{
+    if (!pElems || numElems == 0 || !bytecode || len == 0) return E_INVALIDARG;
+    if (ppLayout) *ppLayout = NULL;
+    umeshu_d3d11_input_element_desc_t* arr = (umeshu_d3d11_input_element_desc_t*)calloc(numElems, sizeof(*arr));
+    if (!arr) return E_OUTOFMEMORY;
+    for (UINT i = 0; i < numElems; i++) {
+        if (pElems[i].SemanticName) {
+            strncpy(arr[i].semantic_name, pElems[i].SemanticName, sizeof(arr[i].semantic_name) - 1);
+        }
+        arr[i].semantic_index = pElems[i].SemanticIndex;
+        arr[i].format = pElems[i].Format;
+        arr[i].input_slot = pElems[i].InputSlot;
+        arr[i].aligned_byte_offset = pElems[i].AlignedByteOffset;
+        arr[i].input_slot_class = pElems[i].InputSlotClass;
+        arr[i].instance_data_step_rate = pElems[i].InstanceDataStepRate;
+    }
+    umeshu_d3d11_create_input_layout_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.device = ((ProxyD3d11Object*)self)->base.handle;
+    p.elements_ptr = (uint64_t)(uintptr_t)arr;
+    p.bytecode_ptr = (uint64_t)(uintptr_t)bytecode;
+    p.bytecode_length = (uint64_t)len;
+    p.num_elements = numElems;
+    HRESULT hr = umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_INPUT_LAYOUT, &p, (uint32_t)sizeof(p));
+    free(arr);
+    if (FAILED(hr) || !p.out_layout) return hr;
+    if (!ppLayout) { release_raw_handle(p.out_layout); return S_FALSE; }
+    ProxyD3d11Object* o = alloc_d3d11_obj(&g_child_vtbl, UMESHU_DXVK_KIND_D3D11_INPUT_LAYOUT, p.out_layout, self);
+    if (!o) { release_raw_handle(p.out_layout); return E_OUTOFMEMORY; }
+    *ppLayout = (UmeshuID3D11InputLayout*)o;
+    return S_OK;
+}
+
+static HRESULT UMESHU_STDCALL dev_create_vs(
+    UmeshuID3D11Device* self, const void* bytecode, SIZE_T len, void* linkage, UmeshuID3D11VertexShader** ppVS)
+{
+    (void)linkage;
+    if (!bytecode || len == 0) return E_INVALIDARG;
+    if (ppVS) *ppVS = NULL;
+    umeshu_d3d11_create_shader_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.device = ((ProxyD3d11Object*)self)->base.handle;
+    p.bytecode_ptr = (uint64_t)(uintptr_t)bytecode;
+    p.bytecode_length = (uint64_t)len;
+    HRESULT hr = umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_VS, &p, (uint32_t)sizeof(p));
+    if (FAILED(hr) || !p.out_shader) return hr;
+    if (!ppVS) { release_raw_handle(p.out_shader); return S_FALSE; }
+    ProxyD3d11Object* o = alloc_d3d11_obj(&g_child_vtbl, UMESHU_DXVK_KIND_D3D11_VERTEX_SHADER, p.out_shader, self);
+    if (!o) { release_raw_handle(p.out_shader); return E_OUTOFMEMORY; }
+    *ppVS = (UmeshuID3D11VertexShader*)o;
+    return S_OK;
+}
+
+static HRESULT UMESHU_STDCALL dev_create_ps(
+    UmeshuID3D11Device* self, const void* bytecode, SIZE_T len, void* linkage, UmeshuID3D11PixelShader** ppPS)
+{
+    (void)linkage;
+    if (!bytecode || len == 0) return E_INVALIDARG;
+    if (ppPS) *ppPS = NULL;
+    umeshu_d3d11_create_shader_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.device = ((ProxyD3d11Object*)self)->base.handle;
+    p.bytecode_ptr = (uint64_t)(uintptr_t)bytecode;
+    p.bytecode_length = (uint64_t)len;
+    HRESULT hr = umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_PS, &p, (uint32_t)sizeof(p));
+    if (FAILED(hr) || !p.out_shader) return hr;
+    if (!ppPS) { release_raw_handle(p.out_shader); return S_FALSE; }
+    ProxyD3d11Object* o = alloc_d3d11_obj(&g_child_vtbl, UMESHU_DXVK_KIND_D3D11_PIXEL_SHADER, p.out_shader, self);
+    if (!o) { release_raw_handle(p.out_shader); return E_OUTOFMEMORY; }
+    *ppPS = (UmeshuID3D11PixelShader*)o;
+    return S_OK;
+}
+
+static HRESULT UMESHU_STDCALL dev_create_shader_stub(UmeshuID3D11Device* s, const void* b, SIZE_T l, void* c, void** o) {
+    (void)s;(void)b;(void)l;(void)c; if (o) *o = NULL; return E_NOTIMPL;
+}
+static HRESULT UMESHU_STDCALL dev_create_gs_so_stub(UmeshuID3D11Device* s, const void* b, SIZE_T l, const void* d, UINT ne, const UINT* st, UINT ns, UINT rs, void* c, void** o) {
+    (void)s;(void)b;(void)l;(void)d;(void)ne;(void)st;(void)ns;(void)rs;(void)c; if (o) *o = NULL; return E_NOTIMPL;
+}
+static HRESULT UMESHU_STDCALL dev_create_linkage_stub(UmeshuID3D11Device* s, void** o) { (void)s; if (o) *o = NULL; return E_NOTIMPL; }
+
+static HRESULT UMESHU_STDCALL dev_create_blend(UmeshuID3D11Device* self, const UMESHU_D3D11_BLEND_DESC* desc, UmeshuID3D11BlendState** ppState) {
+    if (!desc) return E_INVALIDARG;
+    if (ppState) *ppState = NULL;
+    umeshu_d3d11_create_blend_state_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.device = ((ProxyD3d11Object*)self)->base.handle;
+    p.desc.alpha_to_coverage_enable = desc->AlphaToCoverageEnable ? 1u : 0u;
+    p.desc.independent_blend_enable = desc->IndependentBlendEnable ? 1u : 0u;
+    for (int i = 0; i < 8; i++) {
+        p.desc.render_target[i].blend_enable = desc->RenderTarget[i].BlendEnable ? 1u : 0u;
+        p.desc.render_target[i].src_blend = desc->RenderTarget[i].SrcBlend;
+        p.desc.render_target[i].dest_blend = desc->RenderTarget[i].DestBlend;
+        p.desc.render_target[i].blend_op = desc->RenderTarget[i].BlendOp;
+        p.desc.render_target[i].src_blend_alpha = desc->RenderTarget[i].SrcBlendAlpha;
+        p.desc.render_target[i].dest_blend_alpha = desc->RenderTarget[i].DestBlendAlpha;
+        p.desc.render_target[i].blend_op_alpha = desc->RenderTarget[i].BlendOpAlpha;
+        p.desc.render_target[i].render_target_write_mask = desc->RenderTarget[i].RenderTargetWriteMask;
+    }
+    HRESULT hr = umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_BLEND_STATE, &p, (uint32_t)sizeof(p));
+    if (FAILED(hr) || !p.out_state) return hr;
+    if (!ppState) { release_raw_handle(p.out_state); return S_FALSE; }
+    ProxyD3d11Object* o = alloc_d3d11_obj(&g_blend_vtbl, UMESHU_DXVK_KIND_D3D11_BLEND_STATE, p.out_state, self);
+    if (!o) { release_raw_handle(p.out_state); return E_OUTOFMEMORY; }
+    o->blend_desc = *desc;
+    *ppState = (UmeshuID3D11BlendState*)o;
+    return S_OK;
+}
+
+static HRESULT UMESHU_STDCALL dev_create_depth(UmeshuID3D11Device* self, const UMESHU_D3D11_DEPTH_STENCIL_DESC* desc, UmeshuID3D11DepthStencilState** ppState) {
+    if (!desc) return E_INVALIDARG;
+    if (ppState) *ppState = NULL;
+    umeshu_d3d11_create_depth_state_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.device = ((ProxyD3d11Object*)self)->base.handle;
+    p.desc.depth_enable = desc->DepthEnable ? 1u : 0u;
+    p.desc.depth_write_mask = desc->DepthWriteMask;
+    p.desc.depth_func = desc->DepthFunc;
+    p.desc.stencil_enable = desc->StencilEnable ? 1u : 0u;
+    p.desc.stencil_read_mask = desc->StencilReadMask;
+    p.desc.stencil_write_mask = desc->StencilWriteMask;
+    p.desc.front_face.stencil_fail_op = desc->FrontFace.StencilFailOp;
+    p.desc.front_face.stencil_depth_fail_op = desc->FrontFace.StencilDepthFailOp;
+    p.desc.front_face.stencil_pass_op = desc->FrontFace.StencilPassOp;
+    p.desc.front_face.stencil_func = desc->FrontFace.StencilFunc;
+    p.desc.back_face.stencil_fail_op = desc->BackFace.StencilFailOp;
+    p.desc.back_face.stencil_depth_fail_op = desc->BackFace.StencilDepthFailOp;
+    p.desc.back_face.stencil_pass_op = desc->BackFace.StencilPassOp;
+    p.desc.back_face.stencil_func = desc->BackFace.StencilFunc;
+    HRESULT hr = umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_DEPTH_STATE, &p, (uint32_t)sizeof(p));
+    if (FAILED(hr) || !p.out_state) return hr;
+    if (!ppState) { release_raw_handle(p.out_state); return S_FALSE; }
+    ProxyD3d11Object* o = alloc_d3d11_obj(&g_depth_vtbl, UMESHU_DXVK_KIND_D3D11_DEPTH_STATE, p.out_state, self);
+    if (!o) { release_raw_handle(p.out_state); return E_OUTOFMEMORY; }
+    o->depth_desc = *desc;
+    *ppState = (UmeshuID3D11DepthStencilState*)o;
+    return S_OK;
+}
+
+static HRESULT UMESHU_STDCALL dev_create_raster(UmeshuID3D11Device* self, const UMESHU_D3D11_RASTERIZER_DESC* desc, UmeshuID3D11RasterizerState** ppState) {
+    if (!desc) return E_INVALIDARG;
+    if (ppState) *ppState = NULL;
+    umeshu_d3d11_create_raster_state_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.device = ((ProxyD3d11Object*)self)->base.handle;
+    p.desc.fill_mode = desc->FillMode;
+    p.desc.cull_mode = desc->CullMode;
+    p.desc.front_counter_clockwise = desc->FrontCounterClockwise ? 1u : 0u;
+    p.desc.depth_bias = desc->DepthBias;
+    p.desc.depth_bias_clamp = desc->DepthBiasClamp;
+    p.desc.slope_scaled_depth_bias = desc->SlopeScaledDepthBias;
+    p.desc.depth_clip_enable = desc->DepthClipEnable ? 1u : 0u;
+    p.desc.scissor_enable = desc->ScissorEnable ? 1u : 0u;
+    p.desc.multisample_enable = desc->MultisampleEnable ? 1u : 0u;
+    p.desc.antialiased_line_enable = desc->AntialiasedLineEnable ? 1u : 0u;
+    HRESULT hr = umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_RASTER_STATE, &p, (uint32_t)sizeof(p));
+    if (FAILED(hr) || !p.out_state) return hr;
+    if (!ppState) { release_raw_handle(p.out_state); return S_FALSE; }
+    ProxyD3d11Object* o = alloc_d3d11_obj(&g_raster_vtbl, UMESHU_DXVK_KIND_D3D11_RASTER_STATE, p.out_state, self);
+    if (!o) { release_raw_handle(p.out_state); return E_OUTOFMEMORY; }
+    o->raster_desc = *desc;
+    *ppState = (UmeshuID3D11RasterizerState*)o;
+    return S_OK;
+}
+
+static HRESULT UMESHU_STDCALL dev_create_sampler(UmeshuID3D11Device* self, const UMESHU_D3D11_SAMPLER_DESC* desc, UmeshuID3D11SamplerState** ppState) {
+    if (!desc) return E_INVALIDARG;
+    if (ppState) *ppState = NULL;
+    umeshu_d3d11_create_sampler_state_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.device = ((ProxyD3d11Object*)self)->base.handle;
+    p.desc.filter = desc->Filter;
+    p.desc.address_u = desc->AddressU;
+    p.desc.address_v = desc->AddressV;
+    p.desc.address_w = desc->AddressW;
+    p.desc.mip_lod_bias = desc->MipLODBias;
+    p.desc.max_anisotropy = desc->MaxAnisotropy;
+    p.desc.comparison_func = desc->ComparisonFunc;
+    memcpy(p.desc.border_color, desc->BorderColor, sizeof(p.desc.border_color));
+    p.desc.min_lod = desc->MinLOD;
+    p.desc.max_lod = desc->MaxLOD;
+    HRESULT hr = umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_SAMPLER_STATE, &p, (uint32_t)sizeof(p));
+    if (FAILED(hr) || !p.out_state) return hr;
+    if (!ppState) { release_raw_handle(p.out_state); return S_FALSE; }
+    ProxyD3d11Object* o = alloc_d3d11_obj(&g_sampler_vtbl, UMESHU_DXVK_KIND_D3D11_SAMPLER_STATE, p.out_state, self);
+    if (!o) { release_raw_handle(p.out_state); return E_OUTOFMEMORY; }
+    o->sampler_desc = *desc;
+    *ppState = (UmeshuID3D11SamplerState*)o;
+    return S_OK;
+}
+
+static HRESULT UMESHU_STDCALL dev_create_query(UmeshuID3D11Device* self, const UMESHU_D3D11_QUERY_DESC* desc, UmeshuID3D11Query** ppQuery) {
+    if (!desc) return E_INVALIDARG;
+    if (ppQuery) *ppQuery = NULL;
+    umeshu_d3d11_create_query_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.device = ((ProxyD3d11Object*)self)->base.handle;
+    p.desc.query_type = desc->Query;
+    p.desc.misc_flags = desc->MiscFlags;
+    HRESULT hr = umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_QUERY, &p, (uint32_t)sizeof(p));
+    if (FAILED(hr) || !p.out_query) return hr;
+    if (!ppQuery) { release_raw_handle(p.out_query); return S_FALSE; }
+    ProxyD3d11Object* o = alloc_d3d11_obj(&g_query_vtbl, UMESHU_DXVK_KIND_D3D11_QUERY, p.out_query, self);
+    if (!o) { release_raw_handle(p.out_query); return E_OUTOFMEMORY; }
+    o->query_desc = *desc;
+    *ppQuery = (UmeshuID3D11Query*)o;
+    return S_OK;
+}
+
+static HRESULT UMESHU_STDCALL dev_create_pred_stub(UmeshuID3D11Device* s, const UMESHU_D3D11_QUERY_DESC* d, void** o) { (void)s;(void)d; if (o) *o = NULL; return E_NOTIMPL; }
+static HRESULT UMESHU_STDCALL dev_create_ctr_stub(UmeshuID3D11Device* s, const void* d, void** o) { (void)s;(void)d; if (o) *o = NULL; return E_NOTIMPL; }
+
+static HRESULT UMESHU_STDCALL dev_create_deferred(UmeshuID3D11Device* self, UINT flags, UmeshuID3D11DeviceContext** ppCtx) {
+    if (!ppCtx) return E_POINTER;
+    *ppCtx = NULL;
+    umeshu_d3d11_device_context_out_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.device = ((ProxyD3d11Object*)self)->base.handle;
+    p.context_flags = flags;
+    HRESULT hr = umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_DEF_CONTEXT, &p, (uint32_t)sizeof(p));
+    if (FAILED(hr) || !p.out_context) return hr;
+    ProxyD3d11Object* o = alloc_d3d11_obj(&g_context_vtbl, UMESHU_DXVK_KIND_D3D11_CONTEXT, p.out_context, self);
+    if (!o) { release_raw_handle(p.out_context); return E_OUTOFMEMORY; }
+    o->context_type = 1u; /* D3D11_DEVICE_CONTEXT_DEFERRED */
+    o->flags = flags;
+    *ppCtx = (UmeshuID3D11DeviceContext*)o;
+    return S_OK;
+}
+
+static HRESULT UMESHU_STDCALL dev_open_shared_stub(UmeshuID3D11Device* s, HANDLE h, UmeshuRefIID r, void** o) { (void)s;(void)h;(void)r; if (o) *o = NULL; return E_NOTIMPL; }
+
+static HRESULT UMESHU_STDCALL dev_check_format(UmeshuID3D11Device* self, UINT fmt, UINT* support) {
+    if (!support) return E_POINTER;
+    umeshu_d3d11_device_query_u32_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.device = ((ProxyD3d11Object*)self)->base.handle;
+    p.input_value = fmt;
+    HRESULT hr = umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_DEVICE_CHECK_FORMAT_SUPPORT, &p, (uint32_t)sizeof(p));
+    *support = p.output_value;
+    return hr;
+}
+static HRESULT UMESHU_STDCALL dev_check_msaa(UmeshuID3D11Device* s, UINT f, UINT sc, UINT* q) { (void)s;(void)f; if (q) *q = (sc == 1 ? 1u : 0u); return S_OK; }
+static void    UMESHU_STDCALL dev_check_ctr_info(UmeshuID3D11Device* s, void* i) { (void)s;(void)i; }
+static HRESULT UMESHU_STDCALL dev_check_ctr(UmeshuID3D11Device* s, const void* a, void* b, void* c, char* d, UINT* e, char* f, UINT* g, char* h, UINT* i) { (void)s;(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;(void)i; return E_NOTIMPL; }
+static HRESULT UMESHU_STDCALL dev_check_feat(UmeshuID3D11Device* s, UINT f, void* d, UINT sz) { (void)s;(void)f; if (d && sz) memset(d, 0, sz); return S_OK; }
+
+static UINT UMESHU_STDCALL dev_get_feature_level(UmeshuID3D11Device* self) {
+    return ((ProxyD3d11Object*)self)->feature_level;
+}
+static UINT UMESHU_STDCALL dev_get_creation_flags(UmeshuID3D11Device* self) {
+    return ((ProxyD3d11Object*)self)->flags;
+}
+static HRESULT UMESHU_STDCALL dev_get_removed_reason(UmeshuID3D11Device* s) { (void)s; return S_OK; }
+
+static void UMESHU_STDCALL dev_get_imm_context(UmeshuID3D11Device* self, UmeshuID3D11DeviceContext** ppCtx) {
+    if (!ppCtx) return;
+    *ppCtx = NULL;
+    umeshu_d3d11_device_context_out_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.device = ((ProxyD3d11Object*)self)->base.handle;
+    if (FAILED(umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_DEVICE_GET_IMM_CONTEXT, &p, (uint32_t)sizeof(p))) || !p.out_context) {
+        return;
+    }
+    ProxyD3d11Object* o = alloc_d3d11_obj(&g_context_vtbl, UMESHU_DXVK_KIND_D3D11_CONTEXT, p.out_context, self);
+    if (!o) { release_raw_handle(p.out_context); return; }
+    o->context_type = 0u; /* D3D11_DEVICE_CONTEXT_IMMEDIATE */
+    *ppCtx = (UmeshuID3D11DeviceContext*)o;
+}
+
+static HRESULT UMESHU_STDCALL dev_set_exc_mode(UmeshuID3D11Device* s, UINT f) { (void)s;(void)f; return S_OK; }
+static UINT    UMESHU_STDCALL dev_get_exc_mode(UmeshuID3D11Device* s) { (void)s; return 0; }
+
+static const UmeshuID3D11DeviceVtbl g_device_vtbl = {
+    dev_qi,
+    (ULONG (UMESHU_STDCALL *)(UmeshuID3D11Device*))common_addref,
+    (ULONG (UMESHU_STDCALL *)(UmeshuID3D11Device*))common_release,
+    dev_create_buffer, dev_create_tex1d, dev_create_tex2d, dev_create_tex3d,
+    dev_create_srv, dev_create_uav, dev_create_rtv, dev_create_dsv,
+    dev_create_input_layout, dev_create_vs, dev_create_shader_stub, dev_create_gs_so_stub,
+    dev_create_ps, dev_create_shader_stub, dev_create_shader_stub, dev_create_shader_stub,
+    dev_create_linkage_stub, dev_create_blend, dev_create_depth, dev_create_raster,
+    dev_create_sampler, dev_create_query, dev_create_pred_stub, dev_create_ctr_stub,
+    dev_create_deferred, dev_open_shared_stub, dev_check_format, dev_check_msaa,
+    dev_check_ctr_info, dev_check_ctr, dev_check_feat,
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11Device*, UmeshuRefIID, UINT*, void*))child_get_priv,
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11Device*, UmeshuRefIID, UINT, const void*))child_set_priv,
+    (HRESULT (UMESHU_STDCALL *)(UmeshuID3D11Device*, UmeshuRefIID, const void*))child_set_privi,
+    dev_get_feature_level, dev_get_creation_flags, dev_get_removed_reason,
+    dev_get_imm_context, dev_set_exc_mode, dev_get_exc_mode,
+};
+
+/* ---------- DLL entry points ---------- */
+
+static HRESULT create_device_internal(
+    UmeshuIDXGIAdapter1* pAdapter,
+    UINT driverType,
+    HMODULE software,
+    UINT flags,
+    const UINT* pFeatureLevels,
+    UINT featureLevels,
+    UINT sdkVersion,
+    const UMESHU_DXGI_SWAP_CHAIN_DESC* pSwapChainDesc,
+    UmeshuIDXGISwapChain** ppSwapChain,
+    UmeshuID3D11Device** ppDevice,
+    UINT* pFeatureLevel,
+    UmeshuID3D11DeviceContext** ppImmediateContext)
+{
+    (void)software;
+    if (ppDevice) *ppDevice = NULL;
+    if (ppImmediateContext) *ppImmediateContext = NULL;
+    if (ppSwapChain) *ppSwapChain = NULL;
+    if (pFeatureLevel) *pFeatureLevel = 0;
+
+    if (ppSwapChain && !pSwapChainDesc) return E_INVALIDARG;
+
+    umeshu_d3d11_create_device_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.adapter = umeshu_proxy_get_handle(pAdapter, UMESHU_DXVK_KIND_DXGI_ADAPTER);
+    p.driver_type = driverType;
+    p.flags = flags;
+    p.sdk_version = sdkVersion;
+    if (pFeatureLevels && featureLevels > 0) {
+        p.feature_level_count = featureLevels > 8u ? 8u : featureLevels;
+        for (uint32_t i = 0; i < p.feature_level_count; i++) {
+            p.feature_levels[i] = pFeatureLevels[i];
+        }
+    }
+    if (ppSwapChain && pSwapChainDesc) {
+        p.create_swapchain = 1;
+        p.swapchain_desc.buffer_desc.width = pSwapChainDesc->BufferDesc.Width;
+        p.swapchain_desc.buffer_desc.height = pSwapChainDesc->BufferDesc.Height;
+        p.swapchain_desc.buffer_desc.refresh_rate.numerator = pSwapChainDesc->BufferDesc.RefreshRate.Numerator;
+        p.swapchain_desc.buffer_desc.refresh_rate.denominator = pSwapChainDesc->BufferDesc.RefreshRate.Denominator;
+        p.swapchain_desc.buffer_desc.format = pSwapChainDesc->BufferDesc.Format;
+        p.swapchain_desc.buffer_desc.scanline_ordering = pSwapChainDesc->BufferDesc.ScanlineOrdering;
+        p.swapchain_desc.buffer_desc.scaling = pSwapChainDesc->BufferDesc.Scaling;
+        p.swapchain_desc.sample_desc.count = pSwapChainDesc->SampleDesc.Count;
+        p.swapchain_desc.sample_desc.quality = pSwapChainDesc->SampleDesc.Quality;
+        p.swapchain_desc.buffer_usage = pSwapChainDesc->BufferUsage;
+        p.swapchain_desc.buffer_count = pSwapChainDesc->BufferCount;
+        p.swapchain_desc.output_window = (uint64_t)(uintptr_t)pSwapChainDesc->OutputWindow;
+        p.swapchain_desc.windowed = pSwapChainDesc->Windowed ? 1u : 0u;
+        p.swapchain_desc.swap_effect = pSwapChainDesc->SwapEffect;
+        p.swapchain_desc.flags = pSwapChainDesc->Flags;
+        umeshu_query_hwnd_size(pSwapChainDesc->OutputWindow, &p.swapchain_desc.client_width, &p.swapchain_desc.client_height);
+        if (p.swapchain_desc.client_width == 0) p.swapchain_desc.client_width = pSwapChainDesc->BufferDesc.Width;
+        if (p.swapchain_desc.client_height == 0) p.swapchain_desc.client_height = pSwapChainDesc->BufferDesc.Height;
+    }
+
+    HRESULT hr = umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_CREATE_DEVICE, &p, (uint32_t)sizeof(p));
+    if (FAILED(hr) || !p.out_device) return hr;
+
+    if (pFeatureLevel) *pFeatureLevel = p.out_feature_level;
+
+    ProxyD3d11Object* dev = NULL;
+    if (ppDevice) {
+        dev = alloc_d3d11_obj(&g_device_vtbl, UMESHU_DXVK_KIND_D3D11_DEVICE, p.out_device, NULL);
+        if (!dev) {
+            release_raw_handle(p.out_swapchain);
+            release_raw_handle(p.out_context);
+            release_raw_handle(p.out_device);
+            return E_OUTOFMEMORY;
+        }
+        dev->flags = flags;
+        dev->feature_level = p.out_feature_level;
+        *ppDevice = (UmeshuID3D11Device*)dev;
+    } else {
+        release_raw_handle(p.out_device);
+    }
+
+    if (ppImmediateContext && p.out_context) {
+        ProxyD3d11Object* ctx = alloc_d3d11_obj(
+            &g_context_vtbl, UMESHU_DXVK_KIND_D3D11_CONTEXT, p.out_context, (UmeshuID3D11Device*)dev);
+        if (!ctx) {
+            release_raw_handle(p.out_context);
+            release_raw_handle(p.out_swapchain);
+            if (dev) ((UmeshuID3D11Device*)dev)->lpVtbl->Release((UmeshuID3D11Device*)dev);
+            if (ppDevice) *ppDevice = NULL;
+            return E_OUTOFMEMORY;
+        }
+        ctx->context_type = 0u;
+        *ppImmediateContext = (UmeshuID3D11DeviceContext*)ctx;
+    } else if (p.out_context) {
+        release_raw_handle(p.out_context);
+    }
+
+    if (ppSwapChain && p.out_swapchain) {
+        *ppSwapChain = wrap_swapchain_cross_dll(p.out_swapchain, (UmeshuID3D11Device*)dev);
+        if (!*ppSwapChain) {
+            release_raw_handle(p.out_swapchain);
+            if (ppImmediateContext && *ppImmediateContext) {
+                (*ppImmediateContext)->lpVtbl->Release(*ppImmediateContext);
+                *ppImmediateContext = NULL;
+            }
+            if (dev) ((UmeshuID3D11Device*)dev)->lpVtbl->Release((UmeshuID3D11Device*)dev);
+            if (ppDevice) *ppDevice = NULL;
+            return E_OUTOFMEMORY;
+        }
+    } else if (p.out_swapchain) {
+        release_raw_handle(p.out_swapchain);
+    }
+
+    return S_OK;
+}
+
+UMESHU_DLL_EXPORT HRESULT UMESHU_STDCALL D3D11CreateDevice(
+    UmeshuIDXGIAdapter1* pAdapter,
+    UINT driverType,
+    HMODULE software,
+    UINT flags,
+    const UINT* pFeatureLevels,
+    UINT featureLevels,
+    UINT sdkVersion,
+    UmeshuID3D11Device** ppDevice,
+    UINT* pFeatureLevel,
+    UmeshuID3D11DeviceContext** ppImmediateContext)
+{
+    return create_device_internal(
+        pAdapter, driverType, software, flags, pFeatureLevels, featureLevels, sdkVersion,
+        NULL, NULL, ppDevice, pFeatureLevel, ppImmediateContext);
+}
+
+UMESHU_DLL_EXPORT HRESULT UMESHU_STDCALL D3D11CreateDeviceAndSwapChain(
+    UmeshuIDXGIAdapter1* pAdapter,
+    UINT driverType,
+    HMODULE software,
+    UINT flags,
+    const UINT* pFeatureLevels,
+    UINT featureLevels,
+    UINT sdkVersion,
+    const UMESHU_DXGI_SWAP_CHAIN_DESC* pSwapChainDesc,
+    UmeshuIDXGISwapChain** ppSwapChain,
+    UmeshuID3D11Device** ppDevice,
+    UINT* pFeatureLevel,
+    UmeshuID3D11DeviceContext** ppImmediateContext)
+{
+    return create_device_internal(
+        pAdapter, driverType, software, flags, pFeatureLevels, featureLevels, sdkVersion,
+        pSwapChainDesc, ppSwapChain, ppDevice, pFeatureLevel, ppImmediateContext);
+}
+
+#if defined(_WIN32) && !defined(UMESHU_DXVK_HOST_TEST)
+BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
+    (void)reserved;
+    if (reason == DLL_PROCESS_ATTACH) {
+        DisableThreadLibraryCalls(instance);
+    }
+    return TRUE;
+}
+#endif

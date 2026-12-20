@@ -1,0 +1,37 @@
+#include "umeshu_dxvk_abi.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+int main(void) {
+    /* Handle packing / unpacking roundtrip */
+    umeshu_dxvk_handle_t h = umeshu_dxvk_make_handle(0x12345u, UMESHU_DXVK_KIND_D3D11_TEXTURE2D, 0xABCDEF01u);
+    assert(umeshu_dxvk_handle_slot(h) == 0x12345u);
+    assert(umeshu_dxvk_handle_kind(h) == UMESHU_DXVK_KIND_D3D11_TEXTURE2D);
+    assert(umeshu_dxvk_handle_gen(h) == 0xABCDEF01u);
+    assert(h != UMESHU_DXVK_HANDLE_INVALID);
+
+    /* ABI header & struct layout runtime verification */
+    assert(sizeof(umeshu_dxvk_call_header_t) == 16);
+    assert(sizeof(umeshu_dxvk_ref_params_t) == 32);
+    assert(sizeof(umeshu_dxvk_stats_params_t) == 72);
+    assert(sizeof(umeshu_dxgi_swapchain_desc_t) == 80);
+    assert(sizeof(umeshu_dxgi_adapter_desc_t) == 312);
+    assert(sizeof(umeshu_d3d11_buffer_desc_t) == 24);
+    assert(sizeof(umeshu_d3d11_texture2d_desc_t) == 44);
+    assert(sizeof(umeshu_d3d11_ctx_map_params_t) == 96);
+    assert(sizeof(umeshu_d3d11_ctx_unmap_params_t) == 40);
+
+    /* Ensure alignment is deterministic across 32-bit x86 and 64-bit ARM64 */
+    assert(offsetof(umeshu_dxvk_ref_params_t, handle) == 16);
+    assert(offsetof(umeshu_d3d11_create_device_params_t, adapter) == 16);
+    assert(offsetof(umeshu_d3d11_ctx_map_params_t, context) == 16);
+    assert(offsetof(umeshu_d3d11_ctx_map_params_t, resource) == 24);
+    assert(offsetof(umeshu_d3d11_ctx_map_params_t, bounce_ptr) == 48);
+    assert(offsetof(umeshu_d3d11_ctx_map_params_t, direct_ptr) == 64);
+
+    printf("test_abi_layout: OK (ABI v%u, host_ptr_bits=%zu)\n",
+           UMESHU_DXVK_ABI_VERSION, sizeof(void*) * 8u);
+    return 0;
+}

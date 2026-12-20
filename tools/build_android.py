@@ -382,6 +382,153 @@ def dxvk(args):
     return 0
 
 
+def dxvk_native(args):
+    """Build ARM64 native DXVK backend (.so) and x86 PE proxy DLLs (dxgi/d3d11 + Wine bridge)."""
+    component = "dxvk"
+    revision = upstream.load_versions()[component]["rev"]
+    checkout = upstream.UPSTREAM / "src" / component
+    if not (checkout / ".git").exists():
+        raise RuntimeError(f"Missing {checkout}. Run tools/upstream.py fetch --component {component}")
+    meson = shutil.which("meson")
+    ninja = shutil.which("ninja")
+    if not meson or not ninja:
+        raise RuntimeError("Missing meson or ninja. Install meson and ninja-build")
+    if not (shutil.which("glslangValidator") or shutil.which("glslang")):
+        raise RuntimeError("Missing glslangValidator. Install glslang-tools")
+
+    ndk = ndk_path()
+    cc = ndk_linker(ndk)
+    if not cc or ndk_version(ndk) < (26,):
+        raise RuntimeError(f"NDK r26+ with {NDK_CC} required. See check-env")
+    ndk_bin = cc.parent
+    cxx = ndk_bin / f"{NDK_CC}++"
+    ar = ndk_bin / "llvm-ar"
+    strip = ndk_bin / "llvm-strip"
+    readelf = ndk_bin / "llvm-readelf"
+    for tool in (cxx, ar, strip, readelf):
+        if not (tool.is_file() and os.access(tool, os.X_OK)):
+            raise RuntimeError(f"Missing NDK tool {tool}")
+
+    x86_compiler = mingw("i686", "CC_X86")
+    if not x86_compiler:
+        raise RuntimeError("Missing i686 MinGW compiler. Set CC_X86 or install i686-w64-mingw32-clang/gcc")
+
+    def meson_quote(value):
+        return "'" + str(value).replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+    with tempfile.TemporaryDirectory(prefix="dxvk-native-") as scratch:
+        scratch_dir = Path(scratch)
+        src = scratch_dir / component
+        upstream.prepare_tree(src, checkout, revision, upstream.patches(component))
+        sub_cmd = ["git", "-C", str(src), "submodule", "update", "--init", "--recursive", "--depth", "1"]
+        if subprocess.run(sub_cmd).returncode != 0:
+            subprocess.run(["git", "-C", str(src), "submodule", "update", "--init", "--recursive"], check=True)
+
+        cross_file = scratch_dir / "cross-android-aarch64.txt"
+        cross_file.write_text(
+            "[binaries]\n"
+            f"c = {meson_quote(cc)}\n"
+            f"cpp = {meson_quote(cxx)}\n"
+            f"ar = {meson_quote(ar)}\n"
+            f"strip = {meson_quote(strip)}\n\n"
+            "[properties]\n"
+            "needs_exe_wrapper = true\n\n"
+            "[host_machine]\n"
+            "system = 'android'\n"
+            "cpu_family = 'aarch64'\n"
+            "cpu = 'aarch64'\n"
+            "endian = 'little'\n",
+            encoding="utf-8",
+        )
+        build_dir = scratch_dir / "build-dxvk-arm64"
+        install_dir = scratch_dir / "install-dxvk-arm64"
+        subprocess.run(
+            [
+                meson, "setup",
+                "--cross-file", str(cross_file),
+                "--buildtype", "minsize",
+                "--strip",
+                "-Db_ndebug=true",
+                "-Denable_d3d8=false",
+                "-Denable_d3d9=false",
+                "-Denable_d3d10=false",
+                "-Denable_dxgi=true",
+                "-Denable_d3d11=true",
+                "-Dnative_umeshu=enabled",
+                "-Dnative_sdl3=disabled",
+                "-Dnative_sdl2=disabled",
+                "-Dnative_glfw=disabled",
+                "--force-fallback-for=libdisplay-info",
+                "--prefix", str(install_dir),
+                "--libdir", "lib",
+                str(build_dir),
+                str(src),
+            ],
+            check=True,
+        )
+        subprocess.run([ninja, "-C", str(build_dir), "install"], check=True)
+
+        unix_out = args.out_dir / "arm64-v8a"
+        for libname in ("libdxvk_dxgi.so", "libdxvk_d3d11.so"):
+            so = next((p for p in install_dir.rglob(libname) if p.is_file()), None)
+            if not so:
+                raise RuntimeError(f"Native ARM64 DXVK build did not produce {libname}")
+            hdr = subprocess.run([str(readelf), "-h", str(so)], capture_output=True, text=True, check=True)
+            if "AArch64" not in hdr.stdout:
+                raise RuntimeError(f"{so.name} is not an AArch64 ELF binary")
+            stage_file(so, unix_out / libname)
+
+        # Build libwine_dxvk_native.so (ARM64 Unix dispatch + handle table + Wine thunk)
+        bridge_out = scratch_dir / "bridge-out"
+        subprocess.run(
+            [
+                "make", "-C", str(ROOT / "dxvk-native"),
+                f"CXX={cxx}", f"OUT_DIR={bridge_out}", "unix-so",
+            ],
+            check=True,
+        )
+        bridge_so = bridge_out / "libwine_dxvk_native.so"
+        subprocess.run([str(strip), "--strip-unneeded", str(bridge_so)], check=True)
+        hdr = subprocess.run([str(readelf), "-h", str(bridge_so)], capture_output=True, text=True, check=True)
+        if "AArch64" not in hdr.stdout:
+            raise RuntimeError("libwine_dxvk_native.so is not an AArch64 ELF binary")
+        stage_file(bridge_so, unix_out / "libwine_dxvk_native.so")
+
+        # Build x86 PE proxy DLLs + Wine builtin dxvk_native.dll
+        subprocess.run(
+            [
+                "make", "-C", str(ROOT / "dxvk-native"),
+                f"CC_X86={x86_compiler}", f"OUT_DIR={bridge_out}", "pe-x86",
+            ],
+            check=True,
+        )
+        for dll_name, dest in (
+            ("dxvk_native.dll", args.out_dir / "i386-windows" / "dxvk_native.dll"),
+            ("dxgi.dll", args.out_dir / "x32-native" / "dxgi.dll"),
+            ("d3d11.dll", args.out_dir / "x32-native" / "d3d11.dll"),
+        ):
+            dll = bridge_out / dll_name
+            check_pe(dll, 0x014c)
+            stage_file(dll, dest)
+    return 0
+
+
+def build_dxvk_probes(args):
+    source = ROOT / "tests/dxvk-probe"
+    destination = args.out_dir or (TARGET / "dxvk-probe")
+    env = os.environ.copy()
+    compiler = mingw("i686", "CC_X86")
+    if not compiler:
+        raise RuntimeError("Missing x86 PE compiler. Set CC_X86 or install i686-w64-mingw32-clang/gcc")
+    env["CC_X86"] = compiler
+    with tempfile.TemporaryDirectory(prefix="dxvk-probe-") as scratch:
+        subprocess.run(["make", "-C", source, f"OUT_DIR={scratch}", "x86"], env=env, check=True)
+        image = Path(scratch) / "dxvk_probe_d3d11.exe"
+        check_pe(image, 0x014c)
+        stage_file(image, destination / image.name)
+    return 0
+
+
 def turnip(args):
     component = "mesa"
     revision = upstream.load_versions()[component]["rev"]
@@ -911,6 +1058,7 @@ def runtime_bundle(args):
             if args.dxvk_dir and args.dxvk_dir.is_dir():
                 for comp_id, subdir in (
                     ("dxvk-x86", "x32"),
+                    ("dxvk-x86-native", "x32-native"),
                     ("dxvk-x64", "x64"),
                     ("dxvk-arm64ec", "arm64ec"),
                 ):
@@ -924,6 +1072,10 @@ def runtime_bundle(args):
                     if staged_any:
                         version_key = "dxvk-arm64ec" if subdir == "arm64ec" else "dxvk"
                         components[comp_id] = versions[version_key]["version"]
+                native_bridge = args.dxvk_dir / "i386-windows" / "dxvk_native.dll"
+                if native_bridge.is_file():
+                    add_bytes(zf, "wine/lib/wine/i386-windows/dxvk_native.dll",
+                              native_bridge.read_bytes(), "dxvk-x86-native")
 
             if args.ddraw_dir and args.ddraw_dir.is_dir():
                 ddraw = args.ddraw_dir / "ddraw.dll"
@@ -1035,6 +1187,18 @@ def main():
     )
     dxvk_cmd.add_argument("--out-dir", type=Path, default=TARGET / "dxvk", help="destination (default: target/dxvk)")
     dxvk_cmd.set_defaults(run=dxvk)
+    dxvk_native_cmd = commands.add_parser(
+        "dxvk-native",
+        help="build ARM64 native DXVK (.so) and x86 PE proxy DLLs (dxvk_native/dxgi/d3d11)",
+    )
+    dxvk_native_cmd.add_argument(
+        "--out-dir", type=Path, default=TARGET / "dxvk-native-dist",
+        help="destination (default: target/dxvk-native-dist)",
+    )
+    dxvk_native_cmd.set_defaults(run=dxvk_native)
+    dxvk_probes_cmd = commands.add_parser("dxvk-probes", help="build x86 DXVK D3D11 probe executable")
+    dxvk_probes_cmd.add_argument("--out-dir", type=Path, help="destination (default: target/dxvk-probe)")
+    dxvk_probes_cmd.set_defaults(run=build_dxvk_probes)
     turnip_cmd = commands.add_parser("turnip", help="build pinned Mesa Turnip Vulkan driver for Android arm64-v8a")
     turnip_cmd.add_argument("--out-dir", type=Path, default=TARGET / "turnip", help="destination (default: target/turnip)")
     turnip_cmd.set_defaults(run=turnip)

@@ -1,0 +1,61 @@
+#ifndef UMESHU_DXVK_PROXY_COMMON_H
+#define UMESHU_DXVK_PROXY_COMMON_H
+
+/*
+ * Shared internals for the x86 32-bit PE COM proxy DLLs (dxgi.dll, d3d11.dll)
+ * and the host-side COM E2E test runner.
+ *
+ * Every COM proxy object begins with UmeshuProxyBase so generic handle
+ * extraction, AddRef/Release, and cross-DLL object wrapping (e.g.
+ * IDXGISwapChain::GetBuffer -> ID3D11Texture2D, D3D11CreateDeviceAndSwapChain
+ * -> IDXGISwapChain) stay simple and safe.
+ */
+
+#include "umeshu_dxvk_abi.h"
+#include "umeshu_dxvk_d3d11_defs.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define UMESHU_PROXY_MAGIC 0x554D4458u /* "UMDX" */
+
+typedef struct UmeshuProxyBase {
+    const void* lpVtbl;
+    uint32_t magic;
+    uint32_t kind;
+    volatile int32_t refcount;
+    umeshu_dxvk_handle_t handle;
+    void* owner_device; /* optional cached proxy pointer (unowned or refcounted) */
+} UmeshuProxyBase;
+
+/* Initialize ABI call header and invoke the ARM64 Unix backend. */
+int32_t umeshu_proxy_call(uint32_t opcode, void* params, uint32_t struct_size);
+
+/* Generic atomic refcount helpers */
+int32_t umeshu_proxy_inc_ref(volatile int32_t* ref);
+int32_t umeshu_proxy_dec_ref(volatile int32_t* ref);
+
+/* Extract opaque ARM64 backend handle from any Umeshu COM proxy pointer. */
+umeshu_dxvk_handle_t umeshu_proxy_get_handle(const void* com_obj, uint32_t expected_kind);
+
+/* Generic Release helper: decrements proxy refcount and releases backend handle on 0. */
+ULONG umeshu_proxy_release_base(UmeshuProxyBase* base);
+
+/* x86-accessible Map/Unmap bounce buffer pool (for >4GiB ARM64 mapped VAs). */
+void* umeshu_bounce_acquire(umeshu_dxvk_handle_t resource, uint32_t subresource, size_t min_bytes, size_t* out_capacity);
+void  umeshu_bounce_release_for_resource(umeshu_dxvk_handle_t resource);
+int   umeshu_bounce_force_enabled(void);
+
+/* Cross-module proxy wrap helpers (linked together in host tests or via GetProcAddress on Win32). */
+UmeshuIDXGISwapChain* umeshu_wrap_dxgi_swapchain(umeshu_dxvk_handle_t handle, UmeshuID3D11Device* device);
+UmeshuID3D11Texture2D* umeshu_wrap_d3d11_texture2d(umeshu_dxvk_handle_t handle, UmeshuID3D11Device* device);
+
+/* Cached client rect query for an HWND (works on Win32 and returns fallback on host tests). */
+void umeshu_query_hwnd_size(HWND hwnd, uint32_t* out_w, uint32_t* out_h);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* UMESHU_DXVK_PROXY_COMMON_H */

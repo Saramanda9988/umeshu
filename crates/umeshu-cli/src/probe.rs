@@ -137,6 +137,11 @@ impl Runtime {
                 .iter()
                 .all(|dll| has(&format!("dxvk/{arch}/{dll}.dll")))
         };
+        let dxvk_x86_native = ["d3d11", "dxgi"]
+            .iter()
+            .all(|dll| has(&format!("dxvk/x32-native/{dll}.dll")))
+            && (has("libwine_dxvk_native.so")
+                || has("wine/lib/wine/aarch64-unix/dxvk_native.so"));
         let wine_vulkan = has("wine/lib/wine/aarch64-unix/winevulkan.so")
             || has("libwine_winevulkan.so");
         // SAFETY: sysconf takes a constant selector and has no pointer arguments.
@@ -148,6 +153,7 @@ impl Runtime {
             available_components: AvailableComponents {
                 cnc_ddraw: has("ddraw.dll") || has("cnc-ddraw/ddraw.dll"),
                 dxvk_x86: dxvk("x32"),
+                dxvk_x86_native,
                 dxvk_x64: dxvk("x64"),
                 dxvk_arm64ec: dxvk("arm64ec"),
                 wine_vulkan,

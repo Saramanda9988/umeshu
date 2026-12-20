@@ -80,6 +80,8 @@ pub struct AvailableComponents {
     pub cnc_ddraw: bool,
     /// 是否已暂存 32 位 DXVK 核心 DLL。
     pub dxvk_x86: bool,
+    /// 是否已暂存 ARM64 原生 DXVK 后端及 32 位 x86 PE 代理 DLL（`dxgi`/`d3d11`）。
+    pub dxvk_x86_native: bool,
     /// 是否已暂存 64 位 DXVK 核心 DLL。
     pub dxvk_x64: bool,
     /// 是否已暂存桌面 ARM64EC DXVK 核心 DLL。
@@ -768,6 +770,7 @@ mod tests {
                 wine_aaudio: true,
                 cnc_ddraw: true,
                 dxvk_x86: true,
+                dxvk_x86_native: false,
                 dxvk_x64: true,
                 dxvk_arm64ec: false,
                 turnip: true,
@@ -1381,6 +1384,42 @@ mod tests {
                 .any(|s| s.asset_id == "dxvk/x64/d3d11.dll")
         );
         assert!(p.env.get("WINEDLLOVERRIDES").is_some_and(|v| v.contains("d3d11=n,b")));
+    }
+
+    #[test]
+    fn arm64_android_uses_x86_native_dxvk_proxy_when_staged() {
+        let facts = base_facts(
+            EngineKind::GenericWindows,
+            ExecutableArch::X86,
+            GraphicsPath::DxvkVulkan,
+        );
+        let mut caps = android_caps();
+        caps.available_components.dxvk_x86_native = true;
+
+        let p = plan(&facts, &GameSettings::default(), &caps).unwrap();
+        assert_eq!(p.env.get("DXVK_WSI_DRIVER").map(String::as_str), Some("Umeshu"));
+        assert!(p.stage_files.iter().any(|s| {
+            s.asset_id == "dxvk/x32-native/d3d11.dll"
+                && s.target_in_prefix == "drive_c/windows/syswow64/d3d11.dll"
+        }));
+        assert!(p.stage_files.iter().any(|s| {
+            s.asset_id == "dxvk/x32-native/dxgi.dll"
+                && s.target_in_prefix == "umeshu-overrides/dxgi.dll"
+        }));
+        assert!(p.stage_files.iter().any(|s| {
+            s.asset_id == "dxvk/x32/d3d9.dll"
+                && s.target_in_prefix == "drive_c/windows/syswow64/d3d9.dll"
+        }));
+        assert!(!p.stage_files.iter().any(|s| s.asset_id == "dxvk/x32/d3d11.dll"));
+
+        // macOS Apple Silicon must not opt into the Android/Linux x32-native path.
+        let mut mac_caps = caps;
+        mac_caps.platform = Platform::Macos;
+        mac_caps.available_components.turnip = false;
+        mac_caps.available_components.vk_loader = false;
+        let mp = plan(&facts, &GameSettings::default(), &mac_caps).unwrap();
+        assert!(!mp.env.contains_key("DXVK_WSI_DRIVER"));
+        assert!(mp.stage_files.iter().any(|s| s.asset_id == "dxvk/x32/d3d11.dll"));
     }
 
     #[test]
