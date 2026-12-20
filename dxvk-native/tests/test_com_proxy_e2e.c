@@ -17,6 +17,10 @@
  *   - Reverse-order COM Release + zero-leak handle table check
  */
 
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#  define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "proxy_common.h"
 
 #include <assert.h>
@@ -218,7 +222,8 @@ int main(void) {
 
     /* Center pixel (32, 32) is inside the RGB triangle -> clearly differs from clear color */
     const uint8_t* center = pixels + (32u * mapped_tex.RowPitch) + (32u * 4u);
-    assert(center[0] > 70 && center[1] > 40 && center[2] > 40 && center[3] == 255);
+    const uint8_t center_rgba[4] = { center[0], center[1], center[2], center[3] };
+    assert(center_rgba[0] > 70 && center_rgba[1] > 40 && center_rgba[2] > 40 && center_rgba[3] == 255);
 
     const uint32_t checksum = fnv1a_32(pixels, (size_t)mapped_tex.RowPitch * height);
     ctx->lpVtbl->Unmap(ctx, (UmeshuID3D11Resource*)staging, 0);
@@ -281,7 +286,7 @@ int main(void) {
     assert(stats.draw_count == 2);
 
     printf("test_com_proxy_e2e: OK (checksum=0x%08x, center_rgba=%u,%u,%u,%u, created=%llu, destroyed=%llu, bounce_maps=%llu)\n",
-           checksum, center[0], center[1], center[2], center[3],
+           checksum, center_rgba[0], center_rgba[1], center_rgba[2], center_rgba[3],
            (unsigned long long)stats.created_total,
            (unsigned long long)stats.destroyed_total,
            (unsigned long long)stats.map_bounce_count);
