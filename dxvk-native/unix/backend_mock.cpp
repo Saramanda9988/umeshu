@@ -351,8 +351,9 @@ public:
 
             case UMESHU_DXVK_OP_DXGI_FACTORY_CREATE_SWAPCHAIN: {
                 auto* p = static_cast<umeshu_dxgi_create_swapchain_params_t*>(raw_params);
-                if (!handles.lookup(p->factory, UMESHU_DXVK_KIND_DXGI_FACTORY) ||
-                    !handles.lookup(p->device, UMESHU_DXVK_KIND_D3D11_DEVICE)) {
+                auto d = handles.lookup(p->device, UMESHU_DXVK_KIND_D3D11_DEVICE);
+                if (!d) d = handles.lookup(p->device, UMESHU_DXVK_KIND_D3D10_DEVICE);
+                if (!handles.lookup(p->factory, UMESHU_DXVK_KIND_DXGI_FACTORY) || !d) {
                     return E_INVALIDARG;
                 }
                 p->out_swapchain = createMockSwapChainHandle(p->desc, handles);
@@ -427,7 +428,7 @@ public:
                 auto obj = handles.lookup(p->swapchain, UMESHU_DXVK_KIND_DXGI_SWAPCHAIN);
                 if (!obj) return E_INVALIDARG;
                 static_cast<MockSwapChain*>(obj->ptr)->present_count++;
-                m_present_count.fetch_add(1, std::memory_order_relaxed);
+                m_counters.present.fetch_add(1, std::memory_order_relaxed);
                 return S_OK;
             }
 
@@ -926,7 +927,7 @@ public:
                     ctx->deferred_draws++;
                     return S_OK;
                 }
-                m_draw_count.fetch_add(1, std::memory_order_relaxed);
+                m_counters.draw.fetch_add(1, std::memory_order_relaxed);
                 if (ctx->num_rtvs > 0 && ctx->rtvs[0] && ctx->vb[0] &&
                     ctx->topology == UMESHU_D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST) {
                     auto* rtv = static_cast<MockRtv*>(ctx->rtvs[0]->ptr);
@@ -947,7 +948,7 @@ public:
                 auto* p = static_cast<umeshu_d3d11_ctx_draw_params_t*>(raw_params);
                 auto c = handles.lookup(p->context, UMESHU_DXVK_KIND_D3D11_CONTEXT);
                 if (!c) return E_INVALIDARG;
-                m_draw_count.fetch_add(1, std::memory_order_relaxed);
+                m_counters.draw.fetch_add(1, std::memory_order_relaxed);
                 return S_OK;
             }
 
@@ -990,7 +991,7 @@ public:
                     std::lock_guard<std::mutex> lock(ctx->map_mutex);
                     ctx->active_maps[mapKey(p->resource, p->subresource)] =
                         ActiveMap{host_ptr, 0, byte_size, p->map_type, false};
-                    m_map_direct_count.fetch_add(1, std::memory_order_relaxed);
+                    m_counters.map_direct.fetch_add(1, std::memory_order_relaxed);
                     return S_OK;
                 }
 
@@ -1011,7 +1012,7 @@ public:
                     ctx->active_maps[mapKey(p->resource, p->subresource)] =
                         ActiveMap{host_ptr, p->bounce_ptr, byte_size, p->map_type, true};
                 }
-                m_map_bounce_count.fetch_add(1, std::memory_order_relaxed);
+                m_counters.map_bounce.fetch_add(1, std::memory_order_relaxed);
                 return S_OK;
             }
 
@@ -1178,7 +1179,7 @@ public:
                 auto c = handles.lookup(p->context, UMESHU_DXVK_KIND_D3D11_CONTEXT);
                 auto cl = handles.lookup(p->command_list, UMESHU_DXVK_KIND_D3D11_COMMAND_LIST);
                 if (!c || !cl) return E_INVALIDARG;
-                m_draw_count.fetch_add(static_cast<MockCommandList*>(cl->ptr)->draw_calls, std::memory_order_relaxed);
+                m_counters.draw.fetch_add(static_cast<MockCommandList*>(cl->ptr)->draw_calls, std::memory_order_relaxed);
                 return S_OK;
             }
 
@@ -1189,6 +1190,22 @@ public:
 };
 
 } // namespace
+
+bool mockGetSwapChainInfo(
+    HandleTable& handles,
+    umeshu_dxvk_handle_t swapchain_handle,
+    uint32_t* out_width,
+    uint32_t* out_height,
+    uint32_t* out_format)
+{
+    auto obj = handles.lookup(swapchain_handle, UMESHU_DXVK_KIND_DXGI_SWAPCHAIN);
+    if (!obj) return false;
+    auto* sc = static_cast<MockSwapChain*>(obj->ptr);
+    if (out_width)  *out_width  = sc->desc.buffer_desc.width  ? sc->desc.buffer_desc.width  : 64u;
+    if (out_height) *out_height = sc->desc.buffer_desc.height ? sc->desc.buffer_desc.height : 64u;
+    if (out_format) *out_format = sc->desc.buffer_desc.format ? sc->desc.buffer_desc.format : UMESHU_DXGI_FORMAT_R8G8B8A8_UNORM;
+    return true;
+}
 
 std::unique_ptr<NativeBackend> createMockBackend() {
     return std::make_unique<MockNativeBackend>();

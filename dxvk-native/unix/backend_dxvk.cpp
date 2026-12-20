@@ -293,17 +293,7 @@ public:
         m_create_device   = reinterpret_cast<PfnD3D11CreateDevice>(dlsym(d3d11_so, "D3D11CreateDevice"));
         m_create_dev_sc   = reinterpret_cast<PfnD3D11CreateDeviceAndSwapChain>(dlsym(d3d11_so, "D3D11CreateDeviceAndSwapChain"));
 
-        auto set_cb = reinterpret_cast<PfnSetWsiCallbacks>(dlsym(dxgi_so, "dxvk_umeshu_wsi_set_callbacks"));
-        if (set_cb) {
-            DxvkUmeshuWsiCallbacks cb{};
-            cb.struct_size = sizeof(cb);
-            cb.get_instance_extensions = wsiGetInstanceExtensions;
-            cb.get_display_mode = wsiGetDisplayMode;
-            cb.get_window_size = wsiGetWindowSize;
-            cb.is_window = wsiIsWindow;
-            cb.create_surface = wsiCreateSurface;
-            set_cb(&cb);
-        }
+        registerUmeshuWsiCallbacks(dxgi_so);
     }
 
     ~DxvkNativeBackend() override {
@@ -352,6 +342,7 @@ public:
                 auto* p = static_cast<umeshu_dxgi_create_swapchain_params_t*>(raw_params);
                 auto f = handles.lookup(p->factory, UMESHU_DXVK_KIND_DXGI_FACTORY);
                 auto d = handles.lookup(p->device, UMESHU_DXVK_KIND_D3D11_DEVICE);
+                if (!d) d = handles.lookup(p->device, UMESHU_DXVK_KIND_D3D10_DEVICE);
                 if (!f || !d) return E_INVALIDARG;
                 recordWindowSize(p->desc.output_window, p->desc.client_width, p->desc.client_height);
                 UMESHU_DXGI_SWAP_CHAIN_DESC scd{};
@@ -434,7 +425,7 @@ public:
                 if (!s) return E_INVALIDARG;
                 auto* sc = static_cast<UmeshuIDXGISwapChain*>(s->ptr);
                 HRESULT hr = sc->lpVtbl->Present(sc, p->sync_interval, p->flags);
-                if (SUCCEEDED(hr)) m_present_count.fetch_add(1, std::memory_order_relaxed);
+                if (SUCCEEDED(hr)) m_counters.present.fetch_add(1, std::memory_order_relaxed);
                 return hr;
             }
 
@@ -1054,7 +1045,7 @@ public:
                 if (!c) return E_INVALIDARG;
                 auto* ctx = static_cast<UmeshuID3D11DeviceContext*>(c->ptr);
                 ctx->lpVtbl->Draw(ctx, p->count, p->start_location);
-                m_draw_count.fetch_add(1, std::memory_order_relaxed);
+                m_counters.draw.fetch_add(1, std::memory_order_relaxed);
                 return S_OK;
             }
 
@@ -1064,7 +1055,7 @@ public:
                 if (!c) return E_INVALIDARG;
                 auto* ctx = static_cast<UmeshuID3D11DeviceContext*>(c->ptr);
                 ctx->lpVtbl->DrawIndexed(ctx, p->count, p->start_location, p->base_vertex_location);
-                m_draw_count.fetch_add(1, std::memory_order_relaxed);
+                m_counters.draw.fetch_add(1, std::memory_order_relaxed);
                 return S_OK;
             }
 
@@ -1093,7 +1084,7 @@ public:
                     std::lock_guard<std::mutex> lock(m_map_mutex);
                     m_active_maps[mapKey(p->context, p->resource, p->subresource)] =
                         ActiveDxvkMap{mapped.pData, 0, byte_size, p->map_type, false};
-                    m_map_direct_count.fetch_add(1, std::memory_order_relaxed);
+                    m_counters.map_direct.fetch_add(1, std::memory_order_relaxed);
                     return S_OK;
                 }
 
@@ -1115,7 +1106,7 @@ public:
                     m_active_maps[mapKey(p->context, p->resource, p->subresource)] =
                         ActiveDxvkMap{mapped.pData, p->bounce_ptr, byte_size, p->map_type, true};
                 }
-                m_map_bounce_count.fetch_add(1, std::memory_order_relaxed);
+                m_counters.map_bounce.fetch_add(1, std::memory_order_relaxed);
                 return S_OK;
             }
 
@@ -1350,6 +1341,30 @@ void* tryOpenLib(const char* env_var, const char* const* candidates, size_t coun
 }
 
 } // namespace
+
+void registerWindowSizeHint(uint64_t hwnd, uint32_t width, uint32_t height) {
+    recordWindowSize(hwnd, width, height);
+}
+
+void registerUmeshuWsiCallbacks(void* dxvk_lib_handle) {
+    if (!dxvk_lib_handle) return;
+    auto set_cb = reinterpret_cast<PfnSetWsiCallbacks>(
+        dlsym(dxvk_lib_handle, "dxvk_umeshu_wsi_set_callbacks"));
+    if (set_cb) {
+        DxvkUmeshuWsiCallbacks cb{};
+        cb.struct_size = sizeof(cb);
+        cb.get_instance_extensions = wsiGetInstanceExtensions;
+        cb.get_display_mode = wsiGetDisplayMode;
+        cb.get_window_size = wsiGetWindowSize;
+        cb.is_window = wsiIsWindow;
+        cb.create_surface = wsiCreateSurface;
+        set_cb(&cb);
+    }
+}
+
+void* openDxvkNativeLibrary(const char* env_var, const char* const* candidates, size_t count) {
+    return tryOpenLib(env_var, candidates, count);
+}
 
 std::unique_ptr<NativeBackend> createDxvkNativeBackend() {
     static const char* kDxgiCandidates[]  = { "libdxvk_dxgi.so", "libdxvk_dxgi.so.0" };

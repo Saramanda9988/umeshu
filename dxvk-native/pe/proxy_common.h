@@ -51,6 +51,11 @@ int   umeshu_bounce_force_enabled(void);
 UmeshuIDXGISwapChain* umeshu_wrap_dxgi_swapchain(umeshu_dxvk_handle_t handle, UmeshuID3D11Device* device);
 UmeshuID3D11Texture2D* umeshu_wrap_d3d11_texture2d(umeshu_dxvk_handle_t handle, UmeshuID3D11Device* device);
 
+/* Optional host-test cross-module texture wrapper hook for D3D10 (used by dxgi_proxy.c). */
+typedef void* (*umeshu_d3d10_tex2d_wrap_fn_t)(umeshu_dxvk_handle_t handle, void* device);
+void umeshu_register_d3d10_tex2d_wrapper(umeshu_d3d10_tex2d_wrap_fn_t fn);
+umeshu_d3d10_tex2d_wrap_fn_t umeshu_get_d3d10_tex2d_wrapper(void);
+
 /* Cached client rect query for an HWND (works on Win32 and returns fallback on host tests). */
 void umeshu_query_hwnd_size(HWND hwnd, uint32_t* out_w, uint32_t* out_h);
 

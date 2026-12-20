@@ -4,6 +4,7 @@
 #include "umeshu_dxvk_d3d11_defs.h"
 #include "wine_unix_entry.hpp"
 
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -130,7 +131,23 @@ int32_t dispatchImpl(void* raw_params) {
         return E_FAIL;
     }
 
-    const int32_t hr = backend->dispatch(hdr->opcode, raw_params, st.handles);
+    int32_t hr = E_NOTIMPL;
+    const bool is_mock = (backend->backendType() == UMESHU_DXVK_BACKEND_MOCK);
+    if (hdr->opcode >= UMESHU_DXVK_OP_D3D10_BASE && hdr->opcode <= UMESHU_DXVK_OP_D3D10_MAX) {
+        hr = is_mock
+            ? dispatchD3D10Mock(hdr->opcode, raw_params, st.handles, backend->counters())
+            : dispatchD3D10Dxvk(hdr->opcode, raw_params, st.handles, backend->counters());
+    } else if (hdr->opcode >= UMESHU_DXVK_OP_D3D9_BASE && hdr->opcode <= UMESHU_DXVK_OP_D3D9_MAX) {
+        hr = is_mock
+            ? dispatchD3D9Mock(hdr->opcode, raw_params, st.handles, backend->counters())
+            : dispatchD3D9Dxvk(hdr->opcode, raw_params, st.handles, backend->counters());
+    } else if (hdr->opcode >= UMESHU_DXVK_OP_D3D8_BASE && hdr->opcode <= UMESHU_DXVK_OP_D3D8_MAX) {
+        hr = is_mock
+            ? dispatchD3D8Mock(hdr->opcode, raw_params, st.handles, backend->counters())
+            : dispatchD3D8Dxvk(hdr->opcode, raw_params, st.handles, backend->counters());
+    } else {
+        hr = backend->dispatch(hdr->opcode, raw_params, st.handles);
+    }
     hdr->hresult = hr;
     return hr;
 }

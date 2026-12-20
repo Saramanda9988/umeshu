@@ -26,6 +26,23 @@ static const UmeshuIDXGIAdapter1Vtbl g_adapter_vtbl;
 static const UmeshuIDXGIOutputVtbl   g_output_vtbl;
 static const UmeshuIDXGISwapChainVtbl g_swapchain_vtbl;
 
+static const GUID kIidId3d10Resource = {0x9b7e4c01,0x342c,0x4106,{0xa1,0x9f,0x4f,0x27,0x04,0xf6,0x89,0xf0}};
+static const GUID kIidId3d10Texture2D = {0x9b7e4c04,0x342c,0x4106,{0xa1,0x9f,0x4f,0x27,0x04,0xf6,0x89,0xf0}};
+
+static void* wrap_d3d10_texture2d_cross_dll(umeshu_dxvk_handle_t handle, void* dev) {
+#if defined(_WIN32) && !defined(UMESHU_DXVK_HOST_TEST)
+    typedef void* (__cdecl *pfn_wrap10_t)(umeshu_dxvk_handle_t, void*);
+    HMODULE mod = GetModuleHandleA("d3d10core.dll");
+    if (!mod) mod = LoadLibraryA("d3d10core.dll");
+    if (!mod) return NULL;
+    pfn_wrap10_t fn = (pfn_wrap10_t)(void*)GetProcAddress(mod, "umeshu_wrap_d3d10_texture2d");
+    return fn ? fn(handle, dev) : NULL;
+#else
+    umeshu_d3d10_tex2d_wrap_fn_t fn = umeshu_get_d3d10_tex2d_wrapper();
+    return fn ? fn(handle, dev) : NULL;
+#endif
+}
+
 static UmeshuID3D11Texture2D* wrap_texture2d_cross_dll(umeshu_dxvk_handle_t handle, UmeshuID3D11Device* dev) {
 #if defined(_WIN32) && !defined(UMESHU_DXVK_HOST_TEST)
     typedef UmeshuID3D11Texture2D* (__cdecl *pfn_wrap_t)(umeshu_dxvk_handle_t, UmeshuID3D11Device*);
@@ -207,6 +224,27 @@ static HRESULT UMESHU_STDCALL sc_get_buffer(UmeshuIDXGISwapChain* self, UINT buf
     if (!ppSurface) return E_POINTER;
     *ppSurface = NULL;
     ProxyDxgiSwapChain* sc = (ProxyDxgiSwapChain*)self;
+
+    if (riid && (memcmp(riid, &kIidId3d10Texture2D, sizeof(GUID)) == 0 ||
+                 memcmp(riid, &kIidId3d10Resource, sizeof(GUID)) == 0)) {
+        umeshu_dxgi_swapchain_get_buffer_params_t p;
+        memset(&p, 0, sizeof(p));
+        p.swapchain = sc->base.handle;
+        p.buffer_index = buffer;
+        HRESULT hr = umeshu_proxy_call(UMESHU_DXVK_OP_D3D10_SWAPCHAIN_GET_BUFFER, &p, (uint32_t)sizeof(p));
+        if (FAILED(hr) || p.out_texture2d == UMESHU_DXVK_HANDLE_INVALID) return hr;
+        void* tex10 = wrap_d3d10_texture2d_cross_dll(p.out_texture2d, sc->base.owner_device);
+        if (!tex10) {
+            umeshu_dxvk_ref_params_t rel;
+            memset(&rel, 0, sizeof(rel));
+            rel.handle = p.out_texture2d;
+            umeshu_proxy_call(UMESHU_DXVK_OP_RELEASE, &rel, (uint32_t)sizeof(rel));
+            return E_OUTOFMEMORY;
+        }
+        *ppSurface = tex10;
+        return S_OK;
+    }
+
     umeshu_dxgi_swapchain_get_buffer_params_t p;
     memset(&p, 0, sizeof(p));
     p.swapchain = sc->base.handle;
@@ -467,6 +505,7 @@ static HRESULT UMESHU_STDCALL factory_create_swapchain(
     if (!ppSwapChain || !pDesc || !pDevice) return E_INVALIDARG;
     *ppSwapChain = NULL;
     umeshu_dxvk_handle_t dev_h = umeshu_proxy_get_handle(pDevice, UMESHU_DXVK_KIND_D3D11_DEVICE);
+    if (!dev_h) dev_h = umeshu_proxy_get_handle(pDevice, UMESHU_DXVK_KIND_D3D10_DEVICE);
     if (!dev_h) return E_INVALIDARG;
 
     umeshu_dxgi_create_swapchain_params_t p;

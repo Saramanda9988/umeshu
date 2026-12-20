@@ -81,7 +81,17 @@ ULONG umeshu_proxy_release_base(UmeshuProxyBase* base) {
     int32_t rc = umeshu_proxy_dec_ref(&base->refcount);
     if (rc <= 0) {
         if (base->kind == UMESHU_DXVK_KIND_D3D11_BUFFER ||
-            base->kind == UMESHU_DXVK_KIND_D3D11_TEXTURE2D) {
+            base->kind == UMESHU_DXVK_KIND_D3D11_TEXTURE2D ||
+            base->kind == UMESHU_DXVK_KIND_D3D10_BUFFER ||
+            base->kind == UMESHU_DXVK_KIND_D3D10_TEXTURE2D ||
+            base->kind == UMESHU_DXVK_KIND_D3D9_VERTEX_BUFFER ||
+            base->kind == UMESHU_DXVK_KIND_D3D9_INDEX_BUFFER ||
+            base->kind == UMESHU_DXVK_KIND_D3D9_SURFACE ||
+            base->kind == UMESHU_DXVK_KIND_D3D9_TEXTURE ||
+            base->kind == UMESHU_DXVK_KIND_D3D8_VERTEX_BUFFER ||
+            base->kind == UMESHU_DXVK_KIND_D3D8_INDEX_BUFFER ||
+            base->kind == UMESHU_DXVK_KIND_D3D8_SURFACE ||
+            base->kind == UMESHU_DXVK_KIND_D3D8_TEXTURE) {
             umeshu_bounce_release_for_resource(base->handle);
         }
         if (base->handle != UMESHU_DXVK_HANDLE_INVALID) {
@@ -225,4 +235,14 @@ void umeshu_query_hwnd_size(HWND hwnd, uint32_t* out_w, uint32_t* out_h) {
 #endif
     if (out_w) *out_w = w;
     if (out_h) *out_h = h;
+}
+
+static umeshu_d3d10_tex2d_wrap_fn_t g_d3d10_tex2d_wrapper = NULL;
+
+void umeshu_register_d3d10_tex2d_wrapper(umeshu_d3d10_tex2d_wrap_fn_t fn) {
+    g_d3d10_tex2d_wrapper = fn;
+}
+
+umeshu_d3d10_tex2d_wrap_fn_t umeshu_get_d3d10_tex2d_wrapper(void) {
+    return g_d3d10_tex2d_wrapper;
 }

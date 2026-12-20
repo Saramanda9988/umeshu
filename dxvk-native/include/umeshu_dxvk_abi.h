@@ -49,10 +49,49 @@ enum umeshu_dxvk_object_kind {
     UMESHU_DXVK_KIND_D3D11_SAMPLER_STATE = 18,
     UMESHU_DXVK_KIND_D3D11_QUERY         = 19,
     UMESHU_DXVK_KIND_D3D11_COMMAND_LIST  = 20,
-    /* Reserved ranges for Stage 3 (D3D9) and Stage 4 (D3D10 / D3D8). */
+
+    /* D3D9 object kinds (64..95) */
     UMESHU_DXVK_KIND_D3D9_BASE           = 64,
+    UMESHU_DXVK_KIND_D3D9_INTERFACE      = 64,
+    UMESHU_DXVK_KIND_D3D9_DEVICE         = 65,
+    UMESHU_DXVK_KIND_D3D9_SWAPCHAIN      = 66,
+    UMESHU_DXVK_KIND_D3D9_SURFACE        = 67,
+    UMESHU_DXVK_KIND_D3D9_TEXTURE        = 68,
+    UMESHU_DXVK_KIND_D3D9_VERTEX_BUFFER  = 69,
+    UMESHU_DXVK_KIND_D3D9_INDEX_BUFFER   = 70,
+    UMESHU_DXVK_KIND_D3D9_VERTEX_DECL    = 71,
+    UMESHU_DXVK_KIND_D3D9_VERTEX_SHADER  = 72,
+    UMESHU_DXVK_KIND_D3D9_PIXEL_SHADER   = 73,
+    UMESHU_DXVK_KIND_D3D9_STATE_BLOCK    = 74,
+    UMESHU_DXVK_KIND_D3D9_QUERY          = 75,
+
+    /* D3D10 object kinds (96..127) */
     UMESHU_DXVK_KIND_D3D10_BASE          = 96,
+    UMESHU_DXVK_KIND_D3D10_DEVICE        = 96,
+    UMESHU_DXVK_KIND_D3D10_BUFFER        = 97,
+    UMESHU_DXVK_KIND_D3D10_TEXTURE2D     = 98,
+    UMESHU_DXVK_KIND_D3D10_RTV           = 99,
+    UMESHU_DXVK_KIND_D3D10_DSV           = 100,
+    UMESHU_DXVK_KIND_D3D10_SRV           = 101,
+    UMESHU_DXVK_KIND_D3D10_VERTEX_SHADER = 102,
+    UMESHU_DXVK_KIND_D3D10_PIXEL_SHADER  = 103,
+    UMESHU_DXVK_KIND_D3D10_GEOM_SHADER   = 104,
+    UMESHU_DXVK_KIND_D3D10_INPUT_LAYOUT  = 105,
+    UMESHU_DXVK_KIND_D3D10_RASTER_STATE  = 106,
+    UMESHU_DXVK_KIND_D3D10_BLEND_STATE   = 107,
+    UMESHU_DXVK_KIND_D3D10_DEPTH_STATE   = 108,
+    UMESHU_DXVK_KIND_D3D10_SAMPLER_STATE = 109,
+    UMESHU_DXVK_KIND_D3D10_QUERY         = 110,
+
+    /* D3D8 object kinds (128..159) */
     UMESHU_DXVK_KIND_D3D8_BASE           = 128,
+    UMESHU_DXVK_KIND_D3D8_INTERFACE      = 128,
+    UMESHU_DXVK_KIND_D3D8_DEVICE         = 129,
+    UMESHU_DXVK_KIND_D3D8_SWAPCHAIN      = 130,
+    UMESHU_DXVK_KIND_D3D8_SURFACE        = 131,
+    UMESHU_DXVK_KIND_D3D8_TEXTURE        = 132,
+    UMESHU_DXVK_KIND_D3D8_VERTEX_BUFFER  = 133,
+    UMESHU_DXVK_KIND_D3D8_INDEX_BUFFER   = 134,
 };
 
 static inline uint32_t umeshu_dxvk_handle_kind(umeshu_dxvk_handle_t h) {
@@ -160,6 +199,19 @@ enum umeshu_dxvk_opcode {
     UMESHU_DXVK_OP_D3D11_CTX_CLEAR_STATE             = 0x031Du,
     UMESHU_DXVK_OP_D3D11_CTX_FINISH_CMDLIST          = 0x031Eu,
     UMESHU_DXVK_OP_D3D11_CTX_EXECUTE_CMDLIST         = 0x031Fu,
+
+    /* D3D10 opcode range: 0x0400..0x04FF (detailed opcodes in umeshu_dxvk_d3d10_abi.h) */
+    UMESHU_DXVK_OP_D3D10_BASE                        = 0x0400u,
+    UMESHU_DXVK_OP_D3D10_SWAPCHAIN_GET_BUFFER        = 0x0401u,
+    UMESHU_DXVK_OP_D3D10_MAX                         = 0x04FFu,
+
+    /* D3D9 opcode range: 0x0500..0x05FF (detailed opcodes in umeshu_dxvk_d3d9_abi.h) */
+    UMESHU_DXVK_OP_D3D9_BASE                         = 0x0500u,
+    UMESHU_DXVK_OP_D3D9_MAX                          = 0x05FFu,
+
+    /* D3D8 opcode range: 0x0600..0x06FF (detailed opcodes in umeshu_dxvk_d3d8_abi.h) */
+    UMESHU_DXVK_OP_D3D8_BASE                         = 0x0600u,
+    UMESHU_DXVK_OP_D3D8_MAX                          = 0x06FFu,
 };
 
 enum umeshu_dxvk_backend_type {

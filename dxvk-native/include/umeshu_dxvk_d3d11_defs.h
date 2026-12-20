@@ -21,7 +21,9 @@ extern "C" {
 #  endif
 #  include <windows.h>
 #  define UMESHU_STDCALL __stdcall
-#  define UMESHU_DLL_EXPORT __declspec(dllexport)
+/* On Win32, DLL exports are declared explicitly in each proxy's .def file so
+ * llvm-mingw does not reject dllexport added on redeclarations under -Werror. */
+#  define UMESHU_DLL_EXPORT
 typedef const GUID* UmeshuRefIID;
 #else
 #  define UMESHU_STDCALL
