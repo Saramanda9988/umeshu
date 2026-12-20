@@ -163,6 +163,85 @@ mod tests {
     }
 
     #[test]
+    fn detects_simplified_chinese_from_gbk_only_executable_names() {
+        for (exe, expected) in [
+            ("黄昏时的境界线.exe", TextLocale::SimplifiedChineseGbk),
+            ("时钟机关的Ley-line.exe", TextLocale::SimplifiedChineseGbk),
+            ("bin/樱之诗.exe", TextLocale::SimplifiedChineseGbk),
+            ("你的名字.exe", TextLocale::SimplifiedChineseGbk),
+            ("黄昏時の境界線.exe", TextLocale::JapaneseShiftJis),
+            ("白詰草話.exe", TextLocale::JapaneseShiftJis),
+            ("装甲悪鬼村正.exe", TextLocale::JapaneseShiftJis),
+            ("黃昏時的境界線.exe", TextLocale::JapaneseShiftJis),
+            ("說謊.exe", TextLocale::JapaneseShiftJis),
+            ("Game_chs.exe", TextLocale::SimplifiedChineseGbk),
+            ("Game_cht.exe", TextLocale::TraditionalChineseBig5),
+            ("黄昏时的境界线_cht.exe", TextLocale::TraditionalChineseBig5),
+            ("时之あ.exe", TextLocale::JapaneseShiftJis),
+        ] {
+            let entries = vec![
+                ScannedEntry {
+                    rel_path: exe.to_string(),
+                    pe_arch: Some(ExecutableArch::X86),
+                },
+                ScannedEntry {
+                    rel_path: "data.xp3".to_string(),
+                    pe_arch: None,
+                },
+            ];
+            let facts = build_facts_from_entries(&entries).expect("facts should resolve");
+            assert_eq!(facts.detected_locale, expected, "failed for {exe}");
+        }
+
+        // 目录级 cht/chs 线索在无 GBK 独有字时仍生效，在有 GBK 独有字时后于主程序名判定
+        let gbk_exe_with_tc_dir = build_facts_from_entries(&[
+            ScannedEntry {
+                rel_path: "黄昏时的境界线.exe".to_string(),
+                pe_arch: Some(ExecutableArch::X86),
+            },
+            ScannedEntry {
+                rel_path: "patch_tchinese.xp3".to_string(),
+                pe_arch: None,
+            },
+        ])
+        .unwrap();
+        assert_eq!(
+            gbk_exe_with_tc_dir.detected_locale,
+            TextLocale::SimplifiedChineseGbk
+        );
+
+        let kana_exe_with_sc_dir = build_facts_from_entries(&[
+            ScannedEntry {
+                rel_path: "黄昏時の境界線.exe".to_string(),
+                pe_arch: Some(ExecutableArch::X86),
+            },
+            ScannedEntry {
+                rel_path: "patch_chs.xp3".to_string(),
+                pe_arch: None,
+            },
+        ])
+        .unwrap();
+        assert_eq!(
+            kana_exe_with_sc_dir.detected_locale,
+            TextLocale::SimplifiedChineseGbk
+        );
+
+        // 确认日文汉字不在 GBK 独有简体字集合内
+        for jp_only in ["時", "線", "話", "詰", "黒", "亜", "桜"] {
+            let facts = build_facts_from_entries(&[ScannedEntry {
+                rel_path: format!("{jp_only}.exe"),
+                pe_arch: Some(ExecutableArch::X86),
+            }])
+            .unwrap();
+            assert_eq!(
+                facts.detected_locale,
+                TextLocale::JapaneseShiftJis,
+                "false positive on {jp_only}"
+            );
+        }
+    }
+
+    #[test]
     fn detects_all_supported_engines_and_graphics_paths() {
         // Unity IL2CPP
         let unity_il2cpp = build_facts_from_entries(&[
