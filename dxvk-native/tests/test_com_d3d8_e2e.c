@@ -1,0 +1,236 @@
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#  define _POSIX_C_SOURCE 200809L
+#endif
+
+/*
+ * End-to-end host test exercising the REAL D3D8 COM proxy DLL code
+ * (d3d8_proxy.c + proxy_common.c) over the ARM64 Unix dispatcher
+ * (unix_dispatch.cpp + handle_table.hpp + backend_d3d8_mock.cpp).
+ *
+ * Covers Stage 4 (D3D8) from dxvk-arm64-native-backend.md:
+ *   - Direct3DCreate8 + GetAdapterIdentifier + GetDeviceCaps
+ *   - CreateDevice (windowed 64x64 A8R8G8B8)
+ *   - CreateVertexBuffer + Lock/Unlock with UMESHU_DXVK_FORCE_BOUNCE=1
+ *   - SetVertexShader(D3DFVF_XYZRHW | D3DFVF_DIFFUSE)
+ *   - CreateStateBlock / CaptureStateBlock / ApplyStateBlock / DeleteStateBlock
+ *   - BeginScene / Clear / DrawPrimitive / EndScene
+ *   - GetBackBuffer + CreateImageSurface + CopyRects + LockRect pixel
+ *     verification (corner & center + FNV-1a checksum)
+ *   - Present + Reset (after releasing backbuffer) + second Present
+ *   - Reverse-order Release + live_handles == 0
+ */
+
+#include "proxy_common.h"
+#include "umeshu_dxvk_d3d8_abi.h"
+#include "umeshu_dxvk_d3d8_defs.h"
+
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct D3D8TestVertex {
+    float x, y, z, rhw;
+    UMESHU_D3DCOLOR8 diffuse;
+} D3D8TestVertex;
+
+static uint32_t fnv1a_rows(const uint8_t* pixels, uint32_t pitch, uint32_t width, uint32_t height) {
+    uint32_t h = 2166136261u;
+    for (uint32_t y = 0; y < height; y++) {
+        const uint8_t* row = pixels + (size_t)y * pitch;
+        for (uint32_t x = 0; x < width * 4u; x++) {
+            h ^= row[x];
+            h *= 16777619u;
+        }
+    }
+    return h;
+}
+
+int main(void) {
+    setenv("UMESHU_DXVK_NATIVE_BACKEND", "mock", 1);
+    setenv("UMESHU_DXVK_FORCE_BOUNCE", "1", 1);
+
+    /* 1. Direct3DCreate8 + adapter & caps queries */
+    UmeshuIDirect3D8* d3d8 = Direct3DCreate8(UMESHU_D3D8_SDK_VERSION);
+    assert(d3d8 != NULL);
+    assert(d3d8->lpVtbl->GetAdapterCount(d3d8) == 1u);
+
+    UMESHU_D3DADAPTER_IDENTIFIER8 ident;
+    memset(&ident, 0, sizeof(ident));
+    assert(d3d8->lpVtbl->GetAdapterIdentifier(d3d8, UMESHU_D3DADAPTER_DEFAULT, 0, &ident) == S_OK);
+    assert(ident.VendorId == 0x5143u);
+    assert(ident.Description[0] != '\0');
+
+    UMESHU_D3DCAPS8 caps;
+    memset(&caps, 0, sizeof(caps));
+    assert(d3d8->lpVtbl->GetDeviceCaps(d3d8, UMESHU_D3DADAPTER_DEFAULT, UMESHU_D3D8_DEVTYPE_HAL, &caps) == S_OK);
+    assert(caps.MaxTextureWidth >= 1024u);
+    assert(caps.MaxStreams >= 1u);
+
+    UMESHU_D3DDISPLAYMODE8 dmode;
+    memset(&dmode, 0, sizeof(dmode));
+    assert(d3d8->lpVtbl->GetAdapterDisplayMode(d3d8, UMESHU_D3DADAPTER_DEFAULT, &dmode) == S_OK);
+    assert(dmode.Width > 0 && dmode.Height > 0);
+
+    /* 2. CreateDevice */
+    const UINT width = 64u;
+    const UINT height = 64u;
+    UMESHU_D3DPRESENT_PARAMETERS8 pp;
+    memset(&pp, 0, sizeof(pp));
+    pp.BackBufferWidth = width;
+    pp.BackBufferHeight = height;
+    pp.BackBufferFormat = UMESHU_D3D8_FMT_A8R8G8B8;
+    pp.BackBufferCount = 1u;
+    pp.MultiSampleType = UMESHU_D3D8_MULTISAMPLE_NONE;
+    pp.SwapEffect = UMESHU_D3D8_SWAPEFFECT_DISCARD;
+    pp.hDeviceWindow = (HWND)(uintptr_t)0x8888;
+    pp.Windowed = TRUE;
+    pp.EnableAutoDepthStencil = FALSE;
+    pp.FullScreen_PresentationInterval = UMESHU_D3D8_PRESENT_INTERVAL_DEFAULT;
+
+    UmeshuIDirect3DDevice8* dev = NULL;
+    assert(d3d8->lpVtbl->CreateDevice(
+        d3d8, UMESHU_D3DADAPTER_DEFAULT, UMESHU_D3D8_DEVTYPE_HAL,
+        pp.hDeviceWindow, UMESHU_D3D8_CREATE_HARDWARE_VERTEXPROCESSING,
+        &pp, &dev) == S_OK);
+    assert(dev != NULL);
+    assert(dev->lpVtbl->TestCooperativeLevel(dev) == S_OK);
+
+    /* Verify QueryInterface & AddRef/Release */
+    UmeshuIUnknown* unk = NULL;
+    assert(dev->lpVtbl->QueryInterface(dev, &UMESHU_IID_IDirect3DDevice8, (void**)&unk) == S_OK);
+    assert(unk->lpVtbl->Release(unk) == 1u);
+
+    /* 3. CreateVertexBuffer + Lock/Unlock via forced bounce buffer */
+    const DWORD kFvf = UMESHU_D3D8_FVF_XYZRHW | UMESHU_D3D8_FVF_DIFFUSE;
+    UmeshuIDirect3DVertexBuffer8* vb = NULL;
+    assert(dev->lpVtbl->CreateVertexBuffer(
+        dev, (UINT)(sizeof(D3D8TestVertex) * 3u),
+        UMESHU_D3D8_USAGE_WRITEONLY | UMESHU_D3D8_USAGE_DYNAMIC,
+        kFvf, UMESHU_D3D8_POOL_DEFAULT, &vb) == S_OK);
+    assert(vb != NULL);
+
+    BYTE* vb_ptr = NULL;
+    assert(vb->lpVtbl->Lock(vb, 0, 0, &vb_ptr, UMESHU_D3D8_LOCK_DISCARD) == S_OK);
+    assert(vb_ptr != NULL);
+    const D3D8TestVertex verts[3] = {
+        { 32.0f,  6.0f, 0.5f, 1.0f, UMESHU_D3D8_COLOR_ARGB(255, 255,   0,   0) }, /* top: red */
+        { 58.0f, 58.0f, 0.5f, 1.0f, UMESHU_D3D8_COLOR_ARGB(255,   0, 255,   0) }, /* bottom-right: green */
+        {  6.0f, 58.0f, 0.5f, 1.0f, UMESHU_D3D8_COLOR_ARGB(255,   0,   0, 255) }, /* bottom-left: blue */
+    };
+    memcpy(vb_ptr, verts, sizeof(verts));
+    assert(vb->lpVtbl->Unlock(vb) == S_OK);
+
+    /* 4. SetVertexShader (FVF) & StateBlock lifecycle */
+    assert(dev->lpVtbl->SetVertexShader(dev, kFvf) == S_OK);
+    DWORD active_vs = 0;
+    assert(dev->lpVtbl->GetVertexShader(dev, &active_vs) == S_OK);
+    assert(active_vs == kFvf);
+
+    assert(dev->lpVtbl->SetRenderState(dev, UMESHU_D3D8_RS_CULLMODE, UMESHU_D3D8_CULL_NONE) == S_OK);
+    assert(dev->lpVtbl->SetRenderState(dev, UMESHU_D3D8_RS_LIGHTING, FALSE) == S_OK);
+
+    DWORD sb_tok = 0;
+    assert(dev->lpVtbl->CreateStateBlock(dev, UMESHU_D3D8_SBT_ALL, &sb_tok) == S_OK);
+    assert(sb_tok != 0);
+
+    assert(dev->lpVtbl->SetRenderState(dev, UMESHU_D3D8_RS_CULLMODE, UMESHU_D3D8_CULL_CW) == S_OK);
+    assert(dev->lpVtbl->CaptureStateBlock(dev, sb_tok) == S_OK);
+
+    assert(dev->lpVtbl->SetRenderState(dev, UMESHU_D3D8_RS_CULLMODE, UMESHU_D3D8_CULL_NONE) == S_OK);
+    assert(dev->lpVtbl->ApplyStateBlock(dev, sb_tok) == S_OK);
+    DWORD cull_after_apply = 0;
+    assert(dev->lpVtbl->GetRenderState(dev, UMESHU_D3D8_RS_CULLMODE, &cull_after_apply) == S_OK);
+    assert(cull_after_apply == UMESHU_D3D8_CULL_CW);
+
+    assert(dev->lpVtbl->DeleteStateBlock(dev, sb_tok) == S_OK);
+    assert(dev->lpVtbl->SetRenderState(dev, UMESHU_D3D8_RS_CULLMODE, UMESHU_D3D8_CULL_NONE) == S_OK);
+
+    /* 5. BeginScene / Clear / DrawPrimitive / EndScene */
+    assert(dev->lpVtbl->BeginScene(dev) == S_OK);
+    assert(dev->lpVtbl->Clear(
+        dev, 0, NULL, UMESHU_D3D8_CLEAR_TARGET,
+        UMESHU_D3D8_COLOR_ARGB(255, 26, 51, 77), 1.0f, 0) == S_OK);
+    assert(dev->lpVtbl->SetStreamSource(dev, 0, vb, sizeof(D3D8TestVertex)) == S_OK);
+    assert(dev->lpVtbl->DrawPrimitive(dev, UMESHU_D3D8_PT_TRIANGLELIST, 0, 1) == S_OK);
+    assert(dev->lpVtbl->EndScene(dev) == S_OK);
+
+    /* 6. GetBackBuffer + CreateImageSurface + CopyRects + LockRect pixel verification */
+    UmeshuIDirect3DSurface8* backbuf = NULL;
+    assert(dev->lpVtbl->GetBackBuffer(dev, 0, UMESHU_D3D8_BACKBUFFER_TYPE_MONO, &backbuf) == S_OK);
+    assert(backbuf != NULL);
+
+    /* Verify D3D8 inheritance rule: IDirect3DSurface8 does NOT implement IDirect3DResource8 */
+    void* not_res = NULL;
+    assert(backbuf->lpVtbl->QueryInterface(backbuf, &UMESHU_IID_IDirect3DResource8, &not_res) == E_NOINTERFACE);
+    assert(not_res == NULL);
+
+    UmeshuIDirect3DSurface8* readback = NULL;
+    assert(dev->lpVtbl->CreateImageSurface(dev, width, height, UMESHU_D3D8_FMT_A8R8G8B8, &readback) == S_OK);
+    assert(readback != NULL);
+    assert(dev->lpVtbl->CopyRects(dev, backbuf, NULL, 0, readback, NULL) == S_OK);
+
+    UMESHU_D3DLOCKED_RECT8 lr;
+    memset(&lr, 0, sizeof(lr));
+    assert(readback->lpVtbl->LockRect(readback, &lr, NULL, UMESHU_D3D8_LOCK_READONLY) == S_OK);
+    assert(lr.pBits != NULL && lr.Pitch >= (INT)(width * 4u));
+
+    const uint8_t* px = (const uint8_t*)lr.pBits;
+    /* Little-endian A8R8G8B8: bytes are [B, G, R, A] */
+    const uint8_t corner_rgba[4] = { px[2], px[1], px[0], px[3] };
+    assert(corner_rgba[0] == 26 && corner_rgba[1] == 51 && corner_rgba[2] == 77 && corner_rgba[3] == 255);
+
+    const uint8_t* ctr = px + (size_t)(height / 2u) * (size_t)lr.Pitch + (size_t)(width / 2u) * 4u;
+    const uint8_t center_rgba[4] = { ctr[2], ctr[1], ctr[0], ctr[3] };
+    assert(center_rgba[0] > 70 && center_rgba[1] > 40 && center_rgba[2] > 40 && center_rgba[3] == 255);
+
+    const uint32_t checksum = fnv1a_rows(px, (uint32_t)lr.Pitch, width, height);
+    assert(readback->lpVtbl->UnlockRect(readback) == S_OK);
+
+    /* 7. Present + Reset (after releasing backbuffer) + second Present */
+    assert(dev->lpVtbl->Present(dev, NULL, NULL, NULL, NULL) == S_OK);
+
+    assert(readback->lpVtbl->Release(readback) == 0u);
+    readback = NULL;
+    assert(backbuf->lpVtbl->Release(backbuf) == 0u);
+    backbuf = NULL;
+
+    pp.BackBufferWidth = 128u;
+    pp.BackBufferHeight = 96u;
+    assert(dev->lpVtbl->Reset(dev, &pp) == S_OK);
+
+    assert(dev->lpVtbl->GetBackBuffer(dev, 0, UMESHU_D3D8_BACKBUFFER_TYPE_MONO, &backbuf) == S_OK);
+    UMESHU_D3DSURFACE_DESC8 bb_desc;
+    memset(&bb_desc, 0, sizeof(bb_desc));
+    assert(backbuf->lpVtbl->GetDesc(backbuf, &bb_desc) == S_OK);
+    assert(bb_desc.Width == 128u && bb_desc.Height == 96u);
+    assert(backbuf->lpVtbl->Release(backbuf) == 0u);
+    backbuf = NULL;
+
+    assert(dev->lpVtbl->Present(dev, NULL, NULL, NULL, NULL) == S_OK);
+
+    /* 8. Reverse-order COM release & zero-leak check */
+    assert(vb->lpVtbl->Release(vb) == 0u);
+    assert(dev->lpVtbl->Release(dev) == 0u);
+    assert(d3d8->lpVtbl->Release(d3d8) == 0u);
+
+    umeshu_dxvk_stats_params_t stats;
+    memset(&stats, 0, sizeof(stats));
+    assert(umeshu_proxy_call(UMESHU_DXVK_OP_GET_STATS, &stats, (uint32_t)sizeof(stats)) == S_OK);
+    assert(stats.live_handles == 0);
+    assert(stats.created_total == stats.destroyed_total);
+    assert(stats.map_bounce_count >= 2);
+    assert(stats.present_count == 2);
+    assert(stats.draw_count == 1);
+
+    printf("test_com_d3d8_e2e: OK (checksum=0x%08x, corner_rgba=%u,%u,%u,%u, center_rgba=%u,%u,%u,%u, created=%llu, destroyed=%llu, live=%llu, bounce_maps=%llu)\n",
+           checksum,
+           corner_rgba[0], corner_rgba[1], corner_rgba[2], corner_rgba[3],
+           center_rgba[0], center_rgba[1], center_rgba[2], center_rgba[3],
+           (unsigned long long)stats.created_total,
+           (unsigned long long)stats.destroyed_total,
+           (unsigned long long)stats.live_handles,
+           (unsigned long long)stats.map_bounce_count);
+    return 0;
+}
