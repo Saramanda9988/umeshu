@@ -911,14 +911,17 @@ grep -q 'SONAME_LIBVULKAN.*"libvulkan\.so"' include/config.h
 grep -q '#define HAVE_FFMPEG 1' include/config.h
 make -s -j"${JOBS:-2}" loader/wine server/wineserver
 make -s -j"${JOBS:-2}" all
-test -s dlls/wineandroid.drv/wineandroid.so
-test -s dlls/wineaaudio.drv/wineaaudio.so
-test -s dlls/dsound/dsound.so
-test -s dlls/winedmo/winedmo.so
-test -s dlls/winegstreamer/winegstreamer.so
-test -s dlls/winevulkan/aarch64-unix/winevulkan.so
-test -s dlls/winevulkan/aarch64-windows/winevulkan.dll
-test -s dlls/winevulkan/i386-windows/winevulkan.dll
+require_nonempty() {
+    test -s "$1" || { printf 'Missing or empty Wine build output: %s\n' "$1" >&2; exit 1; }
+}
+require_nonempty dlls/wineandroid.drv/wineandroid.so
+require_nonempty dlls/wineaaudio.drv/wineaaudio.so
+require_nonempty dlls/dsound/dsound.so
+require_nonempty dlls/winedmo/winedmo.so
+require_nonempty dlls/winegstreamer/winegstreamer.so
+require_nonempty dlls/winevulkan/winevulkan.so
+require_nonempty dlls/winevulkan/aarch64-windows/winevulkan.dll
+require_nonempty dlls/winevulkan/i386-windows/winevulkan.dll
 pe_file_alignment() {
     lfanew=$(od -An -t u4 -j 60 -N 4 "$1" | tr -d ' ')
     od -An -t u4 -j $((lfanew + 60)) -N 4 "$1" | tr -d ' '
