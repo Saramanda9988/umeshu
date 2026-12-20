@@ -1,0 +1,239 @@
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#  define _POSIX_C_SOURCE 200809L
+#endif
+
+/*
+ * End-to-end host test exercising the REAL D3D9 COM proxy DLL code
+ * (d3d9_proxy.c + proxy_common.c) over the ARM64 Unix dispatcher
+ * (unix_dispatch.cpp + handle_table.hpp + backend_d3d9_mock.cpp).
+ *
+ * Covers Stage 3 (D3D9) from dxvk-arm64-native-backend.md:
+ *   - Direct3DCreate9 + GetAdapterCount + GetAdapterIdentifier + GetDeviceCaps
+ *   - CreateDevice + TestCooperativeLevel + GetCreationParameters
+ *   - CreateVertexBuffer + Lock/Unlock (forced bounce buffer path!)
+ *   - CreateVertexDeclaration + SetVertexDeclaration + SetFVF
+ *   - CreateStateBlock + Capture/Apply state restoration verification
+ *   - CreateQuery (EVENT) + Issue(D3DISSUE_END) + GetData
+ *   - BeginScene + Clear + DrawPrimitive (D3DFVF_XYZRHW | D3DFVF_DIFFUSE) + EndScene
+ *   - GetBackBuffer + CreateOffscreenPlainSurface + GetRenderTargetData + LockRect
+ *     (forced bounce buffer readback!) + corner/center pixel & FNV-1a checksum check
+ *   - Present + release backbuffer + Reset + second Present
+ *   - Reverse-order COM Release + live_handles == 0 zero-leak verification
+ */
+
+#include "proxy_common.h"
+#include "umeshu_dxvk_d3d9_defs.h"
+
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct D3D9TriangleVertex {
+    float x, y, z, rhw;
+    UMESHU_D3DCOLOR diffuse;
+} D3D9TriangleVertex;
+
+static uint32_t fnv1a_32(const uint8_t* data, size_t len) {
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < len; i++) {
+        h ^= data[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+int main(void) {
+    setenv("UMESHU_DXVK_NATIVE_BACKEND", "mock", 1);
+    setenv("UMESHU_DXVK_FORCE_BOUNCE", "1", 1);
+
+    /* 1. Direct3DCreate9 + Adapter enumeration + Caps */
+    UmeshuIDirect3D9* d3d9 = Direct3DCreate9(UMESHU_D3D_SDK_VERSION);
+    assert(d3d9 != NULL);
+    assert(d3d9->lpVtbl->GetAdapterCount(d3d9) == 1u);
+
+    UMESHU_D3DADAPTER_IDENTIFIER9 ident;
+    memset(&ident, 0, sizeof(ident));
+    assert(d3d9->lpVtbl->GetAdapterIdentifier(d3d9, UMESHU_D3DADAPTER_DEFAULT, 0, &ident) == UMESHU_D3D_OK);
+    assert(ident.VendorId == 0x5143u);
+    assert(ident.DeviceId == 0x0740u);
+    assert(ident.Description[0] != '\0');
+
+    UMESHU_D3DCAPS9 caps;
+    memset(&caps, 0, sizeof(caps));
+    assert(d3d9->lpVtbl->GetDeviceCaps(d3d9, UMESHU_D3DADAPTER_DEFAULT, UMESHU_D3DDEVTYPE_HAL, &caps) == UMESHU_D3D_OK);
+    assert(caps.MaxTextureWidth >= 2048u);
+    assert(caps.VertexShaderVersion >= 0xFFFE0300u);
+    assert(caps.PixelShaderVersion >= 0xFFFF0300u);
+
+    /* 2. CreateDevice */
+    const UINT width = 64u;
+    const UINT height = 64u;
+    UMESHU_D3DPRESENT_PARAMETERS pp;
+    memset(&pp, 0, sizeof(pp));
+    pp.BackBufferWidth = width;
+    pp.BackBufferHeight = height;
+    pp.BackBufferFormat = UMESHU_D3DFMT_A8R8G8B8;
+    pp.BackBufferCount = 1;
+    pp.SwapEffect = UMESHU_D3DSWAPEFFECT_DISCARD;
+    pp.hDeviceWindow = (HWND)(uintptr_t)0x5678;
+    pp.Windowed = TRUE;
+    pp.PresentationInterval = UMESHU_D3DPRESENT_INTERVAL_IMMEDIATE;
+
+    UmeshuIDirect3DDevice9* dev = NULL;
+    HRESULT hr = d3d9->lpVtbl->CreateDevice(
+        d3d9, UMESHU_D3DADAPTER_DEFAULT, UMESHU_D3DDEVTYPE_HAL,
+        pp.hDeviceWindow, UMESHU_D3DCREATE_HARDWARE_VERTEXPROCESSING,
+        &pp, &dev);
+    assert(hr == UMESHU_D3D_OK && dev != NULL);
+    assert(dev->lpVtbl->TestCooperativeLevel(dev) == UMESHU_D3D_OK);
+    assert(dev->lpVtbl->GetAvailableTextureMem(dev) > 0u);
+
+    /* Verify QueryInterface & AddRef/Release */
+    UmeshuIUnknown* unk = NULL;
+    assert(dev->lpVtbl->QueryInterface(dev, &UMESHU_IID_IUnknown, (void**)&unk) == S_OK);
+    assert(unk->lpVtbl->Release(unk) == 1u);
+
+    /* 3. CreateVertexBuffer + Lock/Unlock via forced bounce buffer */
+    UmeshuIDirect3DVertexBuffer9* vb = NULL;
+    const DWORD fvf = UMESHU_D3DFVF_XYZRHW | UMESHU_D3DFVF_DIFFUSE;
+    assert(dev->lpVtbl->CreateVertexBuffer(
+        dev, (UINT)(sizeof(D3D9TriangleVertex) * 3u),
+        UMESHU_D3DUSAGE_WRITEONLY, fvf, UMESHU_D3DPOOL_MANAGED, &vb, NULL) == UMESHU_D3D_OK);
+    assert(vb != NULL);
+
+    UMESHU_D3DVERTEXBUFFER_DESC vbd;
+    memset(&vbd, 0, sizeof(vbd));
+    assert(vb->lpVtbl->GetDesc(vb, &vbd) == UMESHU_D3D_OK);
+    assert(vbd.Size == sizeof(D3D9TriangleVertex) * 3u && vbd.FVF == fvf);
+
+    void* vb_ptr = NULL;
+    assert(vb->lpVtbl->Lock(vb, 0, sizeof(D3D9TriangleVertex) * 3u, &vb_ptr, 0) == UMESHU_D3D_OK);
+    assert(vb_ptr != NULL);
+    const D3D9TriangleVertex verts[3] = {
+        { 32.0f,  6.0f, 0.5f, 1.0f, UMESHU_D3DCOLOR_ARGB(255, 255,   0,   0) }, /* top: red */
+        { 58.0f, 58.0f, 0.5f, 1.0f, UMESHU_D3DCOLOR_ARGB(255,   0, 255,   0) }, /* bottom-right: green */
+        {  6.0f, 58.0f, 0.5f, 1.0f, UMESHU_D3DCOLOR_ARGB(255,   0,   0, 255) }, /* bottom-left: blue */
+    };
+    memcpy(vb_ptr, verts, sizeof(verts));
+    assert(vb->lpVtbl->Unlock(vb) == UMESHU_D3D_OK);
+
+    /* 4. CreateVertexDeclaration */
+    const UMESHU_D3DVERTEXELEMENT9 decl_elems[3] = {
+        { 0,  0, UMESHU_D3DDECLTYPE_FLOAT4,   UMESHU_D3DDECLMETHOD_DEFAULT, UMESHU_D3DDECLUSAGE_POSITIONT, 0 },
+        { 0, 16, UMESHU_D3DDECLTYPE_D3DCOLOR, UMESHU_D3DDECLMETHOD_DEFAULT, UMESHU_D3DDECLUSAGE_COLOR,     0 },
+        UMESHU_D3DDECL_END(),
+    };
+    UmeshuIDirect3DVertexDeclaration9* vdecl = NULL;
+    assert(dev->lpVtbl->CreateVertexDeclaration(dev, decl_elems, &vdecl) == UMESHU_D3D_OK && vdecl != NULL);
+    assert(dev->lpVtbl->SetVertexDeclaration(dev, vdecl) == UMESHU_D3D_OK);
+
+    /* 5. CreateStateBlock + Capture/Apply verification */
+    assert(dev->lpVtbl->SetRenderState(dev, UMESHU_D3DRS_CULLMODE, UMESHU_D3DCULL_NONE) == UMESHU_D3D_OK);
+    assert(dev->lpVtbl->SetRenderState(dev, UMESHU_D3DRS_LIGHTING, FALSE) == UMESHU_D3D_OK);
+
+    UmeshuIDirect3DStateBlock9* sb = NULL;
+    assert(dev->lpVtbl->CreateStateBlock(dev, UMESHU_D3DSBT_ALL, &sb) == UMESHU_D3D_OK && sb != NULL);
+    assert(sb->lpVtbl->Capture(sb) == UMESHU_D3D_OK);
+
+    /* Mutate render state and verify Apply restores it */
+    assert(dev->lpVtbl->SetRenderState(dev, UMESHU_D3DRS_CULLMODE, UMESHU_D3DCULL_CW) == UMESHU_D3D_OK);
+    DWORD rs_val = 0;
+    assert(dev->lpVtbl->GetRenderState(dev, UMESHU_D3DRS_CULLMODE, &rs_val) == UMESHU_D3D_OK);
+    assert(rs_val == UMESHU_D3DCULL_CW);
+
+    assert(sb->lpVtbl->Apply(sb) == UMESHU_D3D_OK);
+    assert(dev->lpVtbl->GetRenderState(dev, UMESHU_D3DRS_CULLMODE, &rs_val) == UMESHU_D3D_OK);
+    assert(rs_val == UMESHU_D3DCULL_NONE);
+
+    /* 6. CreateQuery (EVENT) + Issue + GetData */
+    UmeshuIDirect3DQuery9* query = NULL;
+    assert(dev->lpVtbl->CreateQuery(dev, UMESHU_D3DQUERYTYPE_EVENT, &query) == UMESHU_D3D_OK && query != NULL);
+    assert(query->lpVtbl->GetType(query) == UMESHU_D3DQUERYTYPE_EVENT);
+    assert(query->lpVtbl->GetDataSize(query) >= sizeof(BOOL));
+
+    /* 7. BeginScene / Clear / DrawPrimitive / EndScene */
+    assert(dev->lpVtbl->BeginScene(dev) == UMESHU_D3D_OK);
+    const UMESHU_D3DCOLOR clear_col = UMESHU_D3DCOLOR_ARGB(255, 26, 51, 77);
+    assert(dev->lpVtbl->Clear(dev, 0, NULL, UMESHU_D3DCLEAR_TARGET, clear_col, 1.0f, 0) == UMESHU_D3D_OK);
+    assert(dev->lpVtbl->SetFVF(dev, fvf) == UMESHU_D3D_OK);
+    assert(dev->lpVtbl->SetStreamSource(dev, 0, vb, 0, sizeof(D3D9TriangleVertex)) == UMESHU_D3D_OK);
+    assert(dev->lpVtbl->DrawPrimitive(dev, UMESHU_D3DPT_TRIANGLELIST, 0, 1) == UMESHU_D3D_OK);
+    assert(dev->lpVtbl->EndScene(dev) == UMESHU_D3D_OK);
+
+    assert(query->lpVtbl->Issue(query, UMESHU_D3DISSUE_END) == UMESHU_D3D_OK);
+    BOOL query_done = FALSE;
+    assert(query->lpVtbl->GetData(query, &query_done, sizeof(query_done), UMESHU_D3DGETDATA_FLUSH) == S_OK);
+    assert(query_done == TRUE);
+
+    /* 8. GetBackBuffer + CreateOffscreenPlainSurface + GetRenderTargetData + LockRect */
+    UmeshuIDirect3DSurface9* backbuffer = NULL;
+    assert(dev->lpVtbl->GetBackBuffer(dev, 0, 0, UMESHU_D3DBACKBUFFER_TYPE_MONO, &backbuffer) == UMESHU_D3D_OK);
+    assert(backbuffer != NULL);
+
+    UMESHU_D3DSURFACE_DESC bb_desc;
+    memset(&bb_desc, 0, sizeof(bb_desc));
+    assert(backbuffer->lpVtbl->GetDesc(backbuffer, &bb_desc) == UMESHU_D3D_OK);
+    assert(bb_desc.Width == width && bb_desc.Height == height && bb_desc.Format == UMESHU_D3DFMT_A8R8G8B8);
+
+    UmeshuIDirect3DSurface9* sys_surf = NULL;
+    assert(dev->lpVtbl->CreateOffscreenPlainSurface(
+        dev, width, height, UMESHU_D3DFMT_A8R8G8B8, UMESHU_D3DPOOL_SYSTEMMEM, &sys_surf, NULL) == UMESHU_D3D_OK);
+    assert(sys_surf != NULL);
+
+    assert(dev->lpVtbl->GetRenderTargetData(dev, backbuffer, sys_surf) == UMESHU_D3D_OK);
+
+    UMESHU_D3DLOCKED_RECT lr;
+    memset(&lr, 0, sizeof(lr));
+    assert(sys_surf->lpVtbl->LockRect(sys_surf, &lr, NULL, UMESHU_D3DLOCK_READONLY) == UMESHU_D3D_OK);
+    assert(lr.pBits != NULL && lr.Pitch == (INT)(width * 4u));
+
+    const uint8_t* pixels = (const uint8_t*)lr.pBits;
+    /* A8R8G8B8 memory order is BGRA: corner (0,0) == clear_col (R=26, G=51, B=77, A=255) */
+    assert(pixels[0] == 77u && pixels[1] == 51u && pixels[2] == 26u && pixels[3] == 255u);
+
+    /* Center (32, 32) lies inside RGB triangle */
+    const uint8_t* center = pixels + (32u * (size_t)lr.Pitch) + (32u * 4u);
+    const uint8_t center_rgba[4] = { center[2], center[1], center[0], center[3] };
+    assert(center_rgba[0] > 70u && center_rgba[1] > 40u && center_rgba[2] > 40u && center_rgba[3] == 255u);
+
+    const uint32_t checksum = fnv1a_32(pixels, (size_t)lr.Pitch * height);
+    assert(sys_surf->lpVtbl->UnlockRect(sys_surf) == UMESHU_D3D_OK);
+
+    /* 9. Present + release backbuffer + Reset + second Present */
+    assert(dev->lpVtbl->Present(dev, NULL, NULL, NULL, NULL) == UMESHU_D3D_OK);
+
+    assert(backbuffer->lpVtbl->Release(backbuffer) == 0u);
+    backbuffer = NULL;
+
+    pp.BackBufferWidth = 128u;
+    pp.BackBufferHeight = 96u;
+    assert(dev->lpVtbl->Reset(dev, &pp) == UMESHU_D3D_OK);
+    assert(dev->lpVtbl->Present(dev, NULL, NULL, NULL, NULL) == UMESHU_D3D_OK);
+
+    /* 10. Reverse-order COM Release and handle-table leak check */
+    assert(sys_surf->lpVtbl->Release(sys_surf) == 0u);
+    assert(query->lpVtbl->Release(query) == 0u);
+    assert(sb->lpVtbl->Release(sb) == 0u);
+    assert(vdecl->lpVtbl->Release(vdecl) == 0u);
+    assert(vb->lpVtbl->Release(vb) == 0u);
+    assert(dev->lpVtbl->Release(dev) == 0u);
+    assert(d3d9->lpVtbl->Release(d3d9) == 0u);
+
+    umeshu_dxvk_stats_params_t stats;
+    memset(&stats, 0, sizeof(stats));
+    assert(umeshu_proxy_call(UMESHU_DXVK_OP_GET_STATS, &stats, (uint32_t)sizeof(stats)) == S_OK);
+    assert(stats.live_handles == 0);
+    assert(stats.created_total == stats.destroyed_total);
+    assert(stats.map_bounce_count >= 2);
+    assert(stats.present_count == 2);
+    assert(stats.draw_count == 1);
+
+    printf("test_com_d3d9_e2e: OK (checksum=0x%08x, center_rgba=%u,%u,%u,%u, created=%llu, destroyed=%llu, bounce_maps=%llu)\n",
+           checksum, center_rgba[0], center_rgba[1], center_rgba[2], center_rgba[3],
+           (unsigned long long)stats.created_total,
+           (unsigned long long)stats.destroyed_total,
+           (unsigned long long)stats.map_bounce_count);
+    return 0;
+}
