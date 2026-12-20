@@ -3,7 +3,7 @@ CXX      ?= c++
 CC_X86   ?= $(or $(shell command -v i686-w64-mingw32-clang),i686-w64-mingw32-gcc)
 OUT_DIR  ?= ../target/dxvk-native
 
-COMMON_CFLAGS   := -std=c11 -O2 -Wall -Wextra -Werror -Iinclude -Ipe
+COMMON_CFLAGS   := -std=c11 -O2 -Wall -Wextra -Werror -Wno-cast-function-type -Iinclude -Ipe
 COMMON_CXXFLAGS := -std=c++17 -O2 -Wall -Wextra -Werror -Iinclude -Iunix
 
 UNIX_SRCS := unix/unix_dispatch.cpp unix/backend_mock.cpp unix/backend_dxvk.cpp
@@ -34,7 +34,7 @@ host-test: | $(OUT_DIR)
 	"$(OUT_DIR)/test_com_proxy_e2e"
 
 UNIX_LDFLAGS    ?= -pthread -ldl
-PE_X86_CFLAGS   ?= -std=c11 -Os -Wall -Wextra -Werror -D_WIN32_WINNT=0x0601
+PE_X86_CFLAGS   ?= -std=c11 -Os -Wall -Wextra -Werror -Wno-cast-function-type -D_WIN32_WINNT=0x0601
 
 unix-so: | $(OUT_DIR)
 	"$(CXX)" $(COMMON_CXXFLAGS) -fPIC -shared -fvisibility=hidden \

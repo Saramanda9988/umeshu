@@ -63,13 +63,17 @@ int32_t dispatchImpl(void* raw_params) {
                 return E_INVALIDARG;
             }
             auto* p = static_cast<umeshu_dxvk_ping_info_params_t*>(raw_params);
-            p->backend_type = backend ? backend->backendType() : UMESHU_DXVK_BACKEND_NONE;
+            p->backend_type = backend
+                ? backend->backendType()
+                : static_cast<uint32_t>(UMESHU_DXVK_BACKEND_NONE);
             p->host_ptr_bits = static_cast<uint32_t>(sizeof(void*) * 8u);
             p->feature_flags = 0x1u; // bit 0: bounce-buffer Map/Unmap supported
             p->reserved = 0;
             std::memset(p->backend_name, 0, sizeof(p->backend_name));
             const char* name = backend ? backend->backendName() : "unavailable";
-            std::strncpy(p->backend_name, name, sizeof(p->backend_name) - 1);
+            const size_t name_len = std::strlen(name);
+            const size_t copy_len = name_len < (sizeof(p->backend_name) - 1) ? name_len : (sizeof(p->backend_name) - 1);
+            std::memcpy(p->backend_name, name, copy_len);
             hdr->hresult = backend ? S_OK : E_FAIL;
             return hdr->hresult;
         }
@@ -149,11 +153,11 @@ UMESHU_DXVK_EXPORT int32_t umeshu_dxvk_native_dispatch(void* params) {
     return umeshu::dxvk_native::dispatchImpl(params);
 }
 
-WINE_UNIX_EXPORT const wine_unixlib_entry_t __wine_unix_call_funcs[] = {
+extern const wine_unixlib_entry_t __wine_unix_call_funcs[] = {
     umeshu::dxvk_native::wineUnixDispatch,
 };
 
-WINE_UNIX_EXPORT const wine_unixlib_entry_t __wine_unix_call_wow64_funcs[] = {
+extern const wine_unixlib_entry_t __wine_unix_call_wow64_funcs[] = {
     umeshu::dxvk_native::wineUnixDispatch,
 };
 

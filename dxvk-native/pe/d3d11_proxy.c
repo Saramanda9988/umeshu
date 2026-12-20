@@ -970,7 +970,9 @@ static HRESULT UMESHU_STDCALL dev_create_input_layout(
     if (!arr) return E_OUTOFMEMORY;
     for (UINT i = 0; i < numElems; i++) {
         if (pElems[i].SemanticName) {
-            strncpy(arr[i].semantic_name, pElems[i].SemanticName, sizeof(arr[i].semantic_name) - 1);
+            size_t slen = strlen(pElems[i].SemanticName);
+            if (slen >= sizeof(arr[i].semantic_name)) slen = sizeof(arr[i].semantic_name) - 1;
+            memcpy(arr[i].semantic_name, pElems[i].SemanticName, slen);
         }
         arr[i].semantic_index = pElems[i].SemanticIndex;
         arr[i].format = pElems[i].Format;
