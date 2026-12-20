@@ -14,7 +14,8 @@ jobs:
       - run: rustup update stable && rustup default stable && rustup component add clippy
       - run: python3 tools/verify.py host
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: failure()
         with:
           name: harness-${{ matrix.os }}
           path: target/harness/
+          retention-days: 3

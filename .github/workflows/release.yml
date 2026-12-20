@@ -197,6 +197,7 @@ jobs:
             target/pe-probe/pe_probe_x86.exe
             target/pe-probe/pe_probe_x64.exe
           if-no-files-found: error
+          retention-days: 1
 
       - name: Build and verify x86/x64 GDI probes
         run: python3 tools/build_android.py gdi-probes --out-dir target/gdi-probe
@@ -209,6 +210,7 @@ jobs:
             target/gdi-probe/gdi_probe_x86.exe
             target/gdi-probe/gdi_probe_x64.exe
           if-no-files-found: error
+          retention-days: 1
 
       - name: Fetch pinned cnc-ddraw source and build x86 DirectDraw DLL
         run: |
@@ -222,6 +224,7 @@ jobs:
           name: umeshu-cnc-ddraw
           path: target/cnc-ddraw/ddraw.dll
           if-no-files-found: error
+          retention-days: 1
 
   dxvk-pe:
     name: Build DXVK DLLs (${{ matrix.arch }})
@@ -266,6 +269,7 @@ jobs:
           name: umeshu-dxvk-${{ matrix.arch }}
           path: target/dxvk/${{ matrix.arch }}/*.dll
           if-no-files-found: error
+          retention-days: 1
 
   turnip-arm64:
     name: Build Mesa Turnip Vulkan driver (arm64-v8a)
@@ -314,6 +318,7 @@ jobs:
           name: umeshu-turnip-arm64
           path: target/turnip/libvulkan_freedreno.so
           if-no-files-found: error
+          retention-days: 1
 
   rust-host-arm64:
     name: Build umeshu-host (arm64-v8a)
@@ -370,6 +375,7 @@ jobs:
             android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_media.so
             android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_sync.so
           if-no-files-found: error
+          retention-days: 1
 
   desktop-backend:
     name: Build desktop backend (${{ matrix.target }})
@@ -416,6 +422,7 @@ jobs:
           name: umeshu-desktop-${{ matrix.target }}
           path: target/desktop-release/*.tar.gz
           if-no-files-found: error
+          retention-days: 1
 
   fex-pe-arm64:
     name: Build FEX PE DLLs (WoW64 & ARM64EC)
@@ -494,6 +501,7 @@ jobs:
             target/android-artifacts/fex/libwow64fex.dll
             target/android-artifacts/fex/libarm64ecfex.dll
           if-no-files-found: error
+          retention-days: 1
 
   wine-android-arm64:
     name: Build Android Bionic Wine (arm64-v8a)
@@ -675,6 +683,7 @@ jobs:
             target/android-artifacts/wine/jniLibs/arm64-v8a/*.so
             target/android-artifacts/wine/wine-android-arm64-v8a.tar.xz
           if-no-files-found: error
+          retention-days: 1
 
   wine-prefix-template:
     name: Prebuild Android ARM64 Wine prefix template
@@ -831,6 +840,7 @@ jobs:
           name: umeshu-prefix-template
           path: target/prefix-template/prefix-template.tar.xz
           if-no-files-found: error
+          retention-days: 1
 
   android-packages:
     name: Build Android AARs, Maven repo, plugin APK and mobile APK (arm64-v8a)
@@ -1100,6 +1110,7 @@ jobs:
           name: umeshu-maven-repo
           path: android/build/maven-repo
           if-no-files-found: error
+          retention-days: 1
 
       - name: Upload all-in-one runtime AAR (arm64-v8a)
         uses: actions/upload-artifact@v4
@@ -1110,6 +1121,7 @@ jobs:
             android/umeshu/build/outputs/aar/umeshu-release.aar
             target/runtime-bundle/umeshu-runtime-bundle.json
           if-no-files-found: error
+          retention-days: 1
 
       - name: Upload plugin APKs (arm64-v8a)
         uses: actions/upload-artifact@v4
@@ -1120,6 +1132,7 @@ jobs:
             apps/plugin-android/build/outputs/apk/release/plugin-android-release-unsigned.apk
             target/plugin-apk-contents.txt
           if-no-files-found: error
+          retention-days: 1
 
       - name: Upload mobile APKs (arm64-v8a)
         uses: actions/upload-artifact@v4
@@ -1130,6 +1143,7 @@ jobs:
             apps/mobile/build/outputs/apk/release/mobile-release-unsigned.apk
             target/apk-contents.txt
           if-no-files-found: error
+          retention-days: 1
 
   publish-release:
     name: Publish GitHub Release (${{ needs.prepare.outputs.release_title }})
@@ -1315,3 +1329,64 @@ jobs:
             fi
             gh "${ARGS[@]}"
           fi
+
+  cleanup-artifacts:
+    name: Delete temporary workflow artifacts
+    runs-on: ubuntu-24.04
+    needs:
+      - prepare
+      - pe-probes
+      - dxvk-pe
+      - turnip-arm64
+      - rust-host-arm64
+      - desktop-backend
+      - fex-pe-arm64
+      - wine-android-arm64
+      - wine-prefix-template
+      - android-packages
+      - publish-release
+    if: always()
+    permissions:
+      actions: write
+    steps:
+      - name: Delete artifacts uploaded by this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          KEEP_DELIVERABLES: ${{ needs.prepare.outputs.publish_release != 'true' || needs.publish-release.result != 'success' }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+
+          repo = os.environ["REPO"]
+          run_id = os.environ["RUN_ID"]
+          keep_deliverables = os.environ["KEEP_DELIVERABLES"].lower() == "true"
+          deliverables = {
+              "umeshu-maven-repo",
+              "umeshu-aar-arm64-v8a",
+              "umeshu-plugin-apk-arm64-v8a",
+              "umeshu-mobile-arm64-v8a",
+              "umeshu-desktop-linux-x86_64",
+              "umeshu-desktop-macos-arm64",
+          }
+
+          resp = subprocess.check_output(
+              ["gh", "api", f"repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100"],
+              text=True,
+          )
+          artifacts = json.loads(resp).get("artifacts", [])
+          for art in artifacts:
+              name = art["name"]
+              art_id = art["id"]
+              if keep_deliverables and name in deliverables:
+                  print(f"Keeping deliverable artifact: {name} ({art_id})")
+                  continue
+              print(f"Deleting temporary artifact: {name} ({art_id})")
+              subprocess.run(
+                  ["gh", "api", "-X", "DELETE", f"repos/{repo}/actions/artifacts/{art_id}"],
+                  check=False,
+              )
+          PY
