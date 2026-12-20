@@ -386,7 +386,7 @@ class RuntimeComponentManager(
             readyForDxvkX86 = x86.isEmpty() && installed(DXVK_X86),
             readyForDxvkX64 = x64.isEmpty() && installed(DXVK_X64),
             readyForCncDdraw = x86.isEmpty() && installed(CNC_DDRAW),
-            readyForTurnip = installed(TURNIP) && installed(VK_LOADER),
+            readyForTurnip = installed(TURNIP) && installed(VK_LOADER) && staged.wineVulkanUnix != null,
             missingForX86 = x86,
             missingForX64 = x64,
             components = statuses.values.toList(),

@@ -760,6 +760,9 @@ test -s dlls/wineaaudio.drv/wineaaudio.so
 test -s dlls/dsound/dsound.so
 test -s dlls/winedmo/winedmo.so
 test -s dlls/winegstreamer/winegstreamer.so
+test -s dlls/winevulkan/aarch64-unix/winevulkan.so
+test -s dlls/winevulkan/aarch64-windows/winevulkan.dll
+test -s dlls/winevulkan/i386-windows/winevulkan.dll
 pe_file_alignment() {
     lfanew=$(od -An -t u4 -j 60 -N 4 "$1" | tr -d ' ')
     od -An -t u4 -j $((lfanew + 60)) -N 4 "$1" | tr -d ' '

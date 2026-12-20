@@ -27,7 +27,7 @@ Bionic 提供 Android 的 C 库和动态链接器。Wine 在独立 fork（`upstr
 - JNI 与图形桥接：`libumeshu_android_jni.so`、`libumeshu_vk_loader.so`、Mesa Turnip（`libvulkan_freedreno.so`）；
 - Wine Unix 侧及本机依赖：`libwine_unix.so`、`libwineserver.so`、`libwine_*.so`、FreeType 与裁剪版 FFmpeg。
 
-同时将 Wine PE、`libwow64fex.dll`、`libarm64ecfex.dll`、DXVK（x32 / x64，可选 ARM64EC）、`cnc-ddraw` 与 MIDI 音色库打包为 `assets/runtime/umeshu-runtime-bundle.zip`（附 `umeshu-runtime-bundle.json` 清单），首次查询状态或启动游戏时由 `RuntimeComponentManager` 按版本戳原子解压到应用私有目录，并保留按组件覆盖安装（如自定义 Turnip 驱动）的能力。
+同时将 Wine PE、`libwow64fex.dll`、`libarm64ecfex.dll`、DXVK（x32 / x64，可选 ARM64EC）、`cnc-ddraw` 与 MIDI 音色库打包为 `assets/runtime/umeshu-runtime-bundle.zip`（附 `umeshu-runtime-bundle.json` 清单），首次查询状态或启动游戏时由 `RuntimeComponentManager` 按版本戳原子解压到应用私有目录，并保留按组件覆盖安装（如自定义 Turnip 驱动）的能力。Wine 的 `aarch64-unix/winevulkan.so` 在发布构建中重命名为 `libwine_winevulkan.so`，与 `libumeshu_vk_loader.so`、`libvulkan_freedreno.so` 一起放入 APK 的 `jni/arm64-v8a`，由 Android 原生加载器提供 ARM64 执行环境。
 
 Android 以 ARM64 骁龙设备为目标，首批在多个品牌上覆盖骁龙 8 Gen 2 和 8 Gen 3，要求 Android 13（API 33）及以上。运行时探测并记录 SoC、GPU、系统 API 级别、内核页大小（支持 4 KiB / 16 KiB）、`/dev/kgsl-3d0` 可访问性、系统 Vulkan 与 Turnip 能力，按实际能力而非机型白名单选择后端。[Android Bionic 说明](https://android.googlesource.com/platform/bionic/+/refs/heads/main/README.md) · [FEX 构建说明](https://wiki.fex-emu.com/index.php/Development:ARM64EC)
 

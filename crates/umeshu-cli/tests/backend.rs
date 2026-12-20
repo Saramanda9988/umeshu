@@ -227,6 +227,7 @@ fn probe_respects_overrides_and_complete_component_sets() {
         "dxvk/arm64ec/d3d9.dll",
         "dxvk/arm64ec/d3d11.dll",
         "dxvk/arm64ec/dxgi.dll",
+        "libwine_winevulkan.so",
         "fex/libwow64fex.dll",
     ] {
         let path = g.root.join("assets").join(file);
@@ -239,6 +240,7 @@ fn probe_respects_overrides_and_complete_component_sets() {
     assert_eq!(a["dxvk_x86"], true);
     assert_eq!(a["dxvk_x64"], true);
     assert_eq!(a["dxvk_arm64ec"], true);
+    assert_eq!(a["wine_vulkan"], true);
     assert_eq!(a["fex_wow64"], true);
     assert_eq!(a["fex_arm64ec"], false);
     assert!(c["page_size"].as_u64().unwrap().is_power_of_two());

@@ -117,6 +117,7 @@ internal class StagedRuntime(
     }
     val wine = launcher("wine", "libwine_unix.so", "libwine.so")
     val wineserver = launcher("wineserver", "libwineserver.so")
+    val wineVulkanUnix = File(nativeDir, "libwine_winevulkan.so").takeIf { it.isFile }
     val turnip = listOf(turnipDir, nativeDir).firstNotNullOfOrNull { dir ->
         listOf("libvulkan_freedreno.so", "libvulkan_turnip.so").map { File(dir, it) }.firstOrNull { it.isFile }
     }
@@ -185,6 +186,8 @@ object DeviceProbe {
             put("dxvkX64Staged", runCatching { staged.ensureDxvk("x64").keys.containsAll(StagedRuntime.DXVK_CORE_DLLS) }.getOrDefault(false))
             put("turnipStaged", staged.turnip != null)
             put("vkLoaderStaged", staged.vkLoader != null)
+            put("wineVulkanUnixStaged", staged.wineVulkanUnix != null)
+            put("nativeVulkanStackReady", staged.wineVulkanUnix != null && staged.vkLoader != null && staged.turnip != null)
         }
     }
 
@@ -223,6 +226,7 @@ object DeviceProbe {
             dxvkX86 = runCatching { staged.ensureDxvk("x86").keys.containsAll(StagedRuntime.DXVK_CORE_DLLS) }.getOrDefault(false),
             dxvkX64 = runCatching { staged.ensureDxvk("x64").keys.containsAll(StagedRuntime.DXVK_CORE_DLLS) }.getOrDefault(false),
             turnip = staged.turnip != null,
+            wineVulkan = staged.wineVulkanUnix != null,
             vkLoader = staged.vkLoader != null,
             fexWow64 = staged.find("libwow64fex.dll") != null,
             fexArm64ec = staged.find("libarm64ecfex.dll") != null,

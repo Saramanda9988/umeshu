@@ -137,6 +137,8 @@ impl Runtime {
                 .iter()
                 .all(|dll| has(&format!("dxvk/{arch}/{dll}.dll")))
         };
+        let wine_vulkan = has("wine/lib/wine/aarch64-unix/winevulkan.so")
+            || has("libwine_winevulkan.so");
         // SAFETY: sysconf takes a constant selector and has no pointer arguments.
         let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         DeviceCaps {
@@ -148,6 +150,7 @@ impl Runtime {
                 dxvk_x86: dxvk("x32"),
                 dxvk_x64: dxvk("x64"),
                 dxvk_arm64ec: dxvk("arm64ec"),
+                wine_vulkan,
                 fex_wow64: has("fex/libwow64fex.dll"),
                 fex_arm64ec: has("fex/libarm64ecfex.dll"),
                 ..Default::default()

@@ -198,12 +198,15 @@ fn resolve_turnip(pref: TriState, caps: &DeviceCaps, warnings: &mut Vec<String>)
         return false;
     }
 
-    let turnip_ready = caps.available_components.turnip && caps.available_components.vk_loader;
+    let turnip_ready = caps.available_components.turnip
+        && caps.available_components.wine_vulkan
+        && caps.available_components.vk_loader;
     match pref {
         TriState::On => {
             if !turnip_ready {
                 warnings.push(
-                    "turnip=on requested, but turnip driver or vk_loader is not staged".to_string(),
+                    "turnip=on requested, but native winevulkan, Turnip, or vk_loader is not staged"
+                        .to_string(),
                 );
             }
             true

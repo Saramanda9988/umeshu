@@ -86,6 +86,8 @@ pub struct AvailableComponents {
     pub dxvk_arm64ec: bool,
     /// 是否已暂存 Mesa Turnip Vulkan ICD。
     pub turnip: bool,
+    /// 是否已暂存 ARM64 原生 Wine Vulkan Unix 实现。
+    pub wine_vulkan: bool,
     /// 是否已暂存 `libumeshu_vk_loader.so`。
     pub vk_loader: bool,
     /// 是否已暂存 32 位 FEX WoW64 翻译器（`libwow64fex.dll`）。
@@ -769,6 +771,7 @@ mod tests {
                 dxvk_x64: true,
                 dxvk_arm64ec: false,
                 turnip: true,
+                wine_vulkan: true,
                 vk_loader: true,
                 fex_wow64: true,
                 fex_arm64ec: true,
@@ -1080,6 +1083,16 @@ mod tests {
             p_forced.env.get("TU_DEBUG").map(String::as_str),
             Some("sysmem")
         );
+
+        let mut no_wine_vulkan_caps = android_caps();
+        no_wine_vulkan_caps.available_components.wine_vulkan = false;
+        let p_auto_without_native_winevulkan = plan(
+            &facts,
+            &GameSettings::default(),
+            &no_wine_vulkan_caps,
+        )
+        .unwrap();
+        assert!(!p_auto_without_native_winevulkan.use_turnip);
         assert_eq!(
             p_forced.env.get("UMESHU_TARGET_FPS").map(String::as_str),
             Some("0")

@@ -338,6 +338,7 @@ data class AvailableComponents(
     val dxvkX86: Boolean = false,
     val dxvkX64: Boolean = false,
     val turnip: Boolean = false,
+    val wineVulkan: Boolean = false,
     val vkLoader: Boolean = false,
     val fexWow64: Boolean = false,
     val fexArm64ec: Boolean = false,
@@ -350,6 +351,7 @@ data class AvailableComponents(
             dxvkX86 = obj.optBoolean("dxvk_x86", false),
             dxvkX64 = obj.optBoolean("dxvk_x64", false),
             turnip = obj.optBoolean("turnip", false),
+            wineVulkan = obj.optBoolean("wine_vulkan", false),
             vkLoader = obj.optBoolean("vk_loader", false),
             fexWow64 = obj.optBoolean("fex_wow64", false),
             fexArm64ec = obj.optBoolean("fex_arm64ec", false),
@@ -365,6 +367,7 @@ data class AvailableComponents(
         .put("dxvk_x86", dxvkX86)
         .put("dxvk_x64", dxvkX64)
         .put("turnip", turnip)
+        .put("wine_vulkan", wineVulkan)
         .put("vk_loader", vkLoader)
         .put("fex_wow64", fexWow64)
         .put("fex_arm64ec", fexArm64ec)

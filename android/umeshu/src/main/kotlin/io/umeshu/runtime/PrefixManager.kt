@@ -33,6 +33,11 @@ internal class PrefixManager(
         socketPath: String? = null,
     ): Map<String, String> {
         val runtime = staged
+        if (plan.surfaceBackend == SurfaceBackend.VULKAN) {
+            check(runtime.wineVulkanUnix != null) {
+                "Stage the ARM64 native Wine Vulkan Unix library as libwine_winevulkan.so"
+            }
+        }
         val modules = File(runtime.wineDir, "lib/wine")
         val dllPath = listOfNotNull(
             runtime.fexDir,
@@ -56,12 +61,14 @@ internal class PrefixManager(
             put("HOME", config.homeDir.path)
 
             if (plan.useTurnip) {
-                val turnip = runtime.turnip
-                val vkLoader = runtime.vkLoader
-                if (turnip != null && vkLoader != null) {
-                    put("UMESHU_VULKAN_LIBRARY", vkLoader.path)
-                    put("UMESHU_VULKAN_DRIVER", turnip.path)
+                val turnip = checkNotNull(runtime.turnip) {
+                    "Turnip was selected but libvulkan_freedreno.so is missing"
                 }
+                val vkLoader = checkNotNull(runtime.vkLoader) {
+                    "Turnip was selected but libumeshu_vk_loader.so is missing"
+                }
+                put("UMESHU_VULKAN_LIBRARY", vkLoader.path)
+                put("UMESHU_VULKAN_DRIVER", turnip.path)
             }
 
             for ((key, relPath) in plan.prefixEnvPaths) {
