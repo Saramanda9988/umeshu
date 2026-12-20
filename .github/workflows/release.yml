@@ -1439,16 +1439,20 @@ jobs:
       - wine-prefix-template
       - android-packages
       - publish-release
-    if: always()
+    if: >-
+      ${{ cancelled()
+      || needs.publish-release.result == 'success'
+      || (needs.prepare.outputs.publish_release != 'true'
+      && needs.android-packages.result == 'success'
+      && needs.desktop-backend.result == 'success') }}
     permissions:
       actions: write
     steps:
-      - name: Delete run-scoped handoff caches (unless keeping for failed-job rerun)
+      - name: Delete run-scoped handoff caches
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
-          SHOULD_CLEANUP: ${{ cancelled() || needs.publish-release.result == 'success' || (needs.prepare.outputs.publish_release != 'true' && needs.android-packages.result == 'success' && needs.desktop-backend.result == 'success') }}
         run: |
           python3 - <<'PY'
           import json
@@ -1457,12 +1461,7 @@ jobs:
 
           repo = os.environ["REPO"]
           run_id = os.environ["RUN_ID"]
-          should_cleanup = os.environ["SHOULD_CLEANUP"].lower() == "true"
           prefix = f"handoff-{run_id}-"
-
-          if not should_cleanup:
-              print(f"Preserving {prefix}* caches so 'Re-run failed jobs' can reuse upstream outputs.")
-              raise SystemExit(0)
 
           resp = subprocess.check_output(
               ["gh", "api", f"repos/{repo}/actions/caches?key={prefix}&per_page=100"],
