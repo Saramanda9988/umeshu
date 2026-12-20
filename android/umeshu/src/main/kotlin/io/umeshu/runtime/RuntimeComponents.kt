@@ -22,6 +22,7 @@ enum class RuntimeComponentKind(val id: String, val requiredForBasicLaunch: Bool
     FEX_WOW64("fex-wow64", false),
     FEX_ARM64EC("fex-arm64ec", false),
     DXVK_X86("dxvk-x86", false),
+    DXVK_X86_NATIVE("dxvk-x86-native", false),
     DXVK_X64("dxvk-x64", false),
     CNC_DDRAW("cnc-ddraw", false),
     TURNIP("turnip", false),
@@ -142,6 +143,7 @@ class RuntimeComponentManager(
         WINE_PE -> config.wineDir
         FEX_WOW64, FEX_ARM64EC -> config.fexDir
         DXVK_X86 -> File(config.runtimeDir, "dxvk/x32")
+        DXVK_X86_NATIVE -> File(config.runtimeDir, "dxvk/x32-native")
         DXVK_X64 -> File(config.runtimeDir, "dxvk/x64")
         CNC_DDRAW -> config.runtimeDir
         TURNIP -> config.turnipDir
@@ -173,6 +175,7 @@ class RuntimeComponentManager(
     private fun payload(kind: RuntimeComponentKind, dir: File): File? = when (kind) {
         WINE_PE -> File(dir, "lib/wine/aarch64-windows/ntdll.dll").takeIf { it.isFile }?.let { dir }
         DXVK_X86, DXVK_X64 -> dir.takeIf { StagedRuntime.DXVK_CORE_DLLS.all { name -> File(dir, name).isFile } }
+        DXVK_X86_NATIVE -> dir.takeIf { StagedRuntime.DXVK_NATIVE_PROXY_DLLS.all { name -> File(dir, name).isFile } }
         MIDI_SOUNDFONT -> listOf(primaryName(kind), "2.312/FluidR3Mono_GM.sf3", "FluidR3Mono_GM.sf3")
             .map { File(dir, it) }.find { it.isFile }
             ?: dir.walkTopDown().onEnter { !Files.isSymbolicLink(it.toPath()) }
@@ -325,6 +328,10 @@ class RuntimeComponentManager(
                     if (dxvkX32.isNotEmpty()) {
                         writeBundledStamp(DXVK_X86, root(DXVK_X86), components.optNullableString(DXVK_X86.id) ?: bundleVersion, dxvkX32)
                     }
+                    val dxvkX32Native = runtimeFiles.filter { it.startsWith("dxvk/x32-native/") }.map { it.removePrefix("dxvk/x32-native/") }
+                    if (dxvkX32Native.isNotEmpty()) {
+                        writeBundledStamp(DXVK_X86_NATIVE, root(DXVK_X86_NATIVE), components.optNullableString(DXVK_X86_NATIVE.id) ?: bundleVersion, dxvkX32Native)
+                    }
                     val dxvkX64 = runtimeFiles.filter { it.startsWith("dxvk/x64/") }.map { it.removePrefix("dxvk/x64/") }
                     if (dxvkX64.isNotEmpty()) {
                         writeBundledStamp(DXVK_X64, root(DXVK_X64), components.optNullableString(DXVK_X64.id) ?: bundleVersion, dxvkX64)
@@ -363,6 +370,7 @@ class RuntimeComponentManager(
                 CNC_DDRAW -> staged.findCncDdraw()
                 TURNIP -> staged.turnip
                 FEX_WOW64, FEX_ARM64EC -> staged.find(primaryName(kind))
+                DXVK_X86_NATIVE -> payload(kind, dir)?.takeIf { staged.dxvkNativeUnix != null && staged.dxvkNativeCorePresent && staged.dxvkNativeBridgePe != null }
                 else -> payload(kind, dir)
             }
             val meta = file?.let {
@@ -472,7 +480,7 @@ class RuntimeComponentManager(
         require(kind != WINE_UNIX && kind != VK_LOADER) { "${kind.id} is packaged with the APK" }
         val dir = root(kind)
         val base = when (kind) {
-            DXVK_X86, DXVK_X64, MIDI_SOUNDFONT -> config.runtimeDir
+            DXVK_X86, DXVK_X86_NATIVE, DXVK_X64, MIDI_SOUNDFONT -> config.runtimeDir
             else -> dir
         }
         require(!Files.isSymbolicLink(base.toPath()) && !Files.isSymbolicLink(dir.toPath()))
@@ -613,6 +621,7 @@ class RuntimeComponentManager(
                         .filter { it.name.equals(primaryName(kind), ignoreCase = kind == CNC_DDRAW) }
                         .mapTo(names) { it.relativeTo(root).path }
                     DXVK_X86, DXVK_X64 -> names.addAll(StagedRuntime.DXVK_DLLS)
+                    DXVK_X86_NATIVE -> names.addAll(StagedRuntime.DXVK_NATIVE_PROXY_DLLS)
                     MIDI_SOUNDFONT -> names.addAll(listOf(primaryName(kind), "COPYING.txt", "2.312/FluidR3Mono_GM.sf3", "FluidR3Mono_GM.sf3"))
                     TURNIP -> names.addAll(listOf(primaryName(kind), "libvulkan_turnip.so"))
                     WINE_PE -> {

@@ -212,6 +212,17 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+      - name: Build and verify x86 DXVK D3D11 probe
+        run: python3 tools/build_android.py dxvk-probes --out-dir target/dxvk-probe
+
+      - name: Upload DXVK D3D11 probe
+        uses: actions/upload-artifact@v4
+        with:
+          name: umeshu-dxvk-probes
+          path: target/dxvk-probe/dxvk_probe_d3d11.exe
+          if-no-files-found: error
+          retention-days: 1
+
       - name: Fetch pinned cnc-ddraw source and build x86 DirectDraw DLL
         run: |
           python3 tools/upstream.py fetch --component cnc-ddraw
@@ -268,6 +279,51 @@ jobs:
         with:
           name: umeshu-dxvk-${{ matrix.arch }}
           path: target/dxvk/${{ matrix.arch }}/*.dll
+          if-no-files-found: error
+          retention-days: 1
+
+  dxvk-native-arm64:
+    name: Build ARM64 native DXVK backend and x86 PE proxies
+    needs: [prepare]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache ARM64 native DXVK artifacts
+        id: dxvk-native-cache
+        uses: actions/cache@v4
+        with:
+          path: target/dxvk-native-dist
+          key: dxvk-native-v1-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.dxvk_rev }}-${{ hashFiles('upstream/dxvk/patches/**', 'dxvk-native/**') }}
+
+      - name: Install Meson, glslang and i686 MinGW cross compiler
+        if: steps.dxvk-native-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            meson ninja-build pkg-config glslang-tools gcc-mingw-w64-i686 make
+
+      - name: Install Android NDK ${{ env.ANDROID_NDK_VERSION }}
+        if: steps.dxvk-native-cache.outputs.cache-hit != 'true'
+        run: |
+          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/sdkmanager"
+          (yes || true) | "${SDKMANAGER}" --licenses >/dev/null || true
+          "${SDKMANAGER}" "ndk;${ANDROID_NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}" >> "${GITHUB_ENV}"
+
+      - name: Fetch pinned DXVK source and build ARM64 native backend + x86 proxies
+        if: steps.dxvk-native-cache.outputs.cache-hit != 'true'
+        run: |
+          python3 tools/upstream.py fetch --component dxvk
+          python3 tools/upstream.py verify-pins
+          python3 tools/build_android.py dxvk-native --out-dir target/dxvk-native-dist
+          ls -lh target/dxvk-native-dist/arm64-v8a target/dxvk-native-dist/x32-native target/dxvk-native-dist/i386-windows
+
+      - name: Upload ARM64 native DXVK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: umeshu-dxvk-native-arm64
+          path: target/dxvk-native-dist
           if-no-files-found: error
           retention-days: 1
 
@@ -846,8 +902,8 @@ jobs:
   android-packages:
     name: Build Android AARs, Maven repo, plugin APK and mobile APK (arm64-v8a)
     runs-on: ubuntu-24.04
-    needs: [prepare, pe-probes, dxvk-pe, turnip-arm64, rust-host-arm64, fex-pe-arm64, wine-android-arm64, wine-prefix-template]
-    if: ${{ !failure() && !cancelled() && needs.prepare.result == 'success' && needs.pe-probes.result == 'success' && needs.dxvk-pe.result == 'success' && needs.turnip-arm64.result == 'success' && needs.rust-host-arm64.result == 'success' && needs.wine-prefix-template.result == 'success' }}
+    needs: [prepare, pe-probes, dxvk-pe, dxvk-native-arm64, turnip-arm64, rust-host-arm64, fex-pe-arm64, wine-android-arm64, wine-prefix-template]
+    if: ${{ !failure() && !cancelled() && needs.prepare.result == 'success' && needs.pe-probes.result == 'success' && needs.dxvk-pe.result == 'success' && needs.dxvk-native-arm64.result == 'success' && needs.turnip-arm64.result == 'success' && needs.rust-host-arm64.result == 'success' && needs.wine-prefix-template.result == 'success' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -883,6 +939,12 @@ jobs:
           name: umeshu-gdi-probes
           path: target/gdi-probe
 
+      - name: Download DXVK D3D11 probe
+        uses: actions/download-artifact@v4
+        with:
+          name: umeshu-dxvk-probes
+          path: target/dxvk-probe
+
       - name: Download cnc-ddraw
         uses: actions/download-artifact@v4
         with:
@@ -900,6 +962,25 @@ jobs:
         with:
           name: umeshu-dxvk-x64
           path: target/dxvk/x64
+
+      - name: Download ARM64 native DXVK artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: umeshu-dxvk-native-arm64
+          path: target/dxvk-native-dist
+
+      - name: Stage ARM64 native DXVK libraries and x86 proxies
+        run: |
+          mkdir -p android/umeshu/src/main/jniLibs/arm64-v8a target/dxvk/x32-native target/dxvk/i386-windows
+          cp target/dxvk-native-dist/arm64-v8a/libdxvk_dxgi.so \
+             target/dxvk-native-dist/arm64-v8a/libdxvk_d3d11.so \
+             target/dxvk-native-dist/arm64-v8a/libwine_dxvk_native.so \
+             android/umeshu/src/main/jniLibs/arm64-v8a/
+          cp target/dxvk-native-dist/x32-native/dxgi.dll \
+             target/dxvk-native-dist/x32-native/d3d11.dll \
+             target/dxvk/x32-native/
+          cp target/dxvk-native-dist/i386-windows/dxvk_native.dll \
+             target/dxvk/i386-windows/
 
       - name: Download Turnip Vulkan driver (arm64-v8a)
         uses: actions/download-artifact@v4
@@ -1024,6 +1105,7 @@ jobs:
               "libumeshu_host.so", "libumeshu_audio.so", "libumeshu_midi.so",
               "libumeshu_media.so", "libumeshu_sync.so", "libumeshu_android_jni.so",
               "libumeshu_vk_loader.so", "libvulkan_freedreno.so",
+              "libdxvk_dxgi.so", "libdxvk_d3d11.so", "libwine_dxvk_native.so",
           }
           wine = {file.name for file in jni_dir.glob("*.so") if file.name not in native}
           if wine:
@@ -1053,6 +1135,11 @@ jobs:
           expected_bundle.update(
               f"runtime/dxvk/{arch}/{dll}.dll" for arch in ("x32", "x64") for dll in ("d3d9", "d3d11", "dxgi")
           )
+          expected_bundle.update({
+              "runtime/dxvk/x32-native/d3d11.dll",
+              "runtime/dxvk/x32-native/dxgi.dll",
+              "wine/lib/wine/i386-windows/dxvk_native.dll",
+          })
           if "wine-pe" in bundle_comps:
               expected_bundle.update({"wine/lib/wine/aarch64-windows/ntdll.dll", "wine/lib/wine/i386-windows/kernel32.dll"})
           if "prefix-template" in bundle_comps:
@@ -1071,6 +1158,7 @@ jobs:
 
           mobile_probes = {f"assets/probes/{probe}_{arch}.exe"
                            for probe in ("pe_probe", "gdi_probe") for arch in ("x86", "x64")}
+          mobile_probes.add("assets/probes/dxvk_probe_d3d11.exe")
           mobile_probes.add("lib/arm64-v8a/libumeshu_exec_probe.so")
 
           for app, report, extra in [("mobile", "apk-contents.txt", mobile_probes),

@@ -33,22 +33,25 @@ host-test: | $(OUT_DIR)
 		"$(OUT_DIR)/test_com_proxy_e2e.o" -lpthread -ldl -o "$(OUT_DIR)/test_com_proxy_e2e"
 	"$(OUT_DIR)/test_com_proxy_e2e"
 
+UNIX_LDFLAGS    ?= -pthread -ldl
+PE_X86_CFLAGS   ?= -std=c11 -Os -Wall -Wextra -Werror -D_WIN32_WINNT=0x0601
+
 unix-so: | $(OUT_DIR)
 	"$(CXX)" $(COMMON_CXXFLAGS) -fPIC -shared -fvisibility=hidden \
-		$(UNIX_SRCS) -ldl -lpthread -Wl,-soname,libwine_dxvk_native.so \
+		$(UNIX_SRCS) $(UNIX_LDFLAGS) -Wl,-soname,libwine_dxvk_native.so \
 		-o "$(OUT_DIR)/libwine_dxvk_native.so"
 
 pe-x86: | $(OUT_DIR)
-	"$(CC_X86)" -std=c11 -Os -Wall -Wextra -Werror -Iinclude -shared \
+	"$(CC_X86)" $(PE_X86_CFLAGS) -Iinclude -shared \
 		pe/dxvk_native_bridge.c pe/dxvk_native_bridge.def \
 		-Wl,--enable-stdcall-fixup -Wl,--kill-at -Wl,--file-alignment,0x200 \
 		-o "$(OUT_DIR)/dxvk_native.dll" -lkernel32
 	python3 pe/stamp_wine_builtin.py "$(OUT_DIR)/dxvk_native.dll"
-	"$(CC_X86)" -std=c11 -Os -Wall -Wextra -Werror -Iinclude -Ipe -shared \
+	"$(CC_X86)" $(PE_X86_CFLAGS) -Iinclude -Ipe -shared \
 		pe/proxy_common.c pe/dxgi_proxy.c pe/dxgi.def \
 		-Wl,--enable-stdcall-fixup -Wl,--kill-at -Wl,--file-alignment,0x200 \
 		-o "$(OUT_DIR)/dxgi.dll" -lkernel32 -luser32
-	"$(CC_X86)" -std=c11 -Os -Wall -Wextra -Werror -Iinclude -Ipe -shared \
+	"$(CC_X86)" $(PE_X86_CFLAGS) -Iinclude -Ipe -shared \
 		pe/proxy_common.c pe/d3d11_proxy.c pe/d3d11.def \
 		-Wl,--enable-stdcall-fixup -Wl,--kill-at -Wl,--file-alignment,0x200 \
 		-o "$(OUT_DIR)/d3d11.dll" -lkernel32 -luser32

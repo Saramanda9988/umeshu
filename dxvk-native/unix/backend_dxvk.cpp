@@ -169,12 +169,12 @@ int wsiIsWindow(uint64_t hwnd) {
 
 /*
  * Surface creation hook:
- * On Android with Umeshu's Wine fork, libwine_wineandroid.so or libumeshu_vk_loader.so
- * can expose `umeshu_dxvk_create_vulkan_surface(hwnd, pfnGetInstanceProcAddr, instance, outSurface)`.
- * When present in the process, we delegate directly to it so DXVK presents into
- * Umeshu's ANativeWindow / ASurfaceControl chain.
+ * On Android, libumeshu_vk_loader.so exports
+ * `umeshu_dxvk_create_vulkan_surface(hwnd, width, height, pfnGetInstanceProcAddr, instance, outSurface)`
+ * which wraps an AHardwareBuffer-backed ANativeWindow connected to UMESHU_HOST_SOCKET
+ * (or headless when unset) into a VkSurfaceKHR for both Turnip and system Vulkan.
  */
-using PfnUmeshuCreateSurface = int32_t (*)(uint64_t, void*, void*, uint64_t*);
+using PfnUmeshuCreateSurface = int32_t (*)(uint64_t, uint32_t, uint32_t, void*, void*, uint64_t*);
 
 int32_t wsiCreateSurface(
     uint64_t hwnd,
@@ -189,16 +189,25 @@ int32_t wsiCreateSurface(
         void* sym = dlsym(RTLD_DEFAULT, "umeshu_dxvk_create_vulkan_surface");
         if (!sym) {
             if (const char* vk_lib = std::getenv("UMESHU_VULKAN_LIBRARY")) {
-                if (void* h = dlopen(vk_lib, RTLD_LAZY | RTLD_NOLOAD)) {
-                    sym = dlsym(h, "umeshu_dxvk_create_vulkan_surface");
+                if (vk_lib[0] != '\0') {
+                    if (void* h = dlopen(vk_lib, RTLD_LAZY)) {
+                        sym = dlsym(h, "umeshu_dxvk_create_vulkan_surface");
+                    }
                 }
+            }
+        }
+        if (!sym) {
+            if (void* h = dlopen("libumeshu_vk_loader.so", RTLD_LAZY)) {
+                sym = dlsym(h, "umeshu_dxvk_create_vulkan_surface");
             }
         }
         return reinterpret_cast<PfnUmeshuCreateSurface>(sym);
     }();
 
     if (fn) {
-        return fn(hwnd, pfn_vk_get_instance_proc_addr, vk_instance, out_vk_surface);
+        uint32_t w = 1280u, h = 720u;
+        wsiGetWindowSize(hwnd, &w, &h);
+        return fn(hwnd, w, h, pfn_vk_get_instance_proc_addr, vk_instance, out_vk_surface);
     }
     return -1000000000; // VK_ERROR_SURFACE_LOST_KHR
 }

@@ -424,6 +424,8 @@ def dxvk_native(args):
         if subprocess.run(sub_cmd).returncode != 0:
             subprocess.run(["git", "-C", str(src), "submodule", "update", "--init", "--recursive"], check=True)
 
+        pc_dir = scratch_dir / "pkgconfig"
+        pc_dir.mkdir()
         cross_file = scratch_dir / "cross-android-aarch64.txt"
         cross_file.write_text(
             "[binaries]\n"
@@ -432,7 +434,8 @@ def dxvk_native(args):
             f"ar = {meson_quote(ar)}\n"
             f"strip = {meson_quote(strip)}\n\n"
             "[properties]\n"
-            "needs_exe_wrapper = true\n\n"
+            "needs_exe_wrapper = true\n"
+            f"pkg_config_libdir = {meson_quote(pc_dir)}\n\n"
             "[host_machine]\n"
             "system = 'android'\n"
             "cpu_family = 'aarch64'\n"
@@ -468,14 +471,20 @@ def dxvk_native(args):
         )
         subprocess.run([ninja, "-C", str(build_dir), "install"], check=True)
 
+        def check_android_so(path):
+            hdr = subprocess.run([str(readelf), "-h", str(path)], capture_output=True, text=True, check=True)
+            if "AArch64" not in hdr.stdout:
+                raise RuntimeError(f"{path.name} is not an AArch64 ELF binary")
+            dyn = subprocess.run([str(readelf), "-d", str(path)], capture_output=True, text=True, check=True)
+            if "libc++_shared.so" in dyn.stdout:
+                raise RuntimeError(f"{path.name} unexpectedly depends on libc++_shared.so")
+
         unix_out = args.out_dir / "arm64-v8a"
         for libname in ("libdxvk_dxgi.so", "libdxvk_d3d11.so"):
             so = next((p for p in install_dir.rglob(libname) if p.is_file()), None)
             if not so:
                 raise RuntimeError(f"Native ARM64 DXVK build did not produce {libname}")
-            hdr = subprocess.run([str(readelf), "-h", str(so)], capture_output=True, text=True, check=True)
-            if "AArch64" not in hdr.stdout:
-                raise RuntimeError(f"{so.name} is not an AArch64 ELF binary")
+            check_android_so(so)
             stage_file(so, unix_out / libname)
 
         # Build libwine_dxvk_native.so (ARM64 Unix dispatch + handle table + Wine thunk)
@@ -483,15 +492,15 @@ def dxvk_native(args):
         subprocess.run(
             [
                 "make", "-C", str(ROOT / "dxvk-native"),
-                f"CXX={cxx}", f"OUT_DIR={bridge_out}", "unix-so",
+                f"CXX={cxx}", f"OUT_DIR={bridge_out}",
+                "UNIX_LDFLAGS=-static-libstdc++ -ldl",
+                "unix-so",
             ],
             check=True,
         )
         bridge_so = bridge_out / "libwine_dxvk_native.so"
         subprocess.run([str(strip), "--strip-unneeded", str(bridge_so)], check=True)
-        hdr = subprocess.run([str(readelf), "-h", str(bridge_so)], capture_output=True, text=True, check=True)
-        if "AArch64" not in hdr.stdout:
-            raise RuntimeError("libwine_dxvk_native.so is not an AArch64 ELF binary")
+        check_android_so(bridge_so)
         stage_file(bridge_so, unix_out / "libwine_dxvk_native.so")
 
         # Build x86 PE proxy DLLs + Wine builtin dxvk_native.dll

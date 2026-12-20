@@ -157,6 +157,19 @@ index d527d64..69f6afa 100644
  
    local:
      *;
+diff --git a/src/dxvk/meson.build b/src/dxvk/meson.build
+index 6b12f95..3759d28 100644
+--- a/src/dxvk/meson.build
++++ b/src/dxvk/meson.build
+@@ -98,7 +98,7 @@ if platform == 'windows'
+ endif
+ 
+ dxvk_extra_deps = [ dependency('threads') ]
+-if platform == 'linux'
++if platform == 'linux' or platform == 'android'
+   dxvk_extra_deps += [ cpp.find_library('dl', required: false) ]
+ endif
+ 
 diff --git a/src/vulkan/vulkan_loader.cpp b/src/vulkan/vulkan_loader.cpp
 index f9d1e98..daf3779 100644
 --- a/src/vulkan/vulkan_loader.cpp
@@ -207,7 +220,7 @@ index 1d88e2c..5fd71f3 100644
  wsi_deps = [ dep_displayinfo ]
 diff --git a/src/wsi/umeshu/wsi_platform_umeshu.cpp b/src/wsi/umeshu/wsi_platform_umeshu.cpp
 new file mode 100644
-index 0000000..7341d75
+index 0000000..4814b7c
 --- /dev/null
 +++ b/src/wsi/umeshu/wsi_platform_umeshu.cpp
 @@ -0,0 +1,217 @@
@@ -261,7 +274,7 @@ index 0000000..7341d75
 +        return std::vector<const char*>(exts, exts + count);
 +      }
 +#if defined(__ANDROID__)
-+      return { VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_ANDROID_SURFACE_EXTENSION_NAME };
++      return { VK_KHR_SURFACE_EXTENSION_NAME, "VK_KHR_android_surface" };
 +#else
 +      return { VK_KHR_SURFACE_EXTENSION_NAME };
 +#endif

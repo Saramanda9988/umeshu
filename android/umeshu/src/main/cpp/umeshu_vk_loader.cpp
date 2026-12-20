@@ -5,16 +5,20 @@
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 
+#include <android/hardware_buffer.h>
 #include <android/log.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cstdarg>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -24,6 +28,8 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+#include "umeshu_socket.h"
 
 namespace {
 
@@ -354,12 +360,15 @@ void refresh_target_fps_from_file(UmeshuSwapchain *sc, int64_t now_ns) {
 
 using PFN_ANativeWindowBuffer_getHardwareBuffer =
     struct AHardwareBuffer *(*)(UmeshuNativeWindowBuffer *anwb);
+using PFN_AHardwareBuffer_to_ANativeWindowBuffer =
+    UmeshuNativeWindowBuffer *(*)(const AHardwareBuffer *buffer);
 
 std::once_flag g_icd_once;
 void *g_icd_handle = nullptr;
 UmeshuHwVulkanDevice *g_hal_device = nullptr;
 PFN_vkGetInstanceProcAddr g_icd_gipa = nullptr;
 PFN_ANativeWindowBuffer_getHardwareBuffer g_anb_get_ahb = nullptr;
+PFN_AHardwareBuffer_to_ANativeWindowBuffer g_ahb_to_anb = nullptr;
 
 std::mutex g_state_mutex;
 std::unordered_map<VkInstance, InstanceState *> g_instances;
@@ -372,6 +381,8 @@ void init_icd() {
         if (void *nw = dlopen("libnativewindow.so", RTLD_NOW | RTLD_LOCAL)) {
             g_anb_get_ahb = reinterpret_cast<PFN_ANativeWindowBuffer_getHardwareBuffer>(
                 dlsym(nw, "ANativeWindowBuffer_getHardwareBuffer"));
+            g_ahb_to_anb = reinterpret_cast<PFN_AHardwareBuffer_to_ANativeWindowBuffer>(
+                dlsym(nw, "AHardwareBuffer_to_ANativeWindowBuffer"));
         }
 
         const char *env_path = std::getenv("UMESHU_VULKAN_DRIVER");
@@ -1619,6 +1630,512 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instan
     if (PFN_vkVoidFunction fn = lookup_device_shim(pName)) return fn;
 
     return g_icd_gipa ? g_icd_gipa(instance, pName) : nullptr;
+}
+
+}  // extern "C"
+
+namespace {
+
+int send_packet_with_fd(int sock, uint16_t kind, const void *payload, size_t size, int attach_fd) {
+    if (sock < 0 || !payload || !size || size != umeshu_sock_payload_size(kind)) return -EINVAL;
+    struct umeshu_packet_header hdr{
+        UMESHU_PROTOCOL_MAGIC,
+        UMESHU_PROTOCOL_VERSION,
+        kind,
+        static_cast<uint16_t>(attach_fd >= 0 ? 1u : 0u),
+        static_cast<uint32_t>(size),
+    };
+    unsigned char bytes[sizeof(hdr) + sizeof(struct umeshu_frame_present_payload)];
+    if (size > sizeof(bytes) - sizeof(hdr)) return -EINVAL;
+    std::memcpy(bytes, &hdr, sizeof(hdr));
+    std::memcpy(bytes + sizeof(hdr), payload, size);
+
+    const size_t total = sizeof(hdr) + size;
+    size_t sent = 0;
+    bool fd_sent = (attach_fd < 0);
+    const int64_t deadline = umeshu_sock_deadline(3000);
+    while (sent < total) {
+        struct iovec iov{bytes + sent, total - sent};
+        struct msghdr msg{};
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        union {
+            struct cmsghdr align;
+            char buf[CMSG_SPACE(sizeof(int))];
+        } ctrl{};
+        if (!fd_sent) {
+            msg.msg_control = ctrl.buf;
+            msg.msg_controllen = sizeof(ctrl.buf);
+            struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+            c->cmsg_level = SOL_SOCKET;
+            c->cmsg_type = SCM_RIGHTS;
+            c->cmsg_len = CMSG_LEN(sizeof(int));
+            std::memcpy(CMSG_DATA(c), &attach_fd, sizeof(int));
+        }
+        ssize_t n = sendmsg(sock, &msg, MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (n > 0) {
+            sent += static_cast<size_t>(n);
+            fd_sent = true;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        int rc = (n == 0) ? -EPIPE : -errno;
+        if (rc == -EAGAIN || rc == -EWOULDBLOCK) {
+            rc = umeshu_sock_wait(sock, POLLOUT, deadline);
+            if (rc > 0) continue;
+            if (!rc) rc = -ETIMEDOUT;
+        }
+        shutdown(sock, SHUT_RDWR);
+        return rc;
+    }
+    return 0;
+}
+
+struct UmeshuSocketWindowSlot {
+    AHardwareBuffer *ahb = nullptr;
+    UmeshuNativeWindowBuffer *anb = nullptr;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t stride = 0;
+    uint32_t registered_gen = 0;
+    bool dequeued = false;
+};
+
+struct UmeshuSocketNativeWindow {
+    UmeshuNativeWindow base{};
+    std::atomic<int32_t> refcount{1};
+    std::mutex mutex;
+    uint64_t hwnd = 0;
+    uint32_t width = 1280;
+    uint32_t height = 720;
+    int hal_format = kHalFormatRgba8888;
+    uint64_t usage =
+        kAhbUsageGpuSampledImage | kAhbUsageGpuFramebuffer |
+        kAhbUsageComposerOverlay | kAhbUsageCpuReadOften | kAhbUsageCpuWriteRarely;
+    uint32_t buffer_count = kMinSwapchainImages;
+    uint32_t next_slot = 0;
+    bool slots_dirty = true;
+    int sock_fd = -1;
+    struct umeshu_sock_reader reader{};
+    bool surface_active = false;
+    uint32_t surface_gen = 0;
+    std::vector<UmeshuSocketWindowSlot> slots;
+
+    void releaseSlotsLocked() {
+        for (auto &slot : slots) {
+            if (slot.ahb) {
+                AHardwareBuffer_release(slot.ahb);
+                slot.ahb = nullptr;
+            }
+            slot.anb = nullptr;
+            slot.dequeued = false;
+            slot.registered_gen = 0;
+        }
+        slots.clear();
+        next_slot = 0;
+        slots_dirty = true;
+    }
+
+    void closeSocketLocked() {
+        if (sock_fd >= 0) {
+            umeshu_sock_reader_reset_fds(&reader);
+            close(sock_fd);
+            sock_fd = -1;
+        }
+        surface_active = false;
+        surface_gen = 0;
+    }
+
+    void drainControlLocked(int timeout_ms) {
+        if (sock_fd < 0) return;
+        const int64_t deadline = umeshu_sock_deadline(timeout_ms);
+        for (int iter = 0; iter < 16; ++iter) {
+            int rc = umeshu_sock_receive(sock_fd, &reader, iter == 0 ? deadline : umeshu_sock_deadline(0));
+            if (rc == 0) break;
+            if (rc < 0) {
+                __android_log_print(ANDROID_LOG_WARN, kLogTag, "dxvk wsi host socket closed: rc=%d", rc);
+                closeSocketLocked();
+                break;
+            }
+            switch (reader.header.kind) {
+            case UMESHU_MSG_HANDSHAKE_ACK: {
+                struct umeshu_handshake_ack_payload ack{};
+                std::memcpy(&ack, reader.payload, sizeof(ack));
+                if (width == 0 && ack.display_width > 0) width = ack.display_width;
+                if (height == 0 && ack.display_height > 0) height = ack.display_height;
+                break;
+            }
+            case UMESHU_MSG_SURFACE_DELIVERED: {
+                struct umeshu_surface_delivered_payload d{};
+                std::memcpy(&d, reader.payload, sizeof(d));
+                surface_gen = d.surface_generation;
+                surface_active = true;
+                break;
+            }
+            case UMESHU_MSG_SURFACE_RELEASE: {
+                struct umeshu_surface_release_payload r{};
+                std::memcpy(&r, reader.payload, sizeof(r));
+                if (r.surface_generation == surface_gen) {
+                    surface_active = false;
+                }
+                break;
+            }
+            default:
+                break;
+            }
+            umeshu_sock_reader_reset_fds(&reader);
+        }
+    }
+
+    void connectHostLocked() {
+        const char *path = std::getenv("UMESHU_HOST_SOCKET");
+        if (!path || !path[0]) return;
+        int fd = umeshu_sock_connect(path);
+        if (fd < 0) {
+            __android_log_print(ANDROID_LOG_WARN, kLogTag,
+                                "dxvk wsi connect(%s) failed: %d (continuing headless)", path, fd);
+            return;
+        }
+        struct umeshu_handshake_payload hello{static_cast<uint32_t>(getpid()), UMESHU_ROLE_VULKAN_WSI};
+        if (umeshu_sock_send(fd, UMESHU_MSG_HANDSHAKE, &hello, sizeof(hello)) < 0) {
+            close(fd);
+            return;
+        }
+        sock_fd = fd;
+        std::memset(&reader, 0, sizeof(reader));
+        // Read HANDSHAKE_ACK and any immediately queued SURFACE_DELIVERED message.
+        drainControlLocked(200);
+        __android_log_print(ANDROID_LOG_INFO, kLogTag,
+                            "dxvk wsi connected to host socket: active=%d gen=%u size=%ux%u",
+                            surface_active ? 1 : 0, surface_gen, width, height);
+    }
+
+    bool ensureSlotsLocked() {
+        if (!slots_dirty && !slots.empty()) return true;
+        if (!g_ahb_to_anb) {
+            __android_log_print(ANDROID_LOG_ERROR, kLogTag,
+                                "AHardwareBuffer_to_ANativeWindowBuffer unavailable in libnativewindow.so");
+            return false;
+        }
+        releaseSlotsLocked();
+        const uint32_t w = std::max<uint32_t>(width, 1u);
+        const uint32_t h = std::max<uint32_t>(height, 1u);
+        const uint32_t count = std::clamp<uint32_t>(buffer_count, 2u, UMESHU_MAX_SWAPCHAIN_SLOTS);
+        slots.resize(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            AHardwareBuffer_Desc desc{};
+            desc.width = w;
+            desc.height = h;
+            desc.layers = 1;
+            desc.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+            desc.usage = usage | kAhbUsageGpuFramebuffer | kAhbUsageGpuSampledImage |
+                         kAhbUsageCpuReadOften | kAhbUsageCpuWriteRarely;
+            AHardwareBuffer *ahb = nullptr;
+            int rc = AHardwareBuffer_allocate(&desc, &ahb);
+            if (rc != 0 || !ahb) {
+                __android_log_print(ANDROID_LOG_ERROR, kLogTag,
+                                    "AHardwareBuffer_allocate(%ux%u) slot=%u failed: %d", w, h, i, rc);
+                releaseSlotsLocked();
+                return false;
+            }
+            AHardwareBuffer_Desc actual{};
+            AHardwareBuffer_describe(ahb, &actual);
+            UmeshuNativeWindowBuffer *anb = g_ahb_to_anb(ahb);
+            if (!anb || !anb->handle) {
+                AHardwareBuffer_release(ahb);
+                releaseSlotsLocked();
+                return false;
+            }
+            slots[i].ahb = ahb;
+            slots[i].anb = anb;
+            slots[i].width = actual.width;
+            slots[i].height = actual.height;
+            slots[i].stride = actual.stride ? actual.stride : actual.width;
+            slots[i].registered_gen = 0;
+            slots[i].dequeued = false;
+        }
+        slots_dirty = false;
+        return true;
+    }
+
+    bool registerSlotLocked(uint32_t idx) {
+        if (sock_fd < 0 || !surface_active || idx >= slots.size() || !slots[idx].ahb) return false;
+        if (slots[idx].registered_gen == surface_gen) return true;
+        int pair[2] = {-1, -1};
+        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) != 0) return false;
+        int send_rc = AHardwareBuffer_sendHandleToUnixSocket(slots[idx].ahb, pair[0]);
+        if (send_rc != 0) {
+            close(pair[0]);
+            close(pair[1]);
+            return false;
+        }
+        struct umeshu_buffer_register_payload reg{};
+        reg.window_id = hwnd ? hwnd : 1u;
+        reg.slot_index = idx;
+        reg.generation = surface_gen;
+        reg.width = slots[idx].width;
+        reg.height = slots[idx].height;
+        reg.stride_pixels = slots[idx].stride;
+        reg.ahb_format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+        int pkt_rc = send_packet_with_fd(sock_fd, UMESHU_MSG_BUFFER_REGISTER, &reg, sizeof(reg), pair[1]);
+        close(pair[0]);
+        close(pair[1]);
+        if (pkt_rc != 0) {
+            closeSocketLocked();
+            return false;
+        }
+        slots[idx].registered_gen = surface_gen;
+        return true;
+    }
+};
+
+void sock_win_inc_ref(UmeshuNativeBase *base) {
+    auto *w = reinterpret_cast<UmeshuSocketNativeWindow *>(base);
+    w->refcount.fetch_add(1, std::memory_order_relaxed);
+}
+
+void sock_win_dec_ref(UmeshuNativeBase *base) {
+    auto *w = reinterpret_cast<UmeshuSocketNativeWindow *>(base);
+    if (w->refcount.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        {
+            std::lock_guard<std::mutex> lock(w->mutex);
+            w->releaseSlotsLocked();
+            w->closeSocketLocked();
+        }
+        delete w;
+    }
+}
+
+int sock_win_set_swap_interval(UmeshuNativeWindow *, int) { return 0; }
+
+int sock_win_query(const UmeshuNativeWindow *win, int what, int *value) {
+    if (!win || !value) return -EINVAL;
+    auto *w = const_cast<UmeshuSocketNativeWindow *>(
+        reinterpret_cast<const UmeshuSocketNativeWindow *>(win));
+    std::lock_guard<std::mutex> lock(w->mutex);
+    switch (what) {
+    case kNwQueryWidth:
+    case kNwQueryDefaultWidth:
+        *value = static_cast<int>(w->width);
+        return 0;
+    case kNwQueryHeight:
+    case kNwQueryDefaultHeight:
+        *value = static_cast<int>(w->height);
+        return 0;
+    case kNwQueryMinUndequeuedBuffers:
+        *value = 1;
+        return 0;
+    case kNwQueryMaxBufferCount:
+        *value = static_cast<int>(UMESHU_MAX_SWAPCHAIN_SLOTS);
+        return 0;
+    default:
+        *value = 0;
+        return 0;
+    }
+}
+
+int sock_win_perform(UmeshuNativeWindow *win, int op, ...) {
+    if (!win) return -EINVAL;
+    auto *w = reinterpret_cast<UmeshuSocketNativeWindow *>(win);
+    std::lock_guard<std::mutex> lock(w->mutex);
+    va_list ap;
+    va_start(ap, op);
+    switch (op) {
+    case kNwPerformSetBuffersDimensions: {
+        int nw = va_arg(ap, int);
+        int nh = va_arg(ap, int);
+        if (nw > 0 && nh > 0 &&
+            (static_cast<uint32_t>(nw) != w->width || static_cast<uint32_t>(nh) != w->height)) {
+            w->width = static_cast<uint32_t>(nw);
+            w->height = static_cast<uint32_t>(nh);
+            w->slots_dirty = true;
+        }
+        break;
+    }
+    case kNwPerformSetBuffersFormat: {
+        int fmt = va_arg(ap, int);
+        if (fmt != w->hal_format) {
+            w->hal_format = fmt;
+            w->slots_dirty = true;
+        }
+        break;
+    }
+    case kNwPerformSetUsage: {
+        uint64_t u = static_cast<uint32_t>(va_arg(ap, int));
+        if (u != w->usage) {
+            w->usage = u;
+            w->slots_dirty = true;
+        }
+        break;
+    }
+    case kNwPerformSetUsage64: {
+        uint64_t u = va_arg(ap, uint64_t);
+        if (u != w->usage) {
+            w->usage = u;
+            w->slots_dirty = true;
+        }
+        break;
+    }
+    case kNwPerformSetBufferCount: {
+        size_t cnt = va_arg(ap, size_t);
+        uint32_t clamped = std::clamp<uint32_t>(static_cast<uint32_t>(cnt), 2u, UMESHU_MAX_SWAPCHAIN_SLOTS);
+        if (clamped != w->buffer_count) {
+            w->buffer_count = clamped;
+            w->slots_dirty = true;
+        }
+        break;
+    }
+    case kNwPerformApiDisconnect:
+        w->releaseSlotsLocked();
+        break;
+    default:
+        break;
+    }
+    va_end(ap);
+    return 0;
+}
+
+int sock_win_dequeue(UmeshuNativeWindow *win, UmeshuNativeWindowBuffer **out_buf, int *out_fence) {
+    if (!win || !out_buf || !out_fence) return -EINVAL;
+    auto *w = reinterpret_cast<UmeshuSocketNativeWindow *>(win);
+    std::lock_guard<std::mutex> lock(w->mutex);
+    if (!w->ensureSlotsLocked()) return -ENOMEM;
+    const uint32_t n = static_cast<uint32_t>(w->slots.size());
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t idx = (w->next_slot + i) % n;
+        if (!w->slots[idx].dequeued) {
+            w->slots[idx].dequeued = true;
+            w->next_slot = (idx + 1u) % n;
+            *out_buf = w->slots[idx].anb;
+            *out_fence = -1;
+            return 0;
+        }
+    }
+    return -EAGAIN;
+}
+
+int sock_win_cancel(UmeshuNativeWindow *win, UmeshuNativeWindowBuffer *buf, int fence_fd) {
+    if (fence_fd >= 0) close(fence_fd);
+    if (!win) return -EINVAL;
+    auto *w = reinterpret_cast<UmeshuSocketNativeWindow *>(win);
+    std::lock_guard<std::mutex> lock(w->mutex);
+    for (auto &slot : w->slots) {
+        if (slot.anb == buf) {
+            slot.dequeued = false;
+            return 0;
+        }
+    }
+    return 0;
+}
+
+int sock_win_queue(UmeshuNativeWindow *win, UmeshuNativeWindowBuffer *buf, int fence_fd) {
+    if (!win) {
+        if (fence_fd >= 0) close(fence_fd);
+        return -EINVAL;
+    }
+    auto *w = reinterpret_cast<UmeshuSocketNativeWindow *>(win);
+    std::lock_guard<std::mutex> lock(w->mutex);
+    uint32_t idx = UINT32_MAX;
+    for (uint32_t i = 0; i < w->slots.size(); ++i) {
+        if (w->slots[i].anb == buf) {
+            w->slots[i].dequeued = false;
+            idx = i;
+            break;
+        }
+    }
+    if (idx < w->slots.size() && w->sock_fd >= 0) {
+        w->drainControlLocked(0);
+        if (w->surface_active && w->registerSlotLocked(idx)) {
+            struct umeshu_frame_present_payload fp{};
+            fp.window_id = w->hwnd ? w->hwnd : 1u;
+            fp.slot_index = idx;
+            fp.generation = w->surface_gen;
+            fp.width = w->slots[idx].width;
+            fp.height = w->slots[idx].height;
+            fp.backend = UMESHU_BACKEND_VULKAN_SWAPCHAIN;
+            fp.dirty_count = 0;
+            if (send_packet_with_fd(w->sock_fd, UMESHU_MSG_FRAME_PRESENT, &fp, sizeof(fp), fence_fd) < 0) {
+                w->closeSocketLocked();
+            }
+        }
+    }
+    if (fence_fd >= 0) close(fence_fd);
+    return 0;
+}
+
+UmeshuSocketNativeWindow *create_socket_native_window(uint64_t hwnd, uint32_t width, uint32_t height) {
+    auto *w = new UmeshuSocketNativeWindow();
+    w->hwnd = hwnd;
+    w->width = width ? width : 1280u;
+    w->height = height ? height : 720u;
+    w->base.common.magic = 0x5f77696e; // '_win'
+    w->base.common.version = sizeof(UmeshuNativeWindow);
+    w->base.common.incRef = sock_win_inc_ref;
+    w->base.common.decRef = sock_win_dec_ref;
+    w->base.minSwapInterval = 0;
+    w->base.maxSwapInterval = 1;
+    w->base.xdpi = 160.0f;
+    w->base.ydpi = 160.0f;
+    w->base.setSwapInterval = sock_win_set_swap_interval;
+    w->base.query = sock_win_query;
+    w->base.perform = sock_win_perform;
+    w->base.dequeueBuffer = sock_win_dequeue;
+    w->base.queueBuffer = sock_win_queue;
+    w->base.cancelBuffer = sock_win_cancel;
+    {
+        std::lock_guard<std::mutex> lock(w->mutex);
+        w->connectHostLocked();
+    }
+    return w;
+}
+
+}  // namespace
+
+extern "C" {
+
+// Bridge exported for ARM64 native DXVK (libwine_dxvk_native.so -> UmeshuWsiDriver::createSurface).
+// Creates an ANativeWindow backed by AHardwareBuffer + UMESHU_HOST_SOCKET (or headless when unset)
+// and wraps it into a VkSurfaceKHR via vkCreateAndroidSurfaceKHR.
+__attribute__((visibility("default")))
+int32_t umeshu_dxvk_create_vulkan_surface(
+    uint64_t hwnd,
+    uint32_t width,
+    uint32_t height,
+    void *pfn_vk_get_instance_proc_addr,
+    void *vk_instance,
+    uint64_t *out_vk_surface) {
+    init_icd();
+    if (!out_vk_surface || !vk_instance) return static_cast<int32_t>(VK_ERROR_INITIALIZATION_FAILED);
+    *out_vk_surface = 0;
+
+    auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(pfn_vk_get_instance_proc_addr);
+    auto instance = reinterpret_cast<VkInstance>(vk_instance);
+    PFN_vkCreateAndroidSurfaceKHR create_surface = nullptr;
+    if (gipa) {
+        create_surface = reinterpret_cast<PFN_vkCreateAndroidSurfaceKHR>(
+            gipa(instance, "vkCreateAndroidSurfaceKHR"));
+    }
+    if (!create_surface) {
+        create_surface = shim_vkCreateAndroidSurfaceKHR;
+    }
+
+    UmeshuSocketNativeWindow *win = create_socket_native_window(hwnd, width, height);
+    VkAndroidSurfaceCreateInfoKHR ci{};
+    ci.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
+    ci.window = reinterpret_cast<ANativeWindow *>(&win->base);
+
+    VkSurfaceKHR surf = VK_NULL_HANDLE;
+    VkResult res = create_surface(instance, &ci, nullptr, &surf);
+    // Release our initial ref; VkSurfaceKHR now owns its own reference when res == VK_SUCCESS.
+    win->base.common.decRef(&win->base.common);
+    if (res != VK_SUCCESS || surf == VK_NULL_HANDLE) {
+        __android_log_print(ANDROID_LOG_ERROR, kLogTag,
+                            "umeshu_dxvk_create_vulkan_surface(hwnd=0x%llx, %ux%u) failed: %d",
+                            static_cast<unsigned long long>(hwnd), width, height, static_cast<int>(res));
+        return static_cast<int32_t>(res != VK_SUCCESS ? res : VK_ERROR_SURFACE_LOST_KHR);
+    }
+    *out_vk_surface = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(surf));
+    return static_cast<int32_t>(VK_SUCCESS);
 }
 
 }  // extern "C"

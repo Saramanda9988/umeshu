@@ -84,14 +84,15 @@ internal class StagedRuntime(
     }
 
     fun ensureDxvk(arch: String): Map<String, File> {
-        val dir = when (arch) {
-            "x86", "x32" -> "x32"
-            "x64" -> "x64"
+        val (dir, names) = when (arch) {
+            "x86", "x32" -> "x32" to DXVK_DLLS
+            "x86-native", "x32-native" -> "x32-native" to DXVK_NATIVE_PROXY_DLLS
+            "x64" -> "x64" to DXVK_DLLS
             else -> throw IllegalArgumentException("Unsupported DXVK architecture $arch")
         }
         val targetDir = File(runtimeDir, "dxvk/$dir")
         val dlls = linkedMapOf<String, File>()
-        for (name in DXVK_DLLS) {
+        for (name in names) {
             val target = File(targetDir, name)
             val file = if (target.isFile) target else extractAsset("runtime/dxvk/$dir/$name", target)
             if (file != null && file.isFile) dlls[name] = file
@@ -101,6 +102,7 @@ internal class StagedRuntime(
 
     companion object {
         val DXVK_CORE_DLLS = listOf("d3d9.dll", "d3d11.dll", "dxgi.dll")
+        val DXVK_NATIVE_PROXY_DLLS = listOf("d3d11.dll", "dxgi.dll")
         val DXVK_DLLS = DXVK_CORE_DLLS
     }
 
@@ -118,6 +120,15 @@ internal class StagedRuntime(
     val wine = launcher("wine", "libwine_unix.so", "libwine.so")
     val wineserver = launcher("wineserver", "libwineserver.so")
     val wineVulkanUnix = File(nativeDir, "libwine_winevulkan.so").takeIf { it.isFile }
+    val dxvkNativeUnix = File(nativeDir, "libwine_dxvk_native.so").takeIf { it.isFile }
+    val dxvkNativeCorePresent get() =
+        File(nativeDir, "libdxvk_dxgi.so").isFile && File(nativeDir, "libdxvk_d3d11.so").isFile
+    val dxvkNativeBridgePe = File(wineDir, "lib/wine/i386-windows/dxvk_native.dll").takeIf { it.isFile }
+    val dxvkX86NativeReady get() =
+        dxvkNativeUnix != null &&
+            dxvkNativeCorePresent &&
+            dxvkNativeBridgePe != null &&
+            runCatching { ensureDxvk("x32-native").keys.containsAll(DXVK_NATIVE_PROXY_DLLS) }.getOrDefault(false)
     val turnip = listOf(turnipDir, nativeDir).firstNotNullOfOrNull { dir ->
         listOf("libvulkan_freedreno.so", "libvulkan_turnip.so").map { File(dir, it) }.firstOrNull { it.isFile }
     }
@@ -183,6 +194,7 @@ object DeviceProbe {
             put("umeshuSyncStaged", staged.umeshuSyncLib != null)
             put("cncDdrawStaged", runCatching { staged.ensureCncDdraw() != null }.getOrDefault(false))
             put("dxvkX86Staged", runCatching { staged.ensureDxvk("x86").keys.containsAll(StagedRuntime.DXVK_CORE_DLLS) }.getOrDefault(false))
+            put("dxvkX86NativeStaged", staged.dxvkX86NativeReady)
             put("dxvkX64Staged", runCatching { staged.ensureDxvk("x64").keys.containsAll(StagedRuntime.DXVK_CORE_DLLS) }.getOrDefault(false))
             put("turnipStaged", staged.turnip != null)
             put("vkLoaderStaged", staged.vkLoader != null)
@@ -224,6 +236,7 @@ object DeviceProbe {
             wineAAudio = staged.wineAAudioPresent,
             cncDdraw = runCatching { staged.ensureCncDdraw() != null }.getOrDefault(false),
             dxvkX86 = runCatching { staged.ensureDxvk("x86").keys.containsAll(StagedRuntime.DXVK_CORE_DLLS) }.getOrDefault(false),
+            dxvkX86Native = staged.dxvkX86NativeReady,
             dxvkX64 = runCatching { staged.ensureDxvk("x64").keys.containsAll(StagedRuntime.DXVK_CORE_DLLS) }.getOrDefault(false),
             turnip = staged.turnip != null,
             wineVulkan = staged.wineVulkanUnix != null,

@@ -336,6 +336,7 @@ data class AvailableComponents(
     val wineAAudio: Boolean = false,
     val cncDdraw: Boolean = false,
     val dxvkX86: Boolean = false,
+    val dxvkX86Native: Boolean = false,
     val dxvkX64: Boolean = false,
     val turnip: Boolean = false,
     val wineVulkan: Boolean = false,
@@ -349,6 +350,7 @@ data class AvailableComponents(
             wineAAudio = obj.optBoolean("wine_aaudio", false),
             cncDdraw = obj.optBoolean("cnc_ddraw", false),
             dxvkX86 = obj.optBoolean("dxvk_x86", false),
+            dxvkX86Native = obj.optBoolean("dxvk_x86_native", false),
             dxvkX64 = obj.optBoolean("dxvk_x64", false),
             turnip = obj.optBoolean("turnip", false),
             wineVulkan = obj.optBoolean("wine_vulkan", false),
@@ -365,6 +367,7 @@ data class AvailableComponents(
         .put("wine_aaudio", wineAAudio)
         .put("cnc_ddraw", cncDdraw)
         .put("dxvk_x86", dxvkX86)
+        .put("dxvk_x86_native", dxvkX86Native)
         .put("dxvk_x64", dxvkX64)
         .put("turnip", turnip)
         .put("wine_vulkan", wineVulkan)

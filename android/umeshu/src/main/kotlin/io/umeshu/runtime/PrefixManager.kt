@@ -71,6 +71,11 @@ internal class PrefixManager(
                 put("UMESHU_VULKAN_DRIVER", turnip.path)
             }
 
+            if (plan.env["DXVK_WSI_DRIVER"] == "Umeshu") {
+                put("UMESHU_DXVK_NATIVE_DXGI_SO", File(runtime.nativeDir, "libdxvk_dxgi.so").path)
+                put("UMESHU_DXVK_NATIVE_D3D11_SO", File(runtime.nativeDir, "libdxvk_d3d11.so").path)
+            }
+
             for ((key, relPath) in plan.prefixEnvPaths) {
                 val unixPath = resolveTargetInPrefix(prefix, relPath).path
                 val value = if (key == "DXVK_CONFIG_FILE" || key == "DXVK_STATE_CACHE_PATH") {
@@ -619,6 +624,7 @@ internal class PrefixManager(
         assetId.startsWith("fex/") -> runtime.find(assetId.removePrefix("fex/"))
         assetId == "cnc-ddraw/ddraw.dll" -> runtime.ensureCncDdraw()
         assetId.startsWith("dxvk/x32/") -> runtime.ensureDxvk("x86")[assetId.removePrefix("dxvk/x32/")]
+        assetId.startsWith("dxvk/x32-native/") -> runtime.ensureDxvk("x32-native")[assetId.removePrefix("dxvk/x32-native/")]
         assetId.startsWith("dxvk/x64/") -> runtime.ensureDxvk("x64")[assetId.removePrefix("dxvk/x64/")]
         assetId.startsWith("system_font:") -> {
             File(assetId.removePrefix("system_font:")).takeIf { it.isFile && it.canRead() }
