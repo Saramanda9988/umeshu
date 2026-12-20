@@ -147,6 +147,7 @@ impl Runtime {
                 cnc_ddraw: has("ddraw.dll") || has("cnc-ddraw/ddraw.dll"),
                 dxvk_x86: dxvk("x32"),
                 dxvk_x64: dxvk("x64"),
+                dxvk_arm64ec: dxvk("arm64ec"),
                 fex_wow64: has("fex/libwow64fex.dll"),
                 fex_arm64ec: has("fex/libarm64ecfex.dll"),
                 ..Default::default()

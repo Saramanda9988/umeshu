@@ -2,7 +2,8 @@
 
 use super::{GraphicsPlanOutput, effective_fps_cap};
 use crate::{
-    DeviceCaps, LiveControlsPlan, Platform, StageFile, StageMode, SurfaceBackendKind, WriteFile,
+    DeviceCaps, HostArch, LiveControlsPlan, Platform, StageFile, StageMode, SurfaceBackendKind,
+    WriteFile,
 };
 use std::collections::BTreeMap;
 use umeshu_profile::{ExecutableArch, GameSettings, TriState};
@@ -31,9 +32,10 @@ pub(crate) fn plan_dxvk(
             &mut stage_files,
         );
     }
-    if caps.available_components.dxvk_x64 {
+    let x64_variant = select_x64_variant(caps);
+    if x64_variant.1 {
         stage_dxvk_set(
-            "x64",
+            x64_variant.0,
             "drive_c/windows/system32",
             arch == ExecutableArch::X64,
             &mut stage_files,
@@ -42,7 +44,7 @@ pub(crate) fn plan_dxvk(
 
     let target_dxvk_available = match arch {
         ExecutableArch::X86 => caps.available_components.dxvk_x86,
-        ExecutableArch::X64 => caps.available_components.dxvk_x64,
+        ExecutableArch::X64 => x64_variant.1,
     };
 
     if target_dxvk_available {
@@ -56,7 +58,7 @@ pub(crate) fn plan_dxvk(
         ));
     }
 
-    // DXVK 基础环境变量与相对 prefix 路径
+    // DXVK 基础环境变量与 `dxvk.conf` 相对 prefix 路径
     env.insert("DXVK_LOG_PATH".to_string(), "none".to_string());
     env.insert("DXVK_LOG_LEVEL".to_string(), "warn".to_string());
     prefix_env_paths.insert("DXVK_CONFIG_FILE".to_string(), "dxvk.conf".to_string());
@@ -138,6 +140,24 @@ pub(crate) fn plan_dxvk(
         live_controls,
         warnings,
     }
+}
+
+/// Select the x64 DXVK variant for the current desktop host.
+///
+/// Proton's ARM64 build places ARM64EC/ARM64X DLLs in the `aarch64-windows`
+/// tree. ARM64 Linux and macOS use that variant when present, while Android
+/// keeps the existing x64 DLLs because its tested runtime executes them with
+/// FEX. The x64 fallback preserves the existing desktop setup.
+fn select_x64_variant(caps: &DeviceCaps) -> (&'static str, bool) {
+    let arm64ec_host = caps.host_arch == HostArch::Aarch64
+        && matches!(caps.platform, Platform::Macos | Platform::Linux);
+    if arm64ec_host {
+        if caps.available_components.dxvk_arm64ec {
+            return ("arm64ec", true);
+        }
+        return ("x64", caps.available_components.dxvk_x64);
+    }
+    ("x64", caps.available_components.dxvk_x64)
 }
 
 fn stage_dxvk_set(

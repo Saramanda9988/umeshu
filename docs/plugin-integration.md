@@ -223,6 +223,8 @@ Activity 完成时，结果 Intent 同时带有 `io.umeshu.extra.SESSION_ID` 与
 
 在目标宿主上执行 `cargo build --release -p umeshu-cli`，生成 `target/release/umeshu-backend`（也可直接下载 GitHub Release 中的 `umeshu-desktop-linux-x86_64-*.tar.gz` 或 `umeshu-desktop-macos-arm64-*.tar.gz`）。管理器启动适合本机架构的程序，通过 `info` 检查 `backend_id`、`protocol_version`、`ready` 和 `missing_components`。`ready` 表示找到可执行的 Wine 与 wineserver。游戏位数与图形能力还取决于所用 Wine 构建和宿主。工具可通过 `--wine`、`--wineserver`、`--runtime-dir` 指定，也可使用 `UMESHU_WINE`、`WINESERVER`、`UMESHU_RUNTIME_DIR`。Wine 探测还支持 `WINELOADER` 和 `PATH`，macOS 另检查常见 Wine 应用目录。CLI 调用出错时在 stderr 输出 JSON 错误（`{"error":{"code":"usage_error"|"runtime_error","message":"..."}}`），退出码 `2` 表示参数错误、`1` 表示运行时错误。
 
+Apple Silicon macOS 的 x64 游戏优先使用运行时目录中的 `dxvk/arm64ec/{d3d9,d3d10core,d3d11,dxgi}.dll`。该组件可由 Proton 11.0 的 DXVK ARM64EC 提交构建，构建命令为 `python3 tools/upstream.py fetch --component dxvk-arm64ec` 后执行 `python3 tools/build_android.py dxvk --arch arm64ec --out-dir target/dxvk`。缺少该目录时，启动规划器回退到 `dxvk/x64`，以兼容现有 Rosetta Wine。x86 游戏仍使用 `dxvk/x32`。
+
 | CLI 命令与必需参数 | 输出与用途 |
 | --- | --- |
 | `info`、`caps`、`schema` | 后端身份与就绪状态、设备能力、设置字段定义 |

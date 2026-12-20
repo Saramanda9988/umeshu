@@ -9,7 +9,7 @@ Umeshu 面向 Android、Linux 和 macOS，目标是从游戏目录启动带汉�
 | Android，ARM64 骁龙与 Adreno | Wine Unix 侧面向 Bionic；32 位经新式 WoW64 + FEX，64 位经 ARM64EC + FEX | 单个 `SurfaceView`；GDI / `cnc-ddraw` 走共享内存脏区呈现，D3D9 / D3D11 经 DXVK + `libumeshu_vk_loader.so` 走 Turnip 或系统 Vulkan 交换链 |
 | Linux，x86-64 | 复用宿主 Wine 与 WoW64，通过 `umeshu-backend` 规划与监管 | 复用 Wine 的 Wayland / X11 驱动，支持 GDI、`cnc-ddraw` 与 DXVK + 系统 Vulkan |
 | Linux，AArch64（后续验证） | 原生 Wine 与 FEX（WoW64 / ARM64EC）；Unix 库采用目标发行版 ABI | 沿用 Linux 窗口驱动，按设备验证 Vulkan |
-| macOS，Apple Silicon（验证中） | 在支持 Rosetta 的系统上配合 x86-64 WoW64 Wine 构建，通过 `umeshu-backend` 启动 | 从 Wine 的 macOS 窗口驱动与 CoreAudio 起步；Unity 的 D3D11 后端需结合 DXVK 与 MoltenVK 特性匹配验证 |
+| macOS，Apple Silicon（验证中） | 优先使用 ARM64EC Wine 与 Proton ARM64EC DXVK；缺少 ARM64EC 组件时回退到 Rosetta + x86-64 WoW64 Wine | 从 Wine 的 macOS 窗口驱动与 CoreAudio 起步；Unity 的 D3D11 后端采用 DXVK + MoltenVK |
 
 Rosetta 翻译 Intel Mac 程序，Windows PE 的装载和 Win32 API 仍由 Wine 提供。Apple 公布自 macOS 28 起仅为部分依赖 Intel 框架的旧游戏保留 Rosetta 功能，因此该方案面向限定系统版本，后续系统的 Wine 与翻译器组合作为独立研究项。MoltenVK 将一部分 Vulkan 接口映射到 Metal，验证时需核对所选 DXVK 版本的必要特性。[Apple 的 Rosetta 支持范围](https://support.apple.com/en-us/102527) · [MoltenVK 项目说明](https://github.com/KhronosGroup/MoltenVK)
 
@@ -27,7 +27,7 @@ Bionic 提供 Android 的 C 库和动态链接器。Wine 在独立 fork（`upstr
 - JNI 与图形桥接：`libumeshu_android_jni.so`、`libumeshu_vk_loader.so`、Mesa Turnip（`libvulkan_freedreno.so`）；
 - Wine Unix 侧及本机依赖：`libwine_unix.so`、`libwineserver.so`、`libwine_*.so`、FreeType 与裁剪版 FFmpeg。
 
-同时将 Wine PE、`libwow64fex.dll`、`libarm64ecfex.dll`、DXVK（x32 / x64）、`cnc-ddraw` 与 MIDI 音色库打包为 `assets/runtime/umeshu-runtime-bundle.zip`（附 `umeshu-runtime-bundle.json` 清单），首次查询状态或启动游戏时由 `RuntimeComponentManager` 按版本戳原子解压到应用私有目录，并保留按组件覆盖安装（如自定义 Turnip 驱动）的能力。
+同时将 Wine PE、`libwow64fex.dll`、`libarm64ecfex.dll`、DXVK（x32 / x64，可选 ARM64EC）、`cnc-ddraw` 与 MIDI 音色库打包为 `assets/runtime/umeshu-runtime-bundle.zip`（附 `umeshu-runtime-bundle.json` 清单），首次查询状态或启动游戏时由 `RuntimeComponentManager` 按版本戳原子解压到应用私有目录，并保留按组件覆盖安装（如自定义 Turnip 驱动）的能力。
 
 Android 以 ARM64 骁龙设备为目标，首批在多个品牌上覆盖骁龙 8 Gen 2 和 8 Gen 3，要求 Android 13（API 33）及以上。运行时探测并记录 SoC、GPU、系统 API 级别、内核页大小（支持 4 KiB / 16 KiB）、`/dev/kgsl-3d0` 可访问性、系统 Vulkan 与 Turnip 能力，按实际能力而非机型白名单选择后端。[Android Bionic 说明](https://android.googlesource.com/platform/bionic/+/refs/heads/main/README.md) · [FEX 构建说明](https://wiki.fex-emu.com/index.php/Development:ARM64EC)
 
@@ -40,7 +40,7 @@ Android 以 ARM64 骁龙设备为目标，首批在多个品牌上覆盖骁龙 8
 | 游戏程序 | Wine 与 FEX 的分工 | prefix 暂存位置与控制 |
 | --- | --- | --- |
 | 32 位 x86 PE | 新式 WoW64 衔接 64 位 Wine。FEX 的 `libwow64fex.dll` 执行 x86 游戏代码及 i386 PE 模块 | 暂存为 `drive_c/windows/system32/xtajit.dll`；默认开启 `FEX_X87REDUCEDPRECISION=1`（可配置） |
-| 64 位 x86-64 PE | ARM64EC 允许 ARM 原生模块与 x64 模块互调。FEX 的 `libarm64ecfex.dll` 执行 x64 代码，编译为 ARM64EC 的 Wine 模块执行 ARM 指令 | 暂存为 `drive_c/windows/system32/xtajit64.dll`；`wineboot` 后重新覆盖 Wine 内置副本 |
+| 64 位 x86-64 PE | ARM64EC 允许 ARM 原生模块与 x64 模块互调。Android 由 FEX 的 `libarm64ecfex.dll` 执行 x64 代码；macOS Apple Silicon 优先加载 ARM64EC DXVK，游戏代码仍由 FEX 或宿主兼容层执行 | FEX 暂存为 `drive_c/windows/system32/xtajit64.dll`；ARM64EC DXVK 暂存为 `drive_c/windows/system32` 并覆盖对应 Direct3D DLL |
 
 在 Wine 中使用 FEX 的 PE 模块省去了 x86 Linux 根文件系统。`FEX_TSOENABLED` 由 `umeshu-launch` 按引擎和用户 `fex_tso` 设置控制（Artemis、Kirikiri、BGI、CatSystem2 默认关闭以降低开销，其余及 Unity 默认开启）。DXVK 分别打包 x32 与 x64 PE DLL，并按目标架构暂存至 `syswow64`/`system32` 及 `umeshu-overrides`。
 

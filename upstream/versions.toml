@@ -42,6 +42,17 @@ rev = "b1a1c99ab52b687cf950d62c88bc2fa316b41663"
 license = "Zlib"
 role = "D3D9 / D3D11 → Vulkan"
 
+# Proton 11.0's pinned DXVK commit includes the ARM64EC build used by its
+# ARM64 package. It is kept separate from the Android x32/x64 build so that
+# Android remains on the tested FEX-backed DLLs while desktop ARM64 can use
+# native ARM64EC DXVK for x64 games.
+[dxvk-arm64ec]
+url = "https://github.com/doitsujin/dxvk.git"
+version = "proton-11.0-arm64ec"
+rev = "4ea31ab2500c3f4fb790c3c3b886112348ba32fe"
+license = "Zlib"
+role = "Proton ARM64EC D3D9 / D3D11 → Vulkan DLLs for ARM64 desktop Wine"
+
 [cnc-ddraw]
 url = "https://github.com/FunkyFr3sh/cnc-ddraw.git"
 version = "v7.1.0.0"

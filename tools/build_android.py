@@ -168,6 +168,24 @@ def stage_file(source, destination):
     print(destination)
 
 
+def check_pe_any(path, machines):
+    """Check a PE image whose final machine header may be ARM64X or ARM64."""
+    with path.open("rb") as image:
+        if image.read(2) != b"MZ":
+            raise RuntimeError(f"Missing DOS header in {path.name}")
+        image.seek(0x3C)
+        offset = int.from_bytes(image.read(4), "little")
+        image.seek(offset)
+        header = image.read(6)
+        expected = b"PE\0\0"
+        if not header.startswith(expected):
+            raise RuntimeError(f"Missing PE signature in {path}")
+        machine = int.from_bytes(header[4:6], "little")
+        if machine not in machines:
+            values = ", ".join(f"{value:#06x}" for value in machines)
+            raise RuntimeError(f"Expected PE machine in ({values}), got {machine:#06x} in {path}")
+
+
 def build_probes(args):
     source = ROOT / "tests" / args.probe_dir
     destination = args.out_dir or (ASSETS if ASSETS.is_dir() else TARGET / args.probe_dir)
@@ -253,7 +271,8 @@ def find_dxvk_toolchain(cpu):
 
 
 def dxvk(args):
-    component = "dxvk"
+    arch_filter = getattr(args, "arch", "all")
+    component = "dxvk-arm64ec" if arch_filter == "arm64ec" else "dxvk"
     revision = upstream.load_versions()[component]["rev"]
     checkout = upstream.UPSTREAM / "src" / component
     if not (checkout / ".git").exists():
@@ -267,9 +286,12 @@ def dxvk(args):
     all_targets = (
         ("x32", "i686", "x86", 0x014c),
         ("x64", "x86_64", "x86_64", 0x8664),
+        ("arm64ec", "arm64ec", "aarch64", None),
     )
-    arch_filter = getattr(args, "arch", "all")
-    targets = tuple(t for t in all_targets if arch_filter == "all" or t[0] == arch_filter)
+    targets = tuple(
+        t for t in all_targets
+        if (arch_filter == "all" and t[0] != "arm64ec") or t[0] == arch_filter
+    )
     toolchains = {subdir: find_dxvk_toolchain(cpu) for subdir, cpu, _, _ in targets}
     required_dlls = ("d3d9.dll", "d3d11.dll", "dxgi.dll")
 
@@ -315,6 +337,15 @@ def dxvk(args):
                     meson_opts.append("-Denable_d3d8=false")
                 if "'enable_d3d10'" in opts_text or '"enable_d3d10"' in opts_text:
                     meson_opts.append("-Denable_d3d10=false")
+            build_env = dict(os.environ)
+            if subdir == "arm64ec":
+                # Proton's ARM64 build uses an ARM64X image so the DLL can be
+                # loaded by the ARM64EC Wine process alongside x64 guest code.
+                build_env.update({
+                    "CFLAGS": "-marm64x",
+                    "CXXFLAGS": "-marm64x",
+                    "LDFLAGS": "-marm64x",
+                })
             subprocess.run(
                 [
                     meson, "setup",
@@ -329,6 +360,7 @@ def dxvk(args):
                     str(src),
                 ],
                 check=True,
+                env=build_env,
             )
             subprocess.run([ninja, "-C", str(build_dir), "install"], check=True)
 
@@ -342,7 +374,10 @@ def dxvk(args):
                 dll = locate_dll(name)
                 if not dll:
                     raise RuntimeError(f"DXVK {subdir} build did not produce {name}")
-                check_pe(dll, machine)
+                if machine is None:
+                    check_pe_any(dll, (0xAA64, 0x8664, 0xA641))
+                else:
+                    check_pe(dll, machine)
                 stage_file(dll, args.out_dir / subdir / name)
     return 0
 
@@ -871,7 +906,11 @@ def runtime_bundle(args):
                         components[comp_id] = versions["fex"]["version"]
 
             if args.dxvk_dir and args.dxvk_dir.is_dir():
-                for comp_id, subdir in (("dxvk-x86", "x32"), ("dxvk-x64", "x64")):
+                for comp_id, subdir in (
+                    ("dxvk-x86", "x32"),
+                    ("dxvk-x64", "x64"),
+                    ("dxvk-arm64ec", "arm64ec"),
+                ):
                     sub = args.dxvk_dir / subdir
                     if not sub.is_dir():
                         continue
@@ -880,7 +919,8 @@ def runtime_bundle(args):
                         add_bytes(zf, f"runtime/dxvk/{subdir}/{dll.name}", dll.read_bytes(), comp_id)
                         staged_any = True
                     if staged_any:
-                        components[comp_id] = versions["dxvk"]["version"]
+                        version_key = "dxvk-arm64ec" if subdir == "arm64ec" else "dxvk"
+                        components[comp_id] = versions[version_key]["version"]
 
             if args.ddraw_dir and args.ddraw_dir.is_dir():
                 ddraw = args.ddraw_dir / "ddraw.dll"
@@ -983,8 +1023,13 @@ def main():
     ddraw = commands.add_parser("cnc-ddraw", help="build the pinned x86 DirectDraw DLL")
     ddraw.add_argument("--out-dir", type=Path, default=TARGET / "cnc-ddraw", help="destination (default: target/cnc-ddraw)")
     ddraw.set_defaults(run=cnc_ddraw)
-    dxvk_cmd = commands.add_parser("dxvk", help="build pinned x32 and x64 DXVK DLLs")
-    dxvk_cmd.add_argument("--arch", choices=("all", "x32", "x64"), default="all", help="architecture to build (default: all)")
+    dxvk_cmd = commands.add_parser("dxvk", help="build pinned x32, x64, or ARM64EC DXVK DLLs")
+    dxvk_cmd.add_argument(
+        "--arch",
+        choices=("all", "x32", "x64", "arm64ec"),
+        default="all",
+        help="architecture to build (default: x32 and x64; use arm64ec for Proton ARM64 DXVK)",
+    )
     dxvk_cmd.add_argument("--out-dir", type=Path, default=TARGET / "dxvk", help="destination (default: target/dxvk)")
     dxvk_cmd.set_defaults(run=dxvk)
     turnip_cmd = commands.add_parser("turnip", help="build pinned Mesa Turnip Vulkan driver for Android arm64-v8a")
@@ -997,7 +1042,7 @@ def main():
     bundle.add_argument("--wine-tar", type=Path, help="path to wine-android-arm64-v8a.tar.xz")
     bundle.add_argument("--prefix-template", type=Path, help="path to prebuilt prefix-template.tar.xz")
     bundle.add_argument("--fex-dir", type=Path, default=TARGET / "android-artifacts/fex", help="directory with FEX DLLs")
-    bundle.add_argument("--dxvk-dir", type=Path, default=TARGET / "dxvk", help="directory with DXVK x32/x64 DLLs")
+    bundle.add_argument("--dxvk-dir", type=Path, default=TARGET / "dxvk", help="directory with DXVK x32/x64/arm64ec DLLs")
     bundle.add_argument("--ddraw-dir", type=Path, default=TARGET / "cnc-ddraw", help="directory with ddraw.dll")
     bundle.add_argument("--midi-dir", type=Path, default=ROOT / "upstream/src/timgm6mb", help="directory with TimGM6mb.sf2")
     bundle.add_argument("--out-dir", type=Path, default=TARGET / "runtime-bundle", help="output directory (default: target/runtime-bundle)")

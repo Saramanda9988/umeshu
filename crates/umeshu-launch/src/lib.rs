@@ -82,6 +82,8 @@ pub struct AvailableComponents {
     pub dxvk_x86: bool,
     /// 是否已暂存 64 位 DXVK 核心 DLL。
     pub dxvk_x64: bool,
+    /// 是否已暂存桌面 ARM64EC DXVK 核心 DLL。
+    pub dxvk_arm64ec: bool,
     /// 是否已暂存 Mesa Turnip Vulkan ICD。
     pub turnip: bool,
     /// 是否已暂存 `libumeshu_vk_loader.so`。
@@ -188,7 +190,7 @@ pub enum StageMode {
 /// 需要执行器从运行时资产或游戏/系统目录暂存到 prefix 内的文件声明。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StageFile {
-    /// 逻辑资产标识（如 `dxvk/x32/d3d9.dll`、`cnc-ddraw/ddraw.dll`、`game_font:...`、`system_font:...`）。
+    /// 逻辑资产标识（如 `dxvk/x32/d3d9.dll`、`dxvk/arm64ec/d3d11.dll`、`cnc-ddraw/ddraw.dll`、`game_font:...`、`system_font:...`）。
     pub asset_id: String,
     /// 目标文件在 prefix 内的相对路径。
     pub target_in_prefix: String,
@@ -765,6 +767,7 @@ mod tests {
                 cnc_ddraw: true,
                 dxvk_x86: true,
                 dxvk_x64: true,
+                dxvk_arm64ec: false,
                 turnip: true,
                 vk_loader: true,
                 fex_wow64: true,
@@ -1334,6 +1337,37 @@ mod tests {
                 .iter()
                 .any(|r| r.path.ends_with("Drivers") && r.name == "Graphics")
         );
+    }
+
+    #[test]
+    fn macos_arm64_prefers_arm64ec_dxvk_for_x64_games() {
+        let facts = base_facts(
+            EngineKind::UnityIl2Cpp,
+            ExecutableArch::X64,
+            GraphicsPath::DxvkVulkan,
+        );
+        let mut caps = android_caps();
+        caps.platform = Platform::Macos;
+        caps.host_arch = HostArch::Aarch64;
+        caps.available_components.dxvk_x86 = false;
+        caps.available_components.dxvk_x64 = true;
+        caps.available_components.dxvk_arm64ec = true;
+        caps.available_components.turnip = false;
+        caps.available_components.vk_loader = false;
+
+        let p = plan(&facts, &GameSettings::default(), &caps).unwrap();
+        assert!(
+            p.stage_files
+                .iter()
+                .any(|s| s.asset_id == "dxvk/arm64ec/d3d11.dll"
+                    && s.target_in_prefix == "drive_c/windows/system32/d3d11.dll")
+        );
+        assert!(
+            !p.stage_files
+                .iter()
+                .any(|s| s.asset_id == "dxvk/x64/d3d11.dll")
+        );
+        assert!(p.env.get("WINEDLLOVERRIDES").is_some_and(|v| v.contains("d3d11=n,b")));
     }
 
     #[test]

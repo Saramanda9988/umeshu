@@ -97,7 +97,7 @@ fn asset(id: &str, game: &Path, runtime: &Runtime) -> Result<Option<PathBuf>> {
         if id == "cnc-ddraw/ddraw.dll" && dir.join("ddraw.dll").is_file() {
             resolve_inside_dir(dir, "ddraw.dll")?
         } else if id == "cnc-ddraw/ddraw.dll"
-            || ["dxvk/x32/", "dxvk/x64/", "fex/"]
+            || ["dxvk/x32/", "dxvk/x64/", "dxvk/arm64ec/", "fex/"]
                 .iter()
                 .any(|s| id.starts_with(s))
         {

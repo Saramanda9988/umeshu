@@ -222,6 +222,11 @@ fn probe_respects_overrides_and_complete_component_sets() {
         "dxvk/x32/d3d11.dll",
         "dxvk/x32/dxgi.dll",
         "dxvk/x64/d3d9.dll",
+        "dxvk/x64/d3d11.dll",
+        "dxvk/x64/dxgi.dll",
+        "dxvk/arm64ec/d3d9.dll",
+        "dxvk/arm64ec/d3d11.dll",
+        "dxvk/arm64ec/dxgi.dll",
         "fex/libwow64fex.dll",
     ] {
         let path = g.root.join("assets").join(file);
@@ -232,7 +237,8 @@ fn probe_respects_overrides_and_complete_component_sets() {
     let a = &c["available_components"];
     assert_eq!(a["cnc_ddraw"], true);
     assert_eq!(a["dxvk_x86"], true);
-    assert_eq!(a["dxvk_x64"], false);
+    assert_eq!(a["dxvk_x64"], true);
+    assert_eq!(a["dxvk_arm64ec"], true);
     assert_eq!(a["fex_wow64"], true);
     assert_eq!(a["fex_arm64ec"], false);
     assert!(c["page_size"].as_u64().unwrap().is_power_of_two());
