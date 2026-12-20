@@ -12,6 +12,8 @@ const FONT_SUBSTITUTES_PATH: &str =
     r"HKEY_LOCAL_MACHINE\Software\Microsoft\Windows NT\CurrentVersion\FontSubstitutes";
 const FONT_LINK_PATH: &str =
     r"HKEY_LOCAL_MACHINE\Software\Microsoft\Windows NT\CurrentVersion\FontLink\SystemLink";
+const FONT_ASSOC_CHARSET_PATH: &str =
+    r"HKEY_LOCAL_MACHINE\System\CurrentControlSet\Control\FontAssoc\Associated Charset";
 const DESKTOP_REG_PATH: &str = r"HKEY_CURRENT_USER\Control Panel\Desktop";
 const WINE_DRIVERS_REG_PATH: &str = r"HKEY_CURRENT_USER\Software\Wine\Drivers";
 
@@ -229,6 +231,10 @@ pub(crate) fn plan_fonts_and_drivers(
         }
     }
 
+    // 2b. FontAssoc\Associated Charset 与 TimeZoneInformation（不依赖系统 CJK 字体探测）
+    plan_font_assoc_charset(locale, &mut registry);
+    crate::locale::plan_timezone_registry(locale, &mut registry);
+
     // 3. 字形平滑设置
     match settings.font_smoothing {
         FontSmoothing::Game => {}
@@ -304,6 +310,23 @@ pub(crate) fn plan_fonts_and_drivers(
         stage_files,
         registry,
         font_stamp_key,
+    }
+}
+
+fn plan_font_assoc_charset(locale: TextLocale, out: &mut Vec<RegistryEntry>) {
+    let (ansi, oem) = match locale {
+        TextLocale::SimplifiedChineseGbk | TextLocale::TraditionalChineseBig5 => ("YES", "YES"),
+        TextLocale::JapaneseShiftJis => ("NO", "NO"),
+        // UTF-8 游戏（如 Unity / 现代应用）走 Unicode 路径，不强行写入 DBCS 字体关联。
+        TextLocale::Utf8 => return,
+    };
+
+    for (name, val) in [("ANSI(00)", ansi), ("OEM(FF)", oem), ("SYMBOL(02)", "NO")] {
+        out.push(RegistryEntry {
+            path: FONT_ASSOC_CHARSET_PATH.to_string(),
+            name: name.to_string(),
+            value: RegistryValue::String(val.to_string()),
+        });
     }
 }
 
@@ -477,7 +500,7 @@ fn build_font_stamp_key(
         AudioDriver::Disabled => "disabled",
     };
     let mut key = format!(
-        "v3|platform={platform_str}|locale={}|cjk={}|latin={}|smooth={smooth_str}|audio={audio_str}",
+        "v4|platform={platform_str}|locale={}|cjk={}|latin={}|smooth={smooth_str}|audio={audio_str}",
         locale.as_str(),
         cjk_path.unwrap_or("none"),
         latin_path.unwrap_or("none"),

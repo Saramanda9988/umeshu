@@ -1199,6 +1199,110 @@ mod tests {
                     && r.name == "Graphics"
                     && r.value == RegistryValue::String("android".to_string())
             }));
+            assert!(
+                p.font_stamp_key.starts_with("v4|"),
+                "expected bumped font_stamp_key version, got {}",
+                p.font_stamp_key
+            );
+        }
+    }
+
+    #[test]
+    fn emits_font_assoc_and_timezone_registry_even_without_system_cjk_fonts() {
+        let facts = base_facts(
+            EngineKind::Kirikiri,
+            ExecutableArch::X86,
+            GraphicsPath::CncDdraw,
+        );
+        let mut caps_no_fonts = android_caps();
+        caps_no_fonts.system_fonts.clear();
+
+        let assoc_path =
+            r"HKEY_LOCAL_MACHINE\System\CurrentControlSet\Control\FontAssoc\Associated Charset";
+        let tz_path = r"HKEY_LOCAL_MACHINE\System\CurrentControlSet\Control\TimeZoneInformation";
+
+        for (locale, expected_assoc, expected_tz) in [
+            (
+                TextLocale::JapaneseShiftJis,
+                Some(("NO", "NO", "NO")),
+                Some(("Tokyo Standard Time", (-540i32) as u32)),
+            ),
+            (
+                TextLocale::SimplifiedChineseGbk,
+                Some(("YES", "YES", "NO")),
+                Some(("China Standard Time", (-480i32) as u32)),
+            ),
+            (
+                TextLocale::TraditionalChineseBig5,
+                Some(("YES", "YES", "NO")),
+                Some(("Taipei Standard Time", (-480i32) as u32)),
+            ),
+            (TextLocale::Utf8, None, None),
+        ] {
+            let settings = GameSettings {
+                text_locale: Some(locale),
+                ..GameSettings::default()
+            };
+            let p = plan(&facts, &settings, &caps_no_fonts).unwrap();
+
+            let assoc_entries: Vec<&RegistryEntry> =
+                p.registry.iter().filter(|r| r.path == assoc_path).collect();
+            match expected_assoc {
+                Some((ansi, oem, symbol)) => {
+                    assert_eq!(assoc_entries.len(), 3, "locale={locale:?}");
+                    for (name, expected_val) in [
+                        ("ANSI(00)", ansi),
+                        ("OEM(FF)", oem),
+                        ("SYMBOL(02)", symbol),
+                    ] {
+                        assert!(
+                            assoc_entries.iter().any(|r| {
+                                r.name == name
+                                    && r.value == RegistryValue::String(expected_val.to_string())
+                            }),
+                            "missing {name}={expected_val} for {locale:?}"
+                        );
+                    }
+                }
+                None => assert!(
+                    assoc_entries.is_empty(),
+                    "Utf8 should not emit FontAssoc entries"
+                ),
+            }
+
+            let tz_entries: Vec<&RegistryEntry> =
+                p.registry.iter().filter(|r| r.path == tz_path).collect();
+            match expected_tz {
+                Some((tz_name, bias)) => {
+                    assert_eq!(tz_entries.len(), 7, "locale={locale:?}");
+                    for name in ["TimeZoneKeyName", "StandardName", "DaylightName"] {
+                        assert!(
+                            tz_entries.iter().any(|r| {
+                                r.name == name
+                                    && r.value == RegistryValue::String(tz_name.to_string())
+                            }),
+                            "missing {name}={tz_name} for {locale:?}"
+                        );
+                    }
+                    for (name, val) in [
+                        ("Bias", bias),
+                        ("StandardBias", 0),
+                        ("DaylightBias", 0),
+                        ("ActiveTimeBias", bias),
+                    ] {
+                        assert!(
+                            tz_entries
+                                .iter()
+                                .any(|r| r.name == name && r.value == RegistryValue::Dword(val)),
+                            "missing {name}={val} for {locale:?}"
+                        );
+                    }
+                }
+                None => assert!(
+                    tz_entries.is_empty(),
+                    "Utf8 should not override TimeZoneInformation"
+                ),
+            }
         }
     }
 
