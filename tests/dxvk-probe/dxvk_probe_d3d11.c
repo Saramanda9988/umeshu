@@ -318,6 +318,7 @@ int main(void) {
     exit_code = 0;
 
 report:
+    if (!bridge_mod) bridge_mod = GetModuleHandleA("dxvk_native.dll");
     if (staging)    { staging->lpVtbl->Release(staging); released++; }
     if (rtv)        { rtv->lpVtbl->Release(rtv); released++; }
     if (backbuffer) { backbuffer->lpVtbl->Release(backbuffer); released++; }

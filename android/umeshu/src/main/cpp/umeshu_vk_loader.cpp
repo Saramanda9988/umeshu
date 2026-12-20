@@ -362,6 +362,8 @@ using PFN_ANativeWindowBuffer_getHardwareBuffer =
     struct AHardwareBuffer *(*)(UmeshuNativeWindowBuffer *anwb);
 using PFN_AHardwareBuffer_to_ANativeWindowBuffer =
     UmeshuNativeWindowBuffer *(*)(const AHardwareBuffer *buffer);
+using PFN_AHardwareBuffer_getNativeHandle =
+    const UmeshuNativeHandle *(*)(const AHardwareBuffer *buffer);
 
 std::once_flag g_icd_once;
 void *g_icd_handle = nullptr;
@@ -369,6 +371,9 @@ UmeshuHwVulkanDevice *g_hal_device = nullptr;
 PFN_vkGetInstanceProcAddr g_icd_gipa = nullptr;
 PFN_ANativeWindowBuffer_getHardwareBuffer g_anb_get_ahb = nullptr;
 PFN_AHardwareBuffer_to_ANativeWindowBuffer g_ahb_to_anb = nullptr;
+PFN_AHardwareBuffer_getNativeHandle g_ahb_get_native_handle = nullptr;
+
+AHardwareBuffer *lookup_socket_window_ahb(UmeshuNativeWindow *win, UmeshuNativeWindowBuffer *anb);
 
 std::mutex g_state_mutex;
 std::unordered_map<VkInstance, InstanceState *> g_instances;
@@ -381,8 +386,18 @@ void init_icd() {
         if (void *nw = dlopen("libnativewindow.so", RTLD_NOW | RTLD_LOCAL)) {
             g_anb_get_ahb = reinterpret_cast<PFN_ANativeWindowBuffer_getHardwareBuffer>(
                 dlsym(nw, "ANativeWindowBuffer_getHardwareBuffer"));
+            g_ahb_get_native_handle = reinterpret_cast<PFN_AHardwareBuffer_getNativeHandle>(
+                dlsym(nw, "AHardwareBuffer_getNativeHandle"));
             g_ahb_to_anb = reinterpret_cast<PFN_AHardwareBuffer_to_ANativeWindowBuffer>(
                 dlsym(nw, "AHardwareBuffer_to_ANativeWindowBuffer"));
+            if (!g_ahb_to_anb) {
+                g_ahb_to_anb = reinterpret_cast<PFN_AHardwareBuffer_to_ANativeWindowBuffer>(
+                    dlsym(nw, "_ZN7android38AHardwareBuffer_to_ANativeWindowBufferEP15AHardwareBuffer"));
+            }
+            if (!g_ahb_to_anb) {
+                g_ahb_to_anb = reinterpret_cast<PFN_AHardwareBuffer_to_ANativeWindowBuffer>(
+                    dlsym(nw, "_ZN7android38AHardwareBuffer_to_ANativeWindowBufferEPK15AHardwareBuffer"));
+            }
         }
 
         const char *env_path = std::getenv("UMESHU_VULKAN_DRIVER");
@@ -1280,7 +1295,8 @@ VKAPI_ATTR VkResult VKAPI_CALL shim_vkCreateSwapchainKHR(
         nat_buf.usage2.consumer = consumer_usage;
         nat_buf.usage2.producer = producer_usage;
         nat_buf.usage3 = anb->usage ? anb->usage : combined_usage;
-        nat_buf.ahb = g_anb_get_ahb ? g_anb_get_ahb(anb) : nullptr;
+        AHardwareBuffer *slot_ahb = lookup_socket_window_ahb(window, anb);
+        nat_buf.ahb = slot_ahb ? slot_ahb : (g_anb_get_ahb ? g_anb_get_ahb(anb) : nullptr);
 
         VkImageCreateInfo img_ci{};
         img_ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -1693,6 +1709,7 @@ int send_packet_with_fd(int sock, uint16_t kind, const void *payload, size_t siz
 
 struct UmeshuSocketWindowSlot {
     AHardwareBuffer *ahb = nullptr;
+    UmeshuNativeWindowBuffer anb_storage{};
     UmeshuNativeWindowBuffer *anb = nullptr;
     uint32_t width = 0;
     uint32_t height = 0;
@@ -1812,9 +1829,9 @@ struct UmeshuSocketNativeWindow {
 
     bool ensureSlotsLocked() {
         if (!slots_dirty && !slots.empty()) return true;
-        if (!g_ahb_to_anb) {
+        if (!g_ahb_get_native_handle && !g_ahb_to_anb) {
             __android_log_print(ANDROID_LOG_ERROR, kLogTag,
-                                "AHardwareBuffer_to_ANativeWindowBuffer unavailable in libnativewindow.so");
+                                "Neither AHardwareBuffer_getNativeHandle nor AHardwareBuffer_to_ANativeWindowBuffer available in libnativewindow.so");
             return false;
         }
         releaseSlotsLocked();
@@ -1840,8 +1857,31 @@ struct UmeshuSocketNativeWindow {
             }
             AHardwareBuffer_Desc actual{};
             AHardwareBuffer_describe(ahb, &actual);
-            UmeshuNativeWindowBuffer *anb = g_ahb_to_anb(ahb);
+            UmeshuNativeWindowBuffer *anb = nullptr;
+            if (g_ahb_get_native_handle) {
+                const UmeshuNativeHandle *nh = g_ahb_get_native_handle(ahb);
+                if (nh) {
+                    auto &s = slots[i].anb_storage;
+                    std::memset(&s, 0, sizeof(s));
+                    s.common.magic = 0x5f626672; // '_bfr'
+                    s.common.version = sizeof(UmeshuNativeWindowBuffer);
+                    s.width = static_cast<int>(actual.width);
+                    s.height = static_cast<int>(actual.height);
+                    s.stride = static_cast<int>(actual.stride ? actual.stride : actual.width);
+                    s.format = hal_format;
+                    s.usage_deprecated = static_cast<int>(actual.usage & 0xffffffffULL);
+                    s.layerCount = 1;
+                    s.handle = nh;
+                    s.usage = actual.usage;
+                    anb = &s;
+                }
+            }
+            if (!anb && g_ahb_to_anb) {
+                anb = g_ahb_to_anb(ahb);
+            }
             if (!anb || !anb->handle) {
+                __android_log_print(ANDROID_LOG_ERROR, kLogTag,
+                                    "Failed to obtain native_handle_t for AHardwareBuffer slot=%u", i);
                 AHardwareBuffer_release(ahb);
                 releaseSlotsLocked();
                 return false;
@@ -1932,6 +1972,16 @@ int sock_win_query(const UmeshuNativeWindow *win, int what, int *value) {
         *value = 0;
         return 0;
     }
+}
+
+AHardwareBuffer *lookup_socket_window_ahb(UmeshuNativeWindow *win, UmeshuNativeWindowBuffer *anb) {
+    if (!win || !anb || win->query != sock_win_query) return nullptr;
+    auto *w = reinterpret_cast<UmeshuSocketNativeWindow *>(win);
+    std::lock_guard<std::mutex> lock(w->mutex);
+    for (const auto &slot : w->slots) {
+        if (slot.anb == anb) return slot.ahb;
+    }
+    return nullptr;
 }
 
 int sock_win_perform(UmeshuNativeWindow *win, int op, ...) {
