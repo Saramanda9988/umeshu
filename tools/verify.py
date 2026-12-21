@@ -63,8 +63,13 @@ def host(run):
         [
             sys.executable, "-m", "py_compile",
             "tools/build_android.py", "tools/upstream.py", "tools/wine_prune.py", "tools/verify.py",
+            "tests/test_wine_prune.py",
             "dxvk-native/pe/stamp_wine_builtin.py",
         ],
+    )
+    run.command(
+        "wine-prune-unittest",
+        [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py", "-v"],
     )
     if (ROOT / "upstream/wine/configure.ac").is_file():
         run.command("wine-prune-verify", [sys.executable, "tools/wine_prune.py", "verify"])

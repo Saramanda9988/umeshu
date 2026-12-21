@@ -156,14 +156,71 @@ SEED_KEEP_GROUPS: dict[str, tuple[str, ...]] = {
         "dlls/winevulkan",
         "dlls/vulkan-1",
         "dlls/ddraw",
+        "dlls/d3d8",
         "dlls/d3d9",
+        "dlls/d3d10",
+        "dlls/d3d10_1",
+        "dlls/d3d10core",
         "dlls/d3d11",
         "dlls/dxgi",
         "dlls/dxcore",
-        "dlls/d3dx9_43",
-        "dlls/d3dcompiler_43",
-        "dlls/d3dcompiler_47",
         "dlls/dciman32",
+    ),
+    "d3dx_and_d3dcompiler": (
+        "dlls/d3dxof",
+        # D3DX9 (all 20 versions in Wine 11.0). d3dx9_24..35 and d3dx9_37..41 are
+        # restricted to i386-only below; d3dx9_36 stays full-arch because
+        # d3dx10_43.spec forwards math/vector/matrix helpers directly to it.
+        "dlls/d3dx9_24",
+        "dlls/d3dx9_25",
+        "dlls/d3dx9_26",
+        "dlls/d3dx9_27",
+        "dlls/d3dx9_28",
+        "dlls/d3dx9_29",
+        "dlls/d3dx9_30",
+        "dlls/d3dx9_31",
+        "dlls/d3dx9_32",
+        "dlls/d3dx9_33",
+        "dlls/d3dx9_34",
+        "dlls/d3dx9_35",
+        "dlls/d3dx9_36",
+        "dlls/d3dx9_37",
+        "dlls/d3dx9_38",
+        "dlls/d3dx9_39",
+        "dlls/d3dx9_40",
+        "dlls/d3dx9_41",
+        "dlls/d3dx9_42",
+        "dlls/d3dx9_43",
+        # D3DX10 (all 11 versions; 33..42 are lightweight forwarders to d3dx10_43).
+        "dlls/d3dx10_33",
+        "dlls/d3dx10_34",
+        "dlls/d3dx10_35",
+        "dlls/d3dx10_36",
+        "dlls/d3dx10_37",
+        "dlls/d3dx10_38",
+        "dlls/d3dx10_39",
+        "dlls/d3dx10_40",
+        "dlls/d3dx10_41",
+        "dlls/d3dx10_42",
+        "dlls/d3dx10_43",
+        # D3DX11 (all 2 versions in Wine 11.0).
+        "dlls/d3dx11_42",
+        "dlls/d3dx11_43",
+        # D3DCompiler (all 13 versions in Wine 11.0; 44 and 45 do not exist).
+        # d3dcompiler_39 stays full-arch because dlls/d3d10 hard-imports it.
+        "dlls/d3dcompiler_33",
+        "dlls/d3dcompiler_34",
+        "dlls/d3dcompiler_35",
+        "dlls/d3dcompiler_36",
+        "dlls/d3dcompiler_37",
+        "dlls/d3dcompiler_38",
+        "dlls/d3dcompiler_39",
+        "dlls/d3dcompiler_40",
+        "dlls/d3dcompiler_41",
+        "dlls/d3dcompiler_42",
+        "dlls/d3dcompiler_43",
+        "dlls/d3dcompiler_46",
+        "dlls/d3dcompiler_47",
     ),
     "input": (
         "dlls/dinput",
@@ -263,9 +320,20 @@ SEED_KEEP_GROUPS: dict[str, tuple[str, ...]] = {
     ),
 }
 
-# Legacy VC6-VS2008 C/C++ runtimes are only needed by older 32-bit x86 visual
-# novels and never by 64-bit x64 Unity titles. Building them for i386 only
-# avoids ~11.8 MiB of unused hybrid ARM64+ARM64EC PE DLLs.
+# Modules added by the Umeshu Wine fork (absent from vanilla upstream Wine).
+# Only ignored when explicitly opted in via --allow-missing-fork-modules.
+FORK_ONLY_MODULES: frozenset[str] = frozenset({
+    "dlls/wineaaudio.drv",
+})
+
+# Legacy VC6-VS2008 C/C++ runtimes and pre-2010 DirectX helper DLLs are only
+# needed by older 32-bit x86 visual novels/games. Building them for i386 only
+# avoids shipping unused hybrid ARM64+ARM64EC PE DLLs.
+# Kept full-arch on purpose:
+#   - dlls/d3dx9_36: forwarded to by dlls/d3dx10_43.spec
+#   - dlls/d3dcompiler_39: hard-imported by dlls/d3d10
+#   - dlls/d3dx9_42, dlls/d3dx9_43, dlls/d3dx10_*, dlls/d3dx11_*
+#   - dlls/d3dcompiler_42, dlls/d3dcompiler_43, dlls/d3dcompiler_46, dlls/d3dcompiler_47
 I386_ONLY_MODULES: tuple[str, ...] = (
     "dlls/msvcp60",
     "dlls/msvcp71",
@@ -274,6 +342,31 @@ I386_ONLY_MODULES: tuple[str, ...] = (
     "dlls/msvcr71",
     "dlls/msvcr80",
     "dlls/msvcr90",
+    "dlls/d3dx9_24",
+    "dlls/d3dx9_25",
+    "dlls/d3dx9_26",
+    "dlls/d3dx9_27",
+    "dlls/d3dx9_28",
+    "dlls/d3dx9_29",
+    "dlls/d3dx9_30",
+    "dlls/d3dx9_31",
+    "dlls/d3dx9_32",
+    "dlls/d3dx9_33",
+    "dlls/d3dx9_34",
+    "dlls/d3dx9_35",
+    "dlls/d3dx9_37",
+    "dlls/d3dx9_38",
+    "dlls/d3dx9_39",
+    "dlls/d3dx9_40",
+    "dlls/d3dx9_41",
+    "dlls/d3dcompiler_33",
+    "dlls/d3dcompiler_34",
+    "dlls/d3dcompiler_35",
+    "dlls/d3dcompiler_36",
+    "dlls/d3dcompiler_37",
+    "dlls/d3dcompiler_38",
+    "dlls/d3dcompiler_40",
+    "dlls/d3dcompiler_41",
 )
 
 # Essential Wine NLS files (locale/collation/normalization + Windows ANSI,
@@ -393,7 +486,11 @@ def _effective_source_bytes(module_dir: Path, parent: str, sources: list[str]) -
     return total
 
 
-def resolve_profile(wine_dir: Path = WINE_DIR) -> dict:
+def resolve_profile(
+    wine_dir: Path = WINE_DIR,
+    *,
+    allow_missing_fork_modules: bool = False,
+) -> dict:
     conf_path = wine_dir / "configure.ac"
     if not conf_path.is_file():
         raise RuntimeError(
@@ -451,6 +548,11 @@ def resolve_profile(wine_dir: Path = WINE_DIR) -> dict:
         raise RuntimeError(f"Duplicate modules in SEED_KEEP_GROUPS: {sorted(duplicates)}")
 
     unknown_seeds = sorted(seed_keep - set(meta))
+    if allow_missing_fork_modules:
+        ignored = sorted(set(unknown_seeds) & FORK_ONLY_MODULES)
+        if ignored:
+            seed_keep -= set(ignored)
+            unknown_seeds = sorted(seed_keep - set(meta))
     if unknown_seeds:
         raise RuntimeError(f"Unknown Wine modules in SEED_KEEP_GROUPS: {unknown_seeds}")
 
@@ -516,6 +618,16 @@ def resolve_profile(wine_dir: Path = WINE_DIR) -> dict:
                 broken_64_deps.append((mod, target))
     if broken_64_deps:
         raise RuntimeError(f"64-bit kept modules hard-import i386-only modules: {broken_64_deps}")
+    broken_64_fwds: list[tuple[str, str]] = []
+    for mod in sorted(keep - i386_only):
+        if mod == "dlls/apisetschema":
+            continue
+        for fwd in sorted(meta[mod]["forwarders"]):
+            target = mod_by_name.get(fwd)
+            if target in i386_only:
+                broken_64_fwds.append((mod, target))
+    if broken_64_fwds:
+        raise RuntimeError(f"64-bit kept modules forward to i386-only modules: {broken_64_fwds}")
     i386_only_names = sorted(meta[m]["base"] for m in i386_only)
 
     total_src = sum(meta[m]["src_bytes"] for m in all_mods)
@@ -602,6 +714,17 @@ def prune_installed_nls(install_dir: Path) -> tuple[int, int]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--wine-dir",
+        type=Path,
+        default=WINE_DIR,
+        help=f"path to Wine source tree containing configure.ac (default: {WINE_DIR})",
+    )
+    parser.add_argument(
+        "--allow-missing-fork-modules",
+        action="store_true",
+        help="allow Umeshu fork-only modules (e.g. dlls/wineaaudio.drv) to be absent when checking vanilla upstream Wine",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
     rep = sub.add_parser("report", help="print pruning summary and cut breakdown")
     rep.add_argument("--json", action="store_true")
@@ -621,7 +744,10 @@ def main() -> int:
         print(f"Pruned {removed_files} NLS files and {removed_entries} [NlsFiles] entries in wine.inf")
         return 0
 
-    profile = resolve_profile()
+    profile = resolve_profile(
+        args.wine_dir,
+        allow_missing_fork_modules=args.allow_missing_fork_modules,
+    )
     if args.command == "verify":
         if profile["dangling_forwarders"]:
             print(f"ERROR: dangling .spec forwarders: {profile['dangling_forwarders']}", file=sys.stderr)

@@ -1,0 +1,181 @@
+"""Unit tests for tools/wine_prune.py D3DX / D3DCompiler pruning rules."""
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+
+import wine_prune  # noqa: E402
+
+
+def _all_seed_modules() -> list[str]:
+    return [mod for group in wine_prune.SEED_KEEP_GROUPS.values() for mod in group]
+
+
+class WinePrunePolicyTest(unittest.TestCase):
+    def test_seed_keep_groups_has_no_duplicates(self) -> None:
+        all_seeds = _all_seed_modules()
+        self.assertEqual(len(all_seeds), len(set(all_seeds)), "duplicate module in SEED_KEEP_GROUPS")
+
+    def test_i386_only_modules_has_no_duplicates_and_all_seeded(self) -> None:
+        i386_only = list(wine_prune.I386_ONLY_MODULES)
+        self.assertEqual(len(i386_only), len(set(i386_only)), "duplicate module in I386_ONLY_MODULES")
+        missing = sorted(set(i386_only) - set(_all_seed_modules()))
+        self.assertEqual(missing, [], f"I386_ONLY_MODULES not present in SEED_KEEP_GROUPS: {missing}")
+
+    def test_d3dx9_versions_and_arch_policy(self) -> None:
+        seeds = set(_all_seed_modules())
+        i386_only = set(wine_prune.I386_ONLY_MODULES)
+        expected = {f"dlls/d3dx9_{v}" for v in range(24, 44)}
+        self.assertTrue(expected.issubset(seeds), f"missing d3dx9 modules: {sorted(expected - seeds)}")
+
+        # d3dx9_36 is forwarded to by d3dx10_43.spec; 42 and 43 stay full-arch.
+        for full_arch in ("dlls/d3dx9_36", "dlls/d3dx9_42", "dlls/d3dx9_43"):
+            self.assertNotIn(full_arch, i386_only, f"{full_arch} must remain full-arch")
+
+        expected_i386 = {f"dlls/d3dx9_{v}" for v in range(24, 42)} - {"dlls/d3dx9_36"}
+        self.assertTrue(
+            expected_i386.issubset(i386_only),
+            f"expected legacy d3dx9 modules in I386_ONLY_MODULES: {sorted(expected_i386 - i386_only)}",
+        )
+
+    def test_d3dx10_and_d3dx11_versions_full_arch(self) -> None:
+        seeds = set(_all_seed_modules())
+        i386_only = set(wine_prune.I386_ONLY_MODULES)
+        expected = {f"dlls/d3dx10_{v}" for v in range(33, 44)} | {"dlls/d3dx11_42", "dlls/d3dx11_43"}
+        self.assertTrue(expected.issubset(seeds), f"missing d3dx10/11 modules: {sorted(expected - seeds)}")
+        self.assertEqual(sorted(expected & i386_only), [], "d3dx10/11 modules must remain full-arch")
+
+    def test_d3dcompiler_versions_and_arch_policy(self) -> None:
+        seeds = set(_all_seed_modules())
+        i386_only = set(wine_prune.I386_ONLY_MODULES)
+        expected = {f"dlls/d3dcompiler_{v}" for v in range(33, 44)} | {
+            "dlls/d3dcompiler_46",
+            "dlls/d3dcompiler_47",
+        }
+        self.assertTrue(expected.issubset(seeds), f"missing d3dcompiler modules: {sorted(expected - seeds)}")
+
+        # d3dcompiler_39 is hard-imported by dlls/d3d10; 42/43/46/47 stay full-arch.
+        for full_arch in (
+            "dlls/d3dcompiler_39",
+            "dlls/d3dcompiler_42",
+            "dlls/d3dcompiler_43",
+            "dlls/d3dcompiler_46",
+            "dlls/d3dcompiler_47",
+        ):
+            self.assertNotIn(full_arch, i386_only, f"{full_arch} must remain full-arch")
+
+        expected_i386 = {f"dlls/d3dcompiler_{v}" for v in range(33, 42)} - {"dlls/d3dcompiler_39"}
+        self.assertTrue(
+            expected_i386.issubset(i386_only),
+            f"expected legacy d3dcompiler modules in I386_ONLY_MODULES: {sorted(expected_i386 - i386_only)}",
+        )
+
+    def test_dxvk_and_d3dx_core_dlls_full_arch(self) -> None:
+        seeds = set(_all_seed_modules())
+        i386_only = set(wine_prune.I386_ONLY_MODULES)
+        expected = {
+            "dlls/d3dxof",
+            "dlls/d3d8",
+            "dlls/d3d9",
+            "dlls/d3d10",
+            "dlls/d3d10_1",
+            "dlls/d3d10core",
+            "dlls/d3d11",
+            "dlls/dxgi",
+        }
+        self.assertTrue(expected.issubset(seeds), f"missing core D3D modules: {sorted(expected - seeds)}")
+        self.assertEqual(sorted(expected & i386_only), [], "core D3D modules must remain full-arch")
+
+    def test_resolve_profile_on_available_wine_tree(self) -> None:
+        fork_dir = ROOT / "upstream" / "wine"
+        vanilla_dir = ROOT / "upstream" / "src" / "wine"
+        if (fork_dir / "configure.ac").is_file():
+            profile = wine_prune.resolve_profile(fork_dir)
+        elif (vanilla_dir / "configure.ac").is_file():
+            with self.assertRaises(RuntimeError) as ctx:
+                wine_prune.resolve_profile(vanilla_dir)
+            self.assertIn("dlls/wineaaudio.drv", str(ctx.exception))
+            profile = wine_prune.resolve_profile(vanilla_dir, allow_missing_fork_modules=True)
+        else:
+            self.skipTest("neither upstream/wine nor upstream/src/wine configure.ac is present")
+
+        self.assertEqual(profile["dangling_forwarders"], [])
+        self.assertEqual(profile["missing_wineboot_delayimports"], [])
+        keep = set(profile["keep_modules"])
+        i386_only = set(profile["i386_only_modules"])
+        self.assertTrue(i386_only.issubset(keep))
+        for mod in (
+            "dlls/d3dxof",
+            "dlls/d3d8",
+            "dlls/d3d10",
+            "dlls/d3d10_1",
+            "dlls/d3d10core",
+            "dlls/d3dx9_36",
+            "dlls/d3dx9_42",
+            "dlls/d3dx9_43",
+            "dlls/d3dx10_33",
+            "dlls/d3dx10_43",
+            "dlls/d3dx11_42",
+            "dlls/d3dx11_43",
+            "dlls/d3dcompiler_39",
+            "dlls/d3dcompiler_42",
+            "dlls/d3dcompiler_43",
+            "dlls/d3dcompiler_46",
+            "dlls/d3dcompiler_47",
+        ):
+            self.assertIn(mod, keep)
+            self.assertNotIn(mod, i386_only)
+
+    def test_rejects_64bit_forwarder_to_i386_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wine_dir = Path(tmp)
+            (wine_dir / "configure.ac").write_text(
+                "WINE_CONFIG_MAKEFILE(dlls/caller)\n"
+                "WINE_CONFIG_MAKEFILE(dlls/legacy)\n",
+                encoding="utf-8",
+            )
+            caller = wine_dir / "dlls" / "caller"
+            legacy = wine_dir / "dlls" / "legacy"
+            caller.mkdir(parents=True)
+            legacy.mkdir(parents=True)
+            (caller / "Makefile.in").write_text("MODULE = caller.dll\n", encoding="utf-8")
+            (caller / "caller.spec").write_text("@ stdcall Foo() legacy.Foo\n", encoding="utf-8")
+            (legacy / "Makefile.in").write_text("MODULE = legacy.dll\n", encoding="utf-8")
+            (legacy / "legacy.spec").write_text("@ stdcall Foo()\n", encoding="utf-8")
+
+            with (
+                mock.patch.dict(wine_prune.SEED_KEEP_GROUPS, {"test": ("dlls/caller", "dlls/legacy")}, clear=True),
+                mock.patch.object(wine_prune, "I386_ONLY_MODULES", ("dlls/legacy",)),
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    wine_prune.resolve_profile(wine_dir)
+                self.assertIn("forward to i386-only modules", str(ctx.exception))
+
+    def test_allow_missing_fork_modules_still_rejects_unknown_seed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wine_dir = Path(tmp)
+            (wine_dir / "configure.ac").write_text("WINE_CONFIG_MAKEFILE(dlls/present)\n", encoding="utf-8")
+            present = wine_dir / "dlls" / "present"
+            present.mkdir(parents=True)
+            (present / "Makefile.in").write_text("MODULE = present.dll\n", encoding="utf-8")
+
+            with (
+                mock.patch.dict(
+                    wine_prune.SEED_KEEP_GROUPS,
+                    {"test": ("dlls/present", "dlls/wineaaudio.drv", "dlls/typo")},
+                    clear=True,
+                ),
+                mock.patch.object(wine_prune, "I386_ONLY_MODULES", ()),
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    wine_prune.resolve_profile(wine_dir, allow_missing_fork_modules=True)
+                self.assertIn("dlls/typo", str(ctx.exception))
+                self.assertNotIn("dlls/wineaaudio.drv", str(ctx.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()
