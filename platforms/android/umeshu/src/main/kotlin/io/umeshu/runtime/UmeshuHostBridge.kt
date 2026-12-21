@@ -30,6 +30,22 @@ object UmeshuHostBridge {
     external fun nativeLinkPrefixModules(prefix: String, wineDllDir: String, wineserver: String): String
     external fun nativePlanLaunch(factsJson: String, settingsJson: String, capsJson: String): String
     external fun nativeValidateLaunchPlan(planJson: String): String?
+    external fun nativeApplyLaunchOverrides(planJson: String, overridesJson: String): String
+    external fun nativePatchRegistry(prefix: String, entriesJson: String): String?
+    external fun nativePruneDesktopServices(prefix: String): String?
+    external fun nativePrefixResolveDir(prefixRoot: String, prefixId: String): String
+    external fun nativePrefixList(prefixRoot: String): String
+    external fun nativePrefixGet(prefixRoot: String, prefixId: String): String
+    external fun nativePrefixDelete(prefixRoot: String, prefixId: String): String?
+    external fun nativePrefixReset(prefixRoot: String, prefixId: String): String?
+    external fun nativePrefixDiscoverSaves(prefixRoot: String, prefixId: String): String
+    external fun nativePrefixCloneTemplate(templateDir: String, prefix: String, wineDir: String): String?
+    external fun nativePrefixSyncRuntimeLinks(prefix: String, wineDir: String): String?
+    external fun nativePrefixDisableAutoUpdate(prefix: String): String?
+    external fun nativePrefixStripTemplateBinaries(dir: String): String?
+    external fun nativePrefixPreparePlannedFiles(prefix: String, planJson: String): String?
+    external fun nativePrefixStageFile(prefix: String, sourcePath: String, targetInPrefix: String, mode: Int, forceCopy: Boolean): String?
+    external fun nativePrefixUpdateLiveFps(prefix: String, planJson: String, fps: Int): String?
     external fun nativeSettingsSchema(): String?
     external fun nativeParsePeArch(header: ByteArray): Int
     external fun nativeGetPageSize(): Long

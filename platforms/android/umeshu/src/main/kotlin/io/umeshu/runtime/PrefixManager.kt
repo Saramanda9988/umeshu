@@ -1,18 +1,12 @@
 package io.umeshu.runtime
 
 import android.content.Context
-import android.system.ErrnoException
 import android.system.Os
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
-import java.nio.file.FileVisitResult
 import java.nio.file.Files
-import java.nio.file.LinkOption.NOFOLLOW_LINKS
-import java.nio.file.Path
-import java.nio.file.SimpleFileVisitor
-import java.nio.file.attribute.BasicFileAttributes
-import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 internal class PrefixManager(
@@ -165,9 +159,9 @@ internal class PrefixManager(
                 checkCancelled()
                 stageEntries(prefix, gameDir, runtime, otherStages, forceCopy = false)
                 onProgress("Configuring fonts and drivers")
-                WineRegistryPatcher.pruneDesktopServices(prefix)
+                pruneDesktopServices(prefix)
                 if (plan.registry.isNotEmpty()) {
-                    WineRegistryPatcher.applyEntries(prefix, plan.registry)
+                    applyRegistryEntries(prefix, plan.registry)
                 }
                 check(systemReg.isFile) { "Template clone did not create $systemReg" }
                 disableWineAutoUpdate(prefix)
@@ -207,9 +201,9 @@ internal class PrefixManager(
                 }
                 check(systemReg.isFile) { "Wine did not create $systemReg. See $logDir/wineboot.log" }
                 onProgress("Configuring fonts and drivers")
-                WineRegistryPatcher.pruneDesktopServices(prefix)
+                pruneDesktopServices(prefix)
                 if (plan.registry.isNotEmpty()) {
-                    WineRegistryPatcher.applyEntries(prefix, plan.registry)
+                    applyRegistryEntries(prefix, plan.registry)
                 }
                 linkBuiltinModules(prefix, runtime, logDir, onProgress)
                 disableWineAutoUpdate(prefix)
@@ -231,20 +225,19 @@ internal class PrefixManager(
             stageEntries(prefix, gameDir, runtime, fexStages, forceCopy = runtimeChanged)
             stageEntries(prefix, gameDir, runtime, otherStages, forceCopy = runtimeChanged)
             if (!servicesStamp.isFile) {
-                WineRegistryPatcher.pruneDesktopServices(prefix)
+                pruneDesktopServices(prefix)
                 servicesStamp.writeText("2\n")
             }
             val currentFontStamp = if (fontStamp.isFile) runCatching { fontStamp.readText() }.getOrNull() else null
             if (plan.registry.isNotEmpty() && currentFontStamp != expectedFontStamp) {
                 onProgress("Updating registry configuration")
-                WineRegistryPatcher.applyEntries(prefix, plan.registry)
+                applyRegistryEntries(prefix, plan.registry)
                 fontStamp.writeText(expectedFontStamp)
             }
         }
 
-        cleanupStaleGameFonts(prefix, plan.stageFiles)
-        preparePrefixEnvDirs(prefix, plan)
-        writePlannedFiles(prefix, plan.writeFiles)
+        checkCancelled()
+        preparePlannedFiles(prefix, plan)
 
         if (plan.preCommands.isNotEmpty()) {
             onProgress("Running prefix commands")
@@ -275,13 +268,13 @@ internal class PrefixManager(
     }
 
     fun updateLiveTargetFps(prefix: File, plan: LaunchPlan, fps: Int): Result<Unit> = runCatching {
-        val relPath = plan.liveControls.targetFpsFile
-        if (!plan.liveControls.supportsLiveFps || relPath.isNullOrBlank()) {
-            throw UnsupportedOperationException("Live frame rate cap is not supported for ${plan.graphics}")
+        val err = UmeshuHostBridge.nativePrefixUpdateLiveFps(prefix.path, plan.toJson().toString(), fps)
+        if (err != null) {
+            if (err.startsWith("UNSUPPORTED:")) {
+                throw UnsupportedOperationException(err.removePrefix("UNSUPPORTED:"))
+            }
+            throw IOException(err)
         }
-        val normalized = if (fps <= 0) 0 else fps.coerceIn(15, 120)
-        val target = resolveTargetInPrefix(prefix, relPath)
-        writeTextAtomically(target, "$normalized\n")
     }
 
     /**
@@ -339,7 +332,7 @@ internal class PrefixManager(
                 killWineServer(staging, env)
             }
             check(isValidTemplateDir(staging)) { "Template wineboot did not produce system.reg" }
-            WineRegistryPatcher.pruneDesktopServices(staging)
+            pruneDesktopServices(staging)
             deleteTree(File(staging, ".wineserver"))
             deleteTree(File(staging, "dosdevices"))
             stripTemplateBinaries(File(staging, "drive_c/windows/system32"))
@@ -360,184 +353,37 @@ internal class PrefixManager(
             File(dir, "user.reg").isFile &&
             File(dir, "userdef.reg").isFile
 
+    private fun pruneDesktopServices(prefix: File) {
+        UmeshuHostBridge.nativePruneDesktopServices(prefix.path)?.let { throw IOException(it) }
+    }
+
+    private fun applyRegistryEntries(prefix: File, entries: List<RegistryEntry>) {
+        if (entries.isEmpty()) return
+        val json = JSONArray(entries.map { it.toJson() }).toString()
+        UmeshuHostBridge.nativePatchRegistry(prefix.path, json)?.let { throw IOException(it) }
+    }
+
     private fun stripTemplateBinaries(dir: File) {
-        if (!dir.isDirectory) return
-        val exts = setOf("dll", "exe", "drv", "ocx", "cpl", "sys", "acm", "ax", "ds", "scr", "tsp", "tlb", "nls")
-        dir.listFiles().orEmpty().forEach { child ->
-            if (child.isFile && child.extension.lowercase(Locale.US) in exts) {
-                runCatching { Files.deleteIfExists(child.toPath()) }
-            }
-        }
+        UmeshuHostBridge.nativePrefixStripTemplateBinaries(dir.path)?.let { throw IOException(it) }
     }
 
     private fun cloneFromTemplate(templateDir: File, prefix: File, runtime: StagedRuntime) {
-        Files.createDirectories(prefix.toPath())
-
-        // 1. Copy template drive_c directory tree and non-DLL config files (ini, etc, inf, ...).
-        val tplDriveC = File(templateDir, "drive_c")
-        val dstDriveC = File(prefix, "drive_c")
-        if (tplDriveC.isDirectory) {
-            copyDirectoryTree(tplDriveC, dstDriveC)
-        }
-        for (rel in listOf(
-            "windows/system32/drivers/etc",
-            "windows/system32/winmetadata",
-            "windows/syswow64/winmetadata",
-            "windows/globalization/sorting",
-            "windows/Fonts",
-            "windows/temp",
-            "windows/inf",
-            "Program Files",
-            "Program Files/Common Files",
-            "Program Files (x86)",
-            "Program Files (x86)/Common Files",
-            "Program Files (Arm)",
-            "Program Files (Arm)/Common Files",
-            "ProgramData",
-            "users/Public/Documents",
-            "users/Public/Desktop",
-            "users/Public/AppData/Local",
-            "users/Public/AppData/Roaming",
-        )) {
-            Files.createDirectories(File(dstDriveC, rel).toPath())
-        }
-
-        // 2. Create standard dosdevices symlinks (c: -> ../drive_c, z: -> /).
-        val dosdevices = File(prefix, "dosdevices")
-        Files.createDirectories(dosdevices.toPath())
-        ensureSymlink("../drive_c", File(dosdevices, "c:"))
-        ensureSymlink("/", File(dosdevices, "z:"))
-
-        // 3. Populate system32, syswow64, drivers, explorer.exe, NLS, and WinMD from shared runtime.
-        syncRuntimeLinks(prefix, runtime)
-
-        // 4. Copy base registry hives from template.
-        for (hive in listOf("system.reg", "user.reg", "userdef.reg")) {
-            val src = File(templateDir, hive)
-            if (src.isFile) {
-                copyAtomically(src, File(prefix, hive))
-            }
-        }
-
-        // 5. Permanently disable Wine's automatic wine.inf prefix upgrade so Umeshu owns prefix state.
-        disableWineAutoUpdate(prefix)
+        UmeshuHostBridge.nativePrefixCloneTemplate(templateDir.path, prefix.path, runtime.wineDir.path)
+            ?.let { throw IOException(it) }
     }
 
-    /**
-     * Writes `disable` to `.update-timestamp`, which Wine's `wineboot.c:update_timestamp()`
-     * treats as an explicit opt-out from automatic `rundll32 DefaultInstall` prefix upgrades.
-     */
     private fun disableWineAutoUpdate(prefix: File) {
-        val stamp = File(prefix, ".update-timestamp")
-        val current = if (stamp.isFile) runCatching { stamp.readText() }.getOrNull() else null
-        if (current != "disable\n") {
-            writeTextAtomically(stamp, "disable\n")
-        }
+        UmeshuHostBridge.nativePrefixDisableAutoUpdate(prefix.path)?.let { throw IOException(it) }
     }
 
-    /**
-     * Symlinks (or copies) Wine PE modules, drivers, NLS tables, and WinMD metadata from the
-     * active runtime into `prefix/drive_c/windows`. Used both when cloning a new prefix and
-     * when refreshing an existing prefix after an Umeshu runtime upgrade.
-     */
     private fun syncRuntimeLinks(prefix: File, runtime: StagedRuntime) {
-        val dstDriveC = File(prefix, "drive_c")
-        val wineLib = File(runtime.wineDir, "lib/wine")
-        val aarch64Win = File(wineLib, "aarch64-windows")
-        val i386Win = File(wineLib, "i386-windows")
-        val system32 = File(dstDriveC, "windows/system32")
-        val syswow64 = File(dstDriveC, "windows/syswow64")
-        val driversDir = File(system32, "drivers")
-
-        linkRuntimeDirectory(aarch64Win, system32)
-        linkRuntimeDirectory(i386Win, syswow64)
-
-        val explorer = File(aarch64Win, "explorer.exe")
-        if (explorer.isFile) {
-            symlinkOrCopy(explorer, File(dstDriveC, "windows/explorer.exe"))
-        }
-        aarch64Win.listFiles().orEmpty()
-            .filter { it.isFile && it.name.lowercase(Locale.US).endsWith(".sys") }
-            .forEach { sysFile -> symlinkOrCopy(sysFile, File(driversDir, sysFile.name)) }
-
-        val nlsDir = File(runtime.wineDir, "share/wine/nls")
-        if (nlsDir.isDirectory) {
-            nlsDir.listFiles().orEmpty()
-                .filter { it.isFile && it.name.lowercase(Locale.US).endsWith(".nls") }
-                .forEach { nls ->
-                    symlinkOrCopy(nls, File(system32, nls.name))
-                    symlinkOrCopy(nls, File(syswow64, nls.name))
-                }
-            val sortDefault = File(nlsDir, "sortdefault.nls")
-            if (sortDefault.isFile) {
-                symlinkOrCopy(sortDefault, File(dstDriveC, "windows/globalization/sorting/sortdefault.nls"))
-            }
-        }
-
-        val winmdDir = File(runtime.wineDir, "share/wine/winmd")
-        if (winmdDir.isDirectory) {
-            val sys32Winmd = File(system32, "winmetadata")
-            val wow64Winmd = File(syswow64, "winmetadata")
-            winmdDir.listFiles().orEmpty()
-                .filter { it.isFile && it.name.lowercase(Locale.US).endsWith(".winmd") }
-                .forEach { winmd ->
-                    symlinkOrCopy(winmd, File(sys32Winmd, winmd.name))
-                    symlinkOrCopy(winmd, File(wow64Winmd, winmd.name))
-                }
-        }
+        UmeshuHostBridge.nativePrefixSyncRuntimeLinks(prefix.path, runtime.wineDir.path)
+            ?.let { throw IOException(it) }
     }
 
-    private fun copyDirectoryTree(srcRoot: File, dstRoot: File) {
-        val srcPath = srcRoot.toPath()
-        val dstPath = dstRoot.toPath()
-        Files.walkFileTree(srcPath, object : SimpleFileVisitor<Path>() {
-            override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
-                val rel = srcPath.relativize(dir)
-                Files.createDirectories(dstPath.resolve(rel))
-                return FileVisitResult.CONTINUE
-            }
-
-            override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
-                if (attrs.isRegularFile) {
-                    val rel = srcPath.relativize(file)
-                    copyAtomically(file.toFile(), dstPath.resolve(rel).toFile())
-                }
-                return FileVisitResult.CONTINUE
-            }
-        })
-    }
-
-    private fun linkRuntimeDirectory(srcDir: File, dstDir: File) {
-        if (!srcDir.isDirectory) return
-        Files.createDirectories(dstDir.toPath())
-        srcDir.listFiles().orEmpty()
-            .filter { it.isFile }
-            .forEach { file -> symlinkOrCopy(file, File(dstDir, file.name)) }
-    }
-
-    private fun ensureSymlink(linkTarget: String, linkFile: File) {
-        val path = linkFile.toPath()
-        if (Files.isSymbolicLink(path) && runCatching { Os.readlink(linkFile.path) == linkTarget }.getOrDefault(false)) {
-            return
-        }
-        Files.deleteIfExists(path)
-        Os.symlink(linkTarget, linkFile.path)
-    }
-
-    private fun symlinkOrCopy(source: File, target: File) {
-        val targetPath = target.toPath()
-        if (Files.isSymbolicLink(targetPath) && runCatching { Os.readlink(target.path) == source.path }.getOrDefault(false)) {
-            return
-        }
-        if (Files.exists(targetPath, NOFOLLOW_LINKS)) {
-            Files.deleteIfExists(targetPath)
-        }
-        Files.createDirectories(requireNotNull(target.parentFile).toPath())
-        try {
-            Os.symlink(source.path, target.path)
-        } catch (_: ErrnoException) {
-            copyAtomically(source, target)
-        }
+    private fun preparePlannedFiles(prefix: File, plan: LaunchPlan) {
+        UmeshuHostBridge.nativePrefixPreparePlannedFiles(prefix.path, plan.toJson().toString())
+            ?.let { throw IOException(it) }
     }
 
     private fun stageEntries(
@@ -570,33 +416,14 @@ internal class PrefixManager(
             if (stage.optional) return
             error("Required runtime asset '${stage.assetId}' is not available")
         }
-        val target = resolveTargetInPrefix(prefix, stage.targetInPrefix)
-        val dir = requireNotNull(target.parentFile)
-        Files.createDirectories(dir.toPath())
-
-        if (stage.mode == StageFile.MODE_SYMLINK_OR_COPY) {
-            val alreadyMatches = if (Files.isSymbolicLink(target.toPath())) {
-                runCatching { Os.readlink(target.path) == source.path }.getOrDefault(false)
-            } else {
-                !forceCopy && target.isFile && target.length() == source.length()
-            }
-            if (!alreadyMatches) {
-                Files.deleteIfExists(target.toPath())
-                try {
-                    Os.symlink(source.path, target.path)
-                } catch (_: ErrnoException) {
-                    copyAtomically(source, target)
-                }
-            }
-        } else {
-            val needsCopy = forceCopy ||
-                Files.isSymbolicLink(target.toPath()) ||
-                !target.isFile ||
-                target.length() != source.length()
-            if (needsCopy) {
-                copyAtomically(source, target)
-            }
-        }
+        val mode = if (stage.mode == StageFile.MODE_SYMLINK_OR_COPY) 1 else 0
+        UmeshuHostBridge.nativePrefixStageFile(
+            prefix.path,
+            source.path,
+            stage.targetInPrefix,
+            mode,
+            forceCopy,
+        )?.let { throw IOException(it) }
     }
 
     /**
@@ -647,55 +474,6 @@ internal class PrefixManager(
         else -> null
     }
 
-    private fun cleanupStaleGameFonts(prefix: File, stageFiles: List<StageFile>) {
-        val fontsDir = findExistingWindowsFontsDir(prefix) ?: return
-        val activeNames = stageFiles
-            .filter { it.assetId.startsWith("game_font:") || File(it.targetInPrefix).name.startsWith("umeshu_game_") }
-            .mapTo(hashSetOf()) { File(it.targetInPrefix).name }
-        fontsDir.listFiles()?.forEach { existing ->
-            if (existing.name.startsWith("umeshu_game_") && existing.name !in activeNames) {
-                runCatching { Files.deleteIfExists(existing.toPath()) }
-            }
-        }
-    }
-
-    private fun preparePrefixEnvDirs(prefix: File, plan: LaunchPlan) {
-        val plannedFiles = buildSet {
-            plan.writeFiles.forEach { add(it.targetInPrefix) }
-            plan.stageFiles.forEach { add(it.targetInPrefix) }
-            plan.liveControls.targetFpsFile?.let { add(it) }
-        }
-        for ((_, relPath) in plan.prefixEnvPaths) {
-            val resolved = resolveTargetInPrefix(prefix, relPath)
-            if (relPath !in plannedFiles && !resolved.isFile) {
-                Files.createDirectories(resolved.toPath())
-            } else {
-                resolved.parentFile?.let { Files.createDirectories(it.toPath()) }
-            }
-        }
-    }
-
-    private fun writePlannedFiles(prefix: File, writeFiles: List<WriteFile>) {
-        for (entry in writeFiles) {
-            checkCancelled()
-            val target = resolveTargetInPrefix(prefix, entry.targetInPrefix)
-            if (!entry.overwrite && target.isFile) continue
-            writeTextAtomically(target, entry.contents)
-        }
-    }
-
-    private fun findExistingWindowsFontsDir(prefix: File): File? {
-        val windows = File(prefix, "drive_c/windows")
-        return windows.listFiles()?.firstOrNull { it.isDirectory && it.name.equals("Fonts", ignoreCase = true) }
-    }
-
-    private fun windowsFontsDir(prefix: File): File {
-        val existing = findExistingWindowsFontsDir(prefix)
-        val fonts = existing ?: File(prefix, "drive_c/windows/Fonts")
-        Files.createDirectories(fonts.toPath())
-        return fonts
-    }
-
     private fun resolveInsideDir(root: File, relPath: String): File {
         require(relPath.isNotBlank() && !relPath.startsWith("/") && !relPath.contains('\\') && !relPath.contains('\u0000')) {
             "Invalid relative path: $relPath"
@@ -711,25 +489,13 @@ internal class PrefixManager(
     private fun resolveTargetInPrefix(prefix: File, relPath: String): File {
         val checked = resolveInsideDir(prefix, relPath)
         val fontsPrefix = "drive_c/windows/fonts/"
-        if (relPath.lowercase(Locale.US).startsWith(fontsPrefix)) {
-            val remainder = relPath.substring(fontsPrefix.length)
-            return resolveInsideDir(windowsFontsDir(prefix), remainder)
+        if (relPath.startsWith(fontsPrefix, ignoreCase = true)) {
+            val fontsDir = File(prefix, "drive_c/windows").listFiles()
+                ?.firstOrNull { it.isDirectory && it.name.equals("Fonts", ignoreCase = true) }
+                ?: File(prefix, "drive_c/windows/Fonts")
+            return resolveInsideDir(fontsDir, relPath.substring(fontsPrefix.length))
         }
         return checked
-    }
-
-    private fun copyAtomically(source: File, target: File) {
-        val dir = requireNotNull(target.parentFile)
-        Files.createDirectories(dir.toPath())
-        val temp = File.createTempFile(".stage-", null, dir)
-        try {
-            source.inputStream().use { input ->
-                temp.outputStream().use { output -> input.copyTo(output) }
-            }
-            Os.rename(temp.path, target.path)
-        } finally {
-            temp.delete()
-        }
     }
 
     private fun writeTextAtomically(target: File, contents: String) {

@@ -20,7 +20,7 @@ interface UmeshuRuntime : AutoCloseable {
     fun backendInfo(): BackendInfo
     fun activeHandle(): GameHandle?
     fun applyOverrides(plan: LaunchPlan, overrides: LaunchOverrides): Result<LaunchPlan> = runCatching {
-        overrides.applyTo(plan).also { validatePlan(it).getOrThrow() }
+        overrides.applyTo(plan)
     }
 
     fun deviceCaps(): DeviceCaps

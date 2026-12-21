@@ -1291,6 +1291,334 @@ extern "C" JNIEXPORT jstring JNICALL HOST(nativeValidateLaunchPlan)(JNIEnv *env,
 #endif
 }
 
+extern "C" JNIEXPORT jstring JNICALL HOST(nativeApplyLaunchOverrides)(JNIEnv *env, jobject,
+        jstring plan_json, jstring overrides_json) {
+#ifdef UMESHU_HAS_RUST_HOST
+    std::string plan, overrides;
+    if (!jstring_to_utf8(env, plan_json, plan) ||
+        !jstring_to_utf8(env, overrides_json, overrides)) {
+        if (env->ExceptionCheck()) return nullptr;
+        return utf8_to_jstring(env, R"({"error":"Invalid UTF-8 or null JSON argument"})");
+    }
+    char *json = nullptr;
+    umeshu_launch_apply_overrides_json(plan.c_str(), overrides.c_str(), &json);
+    std::unique_ptr<char, decltype(&umeshu_host_free_string)> owned(json, umeshu_host_free_string);
+    if (json) return utf8_to_jstring(env, json);
+    return utf8_to_jstring(env, R"({"error":"Launch override planner returned no output"})");
+#else
+    (void)plan_json;
+    (void)overrides_json;
+    return utf8_to_jstring(env, R"({"error":"Rust host library unavailable"})");
+#endif
+}
+
+extern "C" JNIEXPORT jstring JNICALL HOST(nativePatchRegistry)(JNIEnv *env, jobject,
+        jstring prefix, jstring entries_json) {
+#ifdef UMESHU_HAS_RUST_HOST
+    std::string pfx, entries;
+    if (!jstring_to_utf8(env, prefix, pfx) || !jstring_to_utf8(env, entries_json, entries)) {
+        if (env->ExceptionCheck()) return nullptr;
+        return utf8_to_jstring(env, "prefix and entries_json must be non-null valid UTF-8 without NUL bytes");
+    }
+    char *err = nullptr;
+    int32_t rc = umeshu_host_patch_registry_json(pfx.c_str(), entries.c_str(), &err);
+    std::unique_ptr<char, decltype(&umeshu_host_free_string)> owned(err, umeshu_host_free_string);
+    if (rc == 0) return nullptr;
+    return utf8_to_jstring(env, err ? err : "Failed to patch registry");
+#else
+    (void)prefix;
+    (void)entries_json;
+    return utf8_to_jstring(env, "Rust host library unavailable");
+#endif
+}
+
+extern "C" JNIEXPORT jstring JNICALL HOST(nativePruneDesktopServices)(JNIEnv *env, jobject, jstring prefix) {
+#ifdef UMESHU_HAS_RUST_HOST
+    std::string pfx;
+    if (!jstring_to_utf8(env, prefix, pfx)) {
+        if (env->ExceptionCheck()) return nullptr;
+        return utf8_to_jstring(env, "prefix must be non-null valid UTF-8 without NUL bytes");
+    }
+    char *err = nullptr;
+    int32_t rc = umeshu_host_prune_desktop_services(pfx.c_str(), &err);
+    std::unique_ptr<char, decltype(&umeshu_host_free_string)> owned(err, umeshu_host_free_string);
+    if (rc == 0) return nullptr;
+    return utf8_to_jstring(env, err ? err : "Failed to prune desktop services");
+#else
+    (void)prefix;
+    return utf8_to_jstring(env, "Rust host library unavailable");
+#endif
+}
+
+extern "C" JNIEXPORT jstring JNICALL HOST(nativePrefixResolveDir)(JNIEnv *env, jobject,
+        jstring prefix_root, jstring prefix_id) {
+#ifdef UMESHU_HAS_RUST_HOST
+    std::string root, id;
+    if (!jstring_to_utf8(env, prefix_root, root) || !jstring_to_utf8(env, prefix_id, id)) {
+        if (env->ExceptionCheck()) return nullptr;
+        return utf8_to_jstring(env, R"({"error":"Invalid UTF-8 or null argument"})");
+    }
+    char *json = nullptr;
+    umeshu_host_prefix_resolve_dir_json(root.c_str(), id.c_str(), &json);
+    std::unique_ptr<char, decltype(&umeshu_host_free_string)> owned(json, umeshu_host_free_string);
+    if (json) return utf8_to_jstring(env, json);
+    return utf8_to_jstring(env, R"({"error":"Prefix dir resolution returned no output"})");
+#else
+    (void)prefix_root;
+    (void)prefix_id;
+    return utf8_to_jstring(env, R"({"error":"Rust host library unavailable"})");
+#endif
+}
+
+extern "C" JNIEXPORT jstring JNICALL HOST(nativePrefixList)(JNIEnv *env, jobject, jstring prefix_root) {
+#ifdef UMESHU_HAS_RUST_HOST
+    std::string root;
+    if (!jstring_to_utf8(env, prefix_root, root)) {
+        if (env->ExceptionCheck()) return nullptr;
+        return utf8_to_jstring(env, R"({"error":"Invalid UTF-8 or null argument"})");
+    }
+    char *json = nullptr;
+    umeshu_host_prefix_list_json(root.c_str(), &json);
+    std::unique_ptr<char, decltype(&umeshu_host_free_string)> owned(json, umeshu_host_free_string);
+    if (json) return utf8_to_jstring(env, json);
+    return utf8_to_jstring(env, R"({"error":"Prefix list returned no output"})");
+#else
+    (void)prefix_root;
+    return utf8_to_jstring(env, R"({"error":"Rust host library unavailable"})");
+#endif
+}
+
+extern "C" JNIEXPORT jstring JNICALL HOST(nativePrefixGet)(JNIEnv *env, jobject,
+        jstring prefix_root, jstring prefix_id) {
+#ifdef UMESHU_HAS_RUST_HOST
+    std::string root, id;
+    if (!jstring_to_utf8(env, prefix_root, root) || !jstring_to_utf8(env, prefix_id, id)) {
+        if (env->ExceptionCheck()) return nullptr;
+        return utf8_to_jstring(env, R"({"error":"Invalid UTF-8 or null argument"})");
+    }
+    char *json = nullptr;
+    umeshu_host_prefix_get_json(root.c_str(), id.c_str(), &json);
+    std::unique_ptr<char, decltype(&umeshu_host_free_string)> owned(json, umeshu_host_free_string);
+    if (json) return utf8_to_jstring(env, json);
+    return utf8_to_jstring(env, R"({"error":"Prefix lookup returned no output"})");
+#else
+    (void)prefix_root;
+    (void)prefix_id;
+    return utf8_to_jstring(env, R"({"error":"Rust host library unavailable"})");
+#endif
+}
+
+extern "C" JNIEXPORT jstring JNICALL HOST(nativePrefixDelete)(JNIEnv *env, jobject,
+        jstring prefix_root, jstring prefix_id) {
+#ifdef UMESHU_HAS_RUST_HOST
+    std::string root, id;
+    if (!jstring_to_utf8(env, prefix_root, root) || !jstring_to_utf8(env, prefix_id, id)) {
+        if (env->ExceptionCheck()) return nullptr;
+        return utf8_to_jstring(env, "prefix_root and prefix_id must be non-null valid UTF-8 without NUL bytes");
+    }
+    char *err = nullptr;
+    int32_t rc = umeshu_host_prefix_delete(root.c_str(), id.c_str(), &err);
+    std::unique_ptr<char, decltype(&umeshu_host_free_string)> owned(err, umeshu_host_free_string);
+    if (rc == 0) return nullptr;
+    return utf8_to_jstring(env, err ? err : "Failed to delete prefix");
+#else
+    (void)prefix_root;
+    (void)prefix_id;
+    return utf8_to_jstring(env, "Rust host library unavailable");
+#endif
+}
+
+extern "C" JNIEXPORT jstring JNICALL HOST(nativePrefixReset)(JNIEnv *env, jobject,
+        jstring prefix_root, jstring prefix_id) {
+#ifdef UMESHU_HAS_RUST_HOST
+    std::string root, id;
+    if (!jstring_to_utf8(env, prefix_root, root) || !jstring_to_utf8(env, prefix_id, id)) {
+        if (env->ExceptionCheck()) return nullptr;
+        return utf8_to_jstring(env, "prefix_root and prefix_id must be non-null valid UTF-8 without NUL bytes");
+    }
+    char *err = nullptr;
+    int32_t rc = umeshu_host_prefix_reset(root.c_str(), id.c_str(), &err);
+    std::unique_ptr<char, decltype(&umeshu_host_free_string)> owned(err, umeshu_host_free_string);
+    if (rc == 0) return nullptr;
+    return utf8_to_jstring(env, err ? err : "Failed to reset prefix");
+#else
+    (void)prefix_root;
+    (void)prefix_id;
+    return utf8_to_jstring(env, "Rust host library unavailable");
+#endif
+}
+
+extern "C" JNIEXPORT jstring JNICALL HOST(nativePrefixDiscoverSaves)(JNIEnv *env, jobject,
+        jstring prefix_root, jstring prefix_id) {
+#ifdef UMESHU_HAS_RUST_HOST
+    std::string root, id;
+    if (!jstring_to_utf8(env, prefix_root, root) || !jstring_to_utf8(env, prefix_id, id)) {
+        if (env->ExceptionCheck()) return nullptr;
+        return utf8_to_jstring(env, R"({"error":"Invalid UTF-8 or null argument"})");
+    }
+    char *json = nullptr;
+    umeshu_host_prefix_discover_saves_json(root.c_str(), id.c_str(), &json);
+    std::unique_ptr<char, decltype(&umeshu_host_free_string)> owned(json, umeshu_host_free_string);
+    if (json) return utf8_to_jstring(env, json);
+    return utf8_to_jstring(env, R"({"error":"Save discovery returned no output"})");
+#else
+    (void)prefix_root;
+    (void)prefix_id;
+    return utf8_to_jstring(env, R"({"error":"Rust host library unavailable"})");
+#endif
+}
+
+extern "C" JNIEXPORT jstring JNICALL HOST(nativePrefixCloneTemplate)(JNIEnv *env, jobject,
+        jstring template_dir, jstring prefix, jstring wine_dir) {
+#ifdef UMESHU_HAS_RUST_HOST
+    std::string tpl, pfx, wine;
+    if (!jstring_to_utf8(env, template_dir, tpl) ||
+        !jstring_to_utf8(env, prefix, pfx) ||
+        !jstring_to_utf8(env, wine_dir, wine)) {
+        if (env->ExceptionCheck()) return nullptr;
+        return utf8_to_jstring(env, "template_dir, prefix, and wine_dir must be non-null valid UTF-8 without NUL bytes");
+    }
+    char *err = nullptr;
+    int32_t rc = umeshu_host_prefix_clone_template(tpl.c_str(), pfx.c_str(), wine.c_str(), &err);
+    std::unique_ptr<char, decltype(&umeshu_host_free_string)> owned(err, umeshu_host_free_string);
+    if (rc == 0) return nullptr;
+    return utf8_to_jstring(env, err ? err : "Failed to clone prefix template");
+#else
+    (void)template_dir;
+    (void)prefix;
+    (void)wine_dir;
+    return utf8_to_jstring(env, "Rust host library unavailable");
+#endif
+}
+
+extern "C" JNIEXPORT jstring JNICALL HOST(nativePrefixSyncRuntimeLinks)(JNIEnv *env, jobject,
+        jstring prefix, jstring wine_dir) {
+#ifdef UMESHU_HAS_RUST_HOST
+    std::string pfx, wine;
+    if (!jstring_to_utf8(env, prefix, pfx) || !jstring_to_utf8(env, wine_dir, wine)) {
+        if (env->ExceptionCheck()) return nullptr;
+        return utf8_to_jstring(env, "prefix and wine_dir must be non-null valid UTF-8 without NUL bytes");
+    }
+    char *err = nullptr;
+    int32_t rc = umeshu_host_prefix_sync_runtime_links(pfx.c_str(), wine.c_str(), &err);
+    std::unique_ptr<char, decltype(&umeshu_host_free_string)> owned(err, umeshu_host_free_string);
+    if (rc == 0) return nullptr;
+    return utf8_to_jstring(env, err ? err : "Failed to sync runtime links");
+#else
+    (void)prefix;
+    (void)wine_dir;
+    return utf8_to_jstring(env, "Rust host library unavailable");
+#endif
+}
+
+extern "C" JNIEXPORT jstring JNICALL HOST(nativePrefixDisableAutoUpdate)(JNIEnv *env, jobject, jstring prefix) {
+#ifdef UMESHU_HAS_RUST_HOST
+    std::string pfx;
+    if (!jstring_to_utf8(env, prefix, pfx)) {
+        if (env->ExceptionCheck()) return nullptr;
+        return utf8_to_jstring(env, "prefix must be non-null valid UTF-8 without NUL bytes");
+    }
+    char *err = nullptr;
+    int32_t rc = umeshu_host_prefix_disable_auto_update(pfx.c_str(), &err);
+    std::unique_ptr<char, decltype(&umeshu_host_free_string)> owned(err, umeshu_host_free_string);
+    if (rc == 0) return nullptr;
+    return utf8_to_jstring(env, err ? err : "Failed to disable Wine auto-update");
+#else
+    (void)prefix;
+    return utf8_to_jstring(env, "Rust host library unavailable");
+#endif
+}
+
+extern "C" JNIEXPORT jstring JNICALL HOST(nativePrefixStripTemplateBinaries)(JNIEnv *env, jobject, jstring dir) {
+#ifdef UMESHU_HAS_RUST_HOST
+    std::string d;
+    if (!jstring_to_utf8(env, dir, d)) {
+        if (env->ExceptionCheck()) return nullptr;
+        return utf8_to_jstring(env, "dir must be non-null valid UTF-8 without NUL bytes");
+    }
+    char *err = nullptr;
+    int32_t rc = umeshu_host_prefix_strip_template_binaries(d.c_str(), &err);
+    std::unique_ptr<char, decltype(&umeshu_host_free_string)> owned(err, umeshu_host_free_string);
+    if (rc == 0) return nullptr;
+    return utf8_to_jstring(env, err ? err : "Failed to strip template binaries");
+#else
+    (void)dir;
+    return utf8_to_jstring(env, "Rust host library unavailable");
+#endif
+}
+
+extern "C" JNIEXPORT jstring JNICALL HOST(nativePrefixPreparePlannedFiles)(JNIEnv *env, jobject,
+        jstring prefix, jstring plan_json) {
+#ifdef UMESHU_HAS_RUST_HOST
+    std::string pfx, plan;
+    if (!jstring_to_utf8(env, prefix, pfx) || !jstring_to_utf8(env, plan_json, plan)) {
+        if (env->ExceptionCheck()) return nullptr;
+        return utf8_to_jstring(env, "prefix and plan_json must be non-null valid UTF-8 without NUL bytes");
+    }
+    char *err = nullptr;
+    int32_t rc = umeshu_host_prefix_prepare_planned_files_json(pfx.c_str(), plan.c_str(), &err);
+    std::unique_ptr<char, decltype(&umeshu_host_free_string)> owned(err, umeshu_host_free_string);
+    if (rc == 0) return nullptr;
+    return utf8_to_jstring(env, err ? err : "Failed to prepare planned files");
+#else
+    (void)prefix;
+    (void)plan_json;
+    return utf8_to_jstring(env, "Rust host library unavailable");
+#endif
+}
+
+extern "C" JNIEXPORT jstring JNICALL HOST(nativePrefixStageFile)(JNIEnv *env, jobject,
+        jstring prefix, jstring source_path, jstring target_in_prefix, jint mode, jboolean force_copy) {
+#ifdef UMESHU_HAS_RUST_HOST
+    std::string pfx, src, tgt;
+    if (!jstring_to_utf8(env, prefix, pfx) ||
+        !jstring_to_utf8(env, source_path, src) ||
+        !jstring_to_utf8(env, target_in_prefix, tgt)) {
+        if (env->ExceptionCheck()) return nullptr;
+        return utf8_to_jstring(env, "prefix, source_path, and target_in_prefix must be non-null valid UTF-8 without NUL bytes");
+    }
+    char *err = nullptr;
+    int32_t rc = umeshu_host_prefix_stage_file(
+        pfx.c_str(), src.c_str(), tgt.c_str(), static_cast<int32_t>(mode), force_copy ? 1 : 0, &err);
+    std::unique_ptr<char, decltype(&umeshu_host_free_string)> owned(err, umeshu_host_free_string);
+    if (rc == 0) return nullptr;
+    return utf8_to_jstring(env, err ? err : "Failed to stage file");
+#else
+    (void)prefix;
+    (void)source_path;
+    (void)target_in_prefix;
+    (void)mode;
+    (void)force_copy;
+    return utf8_to_jstring(env, "Rust host library unavailable");
+#endif
+}
+
+extern "C" JNIEXPORT jstring JNICALL HOST(nativePrefixUpdateLiveFps)(JNIEnv *env, jobject,
+        jstring prefix, jstring plan_json, jint fps) {
+#ifdef UMESHU_HAS_RUST_HOST
+    std::string pfx, plan;
+    if (!jstring_to_utf8(env, prefix, pfx) || !jstring_to_utf8(env, plan_json, plan)) {
+        if (env->ExceptionCheck()) return nullptr;
+        return utf8_to_jstring(env, "prefix and plan_json must be non-null valid UTF-8 without NUL bytes");
+    }
+    char *err = nullptr;
+    int32_t rc = umeshu_host_prefix_update_live_fps_json(
+        pfx.c_str(), plan.c_str(), static_cast<int32_t>(fps), &err);
+    std::unique_ptr<char, decltype(&umeshu_host_free_string)> owned(err, umeshu_host_free_string);
+    if (rc == 0) return nullptr;
+    if (rc == -4) {
+        std::string msg = "UNSUPPORTED:" + std::string(err ? err : "Live frame rate cap is not supported");
+        return utf8_to_jstring(env, msg.c_str());
+    }
+    return utf8_to_jstring(env, err ? err : "Failed to update live frame rate cap");
+#else
+    (void)prefix;
+    (void)plan_json;
+    (void)fps;
+    return utf8_to_jstring(env, "Rust host library unavailable");
+#endif
+}
+
 extern "C" JNIEXPORT jstring JNICALL HOST(nativeSettingsSchema)(JNIEnv *env, jobject) {
 #ifdef UMESHU_HAS_RUST_HOST
     char *json = nullptr;

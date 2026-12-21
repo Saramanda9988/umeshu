@@ -26,6 +26,17 @@ data class PrefixInfo(
         .put("size_bytes", sizeBytes)
         .put("last_modified_ms", lastModifiedMs)
         .put("save_dirs", JSONArray(saveDirs.map { it.path }))
+
+    companion object {
+        fun fromJson(obj: JSONObject): PrefixInfo = PrefixInfo(
+            prefixId = obj.getString("prefix_id"),
+            dir = File(obj.getString("dir")),
+            initialized = obj.getBoolean("initialized"),
+            sizeBytes = obj.getLong("size_bytes"),
+            lastModifiedMs = obj.getLong("last_modified_ms"),
+            saveDirs = obj.optStringList("save_dirs").map { File(it) },
+        )
+    }
 }
 
 interface PrefixStore {
@@ -58,8 +69,14 @@ internal fun deleteTree(dir: File) {
 }
 
 class DefaultPrefixStore(private val config: UmeshuRuntimeConfig) : PrefixStore {
-    private fun safeName(id: String): String = id.replace(Regex("[^a-zA-Z0-9._-]"), "")
-        .takeUnless { it.isEmpty() || it == "." || it == ".." } ?: "default"
+    private fun parseNativeEnvelope(raw: String, invalidArgument: Boolean = false): JSONObject {
+        val obj = JSONObject(raw)
+        if (obj.has("error") && !obj.isNull("error")) {
+            val message = obj.getString("error")
+            if (invalidArgument) throw IllegalArgumentException(message) else throw IOException(message)
+        }
+        return obj
+    }
 
     private fun children(root: File): List<File> {
         require(!Files.isSymbolicLink(root.toPath())) { "Refusing symbolic link: $root" }
@@ -68,52 +85,44 @@ class DefaultPrefixStore(private val config: UmeshuRuntimeConfig) : PrefixStore 
     }
 
     override fun prefixDir(prefixId: String): File {
-        val root = config.prefixRoot
-        val dir = File(root, safeName(prefixId))
-        require(!Files.isSymbolicLink(root.toPath()) && !Files.isSymbolicLink(dir.toPath()) &&
-            dir.canonicalFile.parentFile == root.canonicalFile) { "Invalid prefix directory: $dir" }
-        return dir
+        val obj = parseNativeEnvelope(
+            UmeshuHostBridge.nativePrefixResolveDir(config.prefixRoot.path, prefixId),
+            invalidArgument = true,
+        )
+        val path = obj.optNullableString("ok")
+            ?: throw IllegalArgumentException("Malformed prefix directory response from native store")
+        return File(path)
     }
 
-    override fun listPrefixes(): List<PrefixInfo> = children(config.prefixRoot)
-        .filter { safeName(it.name) == it.name && Files.isDirectory(it.toPath(), NOFOLLOW_LINKS) }
-        .mapNotNull { getPrefix(it.name) }
+    override fun listPrefixes(): List<PrefixInfo> {
+        val obj = parseNativeEnvelope(UmeshuHostBridge.nativePrefixList(config.prefixRoot.path))
+        val arr = obj.optJSONArray("ok")
+            ?: throw IOException("Malformed prefix list response from native store")
+        return List(arr.length()) { PrefixInfo.fromJson(arr.getJSONObject(it)) }
+    }
 
     override fun getPrefix(prefixId: String): PrefixInfo? {
-        val dir = prefixDir(prefixId)
-        if (!dir.isDirectory) return null
-        var size = 0L
-        Files.walkFileTree(dir.toPath(), object : SimpleFileVisitor<Path>() {
-            override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
-                if (attrs.isRegularFile) size += attrs.size()
-                return FileVisitResult.CONTINUE
-            }
-        })
-        val initialized = listOf(".umeshu-prefix-v2", "system.reg").all {
-            Files.isRegularFile(File(dir, it).toPath(), NOFOLLOW_LINKS)
-        }
-        return PrefixInfo(dir.name, dir, initialized, size, dir.lastModified(), discoverSaveDirs(prefixId))
+        val obj = parseNativeEnvelope(UmeshuHostBridge.nativePrefixGet(config.prefixRoot.path, prefixId))
+        if (!obj.has("ok") || obj.isNull("ok")) return null
+        return PrefixInfo.fromJson(obj.getJSONObject("ok"))
     }
 
-    override fun deletePrefix(prefixId: String): Result<Unit> = runCatching { deleteTree(prefixDir(prefixId)) }
+    override fun deletePrefix(prefixId: String): Result<Unit> = runCatching {
+        val error = UmeshuHostBridge.nativePrefixDelete(config.prefixRoot.path, prefixId)
+        if (error != null) throw IOException(error)
+    }
 
     /** Leave an empty directory for Wine to initialize on the next launch. */
     override fun resetPrefix(prefixId: String): Result<Unit> = runCatching {
-        val dir = prefixDir(prefixId)
-        deleteTree(dir)
-        Files.createDirectories(dir.toPath())
-        Unit
+        val error = UmeshuHostBridge.nativePrefixReset(config.prefixRoot.path, prefixId)
+        if (error != null) throw IOException(error)
     }
 
     override fun discoverSaveDirs(prefixId: String): List<File> {
-        val prefix = prefixDir(prefixId).canonicalFile
-        fun realDirectory(dir: File): Boolean = dir.isDirectory && dir == dir.canonicalFile
-        val users = File(prefix, "drive_c/users")
-        if (!realDirectory(users)) return emptyList()
-        val names = listOf("AppData/Roaming", "AppData/Local", "AppData/LocalLow", "Documents", "My Documents", "Saved Games")
-        return children(users).filter(::realDirectory).flatMap { user ->
-            names.map { File(user, it) }.filter(::realDirectory)
-        }
+        val obj = parseNativeEnvelope(UmeshuHostBridge.nativePrefixDiscoverSaves(config.prefixRoot.path, prefixId))
+        val arr = obj.optJSONArray("ok")
+            ?: throw IOException("Malformed save directory response from native store")
+        return List(arr.length()) { File(arr.getString(it)) }
     }
 
     override fun listLogDirs(): List<File> = children(config.logRoot)
