@@ -242,7 +242,14 @@ typedef DWORD UMESHU_D3DCOLOR8;
  * D3D8 structs use 4-byte packing unconditionally across all architectures
  * (matching pshpack4.h / Wine d3d8types.h & d3d8caps.h / DXVK Native).
  */
+/*
+ * DXVK mingw-directx-headers d3d8types.h / d3d8caps.h guard <pshpack4.h> with
+ * `#ifdef __i386__`. 32-bit x86 uses 4-byte packing; 64-bit ARM64/x86_64
+ * (libdxvk_d3d8.so) uses natural alignment (e.g. D3DLOCKED_RECT::pBits at 8).
+ */
+#if defined(__i386__) || defined(_M_IX86)
 #pragma pack(push, 4)
+#endif
 
 typedef struct UMESHU_D3DADAPTER_IDENTIFIER8 {
     char     Driver[UMESHU_D3D8_MAX_DEVICE_IDENTIFIER_STRING];
@@ -483,25 +490,33 @@ typedef struct UMESHU_D3DTRIPATCH_INFO8 {
     UINT Order;
 } UMESHU_D3DTRIPATCH_INFO8;
 
+#if defined(__i386__) || defined(_M_IX86)
 #pragma pack(pop)
+#endif
 
-/* Compile-time ABI parity checks against DXVK Native (pshpack4.h) on 32-bit & 64-bit */
+/* Compile-time ABI parity checks against DXVK Native on 32-bit x86 & 64-bit ARM64 */
 #if defined(__cplusplus)
-static_assert(sizeof(UMESHU_D3DLOCKED_RECT8) == 4 + sizeof(void*), "D3DLOCKED_RECT8 size");
-static_assert(offsetof(UMESHU_D3DLOCKED_RECT8, pBits) == 4, "D3DLOCKED_RECT8 pBits offset");
-static_assert(sizeof(UMESHU_D3DPRESENT_PARAMETERS8) == 48 + sizeof(void*), "D3DPRESENT_PARAMETERS8 size");
-static_assert(offsetof(UMESHU_D3DPRESENT_PARAMETERS8, hDeviceWindow) == 24, "D3DPRESENT_PARAMETERS8 hDeviceWindow offset");
-static_assert(sizeof(UMESHU_D3DDEVICE_CREATION_PARAMETERS8) == 12 + sizeof(void*), "D3DDEVICE_CREATION_PARAMETERS8 size");
-static_assert(sizeof(UMESHU_D3DADAPTER_IDENTIFIER8) == 1068, "D3DADAPTER_IDENTIFIER8 size");
-static_assert(sizeof(UMESHU_D3DCAPS8) == 212, "D3DCAPS8 size");
+#  define UMESHU_D3D8_STATIC_ASSERT(cond, msg) static_assert(cond, msg)
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-_Static_assert(sizeof(UMESHU_D3DLOCKED_RECT8) == 4 + sizeof(void*), "D3DLOCKED_RECT8 size");
-_Static_assert(offsetof(UMESHU_D3DLOCKED_RECT8, pBits) == 4, "D3DLOCKED_RECT8 pBits offset");
-_Static_assert(sizeof(UMESHU_D3DPRESENT_PARAMETERS8) == 48 + sizeof(void*), "D3DPRESENT_PARAMETERS8 size");
-_Static_assert(offsetof(UMESHU_D3DPRESENT_PARAMETERS8, hDeviceWindow) == 24, "D3DPRESENT_PARAMETERS8 hDeviceWindow offset");
-_Static_assert(sizeof(UMESHU_D3DDEVICE_CREATION_PARAMETERS8) == 12 + sizeof(void*), "D3DDEVICE_CREATION_PARAMETERS8 size");
-_Static_assert(sizeof(UMESHU_D3DADAPTER_IDENTIFIER8) == 1068, "D3DADAPTER_IDENTIFIER8 size");
-_Static_assert(sizeof(UMESHU_D3DCAPS8) == 212, "D3DCAPS8 size");
+#  define UMESHU_D3D8_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)
+#else
+#  define UMESHU_D3D8_STATIC_ASSERT(cond, msg)
+#endif
+
+UMESHU_D3D8_STATIC_ASSERT(sizeof(UMESHU_D3DCAPS8) == 212, "D3DCAPS8 size");
+UMESHU_D3D8_STATIC_ASSERT(offsetof(UMESHU_D3DPRESENT_PARAMETERS8, hDeviceWindow) == 24, "D3DPRESENT_PARAMETERS8 hDeviceWindow offset");
+#if defined(__i386__) || defined(_M_IX86)
+UMESHU_D3D8_STATIC_ASSERT(sizeof(UMESHU_D3DLOCKED_RECT8) == 8, "D3DLOCKED_RECT8 x86 size");
+UMESHU_D3D8_STATIC_ASSERT(offsetof(UMESHU_D3DLOCKED_RECT8, pBits) == 4, "D3DLOCKED_RECT8 x86 pBits offset");
+UMESHU_D3D8_STATIC_ASSERT(sizeof(UMESHU_D3DPRESENT_PARAMETERS8) == 52, "D3DPRESENT_PARAMETERS8 x86 size");
+UMESHU_D3D8_STATIC_ASSERT(sizeof(UMESHU_D3DDEVICE_CREATION_PARAMETERS8) == 16, "D3DDEVICE_CREATION_PARAMETERS8 x86 size");
+UMESHU_D3D8_STATIC_ASSERT(sizeof(UMESHU_D3DADAPTER_IDENTIFIER8) == 1068, "D3DADAPTER_IDENTIFIER8 x86 size");
+#else
+UMESHU_D3D8_STATIC_ASSERT(sizeof(UMESHU_D3DLOCKED_RECT8) == 16, "D3DLOCKED_RECT8 64-bit size");
+UMESHU_D3D8_STATIC_ASSERT(offsetof(UMESHU_D3DLOCKED_RECT8, pBits) == 8, "D3DLOCKED_RECT8 64-bit pBits offset");
+UMESHU_D3D8_STATIC_ASSERT(sizeof(UMESHU_D3DPRESENT_PARAMETERS8) == 56, "D3DPRESENT_PARAMETERS8 64-bit size");
+UMESHU_D3D8_STATIC_ASSERT(sizeof(UMESHU_D3DDEVICE_CREATION_PARAMETERS8) == 24, "D3DDEVICE_CREATION_PARAMETERS8 64-bit size");
+UMESHU_D3D8_STATIC_ASSERT(sizeof(UMESHU_D3DADAPTER_IDENTIFIER8) == 1072, "D3DADAPTER_IDENTIFIER8 64-bit size");
 #endif
 
 /* Forward declarations for COM interfaces */

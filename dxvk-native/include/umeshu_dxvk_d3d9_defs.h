@@ -6,8 +6,9 @@
  * the x86 PE proxy DLL (d3d9.dll), ARM64 Unix native DXVK backend, and host
  * E2E verification tests.
  *
- * Vtable slot ordering, struct packing (#pragma pack(push, 4)), and IIDs match
- * Windows SDK / Wine / mingw-directx-headers d3d9.h, d3d9types.h, d3d9caps.h.
+ * Vtable slot ordering, struct packing (pack(4) on 32-bit x86 only, natural
+ * alignment on 64-bit ARM64/x86_64), and IIDs match Windows SDK / Wine /
+ * DXVK mingw-directx-headers d3d9.h, d3d9types.h, d3d9caps.h.
  */
 
 #include "umeshu_dxvk_d3d11_defs.h"
@@ -318,12 +319,15 @@ static const GUID UMESHU_IID_IDirect3DStateBlock9        = {0xb07c4fe5,0x310d,0x
 static const GUID UMESHU_IID_IDirect3DQuery9             = {0xd9771460,0xa695,0x4f26,{0xbb,0xd3,0x27,0xb8,0x40,0xb5,0x41,0xcc}};
 
 /*
- * Windows SDK / Wine / mingw-directx-headers d3d9types.h and d3d9caps.h pack
- * all structs on 4-byte boundaries (pshpack4.h / poppack.h).
- * Matching this packing ensures byte-for-byte ABI parity with both 32-bit x86
- * Windows games and 64-bit ARM64 libdxvk_d3d9.so.
+ * Windows SDK / Wine / DXVK mingw-directx-headers d3d9types.h and d3d9caps.h
+ * wrap struct definitions in `#ifdef __i386__ #include <pshpack4.h> #endif`.
+ * 32-bit x86 uses 4-byte packing; 64-bit ARM64/x86_64 (libdxvk_d3d9.so) uses
+ * natural alignment (e.g. D3DPRESENT_PARAMETERS::hDeviceWindow at offset 32,
+ * Windowed at 40, PresentationInterval at 60; D3DLOCKED_RECT::pBits at 8).
  */
+#if defined(__i386__) || defined(_M_IX86)
 #pragma pack(push, 4)
+#endif
 
 typedef struct UmeshuD3dPresentParameters {
     UINT  BackBufferWidth;
@@ -594,7 +598,9 @@ typedef struct UmeshuD3dPresentStats {
     LARGE_INTEGER SyncGPUTime;
 } UMESHU_D3DPRESENTSTATS;
 
+#if defined(__i386__) || defined(_M_IX86)
 #pragma pack(pop)
+#endif
 
 /* Forward COM interface declarations */
 typedef struct UmeshuIDirect3D9                  UmeshuIDirect3D9;
@@ -1010,7 +1016,6 @@ int UMESHU_STDCALL DebugSetLevel(void);
 #endif
 
 UMESHU_D3D9_STATIC_ASSERT(sizeof(UMESHU_D3DCAPS9) == 304, "D3DCAPS9 size");
-UMESHU_D3D9_STATIC_ASSERT(sizeof(UMESHU_D3DADAPTER_IDENTIFIER9) == 1100, "D3DADAPTER_IDENTIFIER9 size");
 UMESHU_D3D9_STATIC_ASSERT(sizeof(UMESHU_D3DDISPLAYMODE) == 16, "D3DDISPLAYMODE size");
 UMESHU_D3D9_STATIC_ASSERT(sizeof(UMESHU_D3DDISPLAYMODEEX) == 24, "D3DDISPLAYMODEEX size");
 UMESHU_D3D9_STATIC_ASSERT(sizeof(UMESHU_D3DSURFACE_DESC) == 32, "D3DSURFACE_DESC size");
@@ -1021,8 +1026,21 @@ UMESHU_D3D9_STATIC_ASSERT(sizeof(UMESHU_D3DVIEWPORT9) == 24, "D3DVIEWPORT9 size"
 UMESHU_D3D9_STATIC_ASSERT(sizeof(UMESHU_D3DMATRIX) == 64, "D3DMATRIX size");
 UMESHU_D3D9_STATIC_ASSERT(sizeof(UMESHU_D3DMATERIAL9) == 68, "D3DMATERIAL9 size");
 UMESHU_D3D9_STATIC_ASSERT(sizeof(UMESHU_D3DLIGHT9) == 104, "D3DLIGHT9 size");
-UMESHU_D3D9_STATIC_ASSERT(sizeof(UMESHU_D3DLOCKED_RECT) == 4 + sizeof(void*), "D3DLOCKED_RECT pack(4) size");
-UMESHU_D3D9_STATIC_ASSERT(sizeof(UMESHU_D3DPRESENT_PARAMETERS) == 52 + sizeof(void*), "D3DPRESENT_PARAMETERS pack(4) size");
+#if defined(__i386__) || defined(_M_IX86)
+UMESHU_D3D9_STATIC_ASSERT(sizeof(UMESHU_D3DADAPTER_IDENTIFIER9) == 1100, "D3DADAPTER_IDENTIFIER9 x86 size");
+UMESHU_D3D9_STATIC_ASSERT(sizeof(UMESHU_D3DLOCKED_RECT) == 8, "D3DLOCKED_RECT x86 size");
+UMESHU_D3D9_STATIC_ASSERT(sizeof(UMESHU_D3DPRESENT_PARAMETERS) == 56, "D3DPRESENT_PARAMETERS x86 size");
+UMESHU_D3D9_STATIC_ASSERT(sizeof(UMESHU_D3DDEVICE_CREATION_PARAMETERS) == 16, "D3DDEVICE_CREATION_PARAMETERS x86 size");
+#else
+UMESHU_D3D9_STATIC_ASSERT(sizeof(UMESHU_D3DADAPTER_IDENTIFIER9) == 1104, "D3DADAPTER_IDENTIFIER9 64-bit size");
+UMESHU_D3D9_STATIC_ASSERT(sizeof(UMESHU_D3DLOCKED_RECT) == 16, "D3DLOCKED_RECT 64-bit size");
+UMESHU_D3D9_STATIC_ASSERT(offsetof(UMESHU_D3DLOCKED_RECT, pBits) == 8, "D3DLOCKED_RECT 64-bit pBits offset");
+UMESHU_D3D9_STATIC_ASSERT(sizeof(UMESHU_D3DPRESENT_PARAMETERS) == 64, "D3DPRESENT_PARAMETERS 64-bit size");
+UMESHU_D3D9_STATIC_ASSERT(offsetof(UMESHU_D3DPRESENT_PARAMETERS, hDeviceWindow) == 32, "D3DPRESENT_PARAMETERS 64-bit hDeviceWindow offset");
+UMESHU_D3D9_STATIC_ASSERT(offsetof(UMESHU_D3DPRESENT_PARAMETERS, Windowed) == 40, "D3DPRESENT_PARAMETERS 64-bit Windowed offset");
+UMESHU_D3D9_STATIC_ASSERT(offsetof(UMESHU_D3DPRESENT_PARAMETERS, PresentationInterval) == 60, "D3DPRESENT_PARAMETERS 64-bit PresentationInterval offset");
+UMESHU_D3D9_STATIC_ASSERT(sizeof(UMESHU_D3DDEVICE_CREATION_PARAMETERS) == 24, "D3DDEVICE_CREATION_PARAMETERS 64-bit size");
+#endif
 
 UMESHU_D3D9_STATIC_ASSERT(sizeof(UmeshuIDirect3D9Vtbl) == 17 * sizeof(void*), "IDirect3D9 vtable slots");
 UMESHU_D3D9_STATIC_ASSERT(sizeof(UmeshuIDirect3D9ExVtbl) == 22 * sizeof(void*), "IDirect3D9Ex vtable slots");
