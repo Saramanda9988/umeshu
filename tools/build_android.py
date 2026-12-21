@@ -841,6 +841,8 @@ for patch in "$root/upstream/ffmpeg/patches/"*.patch; do
     git -C "$ff_src" apply "$patch"
 done
 cd "$ff_src"
+# Built-in FFmpeg 7.1.6 components only (no external lib* codecs). Note: FFmpeg's
+# built-in `av1` decoder covers bitstream/hwaccel paths; Android hardware AV1 uses AMediaCodec.
 ./configure --target-os=android --arch=aarch64 --enable-cross-compile \
     --prefix="$ff_prefix" \
     --cc="$ndk_bin/aarch64-linux-android33-clang" \
@@ -850,10 +852,10 @@ cd "$ff_src"
     --enable-shared --disable-static --disable-programs --disable-doc --disable-debug --enable-small \
     --disable-avdevice --disable-swresample --disable-swscale --disable-postproc --disable-avfilter --disable-network \
     --disable-everything --disable-autodetect --enable-zlib --enable-neon --enable-asm --enable-pic \
-    --enable-demuxer=asf,asf_o,avi,mov,mpegps,mpegts,mpegvideo,matroska,ogg,wav,mp3,aac,flac,rawvideo \
-    --enable-parser=h264,hevc,mpegvideo,mpeg4video,mpegaudio,aac,aac_latm,vp8,vp9,vc1,vorbis,flac \
+    --enable-demuxer=asf,asf_o,avi,mov,mpegps,mpegts,mpegvideo,matroska,ogg,wav,mp3,aac,flac,flv,bink,smacker,ivf,obu,rawvideo \
+    --enable-parser=h264,hevc,mpegvideo,mpeg4video,mpegaudio,aac,aac_latm,vp8,vp9,av1,vc1,vorbis,opus,flac \
     --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,aac_adtstoasc,null \
-    --enable-decoder=h264,hevc,vp8,vp9,mpeg4,msmpeg4v1,msmpeg4v2,msmpeg4v3,wmv1,wmv2,wmv3,vc1,mpeg1video,mpeg2video,cinepak,indeo3,indeo4,indeo5,theora,mjpeg,rawvideo,aac,aac_latm,mp1,mp2,mp3,wmav1,wmav2,wmapro,wmavoice,wmalossless,vorbis,flac,pcm_u8,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_f64le,adpcm_ms,adpcm_ima_wav \
+    --enable-decoder=h264,hevc,vp8,vp9,av1,vp6,vp6f,vp6a,mpeg4,msmpeg4v1,msmpeg4v2,msmpeg4v3,wmv1,wmv2,wmv3,vc1,mpeg1video,mpeg2video,cinepak,indeo3,indeo4,indeo5,theora,msvideo1,msrle,huffyuv,utvideo,bink,binkaudio_dct,binkaudio_rdft,smackvid,smackaud,truemotion1,truemotion2,flv,qtrle,mjpeg,rawvideo,aac,aac_latm,mp1,mp2,mp3,wmav1,wmav2,wmapro,wmavoice,wmalossless,vorbis,opus,flac,pcm_u8,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_f64le,adpcm_ms,adpcm_ima_wav \
     --enable-protocol=file
 make -j"${JOBS:-2}"
 make install

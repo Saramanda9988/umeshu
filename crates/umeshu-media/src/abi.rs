@@ -49,6 +49,26 @@ pub enum MediaCodec {
     Cinepak = 14,
     /// Intel Indeo video.
     Indeo = 15,
+    /// AV1 (AOMedia Video 1) video.
+    Av1 = 16,
+    /// On2 VP6 video (covers VP6, VP6F, and VP6A).
+    Vp6 = 17,
+    /// Microsoft Video 1 (CRAM/MSVC).
+    MsVideo1 = 18,
+    /// Microsoft RLE (MRLE) video.
+    MsRle = 19,
+    /// HuffYUV lossless video.
+    Huffyuv = 20,
+    /// Ut Video lossless codec.
+    UtVideo = 21,
+    /// RAD Game Tools Bink video.
+    Bink = 22,
+    /// RAD Game Tools Smacker video.
+    Smacker = 23,
+    /// Duck TrueMotion 1/2 video (FFmpeg software decode only; no dedicated mask bit).
+    TrueMotion = 24,
+    /// Sorenson Spark / Flash Video 1 (FFmpeg software decode only; no dedicated mask bit).
+    Flv1 = 25,
     /// Uncompressed raw PCM audio.
     RawAudio = 100,
     /// Advanced Audio Coding (AAC).
@@ -61,6 +81,10 @@ pub enum MediaCodec {
     Wma = 104,
     /// MPEG Layer II audio.
     Mp2 = 105,
+    /// IETF Opus audio.
+    Opus = 106,
+    /// Free Lossless Audio Codec (FLAC).
+    Flac = 107,
 }
 
 impl MediaCodec {
@@ -84,12 +108,24 @@ impl MediaCodec {
             13 => Some(Self::Theora),
             14 => Some(Self::Cinepak),
             15 => Some(Self::Indeo),
+            16 => Some(Self::Av1),
+            17 => Some(Self::Vp6),
+            18 => Some(Self::MsVideo1),
+            19 => Some(Self::MsRle),
+            20 => Some(Self::Huffyuv),
+            21 => Some(Self::UtVideo),
+            22 => Some(Self::Bink),
+            23 => Some(Self::Smacker),
+            24 => Some(Self::TrueMotion),
+            25 => Some(Self::Flv1),
             100 => Some(Self::RawAudio),
             101 => Some(Self::Aac),
             102 => Some(Self::Mp3),
             103 => Some(Self::Vorbis),
             104 => Some(Self::Wma),
             105 => Some(Self::Mp2),
+            106 => Some(Self::Opus),
+            107 => Some(Self::Flac),
             _ => None,
         }
     }
@@ -120,6 +156,18 @@ impl MediaCodec {
             Self::Vorbis => 1 << 19,
             Self::Wma => 1 << 20,
             Self::Mp2 => 1 << 21,
+            Self::Av1 => 1 << 22,
+            Self::Vp6 => 1 << 23,
+            Self::MsVideo1 => 1 << 24,
+            Self::MsRle => 1 << 25,
+            Self::Huffyuv => 1 << 26,
+            Self::UtVideo => 1 << 27,
+            Self::Bink => 1 << 28,
+            Self::Smacker => 1 << 29,
+            // No remaining bits in 32-bit `supported_codec_mask`; decoded via FFmpeg software path.
+            Self::TrueMotion | Self::Flv1 => 0,
+            Self::Opus => 1 << 30,
+            Self::Flac => 1 << 31,
         }
     }
 
@@ -143,6 +191,16 @@ impl MediaCodec {
                 | Self::Theora
                 | Self::Cinepak
                 | Self::Indeo
+                | Self::Av1
+                | Self::Vp6
+                | Self::MsVideo1
+                | Self::MsRle
+                | Self::Huffyuv
+                | Self::UtVideo
+                | Self::Bink
+                | Self::Smacker
+                | Self::TrueMotion
+                | Self::Flv1
         )
     }
 
@@ -151,7 +209,14 @@ impl MediaCodec {
     pub const fn is_audio(self) -> bool {
         matches!(
             self,
-            Self::RawAudio | Self::Aac | Self::Mp3 | Self::Vorbis | Self::Wma | Self::Mp2
+            Self::RawAudio
+                | Self::Aac
+                | Self::Mp3
+                | Self::Vorbis
+                | Self::Wma
+                | Self::Mp2
+                | Self::Opus
+                | Self::Flac
         )
     }
 }

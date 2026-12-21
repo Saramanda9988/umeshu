@@ -43,6 +43,16 @@ extern "C" {
 #define UMESHU_CODEC_MASK_INDEO     (1u << 15)
 #define UMESHU_CODEC_MASK_WMA       (1u << 20)
 #define UMESHU_CODEC_MASK_MP2       (1u << 21)
+#define UMESHU_CODEC_MASK_AV1       (1u << 22)
+#define UMESHU_CODEC_MASK_VP6       (1u << 23)
+#define UMESHU_CODEC_MASK_MSVIDEO1  (1u << 24)
+#define UMESHU_CODEC_MASK_MSRLE     (1u << 25)
+#define UMESHU_CODEC_MASK_HUFFYUV   (1u << 26)
+#define UMESHU_CODEC_MASK_UTVIDEO   (1u << 27)
+#define UMESHU_CODEC_MASK_BINK      (1u << 28)
+#define UMESHU_CODEC_MASK_SMACKER   (1u << 29)
+#define UMESHU_CODEC_MASK_OPUS      (1u << 30)
+#define UMESHU_CODEC_MASK_FLAC      (1u << 31)
 
 enum umeshu_media_codec {
     UMESHU_CODEC_UNKNOWN = 0,
@@ -61,12 +71,25 @@ enum umeshu_media_codec {
     UMESHU_CODEC_THEORA  = 13,
     UMESHU_CODEC_CINEPAK = 14,
     UMESHU_CODEC_INDEO   = 15,
+    UMESHU_CODEC_AV1     = 16,
+    UMESHU_CODEC_VP6     = 17, /* Covers VP6, VP6F, and VP6A */
+    UMESHU_CODEC_MSVIDEO1 = 18,
+    UMESHU_CODEC_MSRLE   = 19,
+    UMESHU_CODEC_HUFFYUV = 20,
+    UMESHU_CODEC_UTVIDEO = 21,
+    UMESHU_CODEC_BINK    = 22,
+    UMESHU_CODEC_SMACKER = 23,
+    /* FFmpeg software-decode-only identifiers (no remaining bit in 32-bit supported_codec_mask). */
+    UMESHU_CODEC_TRUEMOTION = 24,
+    UMESHU_CODEC_FLV1    = 25,
     UMESHU_CODEC_RAW_AUDIO = 100,
     UMESHU_CODEC_AAC     = 101,
     UMESHU_CODEC_MP3     = 102,
     UMESHU_CODEC_VORBIS  = 103,
     UMESHU_CODEC_WMA     = 104,
     UMESHU_CODEC_MP2     = 105,
+    UMESHU_CODEC_OPUS    = 106,
+    UMESHU_CODEC_FLAC    = 107,
 };
 
 enum umeshu_pixel_format {

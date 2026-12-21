@@ -6,6 +6,8 @@
 use crate::abi::{
     ColorMatrix, MediaCodec, MediaStatus, UmeshuMediaFormat, UmeshuMediaFrame, UmeshuMediaPacket,
 };
+#[cfg(any(target_os = "android", test))]
+use core::ffi::CStr;
 
 /// Probe runtime hardware decoding capabilities.
 #[must_use]
@@ -26,14 +28,42 @@ pub fn mediacodec_codec_mask() -> u32 {
     if !has_mediacodec() {
         return 0;
     }
+    supported_mediacodec_mask()
+}
+
+/// Static capability bitmask of codecs mapped to Android API 33+ `AMediaCodec` MIME types.
+pub(crate) const fn supported_mediacodec_mask() -> u32 {
     MediaCodec::H264.capability_mask_bit()
         | MediaCodec::Hevc.capability_mask_bit()
         | MediaCodec::Vp8.capability_mask_bit()
         | MediaCodec::Vp9.capability_mask_bit()
         | MediaCodec::Mpeg4.capability_mask_bit()
+        | MediaCodec::Av1.capability_mask_bit()
         | MediaCodec::Aac.capability_mask_bit()
         | MediaCodec::Mp3.capability_mask_bit()
         | MediaCodec::Vorbis.capability_mask_bit()
+        | MediaCodec::Opus.capability_mask_bit()
+        | MediaCodec::Flac.capability_mask_bit()
+}
+
+/// Map a [`MediaCodec`] to its Android NDK `AMediaCodec` MIME type, if supported.
+#[cfg(any(target_os = "android", test))]
+#[must_use]
+pub(crate) const fn codec_mime(codec: MediaCodec) -> Option<&'static CStr> {
+    match codec {
+        MediaCodec::H264 => Some(c"video/avc"),
+        MediaCodec::Hevc => Some(c"video/hevc"),
+        MediaCodec::Vp8 => Some(c"video/x-vnd.on2.vp8"),
+        MediaCodec::Vp9 => Some(c"video/x-vnd.on2.vp9"),
+        MediaCodec::Mpeg4 => Some(c"video/mp4v-es"),
+        MediaCodec::Av1 => Some(c"video/av01"),
+        MediaCodec::Aac => Some(c"audio/mp4a-latm"),
+        MediaCodec::Mp3 => Some(c"audio/mpeg"),
+        MediaCodec::Vorbis => Some(c"audio/vorbis"),
+        MediaCodec::Opus => Some(c"audio/opus"),
+        MediaCodec::Flac => Some(c"audio/flac"),
+        _ => None,
+    }
 }
 
 /// Platform `AMediaCodec` decoder instance.
@@ -137,7 +167,10 @@ mod imp {
         UMESHU_PKT_CONFIG_DATA, UMESHU_PKT_EOS, UMESHU_PKT_KEYFRAME, UmeshuMediaFormat,
         UmeshuMediaFrame, UmeshuMediaPacket, UmeshuVideoConvertDesc,
     };
-    use crate::bitstream::{length_prefixed_to_annex_b, parse_avcc, parse_hvcc};
+    use crate::android_mediacodec::codec_mime;
+    use crate::bitstream::{
+        OpusHead, length_prefixed_to_annex_b, parse_av1c, parse_avcc, parse_hvcc, parse_opus_head,
+    };
     use crate::color::{convert_video_raw, required_frame_bytes};
     use core::ffi::{CStr, c_char, c_void};
     use std::sync::OnceLock;
@@ -241,20 +274,6 @@ mod imp {
         .as_ref()
     }
 
-    fn codec_mime(codec: MediaCodec) -> Option<&'static CStr> {
-        match codec {
-            MediaCodec::H264 => Some(c"video/avc"),
-            MediaCodec::Hevc => Some(c"video/hevc"),
-            MediaCodec::Vp8 => Some(c"video/x-vnd.on2.vp8"),
-            MediaCodec::Vp9 => Some(c"video/x-vnd.on2.vp9"),
-            MediaCodec::Mpeg4 => Some(c"video/mp4v-es"),
-            MediaCodec::Aac => Some(c"audio/mp4a-latm"),
-            MediaCodec::Mp3 => Some(c"audio/mpeg"),
-            MediaCodec::Vorbis => Some(c"audio/vorbis"),
-            _ => None,
-        }
-    }
-
     pub struct AndroidCodec {
         api: &'static MediaNdkApi,
         codec_ptr: *mut c_void,
@@ -305,7 +324,11 @@ mod imp {
                     (api.format_set_int32)(fmt, c"height".as_ptr(), h);
                     (api.format_set_int32)(fmt, c"color-format".as_ptr(), COLOR_FORMAT_YUV420_FLEXIBLE);
                 } else {
-                    let sr = input_format.sample_rate.max(8000) as i32;
+                    let sr = if input_format.sample_rate == 0 && codec == MediaCodec::Opus {
+                        48_000
+                    } else {
+                        input_format.sample_rate.max(8000)
+                    } as i32;
                     let ch = input_format.channels.clamp(1, 8) as i32;
                     (api.format_set_int32)(fmt, c"sample-rate".as_ptr(), sr);
                     (api.format_set_int32)(fmt, c"channel-count".as_ptr(), ch);
@@ -356,6 +379,40 @@ mod imp {
                                     c"csd-0".as_ptr(),
                                     codec_data.as_ptr().cast(),
                                     codec_data.len(),
+                                );
+                            }
+                        }
+                        MediaCodec::Av1 => {
+                            // Android `video/av01` accepts `av1C` (or raw sequence header OBUs) in `csd-0`.
+                            let _ = parse_av1c(codec_data);
+                            (api.format_set_buffer)(
+                                fmt,
+                                c"csd-0".as_ptr(),
+                                codec_data.as_ptr().cast(),
+                                codec_data.len(),
+                            );
+                        }
+                        MediaCodec::Opus => {
+                            (api.format_set_buffer)(
+                                fmt,
+                                c"csd-0".as_ptr(),
+                                codec_data.as_ptr().cast(),
+                                codec_data.len(),
+                            );
+                            if let Some(opus) = parse_opus_head(codec_data) {
+                                let pre_skip = opus.pre_skip_csd_bytes();
+                                let pre_roll = OpusHead::default_seek_pre_roll_csd_bytes();
+                                (api.format_set_buffer)(
+                                    fmt,
+                                    c"csd-1".as_ptr(),
+                                    pre_skip.as_ptr().cast(),
+                                    pre_skip.len(),
+                                );
+                                (api.format_set_buffer)(
+                                    fmt,
+                                    c"csd-2".as_ptr(),
+                                    pre_roll.as_ptr().cast(),
+                                    pre_roll.len(),
                                 );
                             }
                         }
@@ -692,6 +749,38 @@ mod imp {
                 let _ = (self.api.stop)(self.codec_ptr);
                 let _ = (self.api.delete_codec)(self.codec_ptr);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mediacodec_mime_and_mask_include_av1_opus_flac() {
+        assert_eq!(codec_mime(MediaCodec::Av1), Some(c"video/av01"));
+        assert_eq!(codec_mime(MediaCodec::Opus), Some(c"audio/opus"));
+        assert_eq!(codec_mime(MediaCodec::Flac), Some(c"audio/flac"));
+        assert_eq!(codec_mime(MediaCodec::Bink), None);
+        assert_eq!(codec_mime(MediaCodec::Smacker), None);
+
+        let mask = supported_mediacodec_mask();
+        for codec in [MediaCodec::Av1, MediaCodec::Opus, MediaCodec::Flac] {
+            assert_ne!(mask & codec.capability_mask_bit(), 0);
+        }
+        for sw_only in [
+            MediaCodec::Vp6,
+            MediaCodec::MsVideo1,
+            MediaCodec::MsRle,
+            MediaCodec::Huffyuv,
+            MediaCodec::UtVideo,
+            MediaCodec::Bink,
+            MediaCodec::Smacker,
+            MediaCodec::TrueMotion,
+            MediaCodec::Flv1,
+        ] {
+            assert_eq!(mask & sw_only.capability_mask_bit(), 0);
         }
     }
 }
