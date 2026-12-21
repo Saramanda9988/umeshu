@@ -35,7 +35,7 @@ all: host-test
 $(OUT_DIR):
 	mkdir -p "$(OUT_DIR)"
 
-$(OUT_DIR)/%.o: unix/%.cpp | $(OUT_DIR)
+$(OUT_DIR)/%.o: unix/%.cpp $(wildcard include/*.h) $(wildcard unix/*.hpp) | $(OUT_DIR)
 	"$(CXX)" $(COMMON_CXXFLAGS) -c "$<" -o "$@"
 
 host-test: $(UNIX_OBJS) | $(OUT_DIR)

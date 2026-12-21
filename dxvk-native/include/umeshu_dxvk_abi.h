@@ -615,7 +615,6 @@ typedef struct umeshu_d3d11_create_texture2d_params {
     umeshu_dxvk_handle_t device;
     umeshu_d3d11_texture2d_desc_t desc;
     uint32_t initial_data_count;
-    uint32_t reserved;
     uint64_t initial_data_ptr; /* points to umeshu_d3d11_subresource_data_t[initial_data_count] */
     umeshu_dxvk_handle_t out_texture;
 } umeshu_d3d11_create_texture2d_params_t;
@@ -711,6 +710,7 @@ typedef struct umeshu_d3d11_resource_info_params {
     uint32_t mapped_byte_size;
     umeshu_d3d11_buffer_desc_t buffer_desc;
     umeshu_d3d11_texture2d_desc_t texture2d_desc;
+    uint32_t reserved;
 } umeshu_d3d11_resource_info_params_t;
 
 /* DeviceContext command parameter blocks */
