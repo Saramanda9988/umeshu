@@ -1032,11 +1032,13 @@ static HRESULT UMESHU_STDCALL dev_create_texture(
 
 static HRESULT UMESHU_STDCALL dev_create_vol_tex(UmeshuIDirect3DDevice9Ex* s, UINT w, UINT h, UINT d, UINT l, DWORD u, UINT f, UINT pl, void** out, HANDLE* sh) {
     (void)s; (void)w; (void)h; (void)d; (void)l; (void)u; (void)f; (void)pl; (void)sh;
-    if (out) *out = NULL; return E_NOTIMPL;
+    if (out) *out = NULL;
+    return E_NOTIMPL;
 }
 static HRESULT UMESHU_STDCALL dev_create_cube_tex(UmeshuIDirect3DDevice9Ex* s, UINT e, UINT l, DWORD u, UINT f, UINT pl, void** out, HANDLE* sh) {
     (void)s; (void)e; (void)l; (void)u; (void)f; (void)pl; (void)sh;
-    if (out) *out = NULL; return E_NOTIMPL;
+    if (out) *out = NULL;
+    return E_NOTIMPL;
 }
 
 static HRESULT UMESHU_STDCALL dev_create_vb(
