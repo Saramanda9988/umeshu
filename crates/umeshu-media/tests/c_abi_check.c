@@ -8,6 +8,26 @@ _Static_assert(sizeof(struct umeshu_media_format) == 32, "umeshu_media_format si
 _Static_assert(sizeof(struct umeshu_decoder_create_desc) == 88, "umeshu_decoder_create_desc size");
 _Static_assert(sizeof(struct umeshu_media_packet) == 32, "umeshu_media_packet size");
 _Static_assert(sizeof(struct umeshu_media_frame) == 40, "umeshu_media_frame size");
+_Static_assert(sizeof(struct umeshu_media_ahb_frame) == 80, "umeshu_media_ahb_frame size");
+_Static_assert(offsetof(struct umeshu_decoder_create_desc, flags) == 84, "decoder create flags offset");
+
+#define CHECK_AHB_OFFSET(field, offset) _Static_assert(offsetof(struct umeshu_media_ahb_frame, field) == offset, #field)
+CHECK_AHB_OFFSET(ahb_handle, 0);
+CHECK_AHB_OFFSET(release_token, 8);
+CHECK_AHB_OFFSET(acquire_fence_fd, 16);
+CHECK_AHB_OFFSET(width, 20);
+CHECK_AHB_OFFSET(height, 24);
+CHECK_AHB_OFFSET(stride, 28);
+CHECK_AHB_OFFSET(hal_format, 32);
+CHECK_AHB_OFFSET(crop_left, 36);
+CHECK_AHB_OFFSET(crop_top, 40);
+CHECK_AHB_OFFSET(crop_right, 44);
+CHECK_AHB_OFFSET(crop_bottom, 48);
+CHECK_AHB_OFFSET(color_matrix, 52);
+CHECK_AHB_OFFSET(flags, 56);
+CHECK_AHB_OFFSET(_pad0, 60);
+CHECK_AHB_OFFSET(pts_100ns, 64);
+CHECK_AHB_OFFSET(duration_100ns, 72);
 
 _Static_assert(sizeof(struct umeshu_audio_convert_desc) == 104, "audio descriptor size");
 #define CHECK_OFFSET(field, offset) _Static_assert(offsetof(struct umeshu_audio_convert_desc, field) == offset, #field)
@@ -71,10 +91,18 @@ CHECK_VALUE(UMESHU_SAMPLE_S16P, 12);
 CHECK_VALUE(UMESHU_SAMPLE_S32P, 13);
 CHECK_VALUE(UMESHU_SAMPLE_F32P, 14);
 CHECK_VALUE(UMESHU_SAMPLE_F64P, 15);
+CHECK_VALUE(UMESHU_MEDIA_CAP_ZERO_COPY_AHB, (1u << 0));
+CHECK_VALUE(UMESHU_DECODER_FLAG_ZERO_COPY_AHB, (1u << 0));
 
 _Static_assert(_Generic(&umeshu_media_convert_audio,
                         int32_t (*)(const struct umeshu_audio_convert_desc *): 1, default: 0),
                "audio converter signature");
+_Static_assert(_Generic(&umeshu_media_decoder_read_ahb_frame,
+                        int32_t (*)(UmeshuMediaDecoder *, struct umeshu_media_ahb_frame *): 1, default: 0),
+               "read_ahb_frame signature");
+_Static_assert(_Generic(&umeshu_media_decoder_release_ahb_frame,
+                        int32_t (*)(UmeshuMediaDecoder *, uint64_t, int32_t): 1, default: 0),
+               "release_ahb_frame signature");
 
 int main(void) {
     printf("abi=%u\n", (unsigned)UMESHU_MEDIA_ABI_VERSION);
@@ -97,5 +125,16 @@ int main(void) {
            sizeof(struct umeshu_media_frame),
            offsetof(struct umeshu_media_frame, size),
            offsetof(struct umeshu_media_frame, pts_100ns));
+    printf("ahb=%zu,%zu,%zu,%zu,%zu,%zu\n",
+           sizeof(struct umeshu_media_ahb_frame),
+           offsetof(struct umeshu_media_ahb_frame, release_token),
+           offsetof(struct umeshu_media_ahb_frame, acquire_fence_fd),
+           offsetof(struct umeshu_media_ahb_frame, hal_format),
+           offsetof(struct umeshu_media_ahb_frame, pts_100ns),
+           offsetof(struct umeshu_media_ahb_frame, duration_100ns));
+    printf("create_flags=%zu,%u,%u\n",
+           offsetof(struct umeshu_decoder_create_desc, flags),
+           (unsigned)UMESHU_MEDIA_CAP_ZERO_COPY_AHB,
+           (unsigned)UMESHU_DECODER_FLAG_ZERO_COPY_AHB);
     return 0;
 }

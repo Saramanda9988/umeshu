@@ -4,9 +4,10 @@ use std::mem::{offset_of, size_of};
 use std::path::PathBuf;
 use std::process::Command;
 use umeshu_media::abi::{
-    AudioSampleFormat, MediaCodec, PixelFormat, UMESHU_MEDIA_ABI_VERSION, UmeshuAudioConvertDesc,
-    UmeshuDecoderCreateDesc, UmeshuMediaCaps, UmeshuMediaFrame, UmeshuMediaPacket,
-    UmeshuVideoConvertDesc,
+    AudioSampleFormat, MediaCodec, PixelFormat, UMESHU_DECODER_FLAG_ZERO_COPY_AHB,
+    UMESHU_MEDIA_ABI_VERSION, UMESHU_MEDIA_CAP_ZERO_COPY_AHB, UmeshuAudioConvertDesc,
+    UmeshuDecoderCreateDesc, UmeshuMediaAhbFrame, UmeshuMediaCaps, UmeshuMediaFrame,
+    UmeshuMediaPacket, UmeshuVideoConvertDesc,
 };
 
 #[test]
@@ -47,7 +48,9 @@ fn c11_header_matches_rust_abi() {
             "convert={},{},{},{}\n",
             "create={},{},{},{}\n",
             "packet={},{},{}\n",
-            "frame={},{},{}\n"
+            "frame={},{},{}\n",
+            "ahb={},{},{},{},{},{}\n",
+            "create_flags={},{},{}\n"
         ),
         UMESHU_MEDIA_ABI_VERSION,
         size_of::<UmeshuMediaCaps>(),
@@ -66,6 +69,15 @@ fn c11_header_matches_rust_abi() {
         size_of::<UmeshuMediaFrame>(),
         offset_of!(UmeshuMediaFrame, size),
         offset_of!(UmeshuMediaFrame, pts_100ns),
+        size_of::<UmeshuMediaAhbFrame>(),
+        offset_of!(UmeshuMediaAhbFrame, release_token),
+        offset_of!(UmeshuMediaAhbFrame, acquire_fence_fd),
+        offset_of!(UmeshuMediaAhbFrame, hal_format),
+        offset_of!(UmeshuMediaAhbFrame, pts_100ns),
+        offset_of!(UmeshuMediaAhbFrame, duration_100ns),
+        offset_of!(UmeshuDecoderCreateDesc, flags),
+        UMESHU_MEDIA_CAP_ZERO_COPY_AHB,
+        UMESHU_DECODER_FLAG_ZERO_COPY_AHB,
     );
     assert_eq!(stdout, expected);
 }
@@ -83,6 +95,24 @@ fn rust_audio_descriptor_and_format_ids_match_v1() {
     assert_eq!(offset_of!(UmeshuAudioConvertDesc, dst), 88);
     assert_eq!(offset_of!(UmeshuAudioConvertDesc, dst_size), 96);
     assert_eq!(offset_of!(UmeshuAudioConvertDesc, _pad0), 100);
+    assert_eq!(size_of::<UmeshuMediaAhbFrame>(), 80);
+    assert_eq!(offset_of!(UmeshuMediaAhbFrame, ahb_handle), 0);
+    assert_eq!(offset_of!(UmeshuMediaAhbFrame, release_token), 8);
+    assert_eq!(offset_of!(UmeshuMediaAhbFrame, acquire_fence_fd), 16);
+    assert_eq!(offset_of!(UmeshuMediaAhbFrame, width), 20);
+    assert_eq!(offset_of!(UmeshuMediaAhbFrame, height), 24);
+    assert_eq!(offset_of!(UmeshuMediaAhbFrame, stride), 28);
+    assert_eq!(offset_of!(UmeshuMediaAhbFrame, hal_format), 32);
+    assert_eq!(offset_of!(UmeshuMediaAhbFrame, crop_left), 36);
+    assert_eq!(offset_of!(UmeshuMediaAhbFrame, crop_top), 40);
+    assert_eq!(offset_of!(UmeshuMediaAhbFrame, crop_right), 44);
+    assert_eq!(offset_of!(UmeshuMediaAhbFrame, crop_bottom), 48);
+    assert_eq!(offset_of!(UmeshuMediaAhbFrame, color_matrix), 52);
+    assert_eq!(offset_of!(UmeshuMediaAhbFrame, flags), 56);
+    assert_eq!(offset_of!(UmeshuMediaAhbFrame, _pad0), 60);
+    assert_eq!(offset_of!(UmeshuMediaAhbFrame, pts_100ns), 64);
+    assert_eq!(offset_of!(UmeshuMediaAhbFrame, duration_100ns), 72);
+    assert_eq!(offset_of!(UmeshuDecoderCreateDesc, flags), 84);
     for (format, id) in [
         (MediaCodec::Wmv1, 7),
         (MediaCodec::Wmv2, 8),

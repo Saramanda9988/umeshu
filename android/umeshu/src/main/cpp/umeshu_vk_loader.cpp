@@ -153,6 +153,18 @@ static_assert(offsetof(UmeshuHwVulkanDevice, GetInstanceProcAddr) == 136,
 
 // AOSP / Mesa VK_ANDROID_native_buffer ABI (spec version 11).
 constexpr const char *kAndroidNativeBufferExt = "VK_ANDROID_native_buffer";
+// External video AHardwareBuffer sampling extensions & entry points (must pass through untouched).
+constexpr const char *kExternalMemoryAhbExt = "VK_ANDROID_external_memory_android_hardware_buffer";
+constexpr const char *kSamplerYcbcrConversionExt = "VK_KHR_sampler_ycbcr_conversion";
+constexpr const char *kFnGetAhbProperties = "vkGetAndroidHardwareBufferPropertiesANDROID";
+constexpr const char *kFnGetMemoryAhb = "vkGetMemoryAndroidHardwareBufferANDROID";
+
+// Bitmask returned by `umeshu_vk_query_external_ahb_support()`.
+constexpr uint32_t kAhbSupportExtExternalMemory = 1u << 0;
+constexpr uint32_t kAhbSupportExtSamplerYcbcr = 1u << 1;
+constexpr uint32_t kAhbSupportFnGetAhbProps = 1u << 2;
+constexpr uint32_t kAhbSupportFnGetMemoryAhb = 1u << 3;
+
 constexpr VkStructureType kStructureTypeNativeBufferAndroid =
     static_cast<VkStructureType>(1000010000);
 
@@ -304,6 +316,7 @@ struct DeviceState {
     PFN_vkGetSwapchainGrallocUsage2ANDROID get_gralloc_usage2 = nullptr;
     PFN_vkAcquireImageANDROID acquire_image_android = nullptr;
     PFN_vkQueueSignalReleaseImageANDROID queue_signal_release_image_android = nullptr;
+    uint32_t external_ahb_support_flags = 0;
 };
 
 struct UmeshuSurface {
@@ -380,6 +393,38 @@ std::unordered_map<VkInstance, InstanceState *> g_instances;
 std::unordered_map<VkPhysicalDevice, InstanceState *> g_phys_to_inst;
 std::unordered_map<VkDevice, DeviceState *> g_devices;
 std::unordered_map<VkQueue, DeviceState *> g_queue_to_dev;
+std::atomic<uint32_t> g_external_ahb_support_flags{0};
+
+bool is_external_ahb_device_proc(const char *name) {
+    return std::strcmp(name, kFnGetAhbProperties) == 0 ||
+           std::strcmp(name, kFnGetMemoryAhb) == 0;
+}
+
+uint32_t query_physical_device_external_ahb_exts(InstanceState *inst, VkPhysicalDevice phys) {
+    if (!inst || !inst->enumerate_device_extension_properties) return 0;
+    std::vector<VkExtensionProperties> exts;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        uint32_t count = 0;
+        VkResult rc = inst->enumerate_device_extension_properties(phys, nullptr, &count, nullptr);
+        if (rc != VK_SUCCESS) return 0;
+        exts.resize(count);
+        if (count == 0) break;
+        rc = inst->enumerate_device_extension_properties(phys, nullptr, &count, exts.data());
+        if (rc == VK_INCOMPLETE) continue;
+        if (rc != VK_SUCCESS) return 0;
+        exts.resize(count);
+        break;
+    }
+    uint32_t flags = 0;
+    for (const auto &ext : exts) {
+        if (std::strcmp(ext.extensionName, kExternalMemoryAhbExt) == 0) {
+            flags |= kAhbSupportExtExternalMemory;
+        } else if (std::strcmp(ext.extensionName, kSamplerYcbcrConversionExt) == 0) {
+            flags |= kAhbSupportExtSamplerYcbcr;
+        }
+    }
+    return flags;
+}
 
 void init_icd() {
     std::call_once(g_icd_once, []() {
@@ -828,6 +873,8 @@ VKAPI_ATTR VkResult VKAPI_CALL shim_vkCreateDevice(
 
     bool swapchain_requested = false;
     bool anb_present = false;
+    bool external_ahb_requested = false;
+    bool ycbcr_requested = false;
     std::vector<const char *> filtered_exts;
     filtered_exts.reserve(pCreateInfo->enabledExtensionCount + 1);
     for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i) {
@@ -840,6 +887,10 @@ VKAPI_ATTR VkResult VKAPI_CALL shim_vkCreateDevice(
         if (std::strcmp(name, kAndroidNativeBufferExt) == 0) {
             if (anb_present) continue;
             anb_present = true;
+        } else if (std::strcmp(name, kExternalMemoryAhbExt) == 0) {
+            external_ahb_requested = true;
+        } else if (std::strcmp(name, kSamplerYcbcrConversionExt) == 0) {
+            ycbcr_requested = true;
         }
         filtered_exts.push_back(name);
     }
@@ -887,6 +938,24 @@ VKAPI_ATTR VkResult VKAPI_CALL shim_vkCreateDevice(
         resolve("vkAcquireImageANDROID"));
     dev->queue_signal_release_image_android = reinterpret_cast<PFN_vkQueueSignalReleaseImageANDROID>(
         resolve("vkQueueSignalReleaseImageANDROID"));
+
+    uint32_t ahb_flags = query_physical_device_external_ahb_exts(inst, physicalDevice);
+    if (external_ahb_requested) ahb_flags |= kAhbSupportExtExternalMemory;
+    if (ycbcr_requested) ahb_flags |= kAhbSupportExtSamplerYcbcr;
+    if (resolve(kFnGetAhbProperties) != nullptr) ahb_flags |= kAhbSupportFnGetAhbProps;
+    if (resolve(kFnGetMemoryAhb) != nullptr) ahb_flags |= kAhbSupportFnGetMemoryAhb;
+    dev->external_ahb_support_flags = ahb_flags;
+    g_external_ahb_support_flags.store(ahb_flags, std::memory_order_release);
+    if (external_ahb_requested &&
+        ((ahb_flags & (kAhbSupportFnGetAhbProps | kAhbSupportFnGetMemoryAhb)) !=
+         (kAhbSupportFnGetAhbProps | kAhbSupportFnGetMemoryAhb))) {
+        __android_log_print(ANDROID_LOG_WARN, kLogTag,
+                            "ICD enabled %s but missing AHB entry points (flags=0x%x)",
+                            kExternalMemoryAhbExt, ahb_flags);
+    } else if (external_ahb_requested || ycbcr_requested) {
+        __android_log_print(ANDROID_LOG_INFO, kLogTag,
+                            "external AHB passthrough active (flags=0x%x)", ahb_flags);
+    }
 
     {
         std::lock_guard<std::mutex> lock(g_state_mutex);
@@ -1569,7 +1638,30 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice device, co
 
     DeviceState *dev = find_device(device);
     if (!dev || !dev->gdpa) return nullptr;
-    return dev->gdpa(device, pName);
+    PFN_vkVoidFunction fn = dev->gdpa(device, pName);
+    if (!fn && is_external_ahb_device_proc(pName) && dev->inst && dev->inst->gipa) {
+        fn = dev->inst->gipa(dev->inst->instance, pName);
+    }
+    return fn;
+}
+
+// Query external video AHardwareBuffer sampling support observed by the loader.
+// Bits: 0=VK_ANDROID_external_memory_android_hardware_buffer, 1=VK_KHR_sampler_ycbcr_conversion,
+//       2=vkGetAndroidHardwareBufferPropertiesANDROID, 3=vkGetMemoryAndroidHardwareBufferANDROID.
+__attribute__((visibility("default")))
+uint32_t umeshu_vk_query_external_ahb_support(void) {
+    uint32_t flags = g_external_ahb_support_flags.load(std::memory_order_acquire);
+    if (flags != 0) return flags;
+    init_icd();
+    if (!g_icd_gipa) return 0;
+    // Before a VkDevice exists, check whether the ICD exposes the core AHB entry points globally.
+    if (g_icd_gipa(VK_NULL_HANDLE, kFnGetAhbProperties) != nullptr) {
+        flags |= kAhbSupportFnGetAhbProps;
+    }
+    if (g_icd_gipa(VK_NULL_HANDLE, kFnGetMemoryAhb) != nullptr) {
+        flags |= kAhbSupportFnGetMemoryAhb;
+    }
+    return flags;
 }
 
 __attribute__((visibility("default")))

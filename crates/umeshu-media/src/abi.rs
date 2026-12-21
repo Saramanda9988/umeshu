@@ -6,6 +6,12 @@
 /// Current C ABI version returned by [`crate::umeshu_media_abi_version`].
 pub const UMESHU_MEDIA_ABI_VERSION: u32 = 1;
 
+/// Capability bit in [`UmeshuMediaCaps::flags`] indicating runtime zero-copy AHB decoding support.
+pub const UMESHU_MEDIA_CAP_ZERO_COPY_AHB: u32 = 1 << 0;
+
+/// Creation flag in [`UmeshuDecoderCreateDesc::flags`] requesting zero-copy `AHardwareBuffer` output.
+pub const UMESHU_DECODER_FLAG_ZERO_COPY_AHB: u32 = 1 << 0;
+
 /// Packet flag indicating a random-access keyframe (sync sample).
 pub const UMESHU_PKT_KEYFRAME: u32 = 1 << 0;
 /// Packet flag indicating out-of-band codec configuration data (CSD).
@@ -393,7 +399,7 @@ pub struct UmeshuMediaCaps {
     pub has_mediacodec: u32,
     /// Bitmask of supported decoders (see [`MediaCodec::capability_mask_bit`]).
     pub supported_codec_mask: u32,
-    /// Reserved capability flags (currently `0`).
+    /// Bitmask of `UMESHU_MEDIA_CAP_*` runtime capability flags.
     pub flags: u32,
 }
 
@@ -499,8 +505,8 @@ pub struct UmeshuDecoderCreateDesc {
     pub codec_data: u64,
     /// Byte length of `codec_data`.
     pub codec_data_len: u32,
-    /// Explicit trailing padding.
-    pub _pad0: u32,
+    /// Bitmask of `UMESHU_DECODER_FLAG_*` flags (`0` preserves legacy CPU buffer mode).
+    pub flags: u32,
 }
 
 /// Encoded or raw input packet matching `struct umeshu_media_packet`.
@@ -539,6 +545,48 @@ pub struct UmeshuMediaFrame {
     pub _pad0: u32,
 }
 
+/// Zero-copy `AHardwareBuffer` output frame matching `struct umeshu_media_ahb_frame`.
+///
+/// `ahb_handle` is a borrowed Android `AHardwareBuffer*` pointer value valid only until
+/// `umeshu_media_decoder_release_ahb_frame`, `flush`, or `destroy`. Consumers must not
+/// call `AHardwareBuffer_release` on it directly.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct UmeshuMediaAhbFrame {
+    /// Borrowed Android `AHardwareBuffer*` raw pointer value.
+    pub ahb_handle: u64,
+    /// Generational lease handle passed back to `umeshu_media_decoder_release_ahb_frame`.
+    pub release_token: u64,
+    /// Sync fence file descriptor (`< 0` = ready; `>= 0` = consumer takes ownership).
+    pub acquire_fence_fd: i32,
+    /// Frame width in pixels.
+    pub width: u32,
+    /// Frame height in pixels.
+    pub height: u32,
+    /// Row stride if known, or `0` for opaque/private buffers.
+    pub stride: u32,
+    /// Android HAL / `AHardwareBuffer` pixel format value.
+    pub hal_format: u32,
+    /// Crop rectangle left coordinate (inclusive).
+    pub crop_left: u32,
+    /// Crop rectangle top coordinate (inclusive).
+    pub crop_top: u32,
+    /// Crop rectangle right coordinate (exclusive).
+    pub crop_right: u32,
+    /// Crop rectangle bottom coordinate (exclusive).
+    pub crop_bottom: u32,
+    /// [`ColorMatrix`] discriminant describing the frame's color space.
+    pub color_matrix: u32,
+    /// Output `UMESHU_PKT_*` flags.
+    pub flags: u32,
+    /// Explicit padding for 8-byte alignment of `pts_100ns`.
+    pub _pad0: u32,
+    /// Output presentation timestamp in 100-nanosecond units.
+    pub pts_100ns: i64,
+    /// Output duration in 100-nanosecond units.
+    pub duration_100ns: u64,
+}
+
 const _: () = {
     assert!(size_of::<UmeshuAudioConvertDesc>() == 104);
     assert!(size_of::<UmeshuMediaCaps>() == 16);
@@ -547,4 +595,5 @@ const _: () = {
     assert!(size_of::<UmeshuDecoderCreateDesc>() == 88);
     assert!(size_of::<UmeshuMediaPacket>() == 32);
     assert!(size_of::<UmeshuMediaFrame>() == 40);
+    assert!(size_of::<UmeshuMediaAhbFrame>() == 80);
 };

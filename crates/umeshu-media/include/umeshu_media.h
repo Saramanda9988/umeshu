@@ -20,6 +20,12 @@ extern "C" {
 
 #define UMESHU_MEDIA_ABI_VERSION 1u
 
+/* Runtime capability flag bits for `umeshu_media_caps.flags`. */
+#define UMESHU_MEDIA_CAP_ZERO_COPY_AHB (1u << 0)
+
+/* Decoder creation flag bits for `umeshu_decoder_create_desc.flags`. */
+#define UMESHU_DECODER_FLAG_ZERO_COPY_AHB (1u << 0)
+
 /* Codec capability mask bit helpers for `umeshu_media_caps.supported_codec_mask`. */
 #define UMESHU_CODEC_MASK_RAW_VIDEO (1u << 1)
 #define UMESHU_CODEC_MASK_H264      (1u << 2)
@@ -204,7 +210,7 @@ struct umeshu_decoder_create_desc {
     struct umeshu_media_format output_format;
     uint64_t codec_data;     /* optional const uint8_t* (avcC, hvcC, AudioSpecificConfig, etc.) */
     uint32_t codec_data_len;
-    uint32_t _pad0;
+    uint32_t flags;          /* UMESHU_DECODER_FLAG_* (0 preserves legacy CPU buffer mode) */
 };
 
 struct umeshu_media_packet {
@@ -225,6 +231,36 @@ struct umeshu_media_frame {
     uint32_t _pad0;
 };
 
+/* Zero-copy AHardwareBuffer frame descriptor (fixed-width, zero implicit padding).
+ *
+ * Ownership contract:
+ * - `ahb_handle` is a borrowed `AHardwareBuffer*` pointer value valid until
+ *   `umeshu_media_decoder_release_ahb_frame`, `flush`, or `destroy`.
+ *   Consumers MUST NOT call `AHardwareBuffer_release` on it directly.
+ * - `acquire_fence_fd < 0` means ready immediately. When `>= 0`, ownership transfers
+ *   to the consumer (wait on it or hand it to Vulkan, and close if not consumed).
+ * - Passing `release_fence_fd >= 0` to `umeshu_media_decoder_release_ahb_frame`
+ *   transfers ownership to the decoder ONLY when it returns `UMESHU_MEDIA_OK`.
+ */
+struct umeshu_media_ahb_frame {
+    uint64_t ahb_handle;       /* borrowed Android AHardwareBuffer* pointer value */
+    uint64_t release_token;    /* generational lease handle for release_ahb_frame */
+    int32_t  acquire_fence_fd; /* < 0 = ready; >= 0 = consumer-owned sync fence fd */
+    uint32_t width;            /* frame width in pixels */
+    uint32_t height;           /* frame height in pixels */
+    uint32_t stride;           /* row stride in bytes or pixels if known, else 0 */
+    uint32_t hal_format;       /* Android HAL / AHardwareBuffer pixel format */
+    uint32_t crop_left;
+    uint32_t crop_top;
+    uint32_t crop_right;
+    uint32_t crop_bottom;
+    uint32_t color_matrix;     /* umeshu_color_matrix */
+    uint32_t flags;            /* umeshu_packet_flags (e.g. UMESHU_PKT_EOS) */
+    uint32_t _pad0;            /* explicit padding for 8-byte alignment of pts_100ns */
+    int64_t  pts_100ns;        /* 100-nanosecond Wine timestamp */
+    uint64_t duration_100ns;
+};
+
 typedef struct UmeshuMediaDecoder UmeshuMediaDecoder;
 
 uint32_t umeshu_media_abi_version(void);
@@ -240,6 +276,8 @@ int32_t umeshu_media_decoder_create(const struct umeshu_decoder_create_desc *des
 void    umeshu_media_decoder_destroy(UmeshuMediaDecoder *decoder);
 int32_t umeshu_media_decoder_push_packet(UmeshuMediaDecoder *decoder, const struct umeshu_media_packet *packet);
 int32_t umeshu_media_decoder_read_frame(UmeshuMediaDecoder *decoder, struct umeshu_media_frame *out_frame);
+int32_t umeshu_media_decoder_read_ahb_frame(UmeshuMediaDecoder *decoder, struct umeshu_media_ahb_frame *out_frame);
+int32_t umeshu_media_decoder_release_ahb_frame(UmeshuMediaDecoder *decoder, uint64_t release_token, int32_t release_fence_fd);
 int32_t umeshu_media_decoder_flush(UmeshuMediaDecoder *decoder);
 int32_t umeshu_media_decoder_drain(UmeshuMediaDecoder *decoder);
 int32_t umeshu_media_decoder_get_output_format(const UmeshuMediaDecoder *decoder, struct umeshu_media_format *out_format);

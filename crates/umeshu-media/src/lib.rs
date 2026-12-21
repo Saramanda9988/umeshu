@@ -9,12 +9,14 @@ pub mod audio;
 pub mod bitstream;
 pub mod color;
 pub mod decoder;
+pub mod zero_copy;
 
 use crate::abi::{
-    MediaCodec, MediaStatus, UMESHU_MEDIA_ABI_VERSION, UmeshuAudioConvertDesc, UmeshuDecoderCreateDesc,
-    UmeshuMediaCaps, UmeshuMediaFormat, UmeshuMediaFrame, UmeshuMediaPacket, UmeshuVideoConvertDesc,
+    MediaCodec, MediaStatus, UMESHU_MEDIA_ABI_VERSION, UMESHU_MEDIA_CAP_ZERO_COPY_AHB,
+    UmeshuAudioConvertDesc, UmeshuDecoderCreateDesc, UmeshuMediaAhbFrame, UmeshuMediaCaps,
+    UmeshuMediaFormat, UmeshuMediaFrame, UmeshuMediaPacket, UmeshuVideoConvertDesc,
 };
-use crate::android_mediacodec::{has_mediacodec, mediacodec_codec_mask};
+use crate::android_mediacodec::{has_mediacodec, has_zero_copy_ahb, mediacodec_codec_mask};
 use crate::color::convert_video_raw;
 pub use crate::decoder::UmeshuMediaDecoder;
 
@@ -38,7 +40,11 @@ pub unsafe extern "C" fn umeshu_media_probe_caps(out_caps: *mut UmeshuMediaCaps)
         abi_version: UMESHU_MEDIA_ABI_VERSION,
         has_mediacodec: u32::from(has_mediacodec()),
         supported_codec_mask: MediaCodec::RawVideo.capability_mask_bit() | mediacodec_codec_mask(),
-        flags: 0,
+        flags: if has_zero_copy_ahb() {
+            UMESHU_MEDIA_CAP_ZERO_COPY_AHB
+        } else {
+            0
+        },
     };
     // SAFETY: Caller guarantees `out_caps` is valid and writable.
     unsafe { out_caps.write(caps) };
@@ -162,6 +168,51 @@ pub unsafe extern "C" fn umeshu_media_decoder_read_frame(
     // SAFETY: `out_frame` is valid and writable.
     unsafe { out_frame.write_unaligned(frame) };
     status.as_i32()
+}
+
+/// Read one zero-copy `AHardwareBuffer` output frame lease from `decoder`.
+///
+/// # Safety
+/// `decoder` must be a live exclusive handle and `out_frame` must point to writable memory.
+/// The returned `ahb_handle` is borrowed and remains valid only until
+/// [`umeshu_media_decoder_release_ahb_frame`], [`umeshu_media_decoder_flush`], or
+/// [`umeshu_media_decoder_destroy`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_media_decoder_read_ahb_frame(
+    decoder: *mut UmeshuMediaDecoder,
+    out_frame: *mut UmeshuMediaAhbFrame,
+) -> i32 {
+    if decoder.is_null() || out_frame.is_null() {
+        return MediaStatus::ErrInvalid.as_i32();
+    }
+    // SAFETY: Caller guarantees exclusive access to live `decoder`.
+    let dec = unsafe { &mut *decoder };
+    // SAFETY: Unaligned read/write tolerates 32-bit WoW64 stacks.
+    let mut frame = unsafe { out_frame.read_unaligned() };
+    let status = dec.read_ahb_frame(&mut frame);
+    // SAFETY: `out_frame` is valid and writable.
+    unsafe { out_frame.write_unaligned(frame) };
+    status.as_i32()
+}
+
+/// Release a previously leased zero-copy `AHardwareBuffer` frame.
+///
+/// When this function returns `UMESHU_MEDIA_OK` and `release_fence_fd >= 0`, the decoder
+/// takes ownership of `release_fence_fd`. On error, the caller retains ownership.
+///
+/// # Safety
+/// `decoder` must be a live exclusive handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_media_decoder_release_ahb_frame(
+    decoder: *mut UmeshuMediaDecoder,
+    release_token: u64,
+    release_fence_fd: i32,
+) -> i32 {
+    if decoder.is_null() {
+        return MediaStatus::ErrInvalid.as_i32();
+    }
+    // SAFETY: Caller guarantees exclusive access to live `decoder`.
+    unsafe { (&mut *decoder).release_ahb_frame(release_token, release_fence_fd) }.as_i32()
 }
 
 /// Flush all queued state in `decoder`.
@@ -498,6 +549,193 @@ mod tests {
         assert_eq!(unsafe { umeshu_media_decoder_flush(dec) }, MediaStatus::Ok.as_i32());
         // SAFETY: Live decoder.
         assert_eq!(unsafe { umeshu_media_decoder_read_frame(dec, &mut frame) }, MediaStatus::TryAgain.as_i32());
+        // SAFETY: Destroys live decoder once.
+        unsafe { umeshu_media_decoder_destroy(dec) };
+    }
+
+    #[test]
+    fn non_zero_copy_decoder_rejects_ahb_calls() {
+        let desc = UmeshuDecoderCreateDesc {
+            abi_version: UMESHU_MEDIA_ABI_VERSION,
+            color_matrix: ColorMatrix::Bt601Limited as u32,
+            input_format: UmeshuMediaFormat {
+                codec: MediaCodec::RawVideo as u32,
+                pixel_format: PixelFormat::Nv12 as u32,
+                width: 2,
+                height: 2,
+                ..Default::default()
+            },
+            output_format: UmeshuMediaFormat {
+                codec: MediaCodec::RawVideo as u32,
+                pixel_format: PixelFormat::Bgra as u32,
+                width: 2,
+                height: 2,
+                ..Default::default()
+            },
+            flags: 0,
+            ..Default::default()
+        };
+        let mut dec: *mut UmeshuMediaDecoder = core::ptr::null_mut();
+        // SAFETY: Valid local descriptor & output pointer.
+        assert_eq!(unsafe { umeshu_media_decoder_create(&desc, &mut dec) }, MediaStatus::Ok.as_i32());
+        // SAFETY: Valid live decoder.
+        assert!(!unsafe { (*dec).is_zero_copy() });
+
+        let mut ahb = UmeshuMediaAhbFrame::default();
+        // SAFETY: Valid live decoder & writable out_frame.
+        let read_rc = unsafe { umeshu_media_decoder_read_ahb_frame(dec, &mut ahb) };
+        assert_eq!(read_rc, MediaStatus::ErrUnsupported.as_i32());
+        // SAFETY: Valid live decoder.
+        let rel_rc = unsafe { umeshu_media_decoder_release_ahb_frame(dec, 1u64 << 32, -1) };
+        assert_eq!(rel_rc, MediaStatus::ErrUnsupported.as_i32());
+        // SAFETY: Null pointer checks.
+        let null_read_rc =
+            unsafe { umeshu_media_decoder_read_ahb_frame(core::ptr::null_mut(), &mut ahb) };
+        assert_eq!(null_read_rc, MediaStatus::ErrInvalid.as_i32());
+        // SAFETY: Null pointer checks.
+        let null_rel_rc =
+            unsafe { umeshu_media_decoder_release_ahb_frame(core::ptr::null_mut(), 0, -1) };
+        assert_eq!(null_rel_rc, MediaStatus::ErrInvalid.as_i32());
+        // SAFETY: Destroys live decoder once.
+        unsafe { umeshu_media_decoder_destroy(dec) };
+    }
+
+    #[test]
+    fn zero_copy_ahb_decoder_lifecycle_backpressure_flush_and_drop() {
+        use crate::abi::UMESHU_DECODER_FLAG_ZERO_COPY_AHB;
+        use crate::zero_copy::AHB_LEASE_CAPACITY;
+
+        let desc = UmeshuDecoderCreateDesc {
+            abi_version: UMESHU_MEDIA_ABI_VERSION,
+            color_matrix: ColorMatrix::Bt709Limited as u32,
+            input_format: UmeshuMediaFormat {
+                codec: MediaCodec::RawVideo as u32,
+                pixel_format: PixelFormat::Nv12 as u32,
+                width: 2,
+                height: 2,
+                ..Default::default()
+            },
+            output_format: UmeshuMediaFormat {
+                codec: MediaCodec::RawVideo as u32,
+                pixel_format: PixelFormat::Bgra as u32,
+                width: 2,
+                height: 2,
+                ..Default::default()
+            },
+            flags: UMESHU_DECODER_FLAG_ZERO_COPY_AHB,
+            ..Default::default()
+        };
+        let mut dec: *mut UmeshuMediaDecoder = core::ptr::null_mut();
+        // SAFETY: Valid local descriptor & output pointer.
+        assert_eq!(unsafe { umeshu_media_decoder_create(&desc, &mut dec) }, MediaStatus::Ok.as_i32());
+        // SAFETY: Valid live decoder.
+        assert!(unsafe { (*dec).is_zero_copy() });
+
+        // CPU read_frame is rejected in zero-copy mode.
+        let mut cpu_frame = UmeshuMediaFrame::default();
+        // SAFETY: Valid live decoder & writable out_frame.
+        let cpu_rc = unsafe { umeshu_media_decoder_read_frame(dec, &mut cpu_frame) };
+        assert_eq!(cpu_rc, MediaStatus::ErrUnsupported.as_i32());
+
+        let nv12 = [235u8, 235, 235, 235, 128, 128];
+        // Push more frames than lease capacity to verify backpressure.
+        for i in 0..(AHB_LEASE_CAPACITY + 2) {
+            let pkt = UmeshuMediaPacket {
+                data: nv12.as_ptr() as u64,
+                size: nv12.len() as u32,
+                flags: UMESHU_PKT_KEYFRAME,
+                pts_100ns: (i as i64) * 333_333,
+                duration_100ns: 333_333,
+            };
+            // SAFETY: Valid live decoder & readable packet payload.
+            let push_rc = unsafe { umeshu_media_decoder_push_packet(dec, &pkt) };
+            assert_eq!(push_rc, MediaStatus::Ok.as_i32());
+        }
+
+        // Fill all lease slots.
+        let mut tokens = Vec::with_capacity(AHB_LEASE_CAPACITY);
+        for i in 0..AHB_LEASE_CAPACITY {
+            let mut ahb = UmeshuMediaAhbFrame::default();
+            // SAFETY: Valid live decoder & writable out_frame.
+            let rc = unsafe { umeshu_media_decoder_read_ahb_frame(dec, &mut ahb) };
+            assert_eq!(rc, MediaStatus::Ok.as_i32());
+            assert_ne!(ahb.ahb_handle, 0);
+            assert_ne!(ahb.release_token, 0);
+            assert_eq!(ahb.acquire_fence_fd, -1);
+            assert_eq!(ahb.width, 2);
+            assert_eq!(ahb.height, 2);
+            assert_eq!(ahb.crop_right, 2);
+            assert_eq!(ahb.crop_bottom, 2);
+            assert_eq!(ahb.color_matrix, ColorMatrix::Bt709Limited as u32);
+            assert_eq!(ahb.pts_100ns, (i as i64) * 333_333);
+            tokens.push(ahb.release_token);
+        }
+
+        // Table full -> TryAgain without dropping the queued frame.
+        let mut blocked = UmeshuMediaAhbFrame::default();
+        // SAFETY: Valid live decoder & writable out_frame.
+        let blocked_rc = unsafe { umeshu_media_decoder_read_ahb_frame(dec, &mut blocked) };
+        assert_eq!(blocked_rc, MediaStatus::TryAgain.as_i32());
+
+        // Release slot 0, verify double-release rejected, acquire next frame, verify stale rejected.
+        let first_token = tokens.remove(0);
+        // SAFETY: Valid live decoder.
+        let rel_ok = unsafe { umeshu_media_decoder_release_ahb_frame(dec, first_token, -1) };
+        assert_eq!(rel_ok, MediaStatus::Ok.as_i32());
+        // SAFETY: Double release must fail.
+        let rel_dup = unsafe { umeshu_media_decoder_release_ahb_frame(dec, first_token, -1) };
+        assert_eq!(rel_dup, MediaStatus::ErrInvalid.as_i32());
+
+        let mut next_frame = UmeshuMediaAhbFrame::default();
+        // SAFETY: Valid live decoder & writable out_frame.
+        let next_rc = unsafe { umeshu_media_decoder_read_ahb_frame(dec, &mut next_frame) };
+        assert_eq!(next_rc, MediaStatus::Ok.as_i32());
+        assert_eq!(next_frame.pts_100ns, (AHB_LEASE_CAPACITY as i64) * 333_333);
+        // SAFETY: Stale token must fail even though slot 0 is re-occupied.
+        let rel_stale = unsafe { umeshu_media_decoder_release_ahb_frame(dec, first_token, -1) };
+        assert_eq!(rel_stale, MediaStatus::ErrInvalid.as_i32());
+
+        // Flush reclaims all active leases and invalidates previously issued tokens.
+        // SAFETY: Valid live decoder.
+        assert_eq!(unsafe { umeshu_media_decoder_flush(dec) }, MediaStatus::Ok.as_i32());
+        // SAFETY: Reading stats from live decoder.
+        let stats_after_flush = unsafe { (*dec).zero_copy_stats() }.expect("zero-copy stats");
+        assert_eq!(stats_after_flush.active_leases, 0);
+        assert_eq!(stats_after_flush.drained_frames as usize, AHB_LEASE_CAPACITY);
+        assert_eq!(stats_after_flush.backpressure_hits, 1);
+        assert_eq!(stats_after_flush.rejected_releases, 2);
+
+        // SAFETY: Old token invalidated by flush.
+        let rel_after_flush =
+            unsafe { umeshu_media_decoder_release_ahb_frame(dec, next_frame.release_token, -1) };
+        assert_eq!(rel_after_flush, MediaStatus::ErrInvalid.as_i32());
+
+        // Push one more frame, read it without releasing, then verify drain/EOS and Drop cleanup.
+        let pkt = UmeshuMediaPacket {
+            data: nv12.as_ptr() as u64,
+            size: nv12.len() as u32,
+            flags: UMESHU_PKT_KEYFRAME,
+            pts_100ns: 1_000,
+            duration_100ns: 333_333,
+        };
+        // SAFETY: Valid live decoder & readable payload.
+        assert_eq!(unsafe { umeshu_media_decoder_push_packet(dec, &pkt) }, MediaStatus::Ok.as_i32());
+        // SAFETY: Valid live decoder.
+        assert_eq!(unsafe { umeshu_media_decoder_drain(dec) }, MediaStatus::Ok.as_i32());
+        let mut leaked_before_drop = UmeshuMediaAhbFrame::default();
+        // SAFETY: Valid live decoder & writable out_frame.
+        let last_rc = unsafe { umeshu_media_decoder_read_ahb_frame(dec, &mut leaked_before_drop) };
+        assert_eq!(last_rc, MediaStatus::Ok.as_i32());
+        let mut eos = UmeshuMediaAhbFrame::default();
+        // SAFETY: Valid live decoder & writable out_frame.
+        let eos_rc = unsafe { umeshu_media_decoder_read_ahb_frame(dec, &mut eos) };
+        assert_eq!(eos_rc, MediaStatus::Eos.as_i32());
+        assert_eq!(eos.flags, UMESHU_PKT_EOS);
+        // SAFETY: Reading stats from live decoder.
+        let stats_before_drop = unsafe { (*dec).zero_copy_stats() }.expect("zero-copy stats");
+        assert_eq!(stats_before_drop.active_leases, 1);
+
+        // Destroy with 1 active lease still held (Drop must reclaim cleanly).
         // SAFETY: Destroys live decoder once.
         unsafe { umeshu_media_decoder_destroy(dec) };
     }
