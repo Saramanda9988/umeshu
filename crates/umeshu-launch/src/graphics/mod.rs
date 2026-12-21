@@ -1,8 +1,9 @@
-//! 三条图形通路（GDI、cnc-ddraw、DXVK）的纯规划子模块。
+//! 四条图形通路（GDI、cnc-ddraw、DXVK、OpenGL/Zink）的纯规划子模块。
 
 pub mod cnc_ddraw;
 pub mod dxvk;
 pub mod gdi;
+pub mod opengl;
 
 use crate::{DeviceCaps, LiveControlsPlan, StageFile, SurfaceBackendKind, WriteFile};
 use std::collections::BTreeMap;
@@ -31,6 +32,7 @@ pub fn resolve_graphics_path(facts: &GameFacts, settings: &GameSettings) -> Grap
         GraphicsOverride::Gdi => GraphicsPath::GdiDirtySurface,
         GraphicsOverride::CncDdraw => GraphicsPath::CncDdraw,
         GraphicsOverride::Dxvk => GraphicsPath::DxvkVulkan,
+        GraphicsOverride::OpenGl => GraphicsPath::OpenGlVulkan,
     }
 }
 
@@ -67,5 +69,6 @@ pub(crate) fn plan_graphics(
         GraphicsPath::GdiDirtySurface => gdi::plan_gdi(),
         GraphicsPath::CncDdraw => cnc_ddraw::plan_cnc_ddraw(arch, facts, settings, caps),
         GraphicsPath::DxvkVulkan => dxvk::plan_dxvk(arch, settings, caps),
+        GraphicsPath::OpenGlVulkan => opengl::plan_opengl(arch, settings, caps),
     }
 }

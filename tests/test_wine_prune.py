@@ -78,6 +78,7 @@ class WinePrunePolicyTest(unittest.TestCase):
         seeds = set(_all_seed_modules())
         i386_only = set(wine_prune.I386_ONLY_MODULES)
         expected = {
+            "dlls/opengl32",
             "dlls/d3dxof",
             "dlls/d3d8",
             "dlls/d3d9",
@@ -87,8 +88,8 @@ class WinePrunePolicyTest(unittest.TestCase):
             "dlls/d3d11",
             "dlls/dxgi",
         }
-        self.assertTrue(expected.issubset(seeds), f"missing core D3D modules: {sorted(expected - seeds)}")
-        self.assertEqual(sorted(expected & i386_only), [], "core D3D modules must remain full-arch")
+        self.assertTrue(expected.issubset(seeds), f"missing core D3D/OpenGL modules: {sorted(expected - seeds)}")
+        self.assertEqual(sorted(expected & i386_only), [], "core D3D/OpenGL modules must remain full-arch")
 
     def test_resolve_profile_on_available_wine_tree(self) -> None:
         fork_dir = ROOT / "upstream" / "wine"
@@ -109,6 +110,7 @@ class WinePrunePolicyTest(unittest.TestCase):
         i386_only = set(profile["i386_only_modules"])
         self.assertTrue(i386_only.issubset(keep))
         for mod in (
+            "dlls/opengl32",
             "dlls/d3dxof",
             "dlls/d3d8",
             "dlls/d3d10",

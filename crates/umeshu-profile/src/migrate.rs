@@ -199,6 +199,7 @@ fn migrate_legacy_struct(legacy: LegacyLaunchProfile) -> Result<MigratedProfile,
             GraphicsPath::GdiDirtySurface => GraphicsOverride::Gdi,
             GraphicsPath::CncDdraw => GraphicsOverride::CncDdraw,
             GraphicsPath::DxvkVulkan => GraphicsOverride::Dxvk,
+            GraphicsPath::OpenGlVulkan => GraphicsOverride::OpenGl,
         }
     } else {
         GraphicsOverride::Auto
@@ -256,6 +257,6 @@ fn is_backend_dll(graphics: GraphicsPath, name: &str, mode: &str) -> bool {
     match graphics {
         GraphicsPath::CncDdraw => name == "ddraw",
         GraphicsPath::DxvkVulkan => matches!(name, "d3d9" | "d3d11" | "dxgi" | "d3d10core"),
-        GraphicsPath::GdiDirtySurface => false,
+        GraphicsPath::GdiDirtySurface | GraphicsPath::OpenGlVulkan => false,
     }
 }

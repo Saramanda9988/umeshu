@@ -108,6 +108,9 @@ pub enum GraphicsPath {
     CncDdraw,
     /// 启用 DXVK，通过 Wine 显示驱动创建 Vulkan 表面。
     DxvkVulkan,
+    /// 桌面 OpenGL 通过 `umeshu-gl` + Mesa Zink 转译到 Vulkan。
+    #[serde(rename = "opengl_vulkan", alias = "open_gl_vulkan")]
+    OpenGlVulkan,
 }
 
 /// 用户可指定的图形通路覆盖项。
@@ -123,6 +126,9 @@ pub enum GraphicsOverride {
     CncDdraw,
     /// 强制使用 DXVK Vulkan 通路。
     Dxvk,
+    /// 强制使用原生 OpenGL（Zink -> Vulkan）通路。
+    #[serde(rename = "opengl", alias = "open_gl")]
+    OpenGl,
 }
 
 /// 宿主画面缩放策略。

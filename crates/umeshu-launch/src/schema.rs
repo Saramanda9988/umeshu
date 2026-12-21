@@ -269,6 +269,7 @@ pub fn settings_schema() -> SettingsSchema {
                     opt("gdi", "GDI Direct Surface"),
                     opt("cnc_ddraw", "cnc-ddraw"),
                     opt("dxvk", "DXVK (Vulkan)"),
+                    opt("opengl", "OpenGL (Zink / Vulkan)"),
                 ],
                 default_value: json!("auto"),
                 requires_restart: true,

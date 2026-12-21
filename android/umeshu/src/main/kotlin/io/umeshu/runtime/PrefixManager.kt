@@ -79,6 +79,10 @@ internal class PrefixManager(
                 put("UMESHU_DXVK_NATIVE_D3D8_SO", File(runtime.nativeDir, "libdxvk_d3d8.so").path)
             }
 
+            if (plan.env["UMESHU_GL_NATIVE"] == "1") {
+                runtime.umeshuGlLib?.let { put("UMESHU_GL_LIBRARY", it.path) }
+            }
+
             for ((key, relPath) in plan.prefixEnvPaths) {
                 val unixPath = resolveTargetInPrefix(prefix, relPath).path
                 val value = if (key == "DXVK_CONFIG_FILE" || key == "DXVK_STATE_CACHE_PATH") {

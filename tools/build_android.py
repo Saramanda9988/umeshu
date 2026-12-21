@@ -696,6 +696,130 @@ def turnip(args):
     return 0
 
 
+def zink_android(args):
+    """Build pinned Mesa Zink OpenGL-on-Vulkan shared libraries for Android arm64-v8a."""
+    component = "mesa"
+    revision = upstream.load_versions()[component]["rev"]
+    checkout = upstream.UPSTREAM / "src" / component
+    if not (checkout / ".git").exists():
+        raise RuntimeError(f"Missing {checkout}. Run tools/upstream.py fetch --component {component}")
+    meson = shutil.which("meson")
+    ninja = shutil.which("ninja")
+    pkg_config = shutil.which("pkg-config")
+    if not meson or not ninja or not pkg_config:
+        raise RuntimeError("Missing meson, ninja, or pkg-config. Install meson (>=1.5), ninja-build, and pkg-config")
+    ndk = ndk_path()
+    cc = ndk_linker(ndk)
+    if not cc or ndk_version(ndk) < (26,):
+        raise RuntimeError(f"NDK r26+ with {NDK_CC} required. See check-env")
+    ndk_bin = cc.parent
+    cxx = ndk_bin / f"{NDK_CC}++"
+    ar = ndk_bin / "llvm-ar"
+    strip = ndk_bin / "llvm-strip"
+    readelf = ndk_bin / "llvm-readelf"
+    for tool in (cxx, ar, strip, readelf):
+        if not (tool.is_file() and os.access(tool, os.X_OK)):
+            raise RuntimeError(f"Missing NDK tool {tool}")
+
+    def meson_quote(value):
+        return "'" + str(value).replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+    with tempfile.TemporaryDirectory(prefix="zink-android-") as scratch:
+        scratch_dir = Path(scratch)
+        src = scratch_dir / component
+        upstream.prepare_tree(src, checkout, revision, upstream.patches(component))
+        pc_dir = scratch_dir / "pkgconfig"
+        pc_dir.mkdir()
+        (pc_dir / "zlib.pc").write_text(
+            "Name: zlib\n"
+            "Description: Android NDK zlib\n"
+            "Version: 1.3.0\n"
+            "Libs: -lz\n",
+            encoding="utf-8",
+        )
+        cross_file = scratch_dir / "cross-android-aarch64.txt"
+        cross_file.write_text(
+            "[binaries]\n"
+            f"c = {meson_quote(cc)}\n"
+            f"cpp = {meson_quote(cxx)}\n"
+            f"ar = {meson_quote(ar)}\n"
+            f"strip = {meson_quote(strip)}\n"
+            f"pkgconfig = {meson_quote(pkg_config)}\n"
+            f"pkg-config = {meson_quote(pkg_config)}\n\n"
+            "[properties]\n"
+            "needs_exe_wrapper = true\n"
+            f"pkg_config_libdir = {meson_quote(pc_dir)}\n\n"
+            "[host_machine]\n"
+            "system = 'android'\n"
+            "cpu_family = 'aarch64'\n"
+            "cpu = 'aarch64'\n"
+            "endian = 'little'\n",
+            encoding="utf-8",
+        )
+        build_dir = scratch_dir / "build"
+        install_dir = scratch_dir / "install"
+        subprocess.run(
+            [
+                meson, "setup",
+                "--cross-file", str(cross_file),
+                "--wrap-mode=nofallback",
+                "--buildtype=minsize",
+                "-Db_ndebug=true",
+                "--strip",
+                "-Dplatforms=android",
+                "-Dplatform-sdk-version=33",
+                "-Dandroid-stub=true",
+                "-Dandroid-strict=false",
+                "-Dandroid-libbacktrace=disabled",
+                "-Dandroid-libperfetto=disabled",
+                "-Dvulkan-drivers=",
+                "-Dgallium-drivers=zink",
+                "-Dglx=disabled",
+                "-Dopengl=true",
+                "-Degl=enabled",
+                "-Dgles1=disabled",
+                "-Dgles2=enabled",
+                "-Dllvm=disabled",
+                "-Dzstd=disabled",
+                "-Dexpat=disabled",
+                "-Dxmlconfig=disabled",
+                "-Dbuild-tests=false",
+                "--prefix", str(install_dir),
+                "--libdir", "lib",
+                str(build_dir),
+                str(src),
+            ],
+            check=True,
+        )
+        subprocess.run([ninja, "-C", str(build_dir), "install"], check=True)
+
+        candidates = sorted(
+            p for p in install_dir.rglob("*.so")
+            if p.is_file() and p.name in (
+                "libEGL_mesa.so",
+                "libEGL.so",
+                "libGLESv2_mesa.so",
+                "libGLESv2.so",
+                "libGL.so",
+                "libgallium_dri.so",
+                "libglapi.so",
+                "zink_dri.so",
+            )
+        )
+        if not candidates:
+            # Fall back to staging every non-versioned shared library produced by Mesa.
+            candidates = sorted(p for p in (install_dir / "lib").rglob("*.so") if p.is_file() and not p.is_symlink())
+        if not candidates:
+            raise RuntimeError("Mesa Zink build did not produce any Android shared libraries")
+
+        for so in candidates:
+            hdr = subprocess.run([str(readelf), "-h", str(so)], capture_output=True, text=True, check=True)
+            if "AArch64" not in hdr.stdout:
+                raise RuntimeError(f"{so.name} is not an AArch64 ELF binary")
+            stage_file(so, args.out_dir / so.name)
+    return 0
+
+
 def rust_android(args):
     ndk = ndk_path()
     linker = ndk_linker(ndk)
@@ -710,6 +834,7 @@ def rust_android(args):
             "-p", "umeshu-midi",
             "-p", "umeshu-media",
             "-p", "umeshu-sync",
+            "-p", "umeshu-gl",
             "--target", ANDROID_TARGET,
             "--target-dir", TARGET,
         ],
@@ -719,7 +844,7 @@ def rust_android(args):
     )
     jni_dir = ROOT / "android/umeshu/src/main/jniLibs/arm64-v8a"
     strip = linker.parent / "llvm-strip"
-    for library in ("libumeshu_host.so", "libumeshu_audio.so", "libumeshu_midi.so", "libumeshu_media.so", "libumeshu_sync.so"):
+    for library in ("libumeshu_host.so", "libumeshu_audio.so", "libumeshu_midi.so", "libumeshu_media.so", "libumeshu_sync.so", "libumeshu_gl.so"):
         staged = jni_dir / library
         stage_file(TARGET / ANDROID_TARGET / "release" / library, staged)
         if strip.is_file() and os.access(strip, os.X_OK):
@@ -1260,6 +1385,9 @@ def main():
     turnip_cmd = commands.add_parser("turnip", help="build pinned Mesa Turnip Vulkan driver for Android arm64-v8a")
     turnip_cmd.add_argument("--out-dir", type=Path, default=TARGET / "turnip", help="destination (default: target/turnip)")
     turnip_cmd.set_defaults(run=turnip)
+    zink_cmd = commands.add_parser("zink-android", help="build pinned Mesa Zink OpenGL-on-Vulkan runtime for Android arm64-v8a")
+    zink_cmd.add_argument("--out-dir", type=Path, default=TARGET / "zink", help="destination (default: target/zink)")
+    zink_cmd.set_defaults(run=zink_android)
     commands.add_parser("rust-android", help="build and stage the Android host library").set_defaults(run=rust_android)
     commands.add_parser("wine-fex-plan", help="write pinned out-of-tree build scripts").set_defaults(run=wine_fex_plan)
     bundle = commands.add_parser("runtime-bundle", help="package Wine PE, FEX, DXVK, cnc-ddraw and MIDI into one bundle archive")

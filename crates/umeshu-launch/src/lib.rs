@@ -92,6 +92,10 @@ pub struct AvailableComponents {
     pub wine_vulkan: bool,
     /// 是否已暂存 `libumeshu_vk_loader.so`。
     pub vk_loader: bool,
+    /// 是否已暂存原生 OpenGL 桥接库（`libumeshu_gl.so`）。
+    pub opengl_native: bool,
+    /// 是否已暂存 Mesa Zink OpenGL-on-Vulkan 运行库。
+    pub mesa_zink: bool,
     /// 是否已暂存 32 位 FEX WoW64 翻译器（`libwow64fex.dll`）。
     pub fex_wow64: bool,
     /// 是否已暂存 64 位 FEX ARM64EC 翻译器（`libarm64ecfex.dll`）。
@@ -776,6 +780,8 @@ mod tests {
                 turnip: true,
                 wine_vulkan: true,
                 vk_loader: true,
+                opengl_native: true,
+                mesa_zink: true,
                 fex_wow64: true,
                 fex_arm64ec: true,
             },
@@ -1639,5 +1645,118 @@ mod tests {
         let decoded: PresentationPlan = serde_json::from_value(legacy).unwrap();
         assert_eq!(decoded.touch_mode, TouchMode::Trackpad);
         assert_eq!(decoded.fast_forward_mode, FastForwardMode::Hold);
+    }
+
+    #[test]
+    fn opengl_vulkan_android_desktop_and_override_planning() {
+        let facts = base_facts(
+            EngineKind::GenericWindows,
+            ExecutableArch::X64,
+            GraphicsPath::OpenGlVulkan,
+        );
+
+        // Android with full OpenGL/Zink/Turnip stack.
+        let p = plan(&facts, &GameSettings::default(), &android_caps()).unwrap();
+        assert_eq!(p.graphics, GraphicsPath::OpenGlVulkan);
+        assert_eq!(p.surface_backend, SurfaceBackendKind::Vulkan);
+        assert!(p.use_turnip);
+        assert_eq!(p.env.get("UMESHU_GL_NATIVE").map(String::as_str), Some("1"));
+        assert_eq!(p.env.get("GALLIUM_DRIVER").map(String::as_str), Some("zink"));
+        assert_eq!(
+            p.env.get("MESA_LOADER_DRIVER_OVERRIDE").map(String::as_str),
+            Some("zink")
+        );
+        assert_eq!(
+            p.env.get("LIBGL_ALWAYS_SOFTWARE").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            p.env.get("MESA_SHADER_CACHE_DISABLE").map(String::as_str),
+            Some("false")
+        );
+        assert_eq!(
+            p.env.get("MESA_DISK_CACHE_SINGLE_FILE").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            p.prefix_env_paths
+                .get("MESA_SHADER_CACHE_DIR")
+                .map(String::as_str),
+            Some("mesa-cache")
+        );
+        assert_eq!(
+            p.prefix_env_paths
+                .get("UMESHU_TARGET_FPS_FILE")
+                .map(String::as_str),
+            Some("umeshu-target-fps")
+        );
+        assert!(p.live_controls.supports_live_fps);
+        assert_eq!(p.warnings, Vec::<String>::new());
+
+        // Android missing opengl_native and mesa_zink emits warnings.
+        let mut missing_caps = android_caps();
+        missing_caps.available_components.opengl_native = false;
+        missing_caps.available_components.mesa_zink = false;
+        let p_missing = plan(&facts, &GameSettings::default(), &missing_caps).unwrap();
+        assert!(
+            p_missing
+                .warnings
+                .iter()
+                .any(|w| w.contains("libumeshu_gl.so")),
+            "expected opengl_native warning: {:?}",
+            p_missing.warnings
+        );
+        assert!(
+            p_missing
+                .warnings
+                .iter()
+                .any(|w| w.contains("Mesa Zink")),
+            "expected mesa_zink warning: {:?}",
+            p_missing.warnings
+        );
+
+        // GraphicsOverride::OpenGl overrides recommendation.
+        let dxvk_facts = base_facts(
+            EngineKind::GenericWindows,
+            ExecutableArch::X64,
+            GraphicsPath::DxvkVulkan,
+        );
+        let override_settings = GameSettings {
+            graphics_override: GraphicsOverride::OpenGl,
+            ..GameSettings::default()
+        };
+        let p_over = plan(&dxvk_facts, &override_settings, &android_caps()).unwrap();
+        assert_eq!(p_over.graphics, GraphicsPath::OpenGlVulkan);
+
+        // Desktop macOS emits friendly Apple OpenGL limit warning.
+        let mac_caps = DeviceCaps {
+            platform: Platform::Macos,
+            host_arch: HostArch::Aarch64,
+            ..DeviceCaps::default()
+        };
+        let p_mac = plan(&facts, &GameSettings::default(), &mac_caps).unwrap();
+        assert_eq!(p_mac.graphics, GraphicsPath::OpenGlVulkan);
+        assert!(!p_mac.env.contains_key("UMESHU_GL_NATIVE"));
+        assert!(
+            p_mac.warnings.iter().any(|w| w.contains("OpenGL 4.1")),
+            "expected macOS OpenGL warning: {:?}",
+            p_mac.warnings
+        );
+
+        // Backwards-compatible AvailableComponents JSON without new fields.
+        let legacy_caps: AvailableComponents =
+            serde_json::from_str(r#"{"turnip":true}"#).unwrap();
+        assert!(legacy_caps.turnip);
+        assert!(!legacy_caps.opengl_native);
+        assert!(!legacy_caps.mesa_zink);
+
+        // Schema exposes opengl override option.
+        let schema = settings_schema();
+        let gfx_field = schema
+            .fields
+            .iter()
+            .find(|f| f.key == "graphics_override")
+            .unwrap();
+        assert!(gfx_field.options.iter().any(|o| o.value == "opengl"));
     }
 }

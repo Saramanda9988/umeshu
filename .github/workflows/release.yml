@@ -426,10 +426,10 @@ jobs:
           "${SDKMANAGER}" "ndk;${ANDROID_NDK_VERSION}"
           echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}" >> "${GITHUB_ENV}"
 
-      - name: Cross-compile libumeshu_host/audio/midi/media/sync.so for arm64-v8a
+      - name: Cross-compile libumeshu_host/audio/midi/media/sync/gl.so for arm64-v8a
         run: |
           python3 tools/build_android.py rust-android
-          for name in libumeshu_host.so libumeshu_audio.so libumeshu_midi.so libumeshu_media.so libumeshu_sync.so; do
+          for name in libumeshu_host.so libumeshu_audio.so libumeshu_midi.so libumeshu_media.so libumeshu_sync.so libumeshu_gl.so; do
             SO="android/umeshu/src/main/jniLibs/arm64-v8a/${name}"
             echo "=== ${SO} ==="
             ls -lh "${SO}"
@@ -446,6 +446,7 @@ jobs:
             android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_midi.so
             android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_media.so
             android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_sync.so
+            android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_gl.so
           key: handoff-${{ github.run_id }}-rust-host-arm64-${{ github.run_attempt }}
 
   desktop-backend:
@@ -1025,6 +1026,7 @@ jobs:
             android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_midi.so
             android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_media.so
             android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_sync.so
+            android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_gl.so
           key: handoff-${{ github.run_id }}-rust-host-arm64-${{ github.run_attempt }}
           restore-keys: |
             handoff-${{ github.run_id }}-rust-host-arm64-
@@ -1148,7 +1150,8 @@ jobs:
           jni_dir = Path("android/umeshu/src/main/jniLibs/arm64-v8a")
           native = {
               "libumeshu_host.so", "libumeshu_audio.so", "libumeshu_midi.so",
-              "libumeshu_media.so", "libumeshu_sync.so", "libumeshu_android_jni.so",
+              "libumeshu_media.so", "libumeshu_sync.so", "libumeshu_gl.so",
+              "libumeshu_android_jni.so",
               "libumeshu_vk_loader.so", "libvulkan_freedreno.so",
               "libdxvk_dxgi.so", "libdxvk_d3d11.so", "libdxvk_d3d10core.so",
               "libdxvk_d3d9.so", "libdxvk_d3d8.so", "libwine_dxvk_native.so",

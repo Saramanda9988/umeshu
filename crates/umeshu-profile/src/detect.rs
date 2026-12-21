@@ -5,7 +5,7 @@ use crate::types::{
     PROFILE_SCHEMA_VERSION, ProfileError, ScannedEntry, TextLocale,
 };
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 /// 常见汉化补丁用于注入 Hook 的系统代理 DLL 名称列表。
@@ -52,6 +52,227 @@ pub fn parse_pe_arch(header_bytes: &[u8]) -> Option<ExecutableArch> {
         0x8664 => Some(ExecutableArch::X64),
         _ => None,
     }
+}
+
+/// 单个 PE 节区的 RVA 与文件偏移映射元数据。
+#[derive(Debug, Clone, Copy)]
+struct PeSection {
+    virtual_address: u32,
+    virtual_size: u32,
+    raw_pointer: u32,
+    raw_size: u32,
+}
+
+/// 解析后的 PE 导入目录位置与节区表。
+struct PeImportLayout {
+    import_rva: u32,
+    import_size: u32,
+    sections: Vec<PeSection>,
+    size_of_headers: u32,
+}
+
+const MAX_PE_SECTIONS: usize = 96;
+const MAX_IMPORT_DESCRIPTORS: usize = 512;
+const MAX_IMPORT_DLL_NAME_LEN: usize = 256;
+const PE_HEADER_READ_LIMIT: usize = 64 * 1024;
+
+fn parse_pe_import_layout(header_bytes: &[u8]) -> Option<PeImportLayout> {
+    if header_bytes.len() < 0x40 || &header_bytes[0..2] != b"MZ" {
+        return None;
+    }
+    let pe_offset = u32::from_le_bytes(header_bytes[0x3c..0x40].try_into().ok()?) as usize;
+    let coff_offset = pe_offset.checked_add(4)?;
+    let opt_offset = coff_offset.checked_add(20)?;
+    if opt_offset > header_bytes.len() || &header_bytes[pe_offset..coff_offset] != b"PE\0\0" {
+        return None;
+    }
+
+    let num_sections =
+        u16::from_le_bytes(header_bytes[coff_offset + 2..coff_offset + 4].try_into().ok()?) as usize;
+    let opt_size = u16::from_le_bytes(
+        header_bytes[coff_offset + 16..coff_offset + 18]
+            .try_into()
+            .ok()?,
+    ) as usize;
+    let sec_table_offset = opt_offset.checked_add(opt_size)?;
+    if sec_table_offset > header_bytes.len() || opt_size < 2 {
+        return None;
+    }
+
+    let opt_magic = u16::from_le_bytes(header_bytes[opt_offset..opt_offset + 2].try_into().ok()?);
+    let (rva_count_rel, data_dir_rel) = match opt_magic {
+        0x010b => (92usize, 96usize),  // PE32
+        0x020b => (108usize, 112usize), // PE32+
+        _ => return None,
+    };
+
+    if opt_size < data_dir_rel.checked_add(16)? {
+        return None;
+    }
+    let size_of_headers = if opt_size >= 64 {
+        u32::from_le_bytes(
+            header_bytes[opt_offset + 60..opt_offset + 64]
+                .try_into()
+                .ok()?,
+        )
+    } else {
+        0
+    };
+    let num_rva_and_sizes = u32::from_le_bytes(
+        header_bytes[opt_offset + rva_count_rel..opt_offset + rva_count_rel + 4]
+            .try_into()
+            .ok()?,
+    );
+    if num_rva_and_sizes < 2 {
+        return None;
+    }
+
+    // IMAGE_DIRECTORY_ENTRY_IMPORT is index 1 (8 bytes offset inside DataDirectory[]).
+    let imp_dir = opt_offset.checked_add(data_dir_rel)?.checked_add(8)?;
+    let imp_dir_end = imp_dir.checked_add(8)?;
+    if imp_dir_end > header_bytes.len() {
+        return None;
+    }
+    let import_rva = u32::from_le_bytes(header_bytes[imp_dir..imp_dir + 4].try_into().ok()?);
+    let import_size = u32::from_le_bytes(header_bytes[imp_dir + 4..imp_dir + 8].try_into().ok()?);
+    if import_rva == 0 {
+        return None;
+    }
+
+    let capped_sections = num_sections.min(MAX_PE_SECTIONS);
+    let mut sections = Vec::with_capacity(capped_sections);
+    for i in 0..capped_sections {
+        let Some(off) = i.checked_mul(40).and_then(|d| sec_table_offset.checked_add(d)) else {
+            break;
+        };
+        let Some(end) = off.checked_add(40) else {
+            break;
+        };
+        if end > header_bytes.len() {
+            break;
+        }
+        sections.push(PeSection {
+            virtual_size: u32::from_le_bytes(header_bytes[off + 8..off + 12].try_into().ok()?),
+            virtual_address: u32::from_le_bytes(header_bytes[off + 12..off + 16].try_into().ok()?),
+            raw_size: u32::from_le_bytes(header_bytes[off + 16..off + 20].try_into().ok()?),
+            raw_pointer: u32::from_le_bytes(header_bytes[off + 20..off + 24].try_into().ok()?),
+        });
+    }
+
+    Some(PeImportLayout {
+        import_rva,
+        import_size,
+        sections,
+        size_of_headers,
+    })
+}
+
+impl PeImportLayout {
+    fn rva_to_offset(&self, rva: u32) -> Option<u64> {
+        for sec in &self.sections {
+            let span = sec.virtual_size.max(sec.raw_size);
+            if rva >= sec.virtual_address {
+                let delta = rva - sec.virtual_address;
+                if delta < span && delta < sec.raw_size {
+                    return u64::from(sec.raw_pointer).checked_add(u64::from(delta));
+                }
+            }
+        }
+        if rva < self.size_of_headers {
+            return Some(u64::from(rva));
+        }
+        None
+    }
+}
+
+fn parse_import_dlls_with_reader<F>(layout: &PeImportLayout, mut read_at: F) -> Vec<String>
+where
+    F: FnMut(u64, &mut [u8]) -> Option<usize>,
+{
+    let Some(base_off) = layout.rva_to_offset(layout.import_rva) else {
+        return Vec::new();
+    };
+    let max_by_size = if layout.import_size >= 20 {
+        (layout.import_size as usize / 20).min(MAX_IMPORT_DESCRIPTORS)
+    } else {
+        MAX_IMPORT_DESCRIPTORS
+    };
+
+    let mut dlls = Vec::new();
+    let mut desc = [0u8; 20];
+    let mut name_buf = [0u8; MAX_IMPORT_DLL_NAME_LEN];
+
+    for i in 0..max_by_size {
+        let Some(desc_off) = (i as u64)
+            .checked_mul(20)
+            .and_then(|d| base_off.checked_add(d))
+        else {
+            break;
+        };
+        if read_at(desc_off, &mut desc) != Some(20) {
+            break;
+        }
+        // All-zero IMAGE_IMPORT_DESCRIPTOR terminates the table.
+        if desc.iter().all(|&b| b == 0) {
+            break;
+        }
+        let name_rva = u32::from_le_bytes([desc[12], desc[13], desc[14], desc[15]]);
+        if name_rva == 0 {
+            continue;
+        }
+        let Some(name_off) = layout.rva_to_offset(name_rva) else {
+            continue;
+        };
+        let Some(n) = read_at(name_off, &mut name_buf) else {
+            continue;
+        };
+        let nul_pos = name_buf[..n].iter().position(|&b| b == 0).unwrap_or(n);
+        if nul_pos == 0 {
+            continue;
+        }
+        let raw_name = &name_buf[..nul_pos];
+        if !raw_name.iter().all(|b| b.is_ascii_graphic()) {
+            continue;
+        }
+        let lower = String::from_utf8_lossy(raw_name).to_ascii_lowercase();
+        if !dlls.contains(&lower) {
+            dlls.push(lower);
+        }
+    }
+
+    dlls
+}
+
+/// 解析 PE32 / PE32+ 静态导入表中的所有 DLL 名称（统一小写、去重，防御畸形输入）。
+#[must_use]
+pub fn parse_pe_import_dlls(bytes: &[u8]) -> Vec<String> {
+    let header_len = bytes.len().min(PE_HEADER_READ_LIMIT);
+    let Some(layout) = parse_pe_import_layout(&bytes[..header_len]) else {
+        return Vec::new();
+    };
+    parse_import_dlls_with_reader(&layout, |offset, buf| {
+        let start = usize::try_from(offset).ok()?;
+        let available = bytes.get(start..)?;
+        let len = available.len().min(buf.len());
+        buf[..len].copy_from_slice(&available[..len]);
+        Some(len)
+    })
+}
+
+/// 判断静态导入表是否直接导入 `opengl32.dll` 且未导入 Direct3D / DXGI / DirectDraw。
+#[must_use]
+pub fn prefers_opengl_vulkan(import_dlls: &[String]) -> bool {
+    let has_opengl = import_dlls.iter().any(|d| d == "opengl32.dll");
+    if !has_opengl {
+        return false;
+    }
+    let has_d3d_or_ddraw = import_dlls.iter().any(|d| {
+        matches!(
+            d.as_str(),
+            "d3d8.dll" | "d3d9.dll" | "d3d11.dll" | "dxgi.dll" | "ddraw.dll"
+        ) || d.starts_with("d3d10") && d.ends_with(".dll")
+    });
+    !has_d3d_or_ddraw
 }
 
 /// 根据引擎与可执行文件位数返回默认推荐的图形通路。
@@ -419,6 +640,12 @@ pub fn detect_facts(game_dir: &Path) -> Result<GameFacts, ProfileError> {
     scan_dir_bounded(game_dir, game_dir, 0, 2, &mut scanned)?;
     let mut facts = build_facts_from_entries(&scanned)?;
 
+    let primary_path = game_dir.join(&facts.primary_executable);
+    let import_dlls = read_pe_import_dlls(&primary_path);
+    if prefers_opengl_vulkan(&import_dlls) {
+        facts.recommended_graphics = GraphicsPath::OpenGlVulkan;
+    }
+
     if facts.bundled_configs.has_ddraw_ini
         && let Some(entry) = scanned
             .iter()
@@ -481,4 +708,29 @@ fn read_exe_arch(path: &Path) -> Option<ExecutableArch> {
     let mut buf = [0u8; 1024];
     let n = file.read(&mut buf).ok()?;
     parse_pe_arch(&buf[..n])
+}
+
+fn read_pe_import_dlls(path: &Path) -> Vec<String> {
+    let Ok(mut file) = fs::File::open(path) else {
+        return Vec::new();
+    };
+    let mut header = vec![0u8; PE_HEADER_READ_LIMIT];
+    let Ok(n) = file.read(&mut header) else {
+        return Vec::new();
+    };
+    let Some(layout) = parse_pe_import_layout(&header[..n]) else {
+        return Vec::new();
+    };
+    parse_import_dlls_with_reader(&layout, |offset, buf| {
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        let mut total = 0usize;
+        while total < buf.len() {
+            match file.read(&mut buf[total..]) {
+                Ok(0) => break,
+                Ok(read) => total += read,
+                Err(_) => return None,
+            }
+        }
+        Some(total)
+    })
 }

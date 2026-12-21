@@ -104,55 +104,13 @@ pub(crate) fn plan_dxvk(
     let mut live_controls = LiveControlsPlan::default();
 
     if use_turnip {
-        let fps = effective_fps_cap(settings.frame_rate_cap);
-        prefix_env_paths.insert(
-            "MESA_SHADER_CACHE_DIR".to_string(),
-            "mesa-cache".to_string(),
+        apply_mesa_cache_and_turnip_debug(settings, &mut env, &mut prefix_env_paths);
+        live_controls = apply_live_fps_control(
+            settings,
+            &mut env,
+            &mut prefix_env_paths,
+            &mut write_files,
         );
-        // Mesa hardcodes shader disk cache off by default on DETECT_OS_ANDROID;
-        // explicitly enable it with single-file Fossilize storage inside the prefix.
-        env.insert(
-            "MESA_SHADER_CACHE_DISABLE".to_string(),
-            "false".to_string(),
-        );
-        env.insert(
-            "MESA_DISK_CACHE_SINGLE_FILE".to_string(),
-            "true".to_string(),
-        );
-        env.insert(
-            "MESA_SHADER_CACHE_MAX_SIZE".to_string(),
-            "256M".to_string(),
-        );
-        prefix_env_paths.insert(
-            "UMESHU_TARGET_FPS_FILE".to_string(),
-            "umeshu-target-fps".to_string(),
-        );
-        env.insert("UMESHU_TARGET_FPS".to_string(), fps.to_string());
-
-        match settings.turnip_debug.as_deref() {
-            Some("") => {
-                // 用户显式留空，表示不注入 TU_DEBUG
-            }
-            Some(custom) => {
-                env.insert("TU_DEBUG".to_string(), custom.to_string());
-            }
-            None => {
-                // Adreno 7xx / Turnip 默认禁用 UBWC 并使用 sysmem，避免线性 AHB 场景切换黑格。
-                env.insert("TU_DEBUG".to_string(), "sysmem,noubwc".to_string());
-            }
-        }
-
-        write_files.push(WriteFile {
-            target_in_prefix: "umeshu-target-fps".to_string(),
-            contents: format!("{fps}\n"),
-            overwrite: true,
-        });
-
-        live_controls = LiveControlsPlan {
-            target_fps_file: Some("umeshu-target-fps".to_string()),
-            initial_target_fps: Some(fps),
-            supports_live_fps: true,
-        };
     }
 
     GraphicsPlanOutput {
@@ -250,7 +208,11 @@ fn stage_dxvk_set(
     }
 }
 
-fn resolve_turnip(pref: TriState, caps: &DeviceCaps, warnings: &mut Vec<String>) -> bool {
+pub(crate) fn resolve_turnip(
+    pref: TriState,
+    caps: &DeviceCaps,
+    warnings: &mut Vec<String>,
+) -> bool {
     if caps.platform != Platform::Android {
         if pref == TriState::On {
             warnings.push("turnip=on ignored on non-Android platform".to_string());
@@ -273,6 +235,70 @@ fn resolve_turnip(pref: TriState, caps: &DeviceCaps, warnings: &mut Vec<String>)
         }
         TriState::Off => false,
         TriState::Auto => turnip_ready,
+    }
+}
+
+/// 启用 Mesa 单文件着色器磁盘缓存并设置 Turnip `TU_DEBUG`。
+pub(crate) fn apply_mesa_cache_and_turnip_debug(
+    settings: &GameSettings,
+    env: &mut BTreeMap<String, String>,
+    prefix_env_paths: &mut BTreeMap<String, String>,
+) {
+    prefix_env_paths.insert(
+        "MESA_SHADER_CACHE_DIR".to_string(),
+        "mesa-cache".to_string(),
+    );
+    // Mesa hardcodes shader disk cache off by default on DETECT_OS_ANDROID;
+    // explicitly enable it with single-file Fossilize storage inside the prefix.
+    env.insert(
+        "MESA_SHADER_CACHE_DISABLE".to_string(),
+        "false".to_string(),
+    );
+    env.insert(
+        "MESA_DISK_CACHE_SINGLE_FILE".to_string(),
+        "true".to_string(),
+    );
+    env.insert(
+        "MESA_SHADER_CACHE_MAX_SIZE".to_string(),
+        "256M".to_string(),
+    );
+
+    match settings.turnip_debug.as_deref() {
+        Some("") => {
+            // 用户显式留空，表示不注入 TU_DEBUG
+        }
+        Some(custom) => {
+            env.insert("TU_DEBUG".to_string(), custom.to_string());
+        }
+        None => {
+            // Adreno 7xx / Turnip 默认禁用 UBWC 并使用 sysmem，避免线性 AHB 场景切换黑格。
+            env.insert("TU_DEBUG".to_string(), "sysmem,noubwc".to_string());
+        }
+    }
+}
+
+/// 配置 `UMESHU_TARGET_FPS_FILE` / `UMESHU_TARGET_FPS` 热更新帧率控制。
+pub(crate) fn apply_live_fps_control(
+    settings: &GameSettings,
+    env: &mut BTreeMap<String, String>,
+    prefix_env_paths: &mut BTreeMap<String, String>,
+    write_files: &mut Vec<WriteFile>,
+) -> LiveControlsPlan {
+    let fps = effective_fps_cap(settings.frame_rate_cap);
+    prefix_env_paths.insert(
+        "UMESHU_TARGET_FPS_FILE".to_string(),
+        "umeshu-target-fps".to_string(),
+    );
+    env.insert("UMESHU_TARGET_FPS".to_string(), fps.to_string());
+    write_files.push(WriteFile {
+        target_in_prefix: "umeshu-target-fps".to_string(),
+        contents: format!("{fps}\n"),
+        overwrite: true,
+    });
+    LiveControlsPlan {
+        target_fps_file: Some("umeshu-target-fps".to_string()),
+        initial_target_fps: Some(fps),
+        supports_live_fps: true,
     }
 }
 

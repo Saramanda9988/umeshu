@@ -55,7 +55,9 @@ data class LaunchOverrides(
         if (frameRateCap != null) {
             require(frameRateCap == 0 || frameRateCap in 15..120) { "Frame rate cap must be 0 or 15..120" }
             controls = controls.copy(initialTargetFps = frameRateCap)
-            if (plan.useTurnip) env["UMESHU_TARGET_FPS"] = frameRateCap.toString()
+            if (plan.useTurnip || plan.env["UMESHU_GL_NATIVE"] == "1") {
+                env["UMESHU_TARGET_FPS"] = frameRateCap.toString()
+            }
             writes = writes.map { file ->
                 val contents = when {
                     file.targetInPrefix == controls.targetFpsFile -> "$frameRateCap\n"

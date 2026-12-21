@@ -9,7 +9,10 @@ mod detect;
 mod migrate;
 mod types;
 
-pub use detect::{build_facts_from_entries, detect_facts, parse_pe_arch};
+pub use detect::{
+    build_facts_from_entries, detect_facts, parse_pe_arch, parse_pe_import_dlls,
+    prefers_opengl_vulkan,
+};
 pub use migrate::migrate_legacy_profile_json;
 pub use types::{
     AudioDriver, BundledConfigs, EngineKind, ExecutableArch, ExecutableCandidate, FastForwardMode,
@@ -512,5 +515,110 @@ mod tests {
             serde_json::to_string(&EngineKind::UnityIl2Cpp).unwrap(),
             "\"unity_il2cpp\""
         );
+        assert_eq!(
+            serde_json::to_string(&GraphicsPath::OpenGlVulkan).unwrap(),
+            "\"opengl_vulkan\""
+        );
+        assert_eq!(
+            serde_json::to_string(&GraphicsOverride::OpenGl).unwrap(),
+            "\"opengl\""
+        );
+    }
+
+    fn build_synthetic_pe_with_imports(pe64: bool, dll_names: &[&str]) -> Vec<u8> {
+        let mut buf = vec![0u8; 0x800];
+        buf[0..2].copy_from_slice(b"MZ");
+        let pe_off = 0x80usize;
+        buf[0x3c..0x40].copy_from_slice(&(pe_off as u32).to_le_bytes());
+        buf[pe_off..pe_off + 4].copy_from_slice(b"PE\0\0");
+
+        let machine: u16 = if pe64 { 0x8664 } else { 0x014c };
+        let opt_size: u16 = if pe64 { 0xf0 } else { 0xe0 };
+        let coff = pe_off + 4;
+        buf[coff..coff + 2].copy_from_slice(&machine.to_le_bytes());
+        buf[coff + 2..coff + 4].copy_from_slice(&1u16.to_le_bytes()); // 1 section
+        buf[coff + 16..coff + 18].copy_from_slice(&opt_size.to_le_bytes());
+
+        let opt = coff + 20;
+        let opt_magic: u16 = if pe64 { 0x020b } else { 0x010b };
+        buf[opt..opt + 2].copy_from_slice(&opt_magic.to_le_bytes());
+        buf[opt + 60..opt + 64].copy_from_slice(&0x200u32.to_le_bytes()); // SizeOfHeaders
+        let (rva_count_rel, data_dir_rel) = if pe64 { (108, 112) } else { (92, 96) };
+        buf[opt + rva_count_rel..opt + rva_count_rel + 4].copy_from_slice(&16u32.to_le_bytes());
+
+        let import_rva = 0x1000u32;
+        let import_raw = 0x200usize;
+        let desc_table_bytes = (dll_names.len() + 1) * 20;
+        let imp_dir = opt + data_dir_rel + 8; // entry 1 = import table
+        buf[imp_dir..imp_dir + 4].copy_from_slice(&import_rva.to_le_bytes());
+        buf[imp_dir + 4..imp_dir + 8].copy_from_slice(&(desc_table_bytes as u32).to_le_bytes());
+
+        // Section header `.rdata` mapping VA 0x1000 -> file offset 0x200 (size 0x600).
+        let sec = opt + opt_size as usize;
+        buf[sec..sec + 6].copy_from_slice(b".rdata");
+        buf[sec + 8..sec + 12].copy_from_slice(&0x600u32.to_le_bytes()); // VirtualSize
+        buf[sec + 12..sec + 16].copy_from_slice(&import_rva.to_le_bytes()); // VirtualAddress
+        buf[sec + 16..sec + 20].copy_from_slice(&0x600u32.to_le_bytes()); // SizeOfRawData
+        buf[sec + 20..sec + 24].copy_from_slice(&(import_raw as u32).to_le_bytes()); // PointerToRawData
+
+        let mut str_cursor = import_raw + desc_table_bytes;
+        for (i, name) in dll_names.iter().enumerate() {
+            let name_rva = import_rva + (str_cursor - import_raw) as u32;
+            let bytes = name.as_bytes();
+            buf[str_cursor..str_cursor + bytes.len()].copy_from_slice(bytes);
+            buf[str_cursor + bytes.len()] = 0;
+            str_cursor += bytes.len() + 1;
+
+            let desc_off = import_raw + i * 20;
+            buf[desc_off + 12..desc_off + 16].copy_from_slice(&name_rva.to_le_bytes());
+        }
+        buf
+    }
+
+    #[test]
+    fn pe_import_detection_recommends_opengl_vulkan_and_handles_malformed() {
+        let pe32_gl = build_synthetic_pe_with_imports(false, &["KERNEL32.dll", "OPENGL32.dll"]);
+        assert_eq!(
+            parse_pe_import_dlls(&pe32_gl),
+            vec!["kernel32.dll", "opengl32.dll"]
+        );
+        assert!(prefers_opengl_vulkan(&parse_pe_import_dlls(&pe32_gl)));
+
+        let pe64_gl = build_synthetic_pe_with_imports(true, &["USER32.dll", "OPENGL32.DLL"]);
+        assert_eq!(
+            parse_pe_import_dlls(&pe64_gl),
+            vec!["user32.dll", "opengl32.dll"]
+        );
+        assert!(prefers_opengl_vulkan(&parse_pe_import_dlls(&pe64_gl)));
+
+        let pe64_mixed =
+            build_synthetic_pe_with_imports(true, &["OPENGL32.dll", "d3d11.dll", "dxgi.dll"]);
+        assert!(!prefers_opengl_vulkan(&parse_pe_import_dlls(&pe64_mixed)));
+
+        // Malformed PEs never panic.
+        assert!(parse_pe_import_dlls(&[]).is_empty());
+        assert!(parse_pe_import_dlls(b"MZ").is_empty());
+        let mut bogus = vec![0u8; 0x100];
+        bogus[0..2].copy_from_slice(b"MZ");
+        bogus[0x3c..0x40].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(parse_pe_import_dlls(&bogus).is_empty());
+
+        // End-to-end detect_facts on temp dir recommends OpenGlVulkan for PE32+ OpenGL exe.
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir: PathBuf = std::env::temp_dir().join(format!("umeshu_gl_detect_{nonce}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("gl_game.exe"), &pe64_gl).unwrap();
+        let facts = detect_facts(&dir).unwrap();
+        assert_eq!(facts.arch, ExecutableArch::X64);
+        assert_eq!(facts.recommended_graphics, GraphicsPath::OpenGlVulkan);
+
+        fs::write(dir.join("mixed_game.exe"), &pe64_mixed).unwrap();
+        fs::remove_file(dir.join("gl_game.exe")).unwrap();
+        let mixed_facts = detect_facts(&dir).unwrap();
+        assert_eq!(mixed_facts.recommended_graphics, GraphicsPath::DxvkVulkan);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

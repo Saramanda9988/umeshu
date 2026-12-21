@@ -1,0 +1,16 @@
+[package]
+name = "umeshu-gl"
+description = "Native ARM64 OpenGL (EGL/Zink) bridge, WGL context state machine, and frame pacer for Wine on Android"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+libc.workspace = true

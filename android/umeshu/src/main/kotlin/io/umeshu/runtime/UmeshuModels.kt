@@ -341,6 +341,8 @@ data class AvailableComponents(
     val turnip: Boolean = false,
     val wineVulkan: Boolean = false,
     val vkLoader: Boolean = false,
+    val openglNative: Boolean = false,
+    val mesaZink: Boolean = false,
     val fexWow64: Boolean = false,
     val fexArm64ec: Boolean = false,
 ) {
@@ -355,6 +357,8 @@ data class AvailableComponents(
             turnip = obj.optBoolean("turnip", false),
             wineVulkan = obj.optBoolean("wine_vulkan", false),
             vkLoader = obj.optBoolean("vk_loader", false),
+            openglNative = obj.optBoolean("opengl_native", false),
+            mesaZink = obj.optBoolean("mesa_zink", false),
             fexWow64 = obj.optBoolean("fex_wow64", false),
             fexArm64ec = obj.optBoolean("fex_arm64ec", false),
         )
@@ -372,6 +376,8 @@ data class AvailableComponents(
         .put("turnip", turnip)
         .put("wine_vulkan", wineVulkan)
         .put("vk_loader", vkLoader)
+        .put("opengl_native", openglNative)
+        .put("mesa_zink", mesaZink)
         .put("fex_wow64", fexWow64)
         .put("fex_arm64ec", fexArm64ec)
 }

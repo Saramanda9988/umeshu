@@ -155,6 +155,7 @@ SEED_KEEP_GROUPS: dict[str, tuple[str, ...]] = {
         "dlls/wineandroid.drv",
         "dlls/winevulkan",
         "dlls/vulkan-1",
+        "dlls/opengl32",
         "dlls/ddraw",
         "dlls/d3d8",
         "dlls/d3d9",

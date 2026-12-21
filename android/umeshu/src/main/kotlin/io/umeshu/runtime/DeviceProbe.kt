@@ -34,6 +34,9 @@ internal class StagedRuntime(
     val umeshuAudioLib get() = File(nativeDir, "libumeshu_audio.so").takeIf { it.isFile }
     val umeshuMediaLib get() = File(nativeDir, "libumeshu_media.so").takeIf { it.isFile }
     val umeshuSyncLib get() = File(nativeDir, "libumeshu_sync.so").takeIf { it.isFile }
+    val umeshuGlLib get() = File(nativeDir, "libumeshu_gl.so").takeIf { it.isFile }
+    val mesaZinkStaged get() = listOf("libEGL_mesa.so", "libgallium_dri.so", "zink_dri.so")
+        .any { File(nativeDir, it).isFile || File(turnipDir, it).isFile }
 
     private fun driverPresent(name: String): Boolean = File(nativeDir, "libwine_$name.so").isFile ||
         wineDir.walkTopDown().onEnter { !Files.isSymbolicLink(it.toPath()) }.any { it.name == "$name.so" && it.isFile }
@@ -203,6 +206,8 @@ object DeviceProbe {
             put("umeshuAudioStaged", staged.umeshuAudioLib != null && staged.wineDsoundPresent)
             put("umeshuMediaStaged", staged.umeshuMediaLib != null && staged.wineGstreamerPresent)
             put("umeshuSyncStaged", staged.umeshuSyncLib != null)
+            put("umeshuGlStaged", staged.umeshuGlLib != null)
+            put("mesaZinkStaged", staged.mesaZinkStaged)
             put("cncDdrawStaged", runCatching { staged.ensureCncDdraw() != null }.getOrDefault(false))
             val nativeProxies = runCatching { staged.ensureDxvk("x32-native").keys }.getOrDefault(emptySet())
             val nativeReady = staged.dxvkNativeUnix != null &&
@@ -264,6 +269,8 @@ object DeviceProbe {
             turnip = staged.turnip != null,
             wineVulkan = staged.wineVulkanUnix != null,
             vkLoader = staged.vkLoader != null,
+            openglNative = staged.umeshuGlLib != null,
+            mesaZink = staged.mesaZinkStaged,
             fexWow64 = staged.find("libwow64fex.dll") != null,
             fexArm64ec = staged.find("libarm64ecfex.dll") != null,
         )
