@@ -7,6 +7,7 @@
 pub mod fonts;
 pub mod graphics;
 pub mod locale;
+pub mod overrides;
 pub mod schema;
 pub mod validate;
 
@@ -18,6 +19,7 @@ use umeshu_profile::{
     Orientation, PROFILE_SCHEMA_VERSION, ScalingMode, TouchMode, TriState, UpscalerMode, WindowMode,
 };
 
+pub use overrides::{LaunchOverrides, apply_overrides};
 pub use schema::{
     SettingFieldSchema, SettingFieldType, SettingGroup, SettingOption, SettingsSchema,
     settings_schema,
