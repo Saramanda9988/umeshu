@@ -16,6 +16,6 @@ dependencyResolutionManagement {
 
 rootProject.name = "umeshu-android"
 include(":umeshu", ":mobile")
-project(":mobile").projectDir = file("../apps/mobile")
+project(":mobile").projectDir = file("../../apps/mobile")
 include(":plugin-android")
-project(":plugin-android").projectDir = file("../apps/plugin-android")
+project(":plugin-android").projectDir = file("../../apps/plugin-android")

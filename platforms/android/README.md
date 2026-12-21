@@ -1,6 +1,6 @@
 # Android 构建与真机验证
 
-`android/umeshu/` 中的 `:umeshu` 模块提供 Kotlin AAR、JNI 桥接和原生执行探针。`apps/mobile/` 中的 `:mobile` 应用（`io.umeshu.mobile`）采集设备信息并运行 native、x86 和 x64 探针。设备需要 Android 13 或更高版本并支持 `arm64-v8a`。首批验收覆盖骁龙 8 Gen 2、8 Gen 3 和至少两个品牌。
+`platforms/android/umeshu/` 中的 `:umeshu` 模块提供 Kotlin AAR、JNI 桥接和原生执行探针。`apps/mobile/` 中的 `:mobile` 应用（`io.umeshu.mobile`）采集设备信息并运行 native、x86 和 x64 探针。设备需要 Android 13 或更高版本并支持 `arm64-v8a`。首批验收覆盖骁龙 8 Gen 2、8 Gen 3 和至少两个品牌。
 
 ## 构建与安装
 
@@ -10,7 +10,7 @@
 python3 tools/build_android.py check-env
 python3 tools/build_android.py pe-probes --out-dir target/pe-probe
 python3 tools/build_android.py rust-android
-(cd android && ./gradlew :umeshu:assembleDebug :mobile:assembleDebug :mobile:assembleRelease)
+(cd platforms/android && ./gradlew :umeshu:assembleDebug :mobile:assembleDebug :mobile:assembleRelease)
 adb install -r apps/mobile/build/outputs/apk/debug/mobile-debug.apk
 adb shell am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p io.umeshu.mobile
 ```
@@ -19,7 +19,7 @@ Gradle 将 `target/pe-probe/` 中的 `pe_probe_x86.exe` 和 `pe_probe_x64.exe` �
 
 ## 准备全量运行时单包（Wine、FEX、DXVK、Turnip）
 
-运行 x86 和 x64 游戏及探针需要面向 Bionic 构建的 ARM64 Wine 与 FEX 翻译模块。GitHub Actions 的 `Release (Sea / Umi)` 工作流（`.github/workflows/release.yml`）会将所有原生 `.so`（Rust、Wine Unix 加载器/wineserver/Unix 库、FreeType、FFmpeg、Turnip）暂存到 `android/umeshu/src/main/jniLibs/arm64-v8a/`，并调用 `python3 tools/build_android.py runtime-bundle` 将 Wine PE、FEX（`libwow64fex.dll`、`libarm64ecfex.dll`）、DXVK、cnc-ddraw 和 MIDI 音色库打包为单一归档 `assets/runtime/umeshu-runtime-bundle.zip` 嵌入 `:umeshu` AAR 与 APK 中。
+运行 x86 和 x64 游戏及探针需要面向 Bionic 构建的 ARM64 Wine 与 FEX 翻译模块。GitHub Actions 的 `Release (Sea / Umi)` 工作流（`.github/workflows/release.yml`）会将所有原生 `.so`（Rust、Wine Unix 加载器/wineserver/Unix 库、FreeType、FFmpeg、Turnip）暂存到 `platforms/android/umeshu/src/main/jniLibs/arm64-v8a/`，并调用 `python3 tools/build_android.py runtime-bundle` 将 Wine PE、FEX（`libwow64fex.dll`、`libarm64ecfex.dll`）、DXVK、cnc-ddraw 和 MIDI 音色库打包为单一归档 `assets/runtime/umeshu-runtime-bundle.zip` 嵌入 `:umeshu` AAR 与 APK 中。
 
 应用首次查询后端就绪状态或启动游戏时，`RuntimeComponentManager.ensureBundledRuntimeInstalled()` 会自动按版本戳一次性解压该内置归档至私有目录（`wine/`、`fex/`、`runtime/`），实现开箱即用，无需手动组装组件。
 

@@ -37,7 +37,7 @@ flowchart LR
 | `crates/umeshu-audio` | Native DirectSound mixing, resampling and normalization |
 | `crates/umeshu-midi` | Native SoundFont MIDI synthesis for winmm and DirectMusic |
 | `crates/umeshu-media` | Native ARM64 video decoding and color conversion |
-| `android/umeshu/` | All-in-one Android runtime library `:umeshu` (`io.umeshu:umeshu-runtime`): Kotlin AAR, hook interfaces, JNI bridge, Vulkan presentation, Wine Unix/Turnip libs and embedded runtime bundle |
+| `platforms/android/umeshu/` | All-in-one Android runtime library `:umeshu` (`io.umeshu:umeshu-runtime`): Kotlin AAR, hook interfaces, JNI bridge, Vulkan presentation, Wine Unix/Turnip libs and embedded runtime bundle |
 | `apps/plugin-android/` | Self-contained Android backend APK `:plugin-android` (`io.umeshu.plugin`) for third-party game managers |
 | `bindings/flutter/umeshu/` | Flutter plugin `umeshu` that calls the runtime AAR and launches the shared game Activity; iOS reports unsupported |
 | `apps/mobile/` | Android sample app `:mobile` (`io.umeshu.mobile`), the first consumer of the runtime API |

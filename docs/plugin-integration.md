@@ -14,7 +14,7 @@ Android CI 将单一全量运行时模块归入 `umeshu-aar-arm64-v8a`（对应�
 
 ## 1. Android AAR 嵌入接入（LunaBox 手机端）
 
-在 Umeshu 的 `android/` 目录执行下列命令，将单一全量 release AAR 发布到本机 Maven 仓库（默认版本 `0.1.0`，可用 `-PumeshuVersion=<ver>` 指定）。发布前按 CI 的步骤准备 `:umeshu` 的原生库与 `target/runtime-bundle/`。消费方在 Gradle 设置的 `dependencyResolutionManagement.repositories` 中加入 `mavenLocal()`。
+在 Umeshu 的 `platforms/android/` 目录执行下列命令，将单一全量 release AAR 发布到本机 Maven 仓库（默认版本 `0.1.0`，可用 `-PumeshuVersion=<ver>` 指定）。发布前按 CI 的步骤准备 `:umeshu` 的原生库与 `target/runtime-bundle/`。消费方在 Gradle 设置的 `dependencyResolutionManagement.repositories` 中加入 `mavenLocal()`。
 
 ```sh
 ./gradlew :umeshu:publishToMavenLocal
@@ -146,7 +146,7 @@ val guestArchs = service.metaData.getString("io.umeshu.plugin.guest_archs")   //
 val bindIntent = Intent(action).setComponent(ComponentName(service.packageName, service.name))
 ```
 
-接口定义位于 `android/umeshu/src/main/aidl/io/umeshu/runtime/plugin/`。仅调用独立插件的管理器可将这两个 AIDL 文件放入自己模块的同名包，并启用 `android.buildFeatures.aidl = true`。两个接口 `IUmeshuBackendService` 和 `IUmeshuBackendCallback` 均属于 `io.umeshu.runtime.plugin` 包。管理器用显式组件绑定选定服务。在 `ServiceConnection` 中将 Binder 转为接口，核验版本后注册管理器实现的 `IUmeshuBackendCallback.Stub`。回调的 `onLifecycleEvent(sessionId, stateJson)`、`onFrameStats(sessionId, snapshotJson)`、`onExit(sessionId, exitJson)` 分别用于会话状态、帧统计和退出报告。更新界面时切换到主线程。
+接口定义位于 `platforms/android/umeshu/src/main/aidl/io/umeshu/runtime/plugin/`。仅调用独立插件的管理器可将这两个 AIDL 文件放入自己模块的同名包，并启用 `android.buildFeatures.aidl = true`。两个接口 `IUmeshuBackendService` 和 `IUmeshuBackendCallback` 均属于 `io.umeshu.runtime.plugin` 包。管理器用显式组件绑定选定服务。在 `ServiceConnection` 中将 Binder 转为接口，核验版本后注册管理器实现的 `IUmeshuBackendCallback.Stub`。回调的 `onLifecycleEvent(sessionId, stateJson)`、`onFrameStats(sessionId, snapshotJson)`、`onExit(sessionId, exitJson)` 分别用于会话状态、帧统计和退出报告。更新界面时切换到主线程。
 
 ```kotlin
 // callback 是管理器持有的 IUmeshuBackendCallback.Stub 实例。

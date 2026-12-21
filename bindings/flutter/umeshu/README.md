@@ -36,7 +36,7 @@ export UMESHU_MAVEN_REPO=/absolute/directory/umeshu-maven-repo
 使用本地构建时，先准备原生库与 `target/runtime-bundle/`，再从仓库根目录运行：
 
 ```sh
-cd android
+cd platforms/android
 ./gradlew :umeshu:publishToMavenLocal
 ```
 

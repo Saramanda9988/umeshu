@@ -69,7 +69,7 @@ flowchart LR
 
 ## 宿主、钩子与协议
 
-- **Kotlin 宿主与生命周期钩子（`android/umeshu/`）**：对外暴露 `UmeshuRuntime`、`GameHandle`、`UmeshuSessions` 与 `UmeshuGameActivity`。支持嵌入模式（Kotlin `UmeshuHooks`：`onDetected`、`beforePrefixInit`、`afterPrefixInit`、`beforeLaunch`、`afterLaunch`、`onFrame`、`onLifecycle`、`onExit`）与独立插件模式（AIDL 服务 + 声明式 `LaunchOverrides`）。钩子仅运行在管理器或宿主进程中，不进入游戏进程；经 `beforeLaunch` 或 `LaunchOverrides` 修改后的 `LaunchPlan` 均须重新通过 `umeshu-launch::validate_plan` 校验。
+- **Kotlin 宿主与生命周期钩子（`platforms/android/umeshu/`）**：对外暴露 `UmeshuRuntime`、`GameHandle`、`UmeshuSessions` 与 `UmeshuGameActivity`。支持嵌入模式（Kotlin `UmeshuHooks`：`onDetected`、`beforePrefixInit`、`afterPrefixInit`、`beforeLaunch`、`afterLaunch`、`onFrame`、`onLifecycle`、`onExit`）与独立插件模式（AIDL 服务 + 声明式 `LaunchOverrides`）。钩子仅运行在管理器或宿主进程中，不进入游戏进程；经 `beforeLaunch` 或 `LaunchOverrides` 修改后的 `LaunchPlan` 均须重新通过 `umeshu-launch::validate_plan` 校验。
 - **Rust 宿主与桌面执行器**：`umeshu-host` 提供 JNI 复用的视口/触控映射、C ABI 桥接与 prefix 模块符号链接；`umeshu-cli`（`umeshu-backend`）复用同一套 `umeshu-profile` 与 `umeshu-launch` 为 Linux / macOS 管理器提供 JSON CLI 与 NDJSON 常驻查询服务。
 - **跨进程线协议（`umeshu-protocol` v2）**：当前版本为 `UMESHU_PROTOCOL_VERSION = 2`，严格同步维护 Rust 定义与 `umeshu_protocol.h`（不引入序列化运行时依赖）。包含握手、缓冲注册与帧提交（含脏区列表）、窗口几何、输入事件、输入活跃度、生命周期控制、性能报告，以及 Surface 交付、释放、确认与生产者切换消息。后续若新增不兼容消息布局（如 IME 文本事件）须递增 `PROTOCOL_VERSION`。
 

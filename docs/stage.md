@@ -15,7 +15,7 @@ Umeshu 首版目标是在 Android（骁龙与 Adreno）的单个 `SurfaceView` �
 | `crates/umeshu-midi` | 基于 OxiSynth + `TimGM6mb.sf2` 的原生 MIDI 合成库 | 供 `wineaaudio`（winmm）与 `dmsynth`（DirectMusic）离线/低延迟合成 |
 | `crates/umeshu-media` | 原生 ARM64 视频解码（Android MediaCodec）与色彩空间转换 | 配合裁剪版 FFmpeg 供 `winedmo` / `winegstreamer` 播放游戏影片 |
 | `crates/umeshu-sync` | 零堆分配跨进程 `memfd` + futex 用户态 `ntsync` | 供 `wineserver` 与 `ntdll.so` 在缺少 `/dev/ntsync` 时降低同步开销 |
-| `android/umeshu/` | 单一全量运行时 AAR（`io.umeshu:umeshu-runtime`）：Kotlin API、钩子、JNI、Vulkan WSI/Turnip、内置运行时包 | 提供 `UmeshuRuntime`、`UmeshuSurfaceView` 与 `UmeshuGameActivity` |
+| `platforms/android/umeshu/` | 单一全量运行时 AAR（`io.umeshu:umeshu-runtime`）：Kotlin API、钩子、JNI、Vulkan WSI/Turnip、内置运行时包 | 提供 `UmeshuRuntime`、`UmeshuSurfaceView` 与 `UmeshuGameActivity` |
 | `apps/plugin-android/`、`apps/mobile/`、`bindings/flutter/umeshu/` | 独立 AIDL 插件 APK、Android 示例应用、Flutter 插件 | 分别服务第三方 Android 管理器、开发真机验收与 LunaBox 手机端 |
 | `upstream/`、`tests/`、`tools/` | `upstream/wine` 子模块、其余上游版本清单与补丁、x86/x64 PE 与 GDI 探针、验证与打包脚本 | 维护上游版本固定、Wine 裁剪、`verify.py` 宿主校验与 Release CI 打包 |
 

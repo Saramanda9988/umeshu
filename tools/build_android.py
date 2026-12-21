@@ -153,7 +153,7 @@ def check_env(args):
     for name in ("cmake", "ninja"):
         executable(name, "--version")
     executable("java", "-version")
-    wrapper = ROOT / "android/gradlew"
+    wrapper = ROOT / "platforms/android/gradlew"
     if shutil.which("gradle") or not (wrapper.is_file() and (wrapper.parent / "gradle/wrapper/gradle-wrapper.jar").is_file()):
         executable("gradle", "--version")
     else:
@@ -842,7 +842,7 @@ def rust_android(args):
         env=env,
         check=True,
     )
-    jni_dir = ROOT / "android/umeshu/src/main/jniLibs/arm64-v8a"
+    jni_dir = ROOT / "platforms/android/umeshu/src/main/jniLibs/arm64-v8a"
     strip = linker.parent / "llvm-strip"
     for library in ("libumeshu_host.so", "libumeshu_audio.so", "libumeshu_midi.so", "libumeshu_media.so", "libumeshu_sync.so", "libumeshu_gl.so"):
         staged = jni_dir / library

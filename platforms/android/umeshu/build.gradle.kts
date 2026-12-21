@@ -40,7 +40,7 @@ val stagedRuntimeJniLibs = layout.buildDirectory.dir("generated/runtimeJniLibs")
 val stageRuntimeJniLibs by tasks.registering(Sync::class) {
     duplicatesStrategy = DuplicatesStrategy.EXCLUDE
     from("src/main/jniLibs")
-    from(rootProject.file("../target/turnip")) {
+    from(rootProject.file("../../target/turnip")) {
         include("libvulkan_freedreno.so")
         into("arm64-v8a")
     }
@@ -51,7 +51,7 @@ android.sourceSets["main"].jniLibs.setSrcDirs(listOf(stagedRuntimeJniLibs))
 val stagedRuntimeAssets = layout.buildDirectory.dir("generated/runtimeAssets")
 val stageRuntimeAssets by tasks.registering(Sync::class) {
     into(stagedRuntimeAssets)
-    from(rootProject.file("../target/runtime-bundle")) {
+    from(rootProject.file("../../target/runtime-bundle")) {
         include("umeshu-runtime-bundle.zip", "umeshu-runtime-bundle.json")
         into("runtime")
     }

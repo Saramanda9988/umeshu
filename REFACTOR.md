@@ -13,8 +13,8 @@ DXVK 与 cnc-ddraw 都是上游组件，版本固定在 `upstream/versions.toml`
 | 层 | 位置 | 内容 | 是否与 Android 相关 |
 | --- | --- | --- | --- |
 | 决策 | `crates/umeshu-profile` | 游戏指纹、PE 位数、引擎识别、`GraphicsPath`（GDI / cnc-ddraw / DXVK）、DLL 覆盖 | 否 |
-| 落地 | `android/umeshu/.../PrefixManager.kt`、`GameSession.kt`、`DeviceProbe.kt`（`StagedRuntime`） | 组装 Wine 环境变量、复制 DLL、在 prefix/运行时目录写 `dxvk.conf` 与 `ddraw.ini`、帧率控制文件（`UMESHU_TARGET_FPS_FILE`）、`TU_DEBUG`、字体配置、虚拟桌面分辨率与刷新率、启动进程 | 大部分否 |
-| 呈现 | `android/umeshu/src/main/cpp/umeshu_vk_loader.cpp`、`host_jni.cpp`，Wine 补丁 `0008`、`0010`，Mesa 补丁 `0001` | Turnip ICD 加载与 Android WSI、线性 AHardwareBuffer 交换链、原生 ARM64 `clock_nanosleep` 帧率控制（读取 `UMESHU_TARGET_FPS_FILE`）、SurfaceControl 呈现 | 是 |
+| 落地 | `platforms/android/umeshu/.../PrefixManager.kt`、`GameSession.kt`、`DeviceProbe.kt`（`StagedRuntime`） | 组装 Wine 环境变量、复制 DLL、在 prefix/运行时目录写 `dxvk.conf` 与 `ddraw.ini`、帧率控制文件（`UMESHU_TARGET_FPS_FILE`）、`TU_DEBUG`、字体配置、虚拟桌面分辨率与刷新率、启动进程 | 大部分否 |
+| 呈现 | `platforms/android/umeshu/src/main/cpp/vk_loader/umeshu_vk_loader.cpp`、`host/host_jni.cpp`，Wine 补丁 `0008`、`0010`，Mesa 补丁 `0001` | Turnip ICD 加载与 Android WSI、线性 AHardwareBuffer 交换链、原生 ARM64 `clock_nanosleep` 帧率控制（读取 `UMESHU_TARGET_FPS_FILE`）、SurfaceControl 呈现 | 是 |
 
 ### 1.2 当前基线与存在的问题
 
@@ -29,7 +29,7 @@ DXVK 与 cnc-ddraw 都是上游组件，版本固定在 `upstream/versions.toml`
 
 ### 1.3 分层判断
 
-- 呈现层留在 `android/`，这是合适的。
+- 呈现层留在 `platforms/android/`，这是合适的。
 - **不**为 DXVK、cnc-ddraw 各建一个 crate，它们的配置逻辑各只有几十行，单独成包过薄。
 - 落地层（含显示分辨率、刷新率与运行期控制规划）整体下沉到 Rust（`umeshu-launch`），按图形路径与职责分模块。
 
@@ -58,7 +58,7 @@ flowchart TD
 | `umeshu-wsi` | 实验 Vulkan 层 | 已移除；Android 生产呈现保留 `umeshu_vk_loader.cpp` |
 | `umeshu-sync` | 实验用户态同步 | 不变 |
 
-`android/umeshu` 保留：JNI 桥接、`LaunchPlan` 执行器、运行时资源暂存、`SurfaceView`、`host_jni.cpp`、`umeshu_vk_loader.cpp`。
+`platforms/android/umeshu` 保留：JNI 桥接、`LaunchPlan` 执行器、运行时资源暂存、`SurfaceView`、`host_jni.cpp`、`umeshu_vk_loader.cpp`。
 
 ## 3. 配置分层
 
@@ -286,7 +286,7 @@ Wine 已经与 APK 分开下载。将 Wine、DXVK、Turnip、FEX 统一为带版
 ### 7.1 已确认决策
 
 1. **序列化依赖**：仅在宿主侧 crate（`umeshu-profile`、`umeshu-launch`）引入 `serde` 与 `serde_json` 用于带 `schema_version` 的配置和 `LaunchPlan` 序列化。游戏进程内代码（`umeshu-sync`、Wine 驱动）及线协议 `umeshu-protocol` 不引入任何序列化或运行时依赖，保持零运行时约束。
-2. **`umeshu-wsi` 的去留**：保留 `android/umeshu/src/main/cpp/umeshu_vk_loader.cpp` 作为 Android 生产 Vulkan ICD 与 WSI 呈现实现；早期实验 crate `crates/umeshu-wsi` 已移除，不再维护双轨实现。
+2. **`umeshu-wsi` 的去留**：保留 `platforms/android/umeshu/src/main/cpp/vk_loader/umeshu_vk_loader.cpp` 作为 Android 生产 Vulkan ICD 与 WSI 呈现实现；早期实验 crate `crates/umeshu-wsi` 已移除，不再维护双轨实现。
 3. **prefix 归属与存储位置**：Wine prefix 必须位于支持 POSIX 符号链接的应用私有存储目录中，由 Umeshu 统一管理创建、升级与清理（不将 prefix 放在不支持 symlink 的共享存储，也不向 `gameDir` 回写 `ddraw.ini` 等生成文件）。
 4. **接入方式优先级**：优先完成嵌入式 AAR 接口与钩子（第 1–3 步）并由 `apps/mobile` 落地验证；独立进程 Binder 服务与多会话支持延后至 AAR 接口稳定后再实施。
 

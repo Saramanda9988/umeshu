@@ -430,7 +430,7 @@ jobs:
         run: |
           python3 tools/build_android.py rust-android
           for name in libumeshu_host.so libumeshu_audio.so libumeshu_midi.so libumeshu_media.so libumeshu_sync.so libumeshu_gl.so; do
-            SO="android/umeshu/src/main/jniLibs/arm64-v8a/${name}"
+            SO="platforms/android/umeshu/src/main/jniLibs/arm64-v8a/${name}"
             echo "=== ${SO} ==="
             ls -lh "${SO}"
             readelf -h "${SO}" | grep -E "Class:|Machine:"
@@ -441,12 +441,12 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: |
-            android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_host.so
-            android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_audio.so
-            android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_midi.so
-            android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_media.so
-            android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_sync.so
-            android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_gl.so
+            platforms/android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_host.so
+            platforms/android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_audio.so
+            platforms/android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_midi.so
+            platforms/android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_media.so
+            platforms/android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_sync.so
+            platforms/android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_gl.so
           key: handoff-${{ github.run_id }}-rust-host-arm64-${{ github.run_attempt }}
 
   desktop-backend:
@@ -989,14 +989,14 @@ jobs:
 
       - name: Stage ARM64 native DXVK libraries and x86 proxies
         run: |
-          mkdir -p android/umeshu/src/main/jniLibs/arm64-v8a target/dxvk/x32-native target/dxvk/i386-windows
+          mkdir -p platforms/android/umeshu/src/main/jniLibs/arm64-v8a target/dxvk/x32-native target/dxvk/i386-windows
           cp target/dxvk-native-dist/arm64-v8a/libdxvk_dxgi.so \
              target/dxvk-native-dist/arm64-v8a/libdxvk_d3d11.so \
              target/dxvk-native-dist/arm64-v8a/libdxvk_d3d10core.so \
              target/dxvk-native-dist/arm64-v8a/libdxvk_d3d9.so \
              target/dxvk-native-dist/arm64-v8a/libdxvk_d3d8.so \
              target/dxvk-native-dist/arm64-v8a/libwine_dxvk_native.so \
-             android/umeshu/src/main/jniLibs/arm64-v8a/
+             platforms/android/umeshu/src/main/jniLibs/arm64-v8a/
           cp target/dxvk-native-dist/x32-native/dxgi.dll \
              target/dxvk-native-dist/x32-native/d3d11.dll \
              target/dxvk-native-dist/x32-native/d3d10core.dll \
@@ -1021,12 +1021,12 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: |
-            android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_host.so
-            android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_audio.so
-            android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_midi.so
-            android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_media.so
-            android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_sync.so
-            android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_gl.so
+            platforms/android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_host.so
+            platforms/android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_audio.so
+            platforms/android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_midi.so
+            platforms/android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_media.so
+            platforms/android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_sync.so
+            platforms/android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_gl.so
           key: handoff-${{ github.run_id }}-rust-host-arm64-${{ github.run_attempt }}
           restore-keys: |
             handoff-${{ github.run_id }}-rust-host-arm64-
@@ -1093,7 +1093,7 @@ jobs:
             exit 0
           fi
           test -s "$src/libwine_ntdll.so"
-          dest=android/umeshu/src/main/jniLibs/arm64-v8a
+          dest=platforms/android/umeshu/src/main/jniLibs/arm64-v8a
           mkdir -p "$dest"
           cp "$src"/libwine_*.so "$src/libwineserver.so" "$src/libfreetype.so" "$src"/libav*.so "$dest/"
 
@@ -1118,7 +1118,7 @@ jobs:
           python3 "${ARGS[@]}"
 
       - name: Build all-in-one runtime AAR, plugin APKs and mobile APKs
-        working-directory: android
+        working-directory: platforms/android
         run: |
           chmod +x gradlew
           ./gradlew --no-daemon \
@@ -1129,7 +1129,7 @@ jobs:
             :mobile:assembleDebug :mobile:assembleRelease
 
       - name: Publish all-in-one release AAR to the Maven repository
-        working-directory: android
+        working-directory: platforms/android
         run: |
           ./gradlew --no-daemon \
             -PumeshuVersion="${{ needs.prepare.outputs.version }}" \
@@ -1147,7 +1147,7 @@ jobs:
           from zipfile import ZipFile
 
           version = os.environ["RELEASE_VERSION"]
-          jni_dir = Path("android/umeshu/src/main/jniLibs/arm64-v8a")
+          jni_dir = Path("platforms/android/umeshu/src/main/jniLibs/arm64-v8a")
           native = {
               "libumeshu_host.so", "libumeshu_audio.so", "libumeshu_midi.so",
               "libumeshu_media.so", "libumeshu_sync.so", "libumeshu_gl.so",
@@ -1236,7 +1236,7 @@ jobs:
                   raise SystemExit(f"Missing release APK for {app}")
 
           for variant in ("debug", "release"):
-              aar = Path(f"android/umeshu/build/outputs/aar/umeshu-{variant}.aar")
+              aar = Path(f"platforms/android/umeshu/build/outputs/aar/umeshu-{variant}.aar")
               if not aar.is_file():
                   raise SystemExit(f"Missing {aar}")
               with ZipFile(aar) as archive:
@@ -1245,7 +1245,7 @@ jobs:
               if missing:
                   raise SystemExit(f"{aar}: missing {sorted(missing)}")
 
-          repo = Path("android/build/maven-repo/io/umeshu/umeshu-runtime")
+          repo = Path("platforms/android/build/maven-repo/io/umeshu/umeshu-runtime")
           published = repo / version / f"umeshu-runtime-{version}.aar"
           metadata = repo / "maven-metadata.xml"
           if not published.is_file() or not metadata.is_file():
@@ -1257,9 +1257,9 @@ jobs:
         run: |
           rm -rf target/release-inputs
           mkdir -p target/release-inputs/aar target/release-inputs/plugin-apk target/release-inputs/mobile-apk
-          cp -a android/build/maven-repo target/release-inputs/maven-repo
-          cp android/umeshu/build/outputs/aar/umeshu-debug.aar \
-             android/umeshu/build/outputs/aar/umeshu-release.aar \
+          cp -a platforms/android/build/maven-repo target/release-inputs/maven-repo
+          cp platforms/android/umeshu/build/outputs/aar/umeshu-debug.aar \
+             platforms/android/umeshu/build/outputs/aar/umeshu-release.aar \
              target/runtime-bundle/umeshu-runtime-bundle.json \
              target/release-inputs/aar/
           cp apps/plugin-android/build/outputs/apk/debug/plugin-android-debug.apk \

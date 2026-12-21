@@ -12,7 +12,7 @@ and uses this script to:
    (`xtajit.dll`, `xtajit64.dll`, `wowarmhw.dll`, `ProgramFilesDir (Arm)`,
    `VCRuntime\\arm64`, `PROCESSOR_ARCHITECTURE=ARM64`), configure Umeshu's
    Android display/audio drivers, disable unneeded desktop background services
-   (synchronized with `WineRegistryPatcher.kt`), strip CI host user artifacts
+   (synchronized with `crates/umeshu-host/src/wine_registry.rs`), strip CI host user artifacts
    and duplicate PE/NLS/WinMD binaries, and pack a deterministic `.tar.xz`.
 3. `verify`: validate the resulting template archive before bundling it into
    `umeshu-runtime-bundle.zip`.
@@ -37,7 +37,7 @@ if str(TOOLS_DIR) not in sys.path:
 
 import wine_prune  # noqa: E402
 
-# Synchronized with `android/umeshu/.../WineRegistryPatcher.kt`.
+# Synchronized with `crates/umeshu-host/src/wine_registry.rs`.
 # Services safe to disable (`Start = dword:00000004`) for Android visual novel
 # and 2D/3D game workloads. Essential services (`MountMgr`, `RpcSs`, `nsiproxy`)
 # are intentionally NOT listed.
