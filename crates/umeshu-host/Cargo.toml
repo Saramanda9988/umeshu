@@ -17,4 +17,5 @@ umeshu-protocol = { path = "../umeshu-protocol" }
 umeshu-profile = { path = "../umeshu-profile" }
 umeshu-launch = { path = "../umeshu-launch" }
 libc.workspace = true
+serde.workspace = true
 serde_json.workspace = true

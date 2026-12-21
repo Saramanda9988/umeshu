@@ -63,6 +63,13 @@ int32_t umeshu_launch_plan_json(const char *facts_json, const char *settings_jso
  * 失败时返回负值（-1 表示参数无效，-2 表示 JSON 解析失败，-3 表示校验失败）
  * 并向非空 out_error 写出由 umeshu_host_free_string 释放的 UTF-8 错误信息。 */
 int32_t umeshu_launch_validate_plan_json(const char *plan_json, char **out_error);
+/* 将 LaunchOverrides JSON 合并到 LaunchPlan JSON 并校验结果。
+ * 当 out_json 非空时总是写出由 umeshu_host_free_string 释放的 UTF-8 JSON：
+ * 成功返回 0 并写出 {"ok": <LaunchPlan>}；
+ * 失败返回负值（-1 表示空指针或非 UTF-8 参数，-2 表示 JSON 解析失败，
+ * -3 表示覆盖合并、校验或序列化失败）并写出 {"error": "<message>"}。 */
+int32_t umeshu_launch_apply_overrides_json(const char *plan_json, const char *overrides_json,
+                                           char **out_json);
 /* 序列化设置表单模式清单（SettingsSchema）为 UTF-8 JSON，由 umeshu_host_free_string 释放。
  * 成功返回 0，out_json 为空时返回 -1。 */
 int32_t umeshu_launch_settings_schema_json(char **out_json);
@@ -75,6 +82,88 @@ int32_t umeshu_launch_settings_schema_json(char **out_json);
  * -3 表示读写失败且已替换的链接保持有效）并写出 {"error": "<message>"}。 */
 int32_t umeshu_host_link_prefix_modules(const char *prefix, const char *wine_dll_dir,
                                         const char *wineserver, char **out_json);
+/* 将 RegistryEntry JSON 数组离线写入 prefix 下的 system.reg / user.reg / userdef.reg。
+ * 成功返回 0 并将非空 out_error 置为 NULL；
+ * 失败返回负值（-1 表示参数无效，-2 表示 JSON 解析失败，-3 表示 I/O 失败）
+ * 并向非空 out_error 写出由 umeshu_host_free_string 释放的 UTF-8 错误信息。 */
+int32_t umeshu_host_patch_registry_json(const char *prefix, const char *entries_json,
+                                        char **out_error);
+/* 在 system.reg 中禁用不需要的桌面后台服务并移除 winemenubuilder 启动项。
+ * 成功返回 0 并将非空 out_error 置为 NULL；
+ * 失败返回负值（-1 表示参数无效，-3 表示 I/O 失败）并向非空 out_error 写出错误信息。 */
+int32_t umeshu_host_prune_desktop_services(const char *prefix, char **out_error);
+/* 使用 safe_prefix_id 净化 prefix_id 并解析其在 prefix_root 下的目录路径。
+ * 当 out_json 非空时总是写出由 umeshu_host_free_string 释放的 UTF-8 JSON：
+ * 成功返回 0 并写出 {"ok": "<path>"}；
+ * 失败返回负值（-1 表示参数无效，-3 表示 I/O 或序列化失败）并写出 {"error": "<message>"}。 */
+int32_t umeshu_host_prefix_resolve_dir_json(const char *prefix_root, const char *prefix_id,
+                                            char **out_json);
+/* 列出 prefix_root 下所有安全命名的 prefix 元数据数组（PrefixInfo）。
+ * 当 out_json 非空时总是写出由 umeshu_host_free_string 释放的 UTF-8 JSON：
+ * 成功返回 0 并写出 {"ok": [<PrefixInfo>...]}；
+ * 失败返回负值（-1 表示参数无效，-3 表示 I/O 或序列化失败）并写出 {"error": "<message>"}。 */
+int32_t umeshu_host_prefix_list_json(const char *prefix_root, char **out_json);
+/* 使用 safe_prefix_id 查询单个 prefix 的元数据（不存在时返回 null）。
+ * 当 out_json 非空时总是写出由 umeshu_host_free_string 释放的 UTF-8 JSON：
+ * 成功返回 0 并写出 {"ok": <PrefixInfo | null>}；
+ * 失败返回负值（-1 表示参数无效，-3 表示 I/O 或序列化失败）并写出 {"error": "<message>"}。 */
+int32_t umeshu_host_prefix_get_json(const char *prefix_root, const char *prefix_id,
+                                    char **out_json);
+/* 使用 safe_prefix_id 加锁并安全删除未使用的 prefix 目录树（不跟随符号链接）。
+ * 成功返回 0 并将非空 out_error 置为 NULL；
+ * 失败返回负值（-1 表示参数无效，-3 表示 I/O 失败）并向非空 out_error 写出错误信息。 */
+int32_t umeshu_host_prefix_delete(const char *prefix_root, const char *prefix_id,
+                                  char **out_error);
+/* 使用 safe_prefix_id 加锁并清空指定 prefix 目录以便下次启动重新初始化。
+ * 成功返回 0 并将非空 out_error 置为 NULL；
+ * 失败返回负值（-1 表示参数无效，-3 表示 I/O 失败）并向非空 out_error 写出错误信息。 */
+int32_t umeshu_host_prefix_reset(const char *prefix_root, const char *prefix_id,
+                                 char **out_error);
+/* 使用 safe_prefix_id 扫描指定 prefix 下 drive_c/users 中的存档目录路径列表。
+ * 当 out_json 非空时总是写出由 umeshu_host_free_string 释放的 UTF-8 JSON：
+ * 成功返回 0 并写出 {"ok": ["<path>", ...]}（目录不存在时为空数组）；
+ * 失败返回负值（-1 表示参数无效，-3 表示 I/O 或序列化失败）并写出 {"error": "<message>"}。 */
+int32_t umeshu_host_prefix_discover_saves_json(const char *prefix_root, const char *prefix_id,
+                                               char **out_json);
+/* 从已剥离二进制的模板目录克隆 prefix，创建标准目录与 dosdevices 链接，
+ * 同步 Wine 运行时模块链接，原子复制基础注册表并禁用 Wine 自动更新。
+ * 成功返回 0 并将非空 out_error 置为 NULL；
+ * 失败返回负值（-1 表示参数无效，-3 表示 I/O 失败）并向非空 out_error 写出错误信息。 */
+int32_t umeshu_host_prefix_clone_template(const char *template_dir, const char *prefix,
+                                          const char *wine_dir, char **out_error);
+/* 将 wine_dir 中的 PE 模块、驱动、explorer.exe、NLS 与 WinMD 链接到 prefix。
+ * 成功返回 0 并将非空 out_error 置为 NULL；
+ * 失败返回负值（-1 表示参数无效，-3 表示 I/O 失败）并向非空 out_error 写出错误信息。 */
+int32_t umeshu_host_prefix_sync_runtime_links(const char *prefix, const char *wine_dir,
+                                              char **out_error);
+/* 向 prefix/.update-timestamp 原子写入 "disable\n" 以禁用 Wine 自动更新。
+ * 成功返回 0 并将非空 out_error 置为 NULL；
+ * 失败返回负值（-1 表示参数无效，-3 表示 I/O 失败）并向非空 out_error 写出错误信息。 */
+int32_t umeshu_host_prefix_disable_auto_update(const char *prefix, char **out_error);
+/* 移除模板目录中的常规 PE/NLS 二进制文件（保留子目录与符号链接）。
+ * 成功返回 0 并将非空 out_error 置为 NULL；
+ * 失败返回负值（-1 表示参数无效，-3 表示 I/O 失败）并向非空 out_error 写出错误信息。 */
+int32_t umeshu_host_prefix_strip_template_binaries(const char *dir, char **out_error);
+/* 按 LaunchPlan JSON 清理过期游戏字体、准备环境变量目录并原子写入计划文件。
+ * 成功返回 0 并将非空 out_error 置为 NULL；
+ * 失败返回负值（-1 表示参数无效，-2 表示 JSON 解析失败，-3 表示 I/O 失败）
+ * 并向非空 out_error 写出错误信息。 */
+int32_t umeshu_host_prefix_prepare_planned_files_json(const char *prefix, const char *plan_json,
+                                                      char **out_error);
+/* 将单个文件暂存到 prefix 内的 target_in_prefix（mode: 0=Copy, 1=SymlinkOrCopy；
+ * force_copy 非零时强制覆盖相同内容文件）。
+ * 成功返回 0 并将非空 out_error 置为 NULL；
+ * 失败返回负值（-1 表示参数或 mode 无效，-3 表示 I/O 失败）并向非空 out_error 写出错误信息。 */
+int32_t umeshu_host_prefix_stage_file(const char *prefix, const char *source_path,
+                                      const char *target_in_prefix, int32_t mode,
+                                      int32_t force_copy, char **out_error);
+/* 按 LaunchPlan JSON 原子更新 prefix 内的实时目标帧率控制文件（fps <= 0 表示不限帧 0，
+ * 正值自动限幅到 15..=120）。
+ * 成功返回 0 并将非空 out_error 置为 NULL；
+ * 失败返回负值（-1 表示参数无效，-2 表示 JSON 解析失败，-3 表示 I/O 失败，
+ * -4 表示当前方案不支持实时帧率控制）并向非空 out_error 写出错误信息。 */
+int32_t umeshu_host_prefix_update_live_fps_json(const char *prefix, const char *plan_json,
+                                                int32_t fps, char **out_error);
 /* 原样交还上述函数返回的堆分配字符串，每个字符串仅释放一次。允许传入 NULL。 */
 void umeshu_host_free_string(char *ptr);
 /* 返回 PE 架构位数 32 或 64。空指针、无效或未知的头部返回 0。 */

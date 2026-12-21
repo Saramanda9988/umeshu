@@ -2,10 +2,15 @@
 
 use crate::geometry::{ScalingMode, Size};
 use crate::prefix_links::{self, LinkError};
+use crate::prefix_ops;
+use crate::prefix_store::{self, PrefixStore};
 use crate::session::{AckDisposition, HostSession};
+use crate::wine_registry;
+use serde::Serialize;
 use std::ffi::{CStr, CString, c_char};
+use std::io;
 use std::path::Path;
-use umeshu_launch::{DeviceCaps, LaunchPlan};
+use umeshu_launch::{DeviceCaps, LaunchOverrides, LaunchPlan, RegistryEntry, StageMode};
 use umeshu_profile::{ExecutableArch, GameFacts, GameSettings, ProfileError};
 use umeshu_protocol::{
     SURFACE_FLAG_USE_TURNIP, SurfaceAckPayload, SurfaceBackend, SurfaceDeliveredPayload,
@@ -282,11 +287,49 @@ unsafe fn read_utf8_cstr<'a>(ptr: *const c_char) -> Option<&'a str> {
 }
 
 /// # Safety
+/// 若 `ptr` 非空，须指向以 NUL 结尾的有效可读 C 字符串，生命周期覆盖返回的切片。
+unsafe fn read_non_empty_utf8_cstr<'a>(ptr: *const c_char) -> Option<&'a str> {
+    // SAFETY: 由调用方保证非空指针有效且以 NUL 结尾。
+    unsafe { read_utf8_cstr(ptr) }.filter(|s| !s.is_empty())
+}
+
+#[derive(Serialize)]
+struct OkEnvelope<'a, T: ?Sized> {
+    ok: &'a T,
+}
+
+/// # Safety
 /// `out_json` 须指向独立、对齐且可写的 `*mut c_char`。
 unsafe fn write_plan_error(out_json: *mut *mut c_char, message: &str) {
     let payload = serde_json::json!({ "error": message }).to_string();
     // SAFETY: 调用方保证 `out_json` 有效可写，并负责用 `umeshu_host_free_string` 释放结果。
     unsafe { out_json.write(into_c_string(&payload).into_raw()) };
+}
+
+/// # Safety
+/// `out_json` 须指向独立、对齐且可写的 `*mut c_char`。
+unsafe fn write_json_ok<T: Serialize + ?Sized>(out_json: *mut *mut c_char, value: &T) -> i32 {
+    match serde_json::to_string(&OkEnvelope { ok: value }) {
+        Ok(json) => {
+            // SAFETY: 调用方保证 `out_json` 有效可写，并负责用 `umeshu_host_free_string` 释放结果。
+            unsafe { out_json.write(into_c_string(&json).into_raw()) };
+            0
+        }
+        Err(err) => {
+            // SAFETY: 调用方保证 `out_json` 有效可写。
+            unsafe { write_plan_error(out_json, &format!("failed to serialize response: {err}")) };
+            -3
+        }
+    }
+}
+
+/// # Safety
+/// 若 `out_error` 非空，须指向独立、对齐且可写的 `*mut c_char`。
+unsafe fn init_optional_out(out_error: *mut *mut c_char) {
+    if !out_error.is_null() {
+        // SAFETY: 已检查指针非空，调用方保证其有效可写。
+        unsafe { out_error.write(std::ptr::null_mut()) };
+    }
 }
 
 /// # Safety
@@ -514,6 +557,71 @@ pub unsafe extern "C" fn umeshu_launch_validate_plan_json(
     }
 }
 
+/// 将 `LaunchOverrides` JSON 合并到 `LaunchPlan` JSON 并校验结果。
+///
+/// 当 `out_json` 非空时，无论成功或失败均写出由 [`umeshu_host_free_string`] 释放的 UTF-8 JSON：
+/// - 返回 `0`：`{"ok": <LaunchPlan>}`；
+/// - 返回 `-1`：参数为空或非法 UTF-8，写出 `{"error": "<message>"}`（`out_json` 为空时直接返回 `-1`）；
+/// - 返回 `-2`：JSON 反序列化失败，写出 `{"error": "<message>"}`；
+/// - 返回 `-3`：覆盖合并、校验或序列化失败，写出 `{"error": "<message>"}`。
+///
+/// # Safety
+/// 非空输入指针须分别指向以 NUL 结尾的可读字符串；非空 `out_json` 须指向独立、对齐且可写的指针空间。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_launch_apply_overrides_json(
+    plan_json: *const c_char,
+    overrides_json: *const c_char,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    if out_json.is_null() {
+        return -1;
+    }
+    // SAFETY: 输出可写，先置空以防异常路径留下未初始化值。
+    unsafe { out_json.write(std::ptr::null_mut()) };
+
+    // SAFETY: 调用方保证非空输入字符串有效且以 NUL 结尾。
+    let Some(plan_str) = (unsafe { read_utf8_cstr(plan_json) }) else {
+        // SAFETY: `out_json` 已判空，调用方保证其有效可写。
+        unsafe { write_plan_error(out_json, "plan_json must be non-null valid UTF-8") };
+        return -1;
+    };
+    // SAFETY: 调用方保证非空输入字符串有效且以 NUL 结尾。
+    let Some(overrides_str) = (unsafe { read_utf8_cstr(overrides_json) }) else {
+        // SAFETY: `out_json` 已判空，调用方保证其有效可写。
+        unsafe { write_plan_error(out_json, "overrides_json must be non-null valid UTF-8") };
+        return -1;
+    };
+
+    let plan: LaunchPlan = match serde_json::from_str(plan_str) {
+        Ok(v) => v,
+        Err(err) => {
+            // SAFETY: `out_json` 已判空，调用方保证其有效可写。
+            unsafe { write_plan_error(out_json, &format!("invalid plan_json: {err}")) };
+            return -2;
+        }
+    };
+    let overrides: LaunchOverrides = match serde_json::from_str(overrides_str) {
+        Ok(v) => v,
+        Err(err) => {
+            // SAFETY: `out_json` 已判空，调用方保证其有效可写。
+            unsafe { write_plan_error(out_json, &format!("invalid overrides_json: {err}")) };
+            return -2;
+        }
+    };
+
+    match umeshu_launch::apply_overrides(plan, &overrides) {
+        Ok(merged) => {
+            // SAFETY: `out_json` 已判空，调用方保证其有效可写。
+            unsafe { write_json_ok(out_json, &merged) }
+        }
+        Err(err) => {
+            // SAFETY: `out_json` 已判空，调用方保证其有效可写。
+            unsafe { write_plan_error(out_json, &err.to_string()) };
+            -3
+        }
+    }
+}
+
 /// 将静态设置表单模式清单（`SettingsSchema`）序列化为 UTF-8 JSON。
 ///
 /// 成功返回 `0` 并将结果写入 `*out_json`（由 [`umeshu_host_free_string`] 释放）；
@@ -591,6 +699,726 @@ pub unsafe extern "C" fn umeshu_host_link_prefix_modules(
                 LinkError::Unsupported => -2,
                 LinkError::Io(_) => -3,
             }
+        }
+    }
+}
+
+/// 将 `Vec<RegistryEntry>` JSON 离线写入 prefix 下的 `system.reg`、`user.reg` 和 `userdef.reg`。
+///
+/// 返回值：
+/// - `0`：成功，若 `out_error` 非空则写入 `NULL`；
+/// - `-1`：参数为空、空路径或非法 UTF-8；
+/// - `-2`：`entries_json` JSON 反序列化失败；
+/// - `-3`：注册表文件读写失败。
+///
+/// 失败且 `out_error` 非空时，写出由 [`umeshu_host_free_string`] 释放的 UTF-8 错误描述。
+///
+/// # Safety
+/// 非空输入指针须分别指向以 NUL 结尾的可读字符串；非空 `out_error` 须指向独立、对齐且可写的指针空间。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_host_patch_registry_json(
+    prefix: *const c_char,
+    entries_json: *const c_char,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    // SAFETY: `out_error` 非空时由调用方保证有效可写。
+    unsafe { init_optional_out(out_error) };
+    // SAFETY: 调用方保证非空输入字符串有效且以 NUL 结尾。
+    let Some(prefix_str) = (unsafe { read_non_empty_utf8_cstr(prefix) }) else {
+        // SAFETY: `out_error` 非空时由调用方保证有效可写。
+        unsafe { write_optional_error(out_error, "prefix must be non-null non-empty UTF-8") };
+        return -1;
+    };
+    // SAFETY: 调用方保证非空输入字符串有效且以 NUL 结尾。
+    let Some(entries_str) = (unsafe { read_utf8_cstr(entries_json) }) else {
+        // SAFETY: `out_error` 非空时由调用方保证有效可写。
+        unsafe { write_optional_error(out_error, "entries_json must be non-null valid UTF-8") };
+        return -1;
+    };
+    let entries: Vec<RegistryEntry> = match serde_json::from_str(entries_str) {
+        Ok(v) => v,
+        Err(err) => {
+            // SAFETY: `out_error` 非空时由调用方保证有效可写。
+            unsafe { write_optional_error(out_error, &format!("invalid entries_json: {err}")) };
+            return -2;
+        }
+    };
+    match wine_registry::apply_entries(Path::new(prefix_str), &entries) {
+        Ok(()) => 0,
+        Err(err) => {
+            // SAFETY: `out_error` 非空时由调用方保证有效可写。
+            unsafe { write_optional_error(out_error, &err.to_string()) };
+            -3
+        }
+    }
+}
+
+/// 在 `system.reg` 中禁用不需要的桌面后台服务，并移除 `winemenubuilder` 启动项。
+///
+/// 返回值：
+/// - `0`：成功，若 `out_error` 非空则写入 `NULL`；
+/// - `-1`：参数为空、空路径或非法 UTF-8；
+/// - `-3`：注册表文件读写失败。
+///
+/// 失败且 `out_error` 非空时，写出由 [`umeshu_host_free_string`] 释放的 UTF-8 错误描述。
+///
+/// # Safety
+/// 非空 `prefix` 须指向以 NUL 结尾的可读字符串；非空 `out_error` 须指向独立、对齐且可写的指针空间。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_host_prune_desktop_services(
+    prefix: *const c_char,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    // SAFETY: `out_error` 非空时由调用方保证有效可写。
+    unsafe { init_optional_out(out_error) };
+    // SAFETY: 调用方保证非空输入字符串有效且以 NUL 结尾。
+    let Some(prefix_str) = (unsafe { read_non_empty_utf8_cstr(prefix) }) else {
+        // SAFETY: `out_error` 非空时由调用方保证有效可写。
+        unsafe { write_optional_error(out_error, "prefix must be non-null non-empty UTF-8") };
+        return -1;
+    };
+    match wine_registry::prune_desktop_services(Path::new(prefix_str)) {
+        Ok(()) => 0,
+        Err(err) => {
+            // SAFETY: `out_error` 非空时由调用方保证有效可写。
+            unsafe { write_optional_error(out_error, &err.to_string()) };
+            -3
+        }
+    }
+}
+
+/// 使用 [`prefix_store::safe_prefix_id`] 净化 `prefix_id` 并解析其在 `prefix_root` 下的目录路径。
+///
+/// 当 `out_json` 非空时总是写出由 [`umeshu_host_free_string`] 释放的 UTF-8 JSON：
+/// - 返回 `0`：`{"ok": "<path>"}`；
+/// - 返回 `-1`：参数无效，写出 `{"error": "<message>"}`（`out_json` 为空时直接返回 `-1`）；
+/// - 返回 `-3`：路径校验、I/O 或序列化失败，写出 `{"error": "<message>"}`。
+///
+/// # Safety
+/// 非空输入指针须分别指向以 NUL 结尾的可读字符串；非空 `out_json` 须指向独立、对齐且可写的指针空间。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_host_prefix_resolve_dir_json(
+    prefix_root: *const c_char,
+    prefix_id: *const c_char,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    if out_json.is_null() {
+        return -1;
+    }
+    // SAFETY: 输出可写，先置空以防异常路径留下未初始化值。
+    unsafe { out_json.write(std::ptr::null_mut()) };
+    // SAFETY: 调用方保证非空输入字符串有效且以 NUL 结尾。
+    let Some(root) = (unsafe { read_non_empty_utf8_cstr(prefix_root) }) else {
+        // SAFETY: `out_json` 已判空，调用方保证其有效可写。
+        unsafe { write_plan_error(out_json, "prefix_root must be non-null non-empty UTF-8") };
+        return -1;
+    };
+    // SAFETY: 调用方保证非空输入字符串有效且以 NUL 结尾。
+    let Some(id) = (unsafe { read_utf8_cstr(prefix_id) }) else {
+        // SAFETY: `out_json` 已判空，调用方保证其有效可写。
+        unsafe { write_plan_error(out_json, "prefix_id must be non-null valid UTF-8") };
+        return -1;
+    };
+    let store = match PrefixStore::new(Path::new(root)) {
+        Ok(s) => s,
+        Err(err) => {
+            // SAFETY: `out_json` 已判空，调用方保证其有效可写。
+            unsafe { write_plan_error(out_json, &err.to_string()) };
+            return -3;
+        }
+    };
+    match store.prefix_dir_sanitized(id) {
+        Ok(dir) => {
+            // SAFETY: `out_json` 已判空，调用方保证其有效可写。
+            unsafe { write_json_ok(out_json, &dir) }
+        }
+        Err(err) => {
+            // SAFETY: `out_json` 已判空，调用方保证其有效可写。
+            unsafe { write_plan_error(out_json, &err.to_string()) };
+            -3
+        }
+    }
+}
+
+/// 列出 `prefix_root` 下所有名称满足 `safe_prefix_id(id) == id` 的 prefix 元数据。
+///
+/// 当 `out_json` 非空时总是写出由 [`umeshu_host_free_string`] 释放的 UTF-8 JSON：
+/// - 返回 `0`：`{"ok": [<PrefixInfo>...]}`；
+/// - 返回 `-1`：参数无效，写出 `{"error": "<message>"}`（`out_json` 为空时直接返回 `-1`）；
+/// - 返回 `-3`：I/O 或序列化失败，写出 `{"error": "<message>"}`。
+///
+/// # Safety
+/// 非空 `prefix_root` 须指向以 NUL 结尾的可读字符串；非空 `out_json` 须指向独立、对齐且可写的指针空间。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_host_prefix_list_json(
+    prefix_root: *const c_char,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    if out_json.is_null() {
+        return -1;
+    }
+    // SAFETY: 输出可写，先置空以防异常路径留下未初始化值。
+    unsafe { out_json.write(std::ptr::null_mut()) };
+    // SAFETY: 调用方保证非空输入字符串有效且以 NUL 结尾。
+    let Some(root) = (unsafe { read_non_empty_utf8_cstr(prefix_root) }) else {
+        // SAFETY: `out_json` 已判空，调用方保证其有效可写。
+        unsafe { write_plan_error(out_json, "prefix_root must be non-null non-empty UTF-8") };
+        return -1;
+    };
+    let store = match PrefixStore::new(Path::new(root)) {
+        Ok(s) => s,
+        Err(err) => {
+            // SAFETY: `out_json` 已判空，调用方保证其有效可写。
+            unsafe { write_plan_error(out_json, &err.to_string()) };
+            return -3;
+        }
+    };
+    match store.list_prefixes() {
+        Ok(mut prefixes) => {
+            prefixes.retain(|info| prefix_store::safe_prefix_id(&info.prefix_id) == info.prefix_id);
+            // SAFETY: `out_json` 已判空，调用方保证其有效可写。
+            unsafe { write_json_ok(out_json, &prefixes) }
+        }
+        Err(err) => {
+            // SAFETY: `out_json` 已判空，调用方保证其有效可写。
+            unsafe { write_plan_error(out_json, &err.to_string()) };
+            -3
+        }
+    }
+}
+
+/// 使用 [`prefix_store::safe_prefix_id`] 查询单个 prefix 的元数据（不存在时返回 `null`）。
+///
+/// 当 `out_json` 非空时总是写出由 [`umeshu_host_free_string`] 释放的 UTF-8 JSON：
+/// - 返回 `0`：`{"ok": <PrefixInfo | null>}`；
+/// - 返回 `-1`：参数无效，写出 `{"error": "<message>"}`（`out_json` 为空时直接返回 `-1`）；
+/// - 返回 `-3`：I/O 或序列化失败，写出 `{"error": "<message>"}`。
+///
+/// # Safety
+/// 非空输入指针须分别指向以 NUL 结尾的可读字符串；非空 `out_json` 须指向独立、对齐且可写的指针空间。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_host_prefix_get_json(
+    prefix_root: *const c_char,
+    prefix_id: *const c_char,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    if out_json.is_null() {
+        return -1;
+    }
+    // SAFETY: 输出可写，先置空以防异常路径留下未初始化值。
+    unsafe { out_json.write(std::ptr::null_mut()) };
+    // SAFETY: 调用方保证非空输入字符串有效且以 NUL 结尾。
+    let Some(root) = (unsafe { read_non_empty_utf8_cstr(prefix_root) }) else {
+        // SAFETY: `out_json` 已判空，调用方保证其有效可写。
+        unsafe { write_plan_error(out_json, "prefix_root must be non-null non-empty UTF-8") };
+        return -1;
+    };
+    // SAFETY: 调用方保证非空输入字符串有效且以 NUL 结尾。
+    let Some(id) = (unsafe { read_utf8_cstr(prefix_id) }) else {
+        // SAFETY: `out_json` 已判空，调用方保证其有效可写。
+        unsafe { write_plan_error(out_json, "prefix_id must be non-null valid UTF-8") };
+        return -1;
+    };
+    let store = match PrefixStore::new(Path::new(root)) {
+        Ok(s) => s,
+        Err(err) => {
+            // SAFETY: `out_json` 已判空，调用方保证其有效可写。
+            unsafe { write_plan_error(out_json, &err.to_string()) };
+            return -3;
+        }
+    };
+    let safe_id = prefix_store::safe_prefix_id(id);
+    match store.get_prefix_opt(&safe_id) {
+        Ok(info) => {
+            // SAFETY: `out_json` 已判空，调用方保证其有效可写。
+            unsafe { write_json_ok(out_json, &info) }
+        }
+        Err(err) => {
+            // SAFETY: `out_json` 已判空，调用方保证其有效可写。
+            unsafe { write_plan_error(out_json, &err.to_string()) };
+            -3
+        }
+    }
+}
+
+/// 使用 [`prefix_store::safe_prefix_id`] 加锁并删除未使用的 prefix 目录树（不跟随符号链接）。
+///
+/// 返回值：
+/// - `0`：成功，若 `out_error` 非空则写入 `NULL`；
+/// - `-1`：参数无效；
+/// - `-3`：I/O 或锁冲突失败。
+///
+/// # Safety
+/// 非空输入指针须分别指向以 NUL 结尾的可读字符串；非空 `out_error` 须指向独立、对齐且可写的指针空间。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_host_prefix_delete(
+    prefix_root: *const c_char,
+    prefix_id: *const c_char,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    // SAFETY: `out_error` 非空时由调用方保证有效可写。
+    unsafe { init_optional_out(out_error) };
+    // SAFETY: 调用方保证非空输入字符串有效且以 NUL 结尾。
+    let Some(root) = (unsafe { read_non_empty_utf8_cstr(prefix_root) }) else {
+        // SAFETY: `out_error` 非空时由调用方保证有效可写。
+        unsafe { write_optional_error(out_error, "prefix_root must be non-null non-empty UTF-8") };
+        return -1;
+    };
+    // SAFETY: 调用方保证非空输入字符串有效且以 NUL 结尾。
+    let Some(id) = (unsafe { read_utf8_cstr(prefix_id) }) else {
+        // SAFETY: `out_error` 非空时由调用方保证有效可写。
+        unsafe { write_optional_error(out_error, "prefix_id must be non-null valid UTF-8") };
+        return -1;
+    };
+    let store = match PrefixStore::new(Path::new(root)) {
+        Ok(s) => s,
+        Err(err) => {
+            // SAFETY: `out_error` 非空时由调用方保证有效可写。
+            unsafe { write_optional_error(out_error, &err.to_string()) };
+            return -3;
+        }
+    };
+    let safe_id = prefix_store::safe_prefix_id(id);
+    match store.delete_prefix(&safe_id) {
+        Ok(()) => 0,
+        Err(err) => {
+            // SAFETY: `out_error` 非空时由调用方保证有效可写。
+            unsafe { write_optional_error(out_error, &err.to_string()) };
+            -3
+        }
+    }
+}
+
+/// 使用 [`prefix_store::safe_prefix_id`] 加锁并清空指定 prefix 目录以便下次启动重新初始化。
+///
+/// 返回值：
+/// - `0`：成功，若 `out_error` 非空则写入 `NULL`；
+/// - `-1`：参数无效；
+/// - `-3`：I/O 或锁冲突失败。
+///
+/// # Safety
+/// 非空输入指针须分别指向以 NUL 结尾的可读字符串；非空 `out_error` 须指向独立、对齐且可写的指针空间。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_host_prefix_reset(
+    prefix_root: *const c_char,
+    prefix_id: *const c_char,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    // SAFETY: `out_error` 非空时由调用方保证有效可写。
+    unsafe { init_optional_out(out_error) };
+    // SAFETY: 调用方保证非空输入字符串有效且以 NUL 结尾。
+    let Some(root) = (unsafe { read_non_empty_utf8_cstr(prefix_root) }) else {
+        // SAFETY: `out_error` 非空时由调用方保证有效可写。
+        unsafe { write_optional_error(out_error, "prefix_root must be non-null non-empty UTF-8") };
+        return -1;
+    };
+    // SAFETY: 调用方保证非空输入字符串有效且以 NUL 结尾。
+    let Some(id) = (unsafe { read_utf8_cstr(prefix_id) }) else {
+        // SAFETY: `out_error` 非空时由调用方保证有效可写。
+        unsafe { write_optional_error(out_error, "prefix_id must be non-null valid UTF-8") };
+        return -1;
+    };
+    let store = match PrefixStore::new(Path::new(root)) {
+        Ok(s) => s,
+        Err(err) => {
+            // SAFETY: `out_error` 非空时由调用方保证有效可写。
+            unsafe { write_optional_error(out_error, &err.to_string()) };
+            return -3;
+        }
+    };
+    let safe_id = prefix_store::safe_prefix_id(id);
+    match store.reset_prefix(&safe_id) {
+        Ok(_) => 0,
+        Err(err) => {
+            // SAFETY: `out_error` 非空时由调用方保证有效可写。
+            unsafe { write_optional_error(out_error, &err.to_string()) };
+            -3
+        }
+    }
+}
+
+/// 使用 [`prefix_store::safe_prefix_id`] 扫描指定 prefix 下 `drive_c/users` 中的存档目录路径列表。
+///
+/// 当 `out_json` 非空时总是写出由 [`umeshu_host_free_string`] 释放的 UTF-8 JSON：
+/// - 返回 `0`：`{"ok": ["<path>", ...]}`（prefix 或用户目录不存在时为空数组）；
+/// - 返回 `-1`：参数无效，写出 `{"error": "<message>"}`（`out_json` 为空时直接返回 `-1`）；
+/// - 返回 `-3`：I/O 或序列化失败，写出 `{"error": "<message>"}`。
+///
+/// # Safety
+/// 非空输入指针须分别指向以 NUL 结尾的可读字符串；非空 `out_json` 须指向独立、对齐且可写的指针空间。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_host_prefix_discover_saves_json(
+    prefix_root: *const c_char,
+    prefix_id: *const c_char,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    if out_json.is_null() {
+        return -1;
+    }
+    // SAFETY: 输出可写，先置空以防异常路径留下未初始化值。
+    unsafe { out_json.write(std::ptr::null_mut()) };
+    // SAFETY: 调用方保证非空输入字符串有效且以 NUL 结尾。
+    let Some(root) = (unsafe { read_non_empty_utf8_cstr(prefix_root) }) else {
+        // SAFETY: `out_json` 已判空，调用方保证其有效可写。
+        unsafe { write_plan_error(out_json, "prefix_root must be non-null non-empty UTF-8") };
+        return -1;
+    };
+    // SAFETY: 调用方保证非空输入字符串有效且以 NUL 结尾。
+    let Some(id) = (unsafe { read_utf8_cstr(prefix_id) }) else {
+        // SAFETY: `out_json` 已判空，调用方保证其有效可写。
+        unsafe { write_plan_error(out_json, "prefix_id must be non-null valid UTF-8") };
+        return -1;
+    };
+    let store = match PrefixStore::new(Path::new(root)) {
+        Ok(s) => s,
+        Err(err) => {
+            // SAFETY: `out_json` 已判空，调用方保证其有效可写。
+            unsafe { write_plan_error(out_json, &err.to_string()) };
+            return -3;
+        }
+    };
+    let safe_id = prefix_store::safe_prefix_id(id);
+    match store.discover_save_dirs(&safe_id) {
+        Ok(saves) => {
+            // SAFETY: `out_json` 已判空，调用方保证其有效可写。
+            unsafe { write_json_ok(out_json, &saves) }
+        }
+        Err(err) => {
+            // SAFETY: `out_json` 已判空，调用方保证其有效可写。
+            unsafe { write_plan_error(out_json, &err.to_string()) };
+            -3
+        }
+    }
+}
+
+/// 从模板目录克隆 Wine prefix，补齐标准目录与 `dosdevices` 链接、同步 Wine 运行时链接、
+/// 复制基础注册表并禁用 Wine 自动更新。
+///
+/// 返回值：
+/// - `0`：成功，若 `out_error` 非空则写入 `NULL`；
+/// - `-1`：参数无效；
+/// - `-3`：I/O 失败。
+///
+/// # Safety
+/// 非空输入指针须分别指向以 NUL 结尾的可读字符串；非空 `out_error` 须指向独立、对齐且可写的指针空间。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_host_prefix_clone_template(
+    template_dir: *const c_char,
+    prefix: *const c_char,
+    wine_dir: *const c_char,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    // SAFETY: `out_error` 非空时由调用方保证有效可写。
+    unsafe { init_optional_out(out_error) };
+    // SAFETY: 调用方保证非空输入字符串有效且以 NUL 结尾。
+    let Some(tpl) = (unsafe { read_non_empty_utf8_cstr(template_dir) }) else {
+        // SAFETY: `out_error` 非空时由调用方保证有效可写。
+        unsafe { write_optional_error(out_error, "template_dir must be non-null non-empty UTF-8") };
+        return -1;
+    };
+    // SAFETY: 调用方保证非空输入字符串有效且以 NUL 结尾。
+    let Some(dst) = (unsafe { read_non_empty_utf8_cstr(prefix) }) else {
+        // SAFETY: `out_error` 非空时由调用方保证有效可写。
+        unsafe { write_optional_error(out_error, "prefix must be non-null non-empty UTF-8") };
+        return -1;
+    };
+    // SAFETY: 调用方保证非空输入字符串有效且以 NUL 结尾。
+    let Some(wine) = (unsafe { read_non_empty_utf8_cstr(wine_dir) }) else {
+        // SAFETY: `out_error` 非空时由调用方保证有效可写。
+        unsafe { write_optional_error(out_error, "wine_dir must be non-null non-empty UTF-8") };
+        return -1;
+    };
+    match prefix_ops::clone_from_template(Path::new(tpl), Path::new(dst), Path::new(wine)) {
+        Ok(()) => 0,
+        Err(err) => {
+            // SAFETY: `out_error` 非空时由调用方保证有效可写。
+            unsafe { write_optional_error(out_error, &err.to_string()) };
+            -3
+        }
+    }
+}
+
+/// 将 `wine_dir` 中的 PE 模块、驱动、`explorer.exe`、NLS 与 WinMD 链接到 `prefix`。
+///
+/// 返回值：
+/// - `0`：成功，若 `out_error` 非空则写入 `NULL`；
+/// - `-1`：参数无效；
+/// - `-3`：I/O 失败。
+///
+/// # Safety
+/// 非空输入指针须分别指向以 NUL 结尾的可读字符串；非空 `out_error` 须指向独立、对齐且可写的指针空间。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_host_prefix_sync_runtime_links(
+    prefix: *const c_char,
+    wine_dir: *const c_char,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    // SAFETY: `out_error` 非空时由调用方保证有效可写。
+    unsafe { init_optional_out(out_error) };
+    // SAFETY: 调用方保证非空输入字符串有效且以 NUL 结尾。
+    let Some(dst) = (unsafe { read_non_empty_utf8_cstr(prefix) }) else {
+        // SAFETY: `out_error` 非空时由调用方保证有效可写。
+        unsafe { write_optional_error(out_error, "prefix must be non-null non-empty UTF-8") };
+        return -1;
+    };
+    // SAFETY: 调用方保证非空输入字符串有效且以 NUL 结尾。
+    let Some(wine) = (unsafe { read_non_empty_utf8_cstr(wine_dir) }) else {
+        // SAFETY: `out_error` 非空时由调用方保证有效可写。
+        unsafe { write_optional_error(out_error, "wine_dir must be non-null non-empty UTF-8") };
+        return -1;
+    };
+    match prefix_ops::sync_runtime_links(Path::new(dst), Path::new(wine)) {
+        Ok(()) => 0,
+        Err(err) => {
+            // SAFETY: `out_error` 非空时由调用方保证有效可写。
+            unsafe { write_optional_error(out_error, &err.to_string()) };
+            -3
+        }
+    }
+}
+
+/// 向 `prefix/.update-timestamp` 原子写入 `"disable\n"` 以禁用 Wine 自动升级。
+///
+/// 返回值：
+/// - `0`：成功，若 `out_error` 非空则写入 `NULL`；
+/// - `-1`：参数无效；
+/// - `-3`：I/O 失败。
+///
+/// # Safety
+/// 非空 `prefix` 须指向以 NUL 结尾的可读字符串；非空 `out_error` 须指向独立、对齐且可写的指针空间。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_host_prefix_disable_auto_update(
+    prefix: *const c_char,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    // SAFETY: `out_error` 非空时由调用方保证有效可写。
+    unsafe { init_optional_out(out_error) };
+    // SAFETY: 调用方保证非空输入字符串有效且以 NUL 结尾。
+    let Some(dst) = (unsafe { read_non_empty_utf8_cstr(prefix) }) else {
+        // SAFETY: `out_error` 非空时由调用方保证有效可写。
+        unsafe { write_optional_error(out_error, "prefix must be non-null non-empty UTF-8") };
+        return -1;
+    };
+    match prefix_ops::disable_wine_auto_update(Path::new(dst)) {
+        Ok(()) => 0,
+        Err(err) => {
+            // SAFETY: `out_error` 非空时由调用方保证有效可写。
+            unsafe { write_optional_error(out_error, &err.to_string()) };
+            -3
+        }
+    }
+}
+
+/// 移除模板目录中的常规 PE/NLS 二进制文件（保留子目录与符号链接）。
+///
+/// 返回值：
+/// - `0`：成功，若 `out_error` 非空则写入 `NULL`；
+/// - `-1`：参数无效；
+/// - `-3`：I/O 失败。
+///
+/// # Safety
+/// 非空 `dir` 须指向以 NUL 结尾的可读字符串；非空 `out_error` 须指向独立、对齐且可写的指针空间。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_host_prefix_strip_template_binaries(
+    dir: *const c_char,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    // SAFETY: `out_error` 非空时由调用方保证有效可写。
+    unsafe { init_optional_out(out_error) };
+    // SAFETY: 调用方保证非空输入字符串有效且以 NUL 结尾。
+    let Some(dir_str) = (unsafe { read_non_empty_utf8_cstr(dir) }) else {
+        // SAFETY: `out_error` 非空时由调用方保证有效可写。
+        unsafe { write_optional_error(out_error, "dir must be non-null non-empty UTF-8") };
+        return -1;
+    };
+    match prefix_ops::strip_template_binaries(Path::new(dir_str)) {
+        Ok(()) => 0,
+        Err(err) => {
+            // SAFETY: `out_error` 非空时由调用方保证有效可写。
+            unsafe { write_optional_error(out_error, &err.to_string()) };
+            -3
+        }
+    }
+}
+
+/// 按 `LaunchPlan` JSON 清理过期游戏字体、准备环境变量目录并原子写入计划文本文件。
+///
+/// 返回值：
+/// - `0`：成功，若 `out_error` 非空则写入 `NULL`；
+/// - `-1`：参数无效；
+/// - `-2`：`plan_json` JSON 反序列化失败；
+/// - `-3`：I/O 失败。
+///
+/// # Safety
+/// 非空输入指针须分别指向以 NUL 结尾的可读字符串；非空 `out_error` 须指向独立、对齐且可写的指针空间。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_host_prefix_prepare_planned_files_json(
+    prefix: *const c_char,
+    plan_json: *const c_char,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    // SAFETY: `out_error` 非空时由调用方保证有效可写。
+    unsafe { init_optional_out(out_error) };
+    // SAFETY: 调用方保证非空输入字符串有效且以 NUL 结尾。
+    let Some(dst) = (unsafe { read_non_empty_utf8_cstr(prefix) }) else {
+        // SAFETY: `out_error` 非空时由调用方保证有效可写。
+        unsafe { write_optional_error(out_error, "prefix must be non-null non-empty UTF-8") };
+        return -1;
+    };
+    // SAFETY: 调用方保证非空输入字符串有效且以 NUL 结尾。
+    let Some(raw) = (unsafe { read_utf8_cstr(plan_json) }) else {
+        // SAFETY: `out_error` 非空时由调用方保证有效可写。
+        unsafe { write_optional_error(out_error, "plan_json must be non-null valid UTF-8") };
+        return -1;
+    };
+    let plan: LaunchPlan = match serde_json::from_str(raw) {
+        Ok(v) => v,
+        Err(err) => {
+            // SAFETY: `out_error` 非空时由调用方保证有效可写。
+            unsafe { write_optional_error(out_error, &format!("invalid plan_json: {err}")) };
+            return -2;
+        }
+    };
+    match prefix_ops::prepare_planned_files(Path::new(dst), &plan) {
+        Ok(()) => 0,
+        Err(err) => {
+            // SAFETY: `out_error` 非空时由调用方保证有效可写。
+            unsafe { write_optional_error(out_error, &err.to_string()) };
+            -3
+        }
+    }
+}
+
+/// 将单个文件暂存到 `prefix` 内的 `target_in_prefix`。
+///
+/// `mode` 取值：`0 = Copy`，`1 = SymlinkOrCopy`，其他值返回 `-1`。
+/// `force_copy` 非零时即使已有相同内容的常规文件也会强制覆盖或重建链接。
+///
+/// 返回值：
+/// - `0`：成功，若 `out_error` 非空则写入 `NULL`；
+/// - `-1`：参数或 `mode` 无效；
+/// - `-3`：I/O 失败。
+///
+/// # Safety
+/// 非空输入指针须分别指向以 NUL 结尾的可读字符串；非空 `out_error` 须指向独立、对齐且可写的指针空间。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_host_prefix_stage_file(
+    prefix: *const c_char,
+    source_path: *const c_char,
+    target_in_prefix: *const c_char,
+    mode: i32,
+    force_copy: i32,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    // SAFETY: `out_error` 非空时由调用方保证有效可写。
+    unsafe { init_optional_out(out_error) };
+    // SAFETY: 调用方保证非空输入字符串有效且以 NUL 结尾。
+    let Some(dst) = (unsafe { read_non_empty_utf8_cstr(prefix) }) else {
+        // SAFETY: `out_error` 非空时由调用方保证有效可写。
+        unsafe { write_optional_error(out_error, "prefix must be non-null non-empty UTF-8") };
+        return -1;
+    };
+    // SAFETY: 调用方保证非空输入字符串有效且以 NUL 结尾。
+    let Some(src) = (unsafe { read_non_empty_utf8_cstr(source_path) }) else {
+        // SAFETY: `out_error` 非空时由调用方保证有效可写。
+        unsafe { write_optional_error(out_error, "source_path must be non-null non-empty UTF-8") };
+        return -1;
+    };
+    // SAFETY: 调用方保证非空输入字符串有效且以 NUL 结尾。
+    let Some(target) = (unsafe { read_non_empty_utf8_cstr(target_in_prefix) }) else {
+        // SAFETY: `out_error` 非空时由调用方保证有效可写。
+        unsafe {
+            write_optional_error(
+                out_error,
+                "target_in_prefix must be non-null non-empty UTF-8",
+            )
+        };
+        return -1;
+    };
+    let stage_mode = match mode {
+        0 => StageMode::Copy,
+        1 => StageMode::SymlinkOrCopy,
+        _ => {
+            // SAFETY: `out_error` 非空时由调用方保证有效可写。
+            unsafe {
+                write_optional_error(
+                    out_error,
+                    &format!("invalid stage mode {mode} (expected 0=Copy or 1=SymlinkOrCopy)"),
+                )
+            };
+            return -1;
+        }
+    };
+    match prefix_ops::stage_file_to_prefix(
+        Path::new(dst),
+        Path::new(src),
+        target,
+        stage_mode,
+        force_copy != 0,
+    ) {
+        Ok(()) => 0,
+        Err(err) => {
+            // SAFETY: `out_error` 非空时由调用方保证有效可写。
+            unsafe { write_optional_error(out_error, &err.to_string()) };
+            -3
+        }
+    }
+}
+
+/// 按 `LaunchPlan` JSON 原子更新 `prefix` 内的实时目标帧率控制文件。
+///
+/// `fps <= 0` 写入 `0`（不限帧），正值由 [`prefix_ops::update_live_target_fps`] 限幅到 `15..=120`。
+///
+/// 返回值：
+/// - `0`：成功，若 `out_error` 非空则写入 `NULL`；
+/// - `-1`：参数无效；
+/// - `-2`：`plan_json` JSON 反序列化失败；
+/// - `-3`：I/O 失败；
+/// - `-4`：当前启动方案不支持实时帧率控制（[`io::ErrorKind::Unsupported`]）。
+///
+/// # Safety
+/// 非空输入指针须分别指向以 NUL 结尾的可读字符串；非空 `out_error` 须指向独立、对齐且可写的指针空间。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_host_prefix_update_live_fps_json(
+    prefix: *const c_char,
+    plan_json: *const c_char,
+    fps: i32,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    // SAFETY: `out_error` 非空时由调用方保证有效可写。
+    unsafe { init_optional_out(out_error) };
+    // SAFETY: 调用方保证非空输入字符串有效且以 NUL 结尾。
+    let Some(dst) = (unsafe { read_non_empty_utf8_cstr(prefix) }) else {
+        // SAFETY: `out_error` 非空时由调用方保证有效可写。
+        unsafe { write_optional_error(out_error, "prefix must be non-null non-empty UTF-8") };
+        return -1;
+    };
+    // SAFETY: 调用方保证非空输入字符串有效且以 NUL 结尾。
+    let Some(raw) = (unsafe { read_utf8_cstr(plan_json) }) else {
+        // SAFETY: `out_error` 非空时由调用方保证有效可写。
+        unsafe { write_optional_error(out_error, "plan_json must be non-null valid UTF-8") };
+        return -1;
+    };
+    let plan: LaunchPlan = match serde_json::from_str(raw) {
+        Ok(v) => v,
+        Err(err) => {
+            // SAFETY: `out_error` 非空时由调用方保证有效可写。
+            unsafe { write_optional_error(out_error, &format!("invalid plan_json: {err}")) };
+            return -2;
+        }
+    };
+    let target_fps = if fps <= 0 { 0u32 } else { fps as u32 };
+    match prefix_ops::update_live_target_fps(Path::new(dst), &plan, target_fps) {
+        Ok(_) => 0,
+        Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+            // SAFETY: `out_error` 非空时由调用方保证有效可写。
+            unsafe { write_optional_error(out_error, &err.to_string()) };
+            -4
+        }
+        Err(err) => {
+            // SAFETY: `out_error` 非空时由调用方保证有效可写。
+            unsafe { write_optional_error(out_error, &err.to_string()) };
+            -3
         }
     }
 }
@@ -1317,6 +2145,705 @@ mod tests {
             let report: serde_json::Value = serde_json::from_str(&json).unwrap();
             assert_eq!(report["linked"], 0);
             assert_eq!(report["bytes_saved"], 0);
+        });
+    }
+
+    fn sample_launch_plan() -> LaunchPlan {
+        let facts = GameFacts {
+            schema_version: umeshu_profile::PROFILE_SCHEMA_VERSION,
+            primary_executable: "game.exe".to_string(),
+            executables: vec![],
+            arch: ExecutableArch::X86,
+            engine: umeshu_profile::EngineKind::Kirikiri,
+            detected_locale: umeshu_profile::TextLocale::JapaneseShiftJis,
+            recommended_graphics: umeshu_profile::GraphicsPath::CncDdraw,
+            proxy_dlls: vec![],
+            bundled_fonts: vec![],
+            bundled_configs: umeshu_profile::BundledConfigs::default(),
+            disc_images: vec![],
+        };
+        umeshu_launch::plan(&facts, &GameSettings::default(), &DeviceCaps::default()).unwrap()
+    }
+
+    #[test]
+    fn c_launch_apply_overrides_json_merges_and_validates() {
+        let base_plan = sample_launch_plan();
+        let plan_c = CString::new(serde_json::to_string(&base_plan).unwrap()).unwrap();
+        let overrides_c = CString::new(
+            r#"{
+                "prefix_id": "custom_prefix",
+                "extra_args": ["--windowed"],
+                "env_overrides": {"UMESHU_TEST": "1"},
+                "dll_overrides": {"d3d9": "n,b"},
+                "scaling": "integer",
+                "frame_rate_cap": 45
+            }"#,
+        )
+        .unwrap();
+        let bad_json = CString::new("{invalid").unwrap();
+        let bad_fps = CString::new(r#"{"frame_rate_cap": 10}"#).unwrap();
+
+        // SAFETY: 输入指针指向有效 NUL 结尾字符串或空指针，输出指针独立可写。
+        unsafe {
+            assert_eq!(
+                umeshu_launch_apply_overrides_json(
+                    plan_c.as_ptr(),
+                    overrides_c.as_ptr(),
+                    ptr::null_mut()
+                ),
+                -1
+            );
+
+            let mut out = ptr::dangling_mut();
+            assert_eq!(
+                umeshu_launch_apply_overrides_json(
+                    plan_c.as_ptr(),
+                    overrides_c.as_ptr(),
+                    &mut out
+                ),
+                0
+            );
+            let env_val: serde_json::Value = serde_json::from_str(&take_c_string(out)).unwrap();
+            let merged: LaunchPlan = serde_json::from_value(env_val["ok"].clone()).unwrap();
+            assert_eq!(merged.prefix_id, "custom_prefix");
+            assert!(merged.args.contains(&"--windowed".to_string()));
+            assert_eq!(merged.env.get("UMESHU_TEST").map(String::as_str), Some("1"));
+            assert!(
+                merged
+                    .env
+                    .get("WINEDLLOVERRIDES")
+                    .unwrap()
+                    .contains("d3d9=n,b")
+            );
+            assert_eq!(merged.presentation.scaling, umeshu_profile::ScalingMode::Integer);
+            assert_eq!(merged.live_controls.initial_target_fps, Some(45));
+
+            // Null / invalid UTF-8 -> -1 with {"error": ...}
+            let mut out = ptr::dangling_mut();
+            assert_eq!(
+                umeshu_launch_apply_overrides_json(ptr::null(), overrides_c.as_ptr(), &mut out),
+                -1
+            );
+            let err_val: serde_json::Value = serde_json::from_str(&take_c_string(out)).unwrap();
+            assert!(err_val["error"].as_str().unwrap().contains("plan_json"));
+
+            let mut out = ptr::dangling_mut();
+            assert_eq!(
+                umeshu_launch_apply_overrides_json(plan_c.as_ptr(), c"\xff".as_ptr(), &mut out),
+                -1
+            );
+            let err_val: serde_json::Value = serde_json::from_str(&take_c_string(out)).unwrap();
+            assert!(err_val["error"].as_str().unwrap().contains("overrides_json"));
+
+            // Malformed JSON -> -2
+            let mut out = ptr::dangling_mut();
+            assert_eq!(
+                umeshu_launch_apply_overrides_json(bad_json.as_ptr(), overrides_c.as_ptr(), &mut out),
+                -2
+            );
+            let err_val: serde_json::Value = serde_json::from_str(&take_c_string(out)).unwrap();
+            assert!(err_val["error"].as_str().unwrap().contains("plan_json"));
+
+            let mut out = ptr::dangling_mut();
+            assert_eq!(
+                umeshu_launch_apply_overrides_json(plan_c.as_ptr(), bad_json.as_ptr(), &mut out),
+                -2
+            );
+            let err_val: serde_json::Value = serde_json::from_str(&take_c_string(out)).unwrap();
+            assert!(err_val["error"].as_str().unwrap().contains("overrides_json"));
+
+            // Validation failure in apply_overrides -> -3
+            let mut out = ptr::dangling_mut();
+            assert_eq!(
+                umeshu_launch_apply_overrides_json(plan_c.as_ptr(), bad_fps.as_ptr(), &mut out),
+                -3
+            );
+            let err_val: serde_json::Value = serde_json::from_str(&take_c_string(out)).unwrap();
+            assert!(err_val["error"].as_str().unwrap().contains("frame_rate_cap"));
+        }
+    }
+
+    #[test]
+    fn c_registry_patch_and_prune_desktop_services() {
+        with_game_dir(|dir| {
+            let prefix = dir.join("prefix");
+            std::fs::create_dir_all(&prefix).unwrap();
+            let prefix_c = CString::new(prefix.to_str().unwrap()).unwrap();
+            let entries = vec![
+                RegistryEntry {
+                    path: r"HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\bits".to_string(),
+                    name: "Start".to_string(),
+                    value: umeshu_launch::RegistryValue::Dword(2),
+                },
+                RegistryEntry {
+                    path: r"HKEY_LOCAL_MACHINE\Software\Microsoft\Windows\CurrentVersion\Run"
+                        .to_string(),
+                    name: "winemenubuilder".to_string(),
+                    value: umeshu_launch::RegistryValue::String(
+                        r"C:\windows\system32\winemenubuilder.exe -a -r".to_string(),
+                    ),
+                },
+                RegistryEntry {
+                    path: r"HKEY_CURRENT_USER\Software\Wine\Drivers".to_string(),
+                    name: "Graphics".to_string(),
+                    value: umeshu_launch::RegistryValue::String("android".to_string()),
+                },
+            ];
+            let entries_c = CString::new(serde_json::to_string(&entries).unwrap()).unwrap();
+            let bad_json = CString::new("not-json").unwrap();
+            let file_path = dir.join("regular_file");
+            std::fs::write(&file_path, b"not a dir").unwrap();
+            let file_c = CString::new(file_path.to_str().unwrap()).unwrap();
+
+            // SAFETY: 所有输入字符串有效，输出指针可写或为空。
+            unsafe {
+                // Invalid args -> -1
+                let mut err = ptr::dangling_mut();
+                assert_eq!(
+                    umeshu_host_patch_registry_json(ptr::null(), entries_c.as_ptr(), &mut err),
+                    -1
+                );
+                assert!(!take_c_string(err).is_empty());
+                assert_eq!(
+                    umeshu_host_patch_registry_json(c"".as_ptr(), entries_c.as_ptr(), ptr::null_mut()),
+                    -1
+                );
+                let mut err = ptr::dangling_mut();
+                assert_eq!(
+                    umeshu_host_patch_registry_json(prefix_c.as_ptr(), ptr::null(), &mut err),
+                    -1
+                );
+                assert!(!take_c_string(err).is_empty());
+
+                // Bad JSON -> -2
+                let mut err = ptr::dangling_mut();
+                assert_eq!(
+                    umeshu_host_patch_registry_json(prefix_c.as_ptr(), bad_json.as_ptr(), &mut err),
+                    -2
+                );
+                assert!(take_c_string(err).contains("entries_json"));
+
+                // I/O failure -> -3 (prefix is a regular file)
+                let mut err = ptr::dangling_mut();
+                assert_eq!(
+                    umeshu_host_patch_registry_json(file_c.as_ptr(), entries_c.as_ptr(), &mut err),
+                    -3
+                );
+                assert!(!take_c_string(err).is_empty());
+
+                // Success -> 0, *out_error == NULL
+                let mut err = ptr::dangling_mut();
+                assert_eq!(
+                    umeshu_host_patch_registry_json(
+                        prefix_c.as_ptr(),
+                        entries_c.as_ptr(),
+                        &mut err
+                    ),
+                    0
+                );
+                assert!(err.is_null());
+                let system_reg = std::fs::read_to_string(prefix.join("system.reg")).unwrap();
+                assert!(system_reg.contains("\"Start\"=dword:00000002"));
+                assert!(system_reg.contains("\"winemenubuilder\"="));
+                let user_reg = std::fs::read_to_string(prefix.join("user.reg")).unwrap();
+                assert!(user_reg.contains("\"Graphics\"=\"android\""));
+
+                // Prune invalid args -> -1
+                let mut err = ptr::dangling_mut();
+                assert_eq!(umeshu_host_prune_desktop_services(ptr::null(), &mut err), -1);
+                assert!(!take_c_string(err).is_empty());
+                assert_eq!(
+                    umeshu_host_prune_desktop_services(c"".as_ptr(), ptr::null_mut()),
+                    -1
+                );
+
+                // Prune success -> 0
+                let mut err = ptr::dangling_mut();
+                assert_eq!(
+                    umeshu_host_prune_desktop_services(prefix_c.as_ptr(), &mut err),
+                    0
+                );
+                assert!(err.is_null());
+                let pruned = std::fs::read_to_string(prefix.join("system.reg")).unwrap();
+                assert!(pruned.contains("\"Start\"=dword:00000004"));
+                assert!(!pruned.contains("winemenubuilder"));
+            }
+        });
+    }
+
+    #[test]
+    fn c_prefix_store_lifecycle_and_sanitization() {
+        with_game_dir(|dir| {
+            let root = dir.join("prefixes");
+            let root_c = CString::new(root.to_str().unwrap()).unwrap();
+            let raw_id_c = CString::new("../my game/1.0!").unwrap();
+            let empty_id_c = CString::new("").unwrap();
+
+            // SAFETY: 所有输入指针有效，输出指针独立可写。
+            unsafe {
+                // Null out_json / invalid args -> -1
+                assert_eq!(
+                    umeshu_host_prefix_resolve_dir_json(
+                        root_c.as_ptr(),
+                        raw_id_c.as_ptr(),
+                        ptr::null_mut()
+                    ),
+                    -1
+                );
+                let mut out = ptr::dangling_mut();
+                assert_eq!(
+                    umeshu_host_prefix_resolve_dir_json(ptr::null(), raw_id_c.as_ptr(), &mut out),
+                    -1
+                );
+                assert!(take_c_string(out).contains("error"));
+
+                // Resolve sanitized dir (both arbitrary string and empty -> "default")
+                let mut out = ptr::dangling_mut();
+                assert_eq!(
+                    umeshu_host_prefix_resolve_dir_json(
+                        root_c.as_ptr(),
+                        raw_id_c.as_ptr(),
+                        &mut out
+                    ),
+                    0
+                );
+                let val: serde_json::Value = serde_json::from_str(&take_c_string(out)).unwrap();
+                let resolved = Path::new(val["ok"].as_str().unwrap());
+                assert_eq!(resolved.file_name().unwrap(), "..mygame1.0");
+
+                let mut out = ptr::dangling_mut();
+                assert_eq!(
+                    umeshu_host_prefix_resolve_dir_json(
+                        root_c.as_ptr(),
+                        empty_id_c.as_ptr(),
+                        &mut out
+                    ),
+                    0
+                );
+                let val: serde_json::Value = serde_json::from_str(&take_c_string(out)).unwrap();
+                assert_eq!(
+                    Path::new(val["ok"].as_str().unwrap()).file_name().unwrap(),
+                    "default"
+                );
+
+                // Empty store: list -> [], get -> null, discover_saves -> []
+                let mut out = ptr::dangling_mut();
+                assert_eq!(umeshu_host_prefix_list_json(root_c.as_ptr(), &mut out), 0);
+                let val: serde_json::Value = serde_json::from_str(&take_c_string(out)).unwrap();
+                assert_eq!(val["ok"].as_array().unwrap().len(), 0);
+
+                let mut out = ptr::dangling_mut();
+                assert_eq!(
+                    umeshu_host_prefix_get_json(root_c.as_ptr(), raw_id_c.as_ptr(), &mut out),
+                    0
+                );
+                let val: serde_json::Value = serde_json::from_str(&take_c_string(out)).unwrap();
+                assert!(val["ok"].is_null());
+
+                let mut out = ptr::dangling_mut();
+                assert_eq!(
+                    umeshu_host_prefix_discover_saves_json(
+                        root_c.as_ptr(),
+                        raw_id_c.as_ptr(),
+                        &mut out
+                    ),
+                    0
+                );
+                let val: serde_json::Value = serde_json::from_str(&take_c_string(out)).unwrap();
+                assert_eq!(val["ok"].as_array().unwrap().len(), 0);
+
+                // Reset creates the sanitized prefix directory
+                let mut err = ptr::dangling_mut();
+                assert_eq!(
+                    umeshu_host_prefix_reset(root_c.as_ptr(), raw_id_c.as_ptr(), &mut err),
+                    0
+                );
+                assert!(err.is_null());
+
+                // Populate prefix + an unsafe-named sibling directory that must be filtered out
+                let pdir = root.join("..mygame1.0");
+                let user = pdir.join("drive_c/users/wine");
+                std::fs::create_dir_all(user.join("Saved Games")).unwrap();
+                std::fs::create_dir_all(user.join("AppData/LocalLow")).unwrap();
+                std::fs::write(pdir.join("system.reg"), b"reg").unwrap();
+                std::fs::write(pdir.join(".umeshu-prefix-v2"), b"2\n").unwrap();
+                std::fs::create_dir_all(root.join("unsafe dir name")).unwrap();
+
+                // List returns only safe-named prefixes
+                let mut out = ptr::dangling_mut();
+                assert_eq!(umeshu_host_prefix_list_json(root_c.as_ptr(), &mut out), 0);
+                let val: serde_json::Value = serde_json::from_str(&take_c_string(out)).unwrap();
+                let list = val["ok"].as_array().unwrap();
+                assert_eq!(list.len(), 1);
+                assert_eq!(list[0]["prefix_id"], "..mygame1.0");
+                assert_eq!(list[0]["initialized"], true);
+
+                // Get returns populated PrefixInfo
+                let mut out = ptr::dangling_mut();
+                assert_eq!(
+                    umeshu_host_prefix_get_json(root_c.as_ptr(), raw_id_c.as_ptr(), &mut out),
+                    0
+                );
+                let val: serde_json::Value = serde_json::from_str(&take_c_string(out)).unwrap();
+                assert_eq!(val["ok"]["prefix_id"], "..mygame1.0");
+                assert_eq!(val["ok"]["size_bytes"], 5);
+
+                // Discover saves finds both save directories
+                let mut out = ptr::dangling_mut();
+                assert_eq!(
+                    umeshu_host_prefix_discover_saves_json(
+                        root_c.as_ptr(),
+                        raw_id_c.as_ptr(),
+                        &mut out
+                    ),
+                    0
+                );
+                let val: serde_json::Value = serde_json::from_str(&take_c_string(out)).unwrap();
+                assert_eq!(val["ok"].as_array().unwrap().len(), 2);
+
+                // Reset empties the prefix
+                let mut err = ptr::dangling_mut();
+                assert_eq!(
+                    umeshu_host_prefix_reset(root_c.as_ptr(), raw_id_c.as_ptr(), &mut err),
+                    0
+                );
+                assert!(err.is_null());
+                assert!(!pdir.join("system.reg").exists());
+
+                // Locked prefix blocks delete -> -3
+                let guard = prefix_store::lock_prefix(&pdir).unwrap();
+                let mut err = ptr::dangling_mut();
+                assert_eq!(
+                    umeshu_host_prefix_delete(root_c.as_ptr(), raw_id_c.as_ptr(), &mut err),
+                    -3
+                );
+                assert!(take_c_string(err).contains("locked"));
+                drop(guard);
+
+                // Delete succeeds after unlock
+                let mut err = ptr::dangling_mut();
+                assert_eq!(
+                    umeshu_host_prefix_delete(root_c.as_ptr(), raw_id_c.as_ptr(), &mut err),
+                    0
+                );
+                assert!(err.is_null());
+                assert!(!pdir.exists());
+
+                // Invalid args on delete/reset/list/get/discover -> -1
+                assert_eq!(
+                    umeshu_host_prefix_delete(ptr::null(), raw_id_c.as_ptr(), ptr::null_mut()),
+                    -1
+                );
+                assert_eq!(
+                    umeshu_host_prefix_reset(root_c.as_ptr(), ptr::null(), ptr::null_mut()),
+                    -1
+                );
+                assert_eq!(umeshu_host_prefix_list_json(root_c.as_ptr(), ptr::null_mut()), -1);
+                assert_eq!(
+                    umeshu_host_prefix_get_json(
+                        root_c.as_ptr(),
+                        raw_id_c.as_ptr(),
+                        ptr::null_mut()
+                    ),
+                    -1
+                );
+                assert_eq!(
+                    umeshu_host_prefix_discover_saves_json(
+                        root_c.as_ptr(),
+                        raw_id_c.as_ptr(),
+                        ptr::null_mut()
+                    ),
+                    -1
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn c_prefix_ops_clone_links_strip_stage_planned_and_live_fps() {
+        with_game_dir(|dir| {
+            let template = dir.join("template");
+            let wine = dir.join("wine");
+            let prefix = dir.join("prefix");
+
+            // Prepare template with binaries to strip plus non-binary config & registry hive
+            let tpl_sys32 = template.join("drive_c/windows/system32");
+            std::fs::create_dir_all(&tpl_sys32).unwrap();
+            std::fs::write(tpl_sys32.join("old.dll"), b"dll").unwrap();
+            std::fs::write(tpl_sys32.join("keep.ini"), b"keep").unwrap();
+            std::fs::write(template.join("system.reg"), b"WINE REGISTRY Version 2\n").unwrap();
+
+            // Prepare Wine runtime files
+            let aarch64 = wine.join("lib/wine/aarch64-windows");
+            let i386 = wine.join("lib/wine/i386-windows");
+            std::fs::create_dir_all(&aarch64).unwrap();
+            std::fs::create_dir_all(&i386).unwrap();
+            std::fs::write(aarch64.join("kernel32.dll"), b"k64").unwrap();
+            std::fs::write(i386.join("kernel32.dll"), b"k32").unwrap();
+
+            let tpl_sys32_c = CString::new(tpl_sys32.to_str().unwrap()).unwrap();
+            let template_c = CString::new(template.to_str().unwrap()).unwrap();
+            let wine_c = CString::new(wine.to_str().unwrap()).unwrap();
+            let prefix_c = CString::new(prefix.to_str().unwrap()).unwrap();
+
+            // SAFETY: 所有输入指针有效，输出指针可写或为空。
+            unsafe {
+                // strip_template_binaries
+                assert_eq!(
+                    umeshu_host_prefix_strip_template_binaries(ptr::null(), ptr::null_mut()),
+                    -1
+                );
+                let mut err = ptr::dangling_mut();
+                assert_eq!(
+                    umeshu_host_prefix_strip_template_binaries(tpl_sys32_c.as_ptr(), &mut err),
+                    0
+                );
+                assert!(err.is_null());
+                assert!(!tpl_sys32.join("old.dll").exists());
+                assert!(tpl_sys32.join("keep.ini").is_file());
+
+                // clone_template
+                assert_eq!(
+                    umeshu_host_prefix_clone_template(
+                        ptr::null(),
+                        prefix_c.as_ptr(),
+                        wine_c.as_ptr(),
+                        ptr::null_mut()
+                    ),
+                    -1
+                );
+                let mut err = ptr::dangling_mut();
+                assert_eq!(
+                    umeshu_host_prefix_clone_template(
+                        template_c.as_ptr(),
+                        prefix_c.as_ptr(),
+                        wine_c.as_ptr(),
+                        &mut err
+                    ),
+                    0
+                );
+                assert!(err.is_null());
+                assert!(prefix.join("drive_c/windows/system32/keep.ini").is_file());
+                assert!(prefix.join("drive_c/windows/system32/kernel32.dll").exists());
+                assert_eq!(
+                    std::fs::read_to_string(prefix.join(".update-timestamp")).unwrap(),
+                    "disable\n"
+                );
+
+                // sync_runtime_links & disable_auto_update
+                std::fs::write(aarch64.join("user32.dll"), b"u64").unwrap();
+                assert_eq!(
+                    umeshu_host_prefix_sync_runtime_links(
+                        prefix_c.as_ptr(),
+                        ptr::null(),
+                        ptr::null_mut()
+                    ),
+                    -1
+                );
+                let mut err = ptr::dangling_mut();
+                assert_eq!(
+                    umeshu_host_prefix_sync_runtime_links(
+                        prefix_c.as_ptr(),
+                        wine_c.as_ptr(),
+                        &mut err
+                    ),
+                    0
+                );
+                assert!(err.is_null());
+                assert!(prefix.join("drive_c/windows/system32/user32.dll").exists());
+
+                assert_eq!(
+                    umeshu_host_prefix_disable_auto_update(c"".as_ptr(), ptr::null_mut()),
+                    -1
+                );
+                let mut err = ptr::dangling_mut();
+                assert_eq!(
+                    umeshu_host_prefix_disable_auto_update(prefix_c.as_ptr(), &mut err),
+                    0
+                );
+                assert!(err.is_null());
+
+                // stage_file (Copy = 0, SymlinkOrCopy = 1, invalid mode = 2)
+                let src_file = dir.join("custom.dll");
+                std::fs::write(&src_file, b"DLLDATA").unwrap();
+                let src_c = CString::new(src_file.to_str().unwrap()).unwrap();
+                let dst_copy_c = CString::new("drive_c/windows/syswow64/custom.dll").unwrap();
+                let dst_link_c = CString::new("drive_c/windows/Fonts/umeshu_game_0.ttf").unwrap();
+                let bad_target_c = CString::new("../escape.dll").unwrap();
+
+                let mut err = ptr::dangling_mut();
+                assert_eq!(
+                    umeshu_host_prefix_stage_file(
+                        prefix_c.as_ptr(),
+                        src_c.as_ptr(),
+                        dst_copy_c.as_ptr(),
+                        2,
+                        0,
+                        &mut err
+                    ),
+                    -1
+                );
+                assert!(take_c_string(err).contains("invalid stage mode"));
+
+                let mut err = ptr::dangling_mut();
+                assert_eq!(
+                    umeshu_host_prefix_stage_file(
+                        prefix_c.as_ptr(),
+                        src_c.as_ptr(),
+                        bad_target_c.as_ptr(),
+                        0,
+                        0,
+                        &mut err
+                    ),
+                    -3
+                );
+                assert!(!take_c_string(err).is_empty());
+
+                let mut err = ptr::dangling_mut();
+                assert_eq!(
+                    umeshu_host_prefix_stage_file(
+                        prefix_c.as_ptr(),
+                        src_c.as_ptr(),
+                        dst_copy_c.as_ptr(),
+                        0,
+                        0,
+                        &mut err
+                    ),
+                    0
+                );
+                assert!(err.is_null());
+                let copied = prefix.join("drive_c/windows/syswow64/custom.dll");
+                assert!(!std::fs::symlink_metadata(&copied).unwrap().is_symlink());
+                assert_eq!(std::fs::read(&copied).unwrap(), b"DLLDATA");
+
+                let mut err = ptr::dangling_mut();
+                assert_eq!(
+                    umeshu_host_prefix_stage_file(
+                        prefix_c.as_ptr(),
+                        src_c.as_ptr(),
+                        dst_link_c.as_ptr(),
+                        1,
+                        1,
+                        &mut err
+                    ),
+                    0
+                );
+                assert!(err.is_null());
+                let linked = prefix.join("drive_c/windows/Fonts/umeshu_game_0.ttf");
+                assert_eq!(std::fs::read_link(&linked).unwrap(), src_file);
+
+                // prepare_planned_files_json
+                let mut plan = sample_launch_plan();
+                plan.prefix_env_paths
+                    .insert("CACHE_DIR".to_string(), "cache/dxvk".to_string());
+                plan.write_files.push(umeshu_launch::WriteFile {
+                    target_in_prefix: "cfg/custom.ini".to_string(),
+                    contents: "hello=1\n".to_string(),
+                    overwrite: true,
+                });
+                let plan_c = CString::new(serde_json::to_string(&plan).unwrap()).unwrap();
+                let bad_json = CString::new("{bad").unwrap();
+
+                assert_eq!(
+                    umeshu_host_prefix_prepare_planned_files_json(
+                        ptr::null(),
+                        plan_c.as_ptr(),
+                        ptr::null_mut()
+                    ),
+                    -1
+                );
+                let mut err = ptr::dangling_mut();
+                assert_eq!(
+                    umeshu_host_prefix_prepare_planned_files_json(
+                        prefix_c.as_ptr(),
+                        bad_json.as_ptr(),
+                        &mut err
+                    ),
+                    -2
+                );
+                assert!(take_c_string(err).contains("plan_json"));
+
+                let mut err = ptr::dangling_mut();
+                assert_eq!(
+                    umeshu_host_prefix_prepare_planned_files_json(
+                        prefix_c.as_ptr(),
+                        plan_c.as_ptr(),
+                        &mut err
+                    ),
+                    0
+                );
+                assert!(err.is_null());
+                assert!(prefix.join("cache/dxvk").is_dir());
+                assert_eq!(
+                    std::fs::read_to_string(prefix.join("cfg/custom.ini")).unwrap(),
+                    "hello=1\n"
+                );
+                // Stale umeshu_game_0.ttf (not referenced in plan.stage_files) was cleaned up
+                assert!(std::fs::symlink_metadata(&linked).is_err());
+
+                // update_live_fps_json: unsupported plan -> -4
+                let mut unsupported_plan = sample_launch_plan();
+                unsupported_plan.live_controls.supports_live_fps = false;
+                unsupported_plan.live_controls.target_fps_file = None;
+                let unsupported_c =
+                    CString::new(serde_json::to_string(&unsupported_plan).unwrap()).unwrap();
+
+                let mut err = ptr::dangling_mut();
+                assert_eq!(
+                    umeshu_host_prefix_update_live_fps_json(
+                        prefix_c.as_ptr(),
+                        unsupported_c.as_ptr(),
+                        60,
+                        &mut err
+                    ),
+                    -4
+                );
+                assert!(!take_c_string(err).is_empty());
+
+                // Bad JSON -> -2, null -> -1
+                let mut err = ptr::dangling_mut();
+                assert_eq!(
+                    umeshu_host_prefix_update_live_fps_json(
+                        prefix_c.as_ptr(),
+                        bad_json.as_ptr(),
+                        60,
+                        &mut err
+                    ),
+                    -2
+                );
+                assert!(take_c_string(err).contains("plan_json"));
+                assert_eq!(
+                    umeshu_host_prefix_update_live_fps_json(
+                        ptr::null(),
+                        unsupported_c.as_ptr(),
+                        60,
+                        ptr::null_mut()
+                    ),
+                    -1
+                );
+
+                // Supported plan: negative/0 -> 0, 5 -> 15, 60 -> 60, 240 -> 120
+                let mut live_plan = sample_launch_plan();
+                live_plan.live_controls.supports_live_fps = true;
+                live_plan.live_controls.target_fps_file = Some("controls/fps".to_string());
+                let live_c = CString::new(serde_json::to_string(&live_plan).unwrap()).unwrap();
+                let fps_file = prefix.join("controls/fps");
+
+                for (input_fps, expected) in [(-5, "0\n"), (0, "0\n"), (5, "15\n"), (60, "60\n"), (240, "120\n")] {
+                    let mut err = ptr::dangling_mut();
+                    assert_eq!(
+                        umeshu_host_prefix_update_live_fps_json(
+                            prefix_c.as_ptr(),
+                            live_c.as_ptr(),
+                            input_fps,
+                            &mut err
+                        ),
+                        0
+                    );
+                    assert!(err.is_null());
+                    assert_eq!(std::fs::read_to_string(&fps_file).unwrap(), expected);
+                }
+            }
         });
     }
 }
