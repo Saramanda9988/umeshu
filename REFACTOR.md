@@ -25,7 +25,7 @@ DXVK 与 cnc-ddraw 都是上游组件，版本固定在 `upstream/versions.toml`
 3. **配置被解析两次。** Rust 侧 `LaunchProfile` 生成 `winedlloverrides`，Kotlin 侧 `GameProfile.fromJson` 又按自己的默认值重新推导一遍，`PrefixManager.buildWineEnv` 再合并一次，三处默认值容易不一致。
 4. **配置没有版本号。** `library.json` 中保存的配置结构一变，旧数据就可能被静默按默认值读出。
 5. **识别结果与用户设置混在一起。** `GameProfile` 同时包含自动识别的事实（位数、引擎）、代理 DLL 与图形 DLL，以及用户可调项（编码、Turnip 偏好），还残留了未生效的 `busy_wait_throttle`，管理器无法分辨哪些字段应当展示为设置项。
-6. **实验代码与正式实现重叠。** `crates/umeshu-wsi`（实验 Vulkan 层）与 `umeshu_vk_loader.cpp` 职责重叠。
+6. **实验代码与正式实现重叠（已清理）。** 早期实验 Vulkan 层 `crates/umeshu-wsi` 与 `umeshu_vk_loader.cpp` 职责重叠，已移除。
 
 ### 1.3 分层判断
 
@@ -55,7 +55,7 @@ flowchart TD
 | `umeshu-launch`（新增） | 合并 `GameFacts`、`GameSettings` 与 `DeviceCaps`（含显示分辨率与刷新率），生成 `LaunchPlan`；内部分为 `graphics/gdi.rs`、`graphics/cnc_ddraw.rs`、`graphics/dxvk.rs`、`display.rs`、`fonts.rs`、`locale.rs` | 承接 `PrefixManager.kt` 中的计算逻辑，统一推导虚拟桌面、游戏分辨率、窗口模式与 `max_refresh_mhz` |
 | `umeshu-protocol` | 游戏进程与宿主之间的消息 | 不变；钩子不进入线协议；握手继续携带显示尺寸与 `max_refresh_mhz` |
 | `umeshu-host` | 宿主会话、视口与触控坐标 | 支持 `Fit` / `Integer` / `Stretch` 缩放模式及运行期动态切换 |
-| `umeshu-wsi` | 实验 Vulkan 层 | 标记废弃并保持在生产路径之外；Android 生产呈现保留 `umeshu_vk_loader.cpp` |
+| `umeshu-wsi` | 实验 Vulkan 层 | 已移除；Android 生产呈现保留 `umeshu_vk_loader.cpp` |
 | `umeshu-sync` | 实验用户态同步 | 不变 |
 
 `android/umeshu` 保留：JNI 桥接、`LaunchPlan` 执行器、运行时资源暂存、`SurfaceView`、`host_jni.cpp`、`umeshu_vk_loader.cpp`。
@@ -286,7 +286,7 @@ Wine 已经与 APK 分开下载。将 Wine、DXVK、Turnip、FEX 统一为带版
 ### 7.1 已确认决策
 
 1. **序列化依赖**：仅在宿主侧 crate（`umeshu-profile`、`umeshu-launch`）引入 `serde` 与 `serde_json` 用于带 `schema_version` 的配置和 `LaunchPlan` 序列化。游戏进程内代码（`umeshu-sync`、Wine 驱动）及线协议 `umeshu-protocol` 不引入任何序列化或运行时依赖，保持零运行时约束。
-2. **`umeshu-wsi` 的去留**：保留 `android/umeshu/src/main/cpp/umeshu_vk_loader.cpp` 作为 Android 生产 Vulkan ICD 与 WSI 呈现实现；`crates/umeshu-wsi` 标记废弃并保持在生产路径之外，不再维护双轨实现。
+2. **`umeshu-wsi` 的去留**：保留 `android/umeshu/src/main/cpp/umeshu_vk_loader.cpp` 作为 Android 生产 Vulkan ICD 与 WSI 呈现实现；早期实验 crate `crates/umeshu-wsi` 已移除，不再维护双轨实现。
 3. **prefix 归属与存储位置**：Wine prefix 必须位于支持 POSIX 符号链接的应用私有存储目录中，由 Umeshu 统一管理创建、升级与清理（不将 prefix 放在不支持 symlink 的共享存储，也不向 `gameDir` 回写 `ddraw.ini` 等生成文件）。
 4. **接入方式优先级**：优先完成嵌入式 AAR 接口与钩子（第 1–3 步）并由 `apps/mobile` 落地验证；独立进程 Binder 服务与多会话支持延后至 AAR 接口稳定后再实施。
 

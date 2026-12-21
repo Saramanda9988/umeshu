@@ -5,7 +5,7 @@
 ## 约束
 
 - MUST 上游源码管理规则：Wine 在独立 fork（`https://github.com/Saramanda9988/wine`，分支 `umeshu-11.0`）中维护并通过 git submodule 固定在 `upstream/wine`（裁剪模块通过 `configure` 开关进行，不直接删除上游源码目录）；FEX、DXVK、cnc-ddraw、Mesa、FreeType、FFmpeg 不修改上游源码本身，改动以补丁形式放在 `upstream/<名称>/patches/`，并在 `upstream/versions.toml` 中固定版本。
-- MUST 运行在游戏进程内的代码（`umeshu-sync`、`umeshu-wsi`、Wine 驱动）不安装信号处理器、不引入带运行时的依赖；`umeshu-sync` 不分配内存。
+- MUST 运行在游戏进程内的代码（`umeshu-sync`、`umeshu_vk_loader`、Wine 驱动）不安装信号处理器、不引入带运行时的依赖；`umeshu-sync` 不分配内存。
 - MUST 跨进程消息只在 `umeshu-protocol` 中定义，不兼容的改动递增 `PROTOCOL_VERSION`。
 - SHOULD 新增依赖前说明理由；与 Android 无关的逻辑（如 `umeshu-profile`）保持可在桌面上测试。
 

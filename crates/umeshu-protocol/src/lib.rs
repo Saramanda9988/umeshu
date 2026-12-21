@@ -157,7 +157,7 @@ pub enum ProtocolError {
 pub enum ClientRole {
     /// Wine `wineandroid.drv` 显示与输入驱动。
     WineAndroidDrv = 1,
-    /// `umeshu-wsi` Vulkan 交换链层。
+    /// `umeshu_vk_loader` Vulkan 交换链层。
     VulkanWsi = 2,
     /// Wine `wineaaudio.drv` 音频驱动。
     WineAAudioDrv = 3,
@@ -193,7 +193,7 @@ pub const FEATURE_PRESENT_PACER: u32 = 1 << 1;
 pub struct HandshakePayload {
     /// 发送方进程 PID。
     pub pid: u32,
-    /// 发送方角色：`1` = `wineandroid.drv`，`2` = `umeshu-wsi`，`3` = `wineaaudio.drv`。
+    /// 发送方角色：`1` = `wineandroid.drv`，`2` = `umeshu_vk_loader`，`3` = `wineaaudio.drv`。
     pub client_role: u32,
 }
 
@@ -217,7 +217,7 @@ pub struct HandshakeAckPayload {
 pub enum SurfaceBackend {
     /// Wine `wineandroid.drv` 的 GDI / DirectDraw 窗口表面（CPU 缓冲接口）。
     GdiWindowSurface = 1,
-    /// `umeshu-wsi` 或阶段 0 原型的 Vulkan 交换链。
+    /// `umeshu_vk_loader` 的 Vulkan 交换链。
     VulkanSwapchain = 2,
 }
 

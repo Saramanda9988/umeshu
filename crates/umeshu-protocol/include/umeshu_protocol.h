@@ -1,6 +1,6 @@
 /*
  * Umeshu cross-process wire protocol between game process (wineandroid.drv,
- * umeshu-wsi, wineaaudio.drv) and host Android process (umeshu-host).
+ * umeshu_vk_loader, wineaaudio.drv) and host Android process (umeshu-host).
  *
  * Must stay strictly synchronized with crates/umeshu-protocol/src/lib.rs.
  * Any incompatible wire layout change MUST increment UMESHU_PROTOCOL_VERSION.

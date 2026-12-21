@@ -1,17 +1,6 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-default-members = [
-    "crates/umeshu-audio",
-    "crates/umeshu-cli",
-    "crates/umeshu-host",
-    "crates/umeshu-launch",
-    "crates/umeshu-media",
-    "crates/umeshu-midi",
-    "crates/umeshu-profile",
-    "crates/umeshu-protocol",
-    "crates/umeshu-sync",
-]
 
 [workspace.package]
 version = "0.1.0"
@@ -24,7 +13,7 @@ publish = false
 # 纯 FFI 声明，没有运行时、不安装信号处理器、不分配内存。
 libc = { version = "0.2", default-features = false }
 # 仅用于宿主侧配置与启动规划 crate（如 umeshu-profile、umeshu-launch、umeshu-host）的跨语言 JSON 序列化，
-# 严禁引入运行在游戏进程内的 umeshu-sync 与 umeshu-wsi。
+# 严禁引入运行在游戏进程内的 umeshu-sync。
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

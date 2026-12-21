@@ -59,7 +59,7 @@ flowchart LR
     SC --> SF
 ```
 
-**无 JavaVM 桥接与 Surface 交付。** 独立拉起的 Wine 进程不持有 JavaVM。`wineandroid.drv` 中的 `umeshu_bridge.c` 启动时通过环境变量 `UMESHU_HOST_SOCKET` 连接宿主 `host_jni.cpp`，完成协议 v2 握手并接收虚拟桌面尺寸与刷新率。宿主同时保留 API 34+ Binder `AParcel` 与 Java `Surface` 交付接口（供外置渲染器/探针路径使用），正常游戏会话统一通过宿主托管的共享内存/AHB 与 `ASurfaceControl` 通道隔离渲染进程与 `SurfaceView` 生命周期。早期实验 crate `crates/umeshu-wsi` 已标记废弃，不在生产路径中。
+**无 JavaVM 桥接与 Surface 交付。** 独立拉起的 Wine 进程不持有 JavaVM。`wineandroid.drv` 中的 `umeshu_bridge.c` 启动时通过环境变量 `UMESHU_HOST_SOCKET` 连接宿主 `host_jni.cpp`，完成协议 v2 握手并接收虚拟桌面尺寸与刷新率。宿主同时保留 API 34+ Binder `AParcel` 与 Java `Surface` 交付接口（供外置渲染器/探针路径使用），正常游戏会话统一通过宿主托管的共享内存/AHB 与 `ASurfaceControl` 通道隔离渲染进程与 `SurfaceView` 生命周期。
 
 **二维游戏（GDI / `cnc-ddraw`）。** `umeshu_bridge.c` 维护 4 槽位持久共享内存环形缓冲并追踪脏区矩形，仅在内容变化时向宿主发送增量脏区；宿主 `host_jni.cpp` 合并待提交脏区，按 `Fit`（内容 1:1 分辨率交由 HWC 硬件缩放）、`Integer`（整数倍居中）或 `Stretch` 模式在 `ANativeWindow` 上提交像素，并支持运行期热切换缩放模式。DirectDraw 游戏由 `umeshu-launch` 暂存 `cnc-ddraw`（GDI 渲染器），在 prefix 内生成 `ddraw.ini`（默认强制 `singlecpu=false` 避免大核/小核绑死在小核，合并游戏自带 `ddraw.ini` 且不写回 `gameDir`）。
 
