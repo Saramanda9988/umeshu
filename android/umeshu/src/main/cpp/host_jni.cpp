@@ -172,6 +172,30 @@ int send_to(const Peer &peer, uint16_t kind, const P &payload) {
     return umeshu_sock_send(peer.fd, kind, &payload, sizeof(payload));
 }
 
+bool peer_accepts_input(const Peer &peer) {
+    return peer.role == UMESHU_ROLE_WINEANDROID_DRV ||
+           peer.role == UMESHU_ROLE_EXTERNAL_RENDERER;
+}
+
+// Called with s.mutex held. Never route input to presentation-only peers (e.g. VULKAN_WSI).
+std::shared_ptr<Peer> find_input_peer(const Session &s, uint32_t preferred_pid) {
+    if (preferred_pid) {
+        for (auto it = s.peers.rbegin(); it != s.peers.rend(); ++it) {
+            if (peer_accepts_input(**it) && (*it)->pid == preferred_pid) return *it;
+        }
+    }
+    if (s.primary_peer && peer_accepts_input(*s.primary_peer)) {
+        return s.primary_peer;
+    }
+    for (auto it = s.peers.rbegin(); it != s.peers.rend(); ++it) {
+        if ((*it)->role == UMESHU_ROLE_WINEANDROID_DRV) return *it;
+    }
+    for (auto it = s.peers.rbegin(); it != s.peers.rend(); ++it) {
+        if ((*it)->role == UMESHU_ROLE_EXTERNAL_RENDERER) return *it;
+    }
+    return nullptr;
+}
+
 // All writers use the session mutex, including initial state replay.
 template<class P>
 int broadcast(Session &s, uint16_t kind, const P &payload) {
@@ -194,8 +218,11 @@ int transmit(jlong handle, uint16_t kind, const P &payload, uint32_t delivered =
             s->lifecycle_cmd = payload.command;
             s->lifecycle_epoch = payload.epoch;
         }
-        if (kind == UMESHU_MSG_INPUT_EVENT && s->primary_peer)
-            return send_to(*s->primary_peer, kind, payload);
+        if (kind == UMESHU_MSG_INPUT_EVENT) {
+            const uint32_t active_pid = uint32_t(s->stat_pid.load(std::memory_order_relaxed));
+            auto target = find_input_peer(*s, active_pid);
+            return target ? send_to(*target, kind, payload) : 0;
+        }
         if (delivered) s->generation = delivered;
         return broadcast(*s, kind, payload);
     }
@@ -612,7 +639,9 @@ int handle_packet(Session &s, const std::shared_ptr<Peer> &peer, PendingPresent 
         std::lock_guard lock(s.mutex);
         std::lock_guard render(s.render_mutex);
         if (set_content_size(s, g.width, g.height)) {
-            s.primary_peer = peer;
+            if (peer_accepts_input(*peer)) {
+                s.primary_peer = peer;
+            }
             s.active_pid = peer->pid;
             s.stat_pid.store(s.active_pid, std::memory_order_relaxed);
         }
@@ -633,7 +662,11 @@ int handle_packet(Session &s, const std::shared_ptr<Peer> &peer, PendingPresent 
                 s.surface_gen == f.generation) {
                 ready = false;
             } else if (s.surface_active && s.surface_gen == f.generation) {
-                s.primary_peer = peer;
+                if (peer_accepts_input(*peer)) {
+                    s.primary_peer = peer;
+                } else if (auto input_peer = find_input_peer(s, peer->pid)) {
+                    s.primary_peer = input_peer;
+                }
                 s.active_pid = peer->pid;
                 s.stat_pid.store(s.active_pid, std::memory_order_relaxed);
                 ready = (uint32_t(s.width) == f.width && uint32_t(s.height) == f.height) ||
@@ -715,15 +748,16 @@ void host_loop_main(Session &s) {
             if (status < 0 || disconnected || (!peer->pid && umeshu_sock_now_ms() >= peer->handshake_deadline)) {
                 std::lock_guard lock(s.mutex);
                 if (s.primary_peer == peer) s.primary_peer.reset();
+                s.peers.erase(std::remove(s.peers.begin(), s.peers.end(), peer), s.peers.end());
+                s.stat_peers.store(int64_t(s.peers.size()), std::memory_order_relaxed);
                 {
                     std::lock_guard render(s.render_mutex);
+                    if (!s.primary_peer) s.primary_peer = find_input_peer(s, s.active_pid);
                     if (s.active_pid == peer->pid) {
                         s.active_pid = s.primary_peer ? s.primary_peer->pid : 0;
                         s.stat_pid.store(s.active_pid, std::memory_order_relaxed);
                     }
                 }
-                s.peers.erase(std::remove(s.peers.begin(), s.peers.end(), peer), s.peers.end());
-                s.stat_peers.store(int64_t(s.peers.size()), std::memory_order_relaxed);
                 connections.erase(connections.begin() + (i - 2));
             }
         }
