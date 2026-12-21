@@ -212,6 +212,73 @@ int main(void) {
     assert(dev->lpVtbl->Reset(dev, &pp) == UMESHU_D3D_OK);
     assert(dev->lpVtbl->Present(dev, NULL, NULL, NULL, NULL) == UMESHU_D3D_OK);
 
+    /* 9b. Regression test: >64 live textures + simultaneous bounce-locked dst/src + >64 concurrent locks */
+    {
+        enum { kTexCount = 80 };
+        UmeshuIDirect3DTexture9* texs[kTexCount];
+        UMESHU_D3DLOCKED_RECT rects[kTexCount];
+        memset(texs, 0, sizeof(texs));
+        memset(rects, 0, sizeof(rects));
+
+        for (int i = 0; i < kTexCount; i++) {
+            assert(dev->lpVtbl->CreateTexture(
+                dev, 16u, 16u, 1u, 0u, UMESHU_D3DFMT_A8R8G8B8,
+                UMESHU_D3DPOOL_MANAGED, &texs[i], NULL) == UMESHU_D3D_OK);
+            assert(texs[i] != NULL);
+        }
+
+        /* Phase A: fill the 64-slot idle bounce cache, then simultaneously lock tex[64] (dst) & tex[65] (src) */
+        for (int i = 0; i < 64; i++) {
+            UMESHU_D3DLOCKED_RECT tlr;
+            memset(&tlr, 0, sizeof(tlr));
+            assert(texs[i]->lpVtbl->LockRect(texs[i], 0u, &tlr, NULL, 0u) == UMESHU_D3D_OK);
+            assert(tlr.pBits != NULL && tlr.Pitch >= 64);
+            memset(tlr.pBits, (i + 1) & 0xFF, (size_t)tlr.Pitch * 16u);
+            assert(texs[i]->lpVtbl->UnlockRect(texs[i], 0u) == UMESHU_D3D_OK);
+        }
+
+        UMESHU_D3DLOCKED_RECT dst_lr, src_lr;
+        memset(&dst_lr, 0, sizeof(dst_lr));
+        memset(&src_lr, 0, sizeof(src_lr));
+        assert(texs[64]->lpVtbl->LockRect(texs[64], 0u, &dst_lr, NULL, 0u) == UMESHU_D3D_OK);
+        assert(texs[65]->lpVtbl->LockRect(texs[65], 0u, &src_lr, NULL, 0u) == UMESHU_D3D_OK);
+        assert(dst_lr.pBits != NULL && src_lr.pBits != NULL && dst_lr.pBits != src_lr.pBits);
+        memset(src_lr.pBits, 0x5Au, (size_t)src_lr.Pitch * 16u);
+        memcpy(dst_lr.pBits, src_lr.pBits, (size_t)dst_lr.Pitch * 16u);
+        assert(texs[65]->lpVtbl->UnlockRect(texs[65], 0u) == UMESHU_D3D_OK);
+        assert(texs[64]->lpVtbl->UnlockRect(texs[64], 0u) == UMESHU_D3D_OK);
+
+        /* Phase B: hold all 80 textures locked simultaneously (>64 dynamic growth) */
+        for (int i = 0; i < kTexCount; i++) {
+            assert(texs[i]->lpVtbl->LockRect(texs[i], 0u, &rects[i], NULL, 0u) == UMESHU_D3D_OK);
+            assert(rects[i].pBits != NULL && rects[i].Pitch >= 64);
+        }
+        for (int i = 0; i < kTexCount; i++) {
+            uint8_t* p = (uint8_t*)rects[i].pBits;
+            for (int y = 0; y < 16; y++) {
+                memset(p + (size_t)y * (size_t)rects[i].Pitch, (uint8_t)(0xA0u + (unsigned)i), 64u);
+            }
+        }
+        for (int i = 0; i < kTexCount; i++) {
+            assert(texs[i]->lpVtbl->UnlockRect(texs[i], 0u) == UMESHU_D3D_OK);
+        }
+
+        /* Read back and verify every texture survived without bounce-buffer corruption */
+        for (int i = 0; i < kTexCount; i++) {
+            UMESHU_D3DLOCKED_RECT check_lr;
+            memset(&check_lr, 0, sizeof(check_lr));
+            assert(texs[i]->lpVtbl->LockRect(texs[i], 0u, &check_lr, NULL, UMESHU_D3DLOCK_READONLY) == UMESHU_D3D_OK);
+            const uint8_t* p = (const uint8_t*)check_lr.pBits;
+            assert(p[0] == (uint8_t)(0xA0u + (unsigned)i));
+            assert(p[(size_t)check_lr.Pitch * 15u + 63u] == (uint8_t)(0xA0u + (unsigned)i));
+            assert(texs[i]->lpVtbl->UnlockRect(texs[i], 0u) == UMESHU_D3D_OK);
+        }
+
+        for (int i = 0; i < kTexCount; i++) {
+            assert(texs[i]->lpVtbl->Release(texs[i]) == 0u);
+        }
+    }
+
     /* 10. Reverse-order COM Release and handle-table leak check */
     assert(sys_surf->lpVtbl->Release(sys_surf) == 0u);
     assert(query->lpVtbl->Release(query) == 0u);

@@ -109,20 +109,31 @@ ULONG umeshu_proxy_release_base(UmeshuProxyBase* base) {
 }
 
 /*
- * Bounce buffer cache for Map/Unmap.
+ * Bounce buffer cache for Map/Unmap and Lock/Unlock.
+ *
  * Keeps per-(resource, subresource) 32-bit-accessible guest staging memory so
  * repeated dynamic Map/Unmap calls reuse the same allocation without churn.
+ *
+ * Active (currently locked) slots are pinned via active_locks > 0 and are NEVER
+ * evicted; the slot array grows dynamically when a game holds >64 simultaneous
+ * locks. Unlocked (idle) slots are trimmed in LRU order to bound 32-bit VA use.
  */
-#define UMESHU_BOUNCE_SLOTS 64
+#define UMESHU_BOUNCE_INITIAL_SLOTS  64u
+#define UMESHU_BOUNCE_IDLE_MAX_SLOTS 64u
+#define UMESHU_BOUNCE_IDLE_MAX_BYTES ((size_t)(32u * 1024u * 1024u))
 
 typedef struct UmeshuBounceSlot {
     umeshu_dxvk_handle_t resource;
     uint32_t subresource;
     void*    ptr;
     size_t   capacity;
+    uint32_t active_locks;
+    uint64_t last_used;
 } UmeshuBounceSlot;
 
-static UmeshuBounceSlot g_bounce_slots[UMESHU_BOUNCE_SLOTS];
+static UmeshuBounceSlot* g_bounce_slots = NULL;
+static size_t g_bounce_slot_cap = 0;
+static uint64_t g_bounce_tick = 0;
 
 #if defined(_WIN32)
 static SRWLOCK g_bounce_lock = SRWLOCK_INIT;
@@ -142,6 +153,60 @@ static void* bounce_alloc(size_t bytes) { return calloc(1, bytes); }
 static void bounce_free(void* ptr) { free(ptr); }
 #endif
 
+static int bounce_ensure_capacity_locked(size_t needed) {
+    if (needed <= g_bounce_slot_cap) {
+        return 1;
+    }
+    size_t new_cap = g_bounce_slot_cap ? (g_bounce_slot_cap * 2u) : UMESHU_BOUNCE_INITIAL_SLOTS;
+    while (new_cap < needed) {
+        if (new_cap > (SIZE_MAX / 2u)) {
+            return 0;
+        }
+        new_cap *= 2u;
+    }
+    UmeshuBounceSlot* grown = (UmeshuBounceSlot*)realloc(g_bounce_slots, new_cap * sizeof(UmeshuBounceSlot));
+    if (!grown) {
+        return 0;
+    }
+    memset(grown + g_bounce_slot_cap, 0, (new_cap - g_bounce_slot_cap) * sizeof(UmeshuBounceSlot));
+    g_bounce_slots = grown;
+    g_bounce_slot_cap = new_cap;
+    return 1;
+}
+
+static void bounce_clear_slot_locked(UmeshuBounceSlot* slot) {
+    if (slot->ptr != NULL) {
+        bounce_free(slot->ptr);
+    }
+    memset(slot, 0, sizeof(*slot));
+}
+
+static void bounce_trim_idle_locked(void) {
+    for (;;) {
+        size_t idle_slots = 0;
+        size_t idle_bytes = 0;
+        size_t oldest_idx = SIZE_MAX;
+        uint64_t oldest_tick = UINT64_MAX;
+
+        for (size_t i = 0; i < g_bounce_slot_cap; i++) {
+            if (g_bounce_slots[i].ptr != NULL && g_bounce_slots[i].active_locks == 0) {
+                idle_slots++;
+                idle_bytes += g_bounce_slots[i].capacity;
+                if (g_bounce_slots[i].last_used < oldest_tick) {
+                    oldest_tick = g_bounce_slots[i].last_used;
+                    oldest_idx = i;
+                }
+            }
+        }
+
+        if ((idle_slots <= UMESHU_BOUNCE_IDLE_MAX_SLOTS && idle_bytes <= UMESHU_BOUNCE_IDLE_MAX_BYTES) ||
+            oldest_idx == SIZE_MAX) {
+            break;
+        }
+        bounce_clear_slot_locked(&g_bounce_slots[oldest_idx]);
+    }
+}
+
 void* umeshu_bounce_acquire(
     umeshu_dxvk_handle_t resource,
     uint32_t subresource,
@@ -153,63 +218,114 @@ void* umeshu_bounce_acquire(
     if (alloc_bytes < min_bytes) alloc_bytes = min_bytes;
 
     bounce_lock();
-    int free_idx = -1;
-    for (int i = 0; i < UMESHU_BOUNCE_SLOTS; i++) {
-        if (g_bounce_slots[i].resource == resource &&
-            g_bounce_slots[i].subresource == subresource &&
-            g_bounce_slots[i].ptr != NULL) {
-            if (g_bounce_slots[i].capacity < min_bytes) {
+    size_t free_idx = SIZE_MAX;
+    size_t evict_idx = SIZE_MAX;
+    uint64_t evict_tick = UINT64_MAX;
+
+    for (size_t i = 0; i < g_bounce_slot_cap; i++) {
+        UmeshuBounceSlot* slot = &g_bounce_slots[i];
+        if (slot->ptr != NULL &&
+            slot->resource == resource &&
+            slot->subresource == subresource) {
+            if (slot->capacity >= min_bytes) {
+                slot->active_locks++;
+                slot->last_used = ++g_bounce_tick;
+                void* p = slot->ptr;
+                if (out_capacity) *out_capacity = slot->capacity;
+                bounce_unlock();
+                return p;
+            }
+            if (slot->active_locks == 0) {
                 void* next = bounce_alloc(alloc_bytes);
                 if (!next) {
                     bounce_unlock();
                     return NULL;
                 }
-                bounce_free(g_bounce_slots[i].ptr);
-                g_bounce_slots[i].ptr = next;
-                g_bounce_slots[i].capacity = alloc_bytes;
+                bounce_free(slot->ptr);
+                slot->ptr = next;
+                slot->capacity = alloc_bytes;
+                slot->active_locks = 1u;
+                slot->last_used = ++g_bounce_tick;
+                if (out_capacity) *out_capacity = alloc_bytes;
+                bounce_unlock();
+                return next;
             }
-            void* p = g_bounce_slots[i].ptr;
-            if (out_capacity) *out_capacity = g_bounce_slots[i].capacity;
-            bounce_unlock();
-            return p;
+            /* Existing slot is still locked and smaller than requested: keep it intact
+             * and fall through to allocate a separate slot. */
         }
-        if (free_idx < 0 && g_bounce_slots[i].ptr == NULL) {
+        if (free_idx == SIZE_MAX && slot->ptr == NULL) {
             free_idx = i;
+        } else if (slot->ptr != NULL && slot->active_locks == 0 && slot->last_used < evict_tick) {
+            evict_tick = slot->last_used;
+            evict_idx = i;
         }
     }
 
-    if (free_idx < 0) {
-        free_idx = 0;
-        bounce_free(g_bounce_slots[0].ptr);
-        g_bounce_slots[0].ptr = NULL;
-        g_bounce_slots[0].capacity = 0;
-        g_bounce_slots[0].resource = UMESHU_DXVK_HANDLE_INVALID;
+    size_t target_idx = free_idx;
+    if (target_idx == SIZE_MAX) {
+        if (evict_idx != SIZE_MAX) {
+            bounce_clear_slot_locked(&g_bounce_slots[evict_idx]);
+            target_idx = evict_idx;
+        } else {
+            const size_t prev_cap = g_bounce_slot_cap;
+            if (!bounce_ensure_capacity_locked(prev_cap + 1u)) {
+                bounce_unlock();
+                return NULL;
+            }
+            target_idx = prev_cap;
+        }
     }
 
     void* mem = bounce_alloc(alloc_bytes);
     if (!mem) {
-        bounce_unlock();
-        return NULL;
+        /* Try reclaiming idle bounce buffers to free 32-bit VA space and retry once. */
+        for (size_t i = 0; i < g_bounce_slot_cap; i++) {
+            if (g_bounce_slots[i].ptr != NULL && g_bounce_slots[i].active_locks == 0) {
+                bounce_clear_slot_locked(&g_bounce_slots[i]);
+            }
+        }
+        mem = bounce_alloc(alloc_bytes);
+        if (!mem) {
+            bounce_unlock();
+            return NULL;
+        }
     }
-    g_bounce_slots[free_idx].resource = resource;
-    g_bounce_slots[free_idx].subresource = subresource;
-    g_bounce_slots[free_idx].ptr = mem;
-    g_bounce_slots[free_idx].capacity = alloc_bytes;
+
+    g_bounce_slots[target_idx].resource = resource;
+    g_bounce_slots[target_idx].subresource = subresource;
+    g_bounce_slots[target_idx].ptr = mem;
+    g_bounce_slots[target_idx].capacity = alloc_bytes;
+    g_bounce_slots[target_idx].active_locks = 1u;
+    g_bounce_slots[target_idx].last_used = ++g_bounce_tick;
     if (out_capacity) *out_capacity = alloc_bytes;
     bounce_unlock();
     return mem;
 }
 
+void umeshu_bounce_unlock(umeshu_dxvk_handle_t resource, uint32_t subresource) {
+    if (resource == UMESHU_DXVK_HANDLE_INVALID) return;
+    bounce_lock();
+    for (size_t i = 0; i < g_bounce_slot_cap; i++) {
+        UmeshuBounceSlot* slot = &g_bounce_slots[i];
+        if (slot->ptr != NULL &&
+            slot->resource == resource &&
+            slot->subresource == subresource &&
+            slot->active_locks > 0) {
+            slot->active_locks--;
+            slot->last_used = ++g_bounce_tick;
+            break;
+        }
+    }
+    bounce_trim_idle_locked();
+    bounce_unlock();
+}
+
 void umeshu_bounce_release_for_resource(umeshu_dxvk_handle_t resource) {
     if (resource == UMESHU_DXVK_HANDLE_INVALID) return;
     bounce_lock();
-    for (int i = 0; i < UMESHU_BOUNCE_SLOTS; i++) {
+    for (size_t i = 0; i < g_bounce_slot_cap; i++) {
         if (g_bounce_slots[i].resource == resource && g_bounce_slots[i].ptr != NULL) {
-            bounce_free(g_bounce_slots[i].ptr);
-            g_bounce_slots[i].ptr = NULL;
-            g_bounce_slots[i].capacity = 0;
-            g_bounce_slots[i].resource = UMESHU_DXVK_HANDLE_INVALID;
-            g_bounce_slots[i].subresource = 0;
+            bounce_clear_slot_locked(&g_bounce_slots[i]);
         }
     }
     bounce_unlock();

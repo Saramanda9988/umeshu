@@ -44,6 +44,7 @@ ULONG umeshu_proxy_release_base(UmeshuProxyBase* base);
 
 /* x86-accessible Map/Unmap bounce buffer pool (for >4GiB ARM64 mapped VAs). */
 void* umeshu_bounce_acquire(umeshu_dxvk_handle_t resource, uint32_t subresource, size_t min_bytes, size_t* out_capacity);
+void  umeshu_bounce_unlock(umeshu_dxvk_handle_t resource, uint32_t subresource);
 void  umeshu_bounce_release_for_resource(umeshu_dxvk_handle_t resource);
 int   umeshu_bounce_force_enabled(void);
 

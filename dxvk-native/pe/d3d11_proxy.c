@@ -460,13 +460,24 @@ static HRESULT UMESHU_STDCALL ctx_map(
 
     HRESULT hr = umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_CTX_MAP, &p, (uint32_t)sizeof(p));
     if (hr == E_OUTOFMEMORY && p.required_bytes > bounce_cap) {
+        if (bounce_mem) {
+            umeshu_bounce_unlock(res_h, subresource);
+            bounce_mem = NULL;
+            bounce_cap = 0;
+        }
         bounce_mem = umeshu_bounce_acquire(res_h, subresource, (size_t)p.required_bytes, &bounce_cap);
         if (!bounce_mem) return E_OUTOFMEMORY;
         p.bounce_ptr = (uint64_t)(uintptr_t)bounce_mem;
         p.bounce_capacity = (uint64_t)bounce_cap;
         hr = umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_CTX_MAP, &p, (uint32_t)sizeof(p));
     }
-    if (FAILED(hr)) return hr;
+    if (FAILED(hr)) {
+        if (bounce_mem) umeshu_bounce_unlock(res_h, subresource);
+        return hr;
+    }
+    if (!p.used_bounce && bounce_mem) {
+        umeshu_bounce_unlock(res_h, subresource);
+    }
 
     pMappedResource->pData = p.used_bounce ? bounce_mem : (void*)(uintptr_t)p.direct_ptr;
     pMappedResource->RowPitch = p.row_pitch;
@@ -483,6 +494,7 @@ static void UMESHU_STDCALL ctx_unmap(UmeshuID3D11DeviceContext* self, UmeshuID3D
     p.resource = res_h;
     p.subresource = subresource;
     umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_CTX_UNMAP, &p, (uint32_t)sizeof(p));
+    umeshu_bounce_unlock(res_h, subresource);
 }
 
 static void UMESHU_STDCALL ctx_ps_set_cb(UmeshuID3D11DeviceContext* s, UINT st, UINT n, UmeshuID3D11Buffer* const* b) {

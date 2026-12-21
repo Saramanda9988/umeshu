@@ -183,13 +183,24 @@ static HRESULT UMESHU_STDCALL buf10_map(UmeshuID3D10Buffer* self, UINT mapType, 
 
     HRESULT hr = umeshu_proxy_call(UMESHU_DXVK_OP_D3D10_BUFFER_MAP, &p, (uint32_t)sizeof(p));
     if (hr == E_OUTOFMEMORY && p.required_bytes > bounce_cap) {
+        if (bounce_mem) {
+            umeshu_bounce_unlock(o->base.handle, 0);
+            bounce_mem = NULL;
+            bounce_cap = 0;
+        }
         bounce_mem = umeshu_bounce_acquire(o->base.handle, 0, (size_t)p.required_bytes, &bounce_cap);
         if (!bounce_mem) return E_OUTOFMEMORY;
         p.bounce_ptr = (uint64_t)(uintptr_t)bounce_mem;
         p.bounce_capacity = (uint64_t)bounce_cap;
         hr = umeshu_proxy_call(UMESHU_DXVK_OP_D3D10_BUFFER_MAP, &p, (uint32_t)sizeof(p));
     }
-    if (FAILED(hr)) return hr;
+    if (FAILED(hr)) {
+        if (bounce_mem) umeshu_bounce_unlock(o->base.handle, 0);
+        return hr;
+    }
+    if (!p.used_bounce && bounce_mem) {
+        umeshu_bounce_unlock(o->base.handle, 0);
+    }
     *ppData = p.used_bounce ? bounce_mem : (void*)(uintptr_t)p.direct_ptr;
     return S_OK;
 }
@@ -200,6 +211,7 @@ static void UMESHU_STDCALL buf10_unmap(UmeshuID3D10Buffer* self) {
     p.resource = ((ProxyD3d10Object*)self)->base.handle;
     p.subresource = 0;
     umeshu_proxy_call(UMESHU_DXVK_OP_D3D10_BUFFER_UNMAP, &p, (uint32_t)sizeof(p));
+    umeshu_bounce_unlock(p.resource, 0);
 }
 
 static void UMESHU_STDCALL buf10_get_desc(UmeshuID3D10Buffer* self, UMESHU_D3D10_BUFFER_DESC* pDesc) {
@@ -236,13 +248,24 @@ static HRESULT UMESHU_STDCALL tex2d10_map(
 
     HRESULT hr = umeshu_proxy_call(UMESHU_DXVK_OP_D3D10_TEX2D_MAP, &p, (uint32_t)sizeof(p));
     if (hr == E_OUTOFMEMORY && p.required_bytes > bounce_cap) {
+        if (bounce_mem) {
+            umeshu_bounce_unlock(o->base.handle, subresource);
+            bounce_mem = NULL;
+            bounce_cap = 0;
+        }
         bounce_mem = umeshu_bounce_acquire(o->base.handle, subresource, (size_t)p.required_bytes, &bounce_cap);
         if (!bounce_mem) return E_OUTOFMEMORY;
         p.bounce_ptr = (uint64_t)(uintptr_t)bounce_mem;
         p.bounce_capacity = (uint64_t)bounce_cap;
         hr = umeshu_proxy_call(UMESHU_DXVK_OP_D3D10_TEX2D_MAP, &p, (uint32_t)sizeof(p));
     }
-    if (FAILED(hr)) return hr;
+    if (FAILED(hr)) {
+        if (bounce_mem) umeshu_bounce_unlock(o->base.handle, subresource);
+        return hr;
+    }
+    if (!p.used_bounce && bounce_mem) {
+        umeshu_bounce_unlock(o->base.handle, subresource);
+    }
     pMappedTex2D->pData = p.used_bounce ? bounce_mem : (void*)(uintptr_t)p.direct_ptr;
     pMappedTex2D->RowPitch = p.row_pitch;
     return S_OK;
@@ -254,6 +277,7 @@ static void UMESHU_STDCALL tex2d10_unmap(UmeshuID3D10Texture2D* self, UINT subre
     p.resource = ((ProxyD3d10Object*)self)->base.handle;
     p.subresource = subresource;
     umeshu_proxy_call(UMESHU_DXVK_OP_D3D10_TEX2D_UNMAP, &p, (uint32_t)sizeof(p));
+    umeshu_bounce_unlock(p.resource, subresource);
 }
 
 static void UMESHU_STDCALL tex2d10_get_desc(UmeshuID3D10Texture2D* self, UMESHU_D3D10_TEXTURE2D_DESC* pDesc) {

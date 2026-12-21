@@ -310,15 +310,27 @@ static HRESULT lock_rect_common(
 
         HRESULT hr = umeshu_proxy_call(opcode, &p, (uint32_t)sizeof(p));
         if (hr == E_OUTOFMEMORY && attempt == 0 && p.required_bytes > 0) {
+            if (bounce) {
+                umeshu_bounce_unlock(handle, level);
+                bounce = NULL;
+                bounce_cap = 0;
+            }
             bounce = umeshu_bounce_acquire(handle, level, (size_t)p.required_bytes, &bounce_cap);
             if (!bounce) return E_OUTOFMEMORY;
             continue;
         }
-        if (FAILED(hr)) return hr;
+        if (FAILED(hr)) {
+            if (bounce) umeshu_bounce_unlock(handle, level);
+            return hr;
+        }
+        if (!p.used_bounce && bounce) {
+            umeshu_bounce_unlock(handle, level);
+        }
         pLockedRect->Pitch = p.pitch;
         pLockedRect->pBits = p.used_bounce ? bounce : (void*)(uintptr_t)p.direct_ptr;
         return UMESHU_D3D_OK;
     }
+    if (bounce) umeshu_bounce_unlock(handle, level);
     return E_OUTOFMEMORY;
 }
 
@@ -352,7 +364,9 @@ static HRESULT UMESHU_STDCALL surf_unlock_rect(UmeshuIDirect3DSurface9* self) {
     umeshu_d3d9_unlock_rect_params_t p;
     memset(&p, 0, sizeof(p));
     p.object = ((ProxyD3d9Object*)self)->base.handle;
-    return umeshu_proxy_call(UMESHU_DXVK_OP_D3D9_SURF_UNLOCK_RECT, &p, (uint32_t)sizeof(p));
+    HRESULT hr = umeshu_proxy_call(UMESHU_DXVK_OP_D3D9_SURF_UNLOCK_RECT, &p, (uint32_t)sizeof(p));
+    umeshu_bounce_unlock(p.object, 0);
+    return hr;
 }
 
 static HRESULT UMESHU_STDCALL surf_get_dc(UmeshuIDirect3DSurface9* s, HDC* phdc) {
@@ -447,7 +461,9 @@ static HRESULT UMESHU_STDCALL tex_unlock_rect(UmeshuIDirect3DTexture9* self, UIN
     memset(&p, 0, sizeof(p));
     p.object = ((ProxyD3d9Object*)self)->base.handle;
     p.level = level;
-    return umeshu_proxy_call(UMESHU_DXVK_OP_D3D9_TEX_UNLOCK_RECT, &p, (uint32_t)sizeof(p));
+    HRESULT hr = umeshu_proxy_call(UMESHU_DXVK_OP_D3D9_TEX_UNLOCK_RECT, &p, (uint32_t)sizeof(p));
+    umeshu_bounce_unlock(p.object, level);
+    return hr;
 }
 
 static HRESULT UMESHU_STDCALL tex_add_dirty_rect(UmeshuIDirect3DTexture9* s, const RECT* r) {
@@ -508,14 +524,26 @@ static HRESULT UMESHU_STDCALL buf_lock_common(
 
         HRESULT hr = umeshu_proxy_call(UMESHU_DXVK_OP_D3D9_BUF_LOCK, &p, (uint32_t)sizeof(p));
         if (hr == E_OUTOFMEMORY && attempt == 0 && p.required_bytes > 0) {
+            if (bounce) {
+                umeshu_bounce_unlock(handle, 0);
+                bounce = NULL;
+                bounce_cap = 0;
+            }
             bounce = umeshu_bounce_acquire(handle, 0, (size_t)p.required_bytes, &bounce_cap);
             if (!bounce) return E_OUTOFMEMORY;
             continue;
         }
-        if (FAILED(hr)) return hr;
+        if (FAILED(hr)) {
+            if (bounce) umeshu_bounce_unlock(handle, 0);
+            return hr;
+        }
+        if (!p.used_bounce && bounce) {
+            umeshu_bounce_unlock(handle, 0);
+        }
         *ppbData = p.used_bounce ? bounce : (void*)(uintptr_t)p.direct_ptr;
         return UMESHU_D3D_OK;
     }
+    if (bounce) umeshu_bounce_unlock(handle, 0);
     return E_OUTOFMEMORY;
 }
 
@@ -523,7 +551,9 @@ static HRESULT UMESHU_STDCALL buf_unlock_common(void* self) {
     umeshu_d3d9_unlock_rect_params_t p;
     memset(&p, 0, sizeof(p));
     p.object = ((ProxyD3d9Object*)self)->base.handle;
-    return umeshu_proxy_call(UMESHU_DXVK_OP_D3D9_BUF_UNLOCK, &p, (uint32_t)sizeof(p));
+    HRESULT hr = umeshu_proxy_call(UMESHU_DXVK_OP_D3D9_BUF_UNLOCK, &p, (uint32_t)sizeof(p));
+    umeshu_bounce_unlock(p.object, 0);
+    return hr;
 }
 
 static HRESULT UMESHU_STDCALL vb_get_desc(UmeshuIDirect3DVertexBuffer9* self, UMESHU_D3DVERTEXBUFFER_DESC* pDesc) {
