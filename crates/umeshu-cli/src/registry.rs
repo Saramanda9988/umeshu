@@ -1,74 +1,16 @@
 //! Wine regedit serialization, matching Android PrefixManager.
-use crate::Result;
-use std::fmt::Write;
-use umeshu_launch::{RegistryEntry, RegistryValue};
+//!
+//! Delegates to `umeshu-host` so desktop and Android share one implementation.
 
-fn escape(value: &str) -> String {
-    value.replace('\\', r"\\").replace('"', r#"\""#)
-}
-pub(crate) fn render(entries: &[RegistryEntry]) -> Result<String> {
-    let mut groups: Vec<(&str, Vec<&RegistryEntry>)> = Vec::new();
-    for entry in entries {
-        if entry.path.contains(['\r', '\n', ']', '\0']) || entry.name.contains(['\r', '\n', '\0']) {
-            return Err("invalid registry path or name".into());
-        }
-        if let Some((_, group)) = groups.iter_mut().find(|(k, _)| *k == entry.path) {
-            group.push(entry);
-        } else {
-            groups.push((&entry.path, vec![entry]));
-        }
-    }
-    let mut out = String::from("Windows Registry Editor Version 5.00\r\n");
-    for (key, entries) in groups {
-        write!(out, "\r\n[{key}]\r\n")?;
-        for entry in entries {
-            if entry.name == "@" {
-                out.push('@');
-            } else {
-                write!(out, "\"{}\"", escape(&entry.name))?;
-            }
-            match &entry.value {
-                RegistryValue::String(s) => {
-                    if s.contains(['\r', '\n', '\0']) {
-                        return Err("invalid registry string".into());
-                    }
-                    write!(out, "=\"{}\"", escape(s))?;
-                }
-                RegistryValue::Dword(n) => write!(out, "=dword:{n:08x}")?,
-                RegistryValue::MultiSz(strings) => {
-                    let mut payload = strings.join("\0");
-                    if !strings.is_empty() {
-                        payload.push('\0');
-                    }
-                    payload.push('\0');
-                    out.push_str("=hex(7):");
-                    for (i, byte) in payload
-                        .encode_utf16()
-                        .flat_map(u16::to_le_bytes)
-                        .enumerate()
-                    {
-                        if i > 0 {
-                            out.push(',');
-                        }
-                        write!(out, "{byte:02x}")?;
-                    }
-                }
-            }
-            out.push_str("\r\n");
-        }
-    }
-    Ok(out)
-}
-pub(crate) fn encode(text: &str) -> Vec<u8> {
-    std::iter::once(0xfeff)
-        .chain(text.encode_utf16())
-        .flat_map(u16::to_le_bytes)
-        .collect()
-}
+pub(crate) use umeshu_host::wine_registry::{
+    encode_utf16le_bom as encode, render_regedit_text as render,
+};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use umeshu_launch::{RegistryEntry, RegistryValue};
+
     #[test]
     fn regedit_bytes_match_android_group_order_escaping_and_terminators() {
         let entries = [

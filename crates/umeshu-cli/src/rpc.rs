@@ -128,14 +128,14 @@ impl Server {
         if !p.is_object() {
             return Err("params must be an object".into());
         }
-        let store = || {
-            PrefixStore::new(
-                p.get("prefix_root")
-                    .and_then(Value::as_str)
-                    .map(Path::new)
-                    .or(self.prefix_root.as_deref())
-                    .ok_or("prefix_root required")?,
-            )
+        let store = || -> Result<PrefixStore> {
+            let root = p
+                .get("prefix_root")
+                .and_then(Value::as_str)
+                .map(Path::new)
+                .or(self.prefix_root.as_deref())
+                .ok_or("prefix_root required")?;
+            Ok(PrefixStore::new(root)?)
         };
         let id = || {
             p.get("prefix_id")

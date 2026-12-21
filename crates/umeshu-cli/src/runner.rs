@@ -11,7 +11,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     env,
     fs::{self, File},
     io,
@@ -22,6 +22,7 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use umeshu_host::prefix_ops;
 use umeshu_launch::{LaunchPlan, StageMode, validate_plan};
 use umeshu_profile::ExecutableArch;
 
@@ -385,49 +386,6 @@ fn remove_file(path: &Path) -> Result<()> {
     }
 }
 
-fn configure_files(plan: &LaunchPlan, report: &DryRunReport) -> Result<()> {
-    let prefix = &report.prefix_dir;
-    let fonts = resolve_target_in_prefix(prefix, "drive_c/windows/Fonts/.probe")?;
-    let dir = fonts.parent().ok_or("invalid fonts directory")?;
-    if dir.is_dir() {
-        let active: BTreeSet<_> = report
-            .stage_actions
-            .iter()
-            .map(|s| s.target.file_name())
-            .collect();
-        for entry in fs::read_dir(dir)? {
-            let path = entry?.path();
-            if path
-                .file_name()
-                .is_some_and(|n| n.to_string_lossy().starts_with("umeshu_game_"))
-                && !active.contains(&path.file_name())
-            {
-                remove_file(&path)?;
-            }
-        }
-    }
-    for path in plan.prefix_env_paths.values() {
-        let target = resolve_target_in_prefix(prefix, path)?;
-        reject_link(&target)?;
-        let is_file = plan.write_files.iter().any(|w| &w.target_in_prefix == path)
-            || plan.stage_files.iter().any(|s| &s.target_in_prefix == path)
-            || plan.live_controls.target_fps_file.as_ref() == Some(path)
-            || target.is_file();
-        fs::create_dir_all(if is_file {
-            target.parent().ok_or("invalid environment path")?
-        } else {
-            &target
-        })?;
-    }
-    for write in &plan.write_files {
-        let target = resolve_target_in_prefix(prefix, &write.target_in_prefix)?;
-        if write.overwrite || !target.is_file() {
-            write_atomic(&target, write.contents.as_bytes())?;
-        }
-    }
-    Ok(())
-}
-
 fn prepare_locked(plan: &LaunchPlan, report: &DryRunReport, log: &Path) -> Result<()> {
     let prefix = &report.prefix_dir;
     let wine = &report.env["WINELOADER"];
@@ -484,7 +442,7 @@ fn prepare_locked(plan: &LaunchPlan, report: &DryRunReport, log: &Path) -> Resul
                 30,
             )?;
         }
-        configure_files(plan, report)?;
+        prefix_ops::prepare_planned_files(prefix, plan)?;
         for (i, args) in plan.pre_commands.iter().enumerate() {
             run_setup(
                 report,
@@ -545,23 +503,11 @@ pub fn prepare_prefix(
 /// Atomically update a supported live frame-rate control. Zero is unlimited.
 pub fn update_live_fps(prefix: &Path, plan: &LaunchPlan, fps: i32) -> Result<u32> {
     validate_plan(plan)?;
-    let rel = plan
-        .live_controls
-        .target_fps_file
-        .as_ref()
-        .filter(|_| plan.live_controls.supports_live_fps)
-        .ok_or("plan does not support live fps")?;
     if !prefix.is_dir() {
         return Err("prefix does not exist".into());
     }
-    let target = resolve_target_in_prefix(prefix, rel)?;
-    let fps = if fps <= 0 {
-        0
-    } else {
-        fps.clamp(15, 120) as u32
-    };
-    write_atomic(&target, format!("{fps}\n").as_bytes())?;
-    Ok(fps)
+    let requested = u32::try_from(fps).unwrap_or(0);
+    Ok(prefix_ops::update_live_target_fps(prefix, plan, requested)?)
 }
 
 /// Input from the manager while a launch is active.
