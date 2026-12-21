@@ -145,18 +145,6 @@ index 98851af..2ae3ce5 100644
  option('native_sdl2',  type : 'feature', value : 'auto', description: 'Enable SDL2 WSI for DXVK Native')
  option('native_sdl3',  type : 'feature', value : 'auto', description: 'Enable SDL3 WSI for DXVK Native')
 +option('native_umeshu', type : 'feature', value : 'disabled', description: 'Enable Umeshu/Wine WSI for DXVK Native')
-diff --git a/src/d3d8/d3d8.sym b/src/d3d8/d3d8.sym
---- a/src/d3d8/d3d8.sym
-+++ b/src/d3d8/d3d8.sym
-@@ -3,6 +3,7 @@
-     ValidatePixelShader;
-     ValidateVertexShader;
-     DebugSetMute;
-     Direct3DCreate8;
-+    dxvk_umeshu_wsi_set_callbacks;
- 
-   local:
-     *;
 diff --git a/src/d3d9/d3d9.sym b/src/d3d9/d3d9.sym
 --- a/src/d3d9/d3d9.sym
 +++ b/src/d3d9/d3d9.sym
