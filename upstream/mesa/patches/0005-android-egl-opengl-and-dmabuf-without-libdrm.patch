@@ -1,0 +1,111 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Umeshu Contributors <umeshu@local>
+Date: Tue, 22 Dec 2026 22:48:00 +0800
+Subject: [PATCH] egl,dri,zink: allow EGL_OPENGL_API and dmabuf import on
+ Android without libdrm
+
+When Mesa is built for Android with -Dopengl=true and -Dgallium-drivers=zink
+without libdrm:
+1. _eglIsApiValid() in src/egl/main/eglcurrent.h rejected EGL_OPENGL_API
+   because of !DETECT_OS_ANDROID, causing eglBindAPI(EGL_OPENGL_API),
+   EGL_OPENGL_BIT configs, and desktop OpenGL context creation to fail.
+2. caps->dmabuf in zink_screen.c and screen->dmabuf_import in dri_screen.c
+   (plus has_dmabuf_import in egl_dri2.c) were gated on HAVE_LIBDRM,
+   causing dri2_from_dma_bufs() to fail when importing Android
+   ANativeWindowBuffer dma-buf fds into Zink.
+
+Honor HAVE_OPENGL in _eglIsApiValid() and enable DRM_PRIME_CAP_IMPORT /
+DRM_PRIME_CAP_EXPORT detection on Android using drm-uapi/drm.h without
+requiring libdrm.
+---
+ src/egl/drivers/dri2/egl_dri2.c        | 5 ++++-
+ src/egl/main/eglcurrent.h              | 3 +--
+ src/gallium/drivers/zink/zink_screen.c | 5 ++++-
+ src/gallium/frontends/dri/dri_screen.c | 5 ++++-
+ 4 files changed, 13 insertions(+), 5 deletions(-)
+
+diff --git a/src/egl/drivers/dri2/egl_dri2.c b/src/egl/drivers/dri2/egl_dri2.c
+index 2457219..4e79c5f 100644
+--- a/src/egl/drivers/dri2/egl_dri2.c
++++ b/src/egl/drivers/dri2/egl_dri2.c
+@@ -41,8 +41,11 @@
+ #ifdef HAVE_LIBDRM
+ #include <xf86drm.h>
+ #include "drm-uapi/drm_fourcc.h"
++#elif defined(__ANDROID__)
++#include "drm-uapi/drm.h"
++#include "drm-uapi/drm_fourcc.h"
+ #endif
+ #include <GL/gl.h>
+ #include "mesa_interface.h"
+ #include <sys/stat.h>
+ #include <sys/types.h>
+@@ -641,7 +644,7 @@ dri2_setup_screen(_EGLDisplay *disp)
+    struct pipe_screen *pscreen = screen->base.screen;
+    unsigned int api_mask = screen->api_mask;
+ 
+-#ifdef HAVE_LIBDRM
++#if defined(HAVE_LIBDRM) || defined(__ANDROID__)
+    unsigned caps = pscreen->caps.dmabuf;
+    dri2_dpy->has_dmabuf_import = (caps & DRM_PRIME_CAP_IMPORT) > 0;
+    dri2_dpy->has_dmabuf_export = (caps & DRM_PRIME_CAP_EXPORT) > 0;
+diff --git a/src/egl/main/eglcurrent.h b/src/egl/main/eglcurrent.h
+index 2f2d2ea..1f0d9ab 100644
+--- a/src/egl/main/eglcurrent.h
++++ b/src/egl/main/eglcurrent.h
+@@ -66,8 +66,7 @@ struct _egl_thread_info {
+ static inline EGLBoolean
+ _eglIsApiValid(EGLenum api)
+ {
+-#if HAVE_OPENGL && !DETECT_OS_ANDROID
+-   /* OpenGL is not a valid/supported API on Android */
++#if HAVE_OPENGL
+    if (api == EGL_OPENGL_API)
+       return true;
+ #endif
+diff --git a/src/gallium/drivers/zink/zink_screen.c b/src/gallium/drivers/zink/zink_screen.c
+index 95eb3c3..f298641 100644
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -60,6 +60,9 @@
+ #ifdef MAJOR_IN_SYSMACROS
+ #include <sys/sysmacros.h>
+ #endif
++#elif defined(__ANDROID__)
++#include "drm-uapi/drm.h"
++#include "drm-uapi/drm_fourcc.h"
+ #endif
+ 
+ static int num_screens = 0;
+@@ -1192,7 +1195,7 @@ init_shader_caps(struct zink_screen *screen)
+    }
+ 
+    caps->dmabuf =
+-#if defined(HAVE_LIBDRM) && (DETECT_OS_LINUX || DETECT_OS_BSD)
++#if (defined(HAVE_LIBDRM) || defined(__ANDROID__)) && (DETECT_OS_LINUX || DETECT_OS_BSD)
+       screen->info.have_KHR_external_memory_fd &&
+       screen->info.have_EXT_external_memory_dma_buf &&
+       screen->info.have_EXT_queue_family_foreign
+diff --git a/src/gallium/frontends/dri/dri_screen.c b/src/gallium/frontends/dri/dri_screen.c
+index 3e1099e..b83e49c 100644
+--- a/src/gallium/frontends/dri/dri_screen.c
++++ b/src/gallium/frontends/dri/dri_screen.c
+@@ -48,6 +48,9 @@
+ 
+ #ifdef HAVE_LIBDRM
+ #include <xf86drm.h>
++#elif defined(__ANDROID__)
++#include "drm-uapi/drm.h"
++#include "drm-uapi/drm_fourcc.h"
+ #endif
+ #define MSAA_VISUAL_MAX_SAMPLES 32
+ 
+@@ -641,7 +644,7 @@ dri_init_screen(struct dri_screen *screen,
+    screen->has_reset_status_query = pscreen->caps.device_reset_status_query;
+    screen->has_multibuffer = has_multibuffer;
+ 
+-#ifdef HAVE_LIBDRM
++#if defined(HAVE_LIBDRM) || defined(__ANDROID__)
+    unsigned dmabuf_caps = pscreen->caps.dmabuf;
+    if (dmabuf_caps & DRM_PRIME_CAP_IMPORT)
+       screen->dmabuf_import = true;
