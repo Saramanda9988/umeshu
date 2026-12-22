@@ -1673,6 +1673,14 @@ mod tests {
             Some("0")
         );
         assert_eq!(
+            p.env.get("mesa_glthread").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            p.env.get("TU_DEBUG").map(String::as_str),
+            Some("noubwc")
+        );
+        assert_eq!(
             p.env.get("MESA_SHADER_CACHE_DISABLE").map(String::as_str),
             Some("false")
         );

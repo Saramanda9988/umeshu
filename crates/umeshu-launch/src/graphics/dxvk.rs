@@ -104,7 +104,12 @@ pub(crate) fn plan_dxvk(
     let mut live_controls = LiveControlsPlan::default();
 
     if use_turnip {
-        apply_mesa_cache_and_turnip_debug(settings, &mut env, &mut prefix_env_paths);
+        apply_mesa_cache_and_turnip_debug(
+            settings,
+            "sysmem,noubwc",
+            &mut env,
+            &mut prefix_env_paths,
+        );
         live_controls = apply_live_fps_control(
             settings,
             &mut env,
@@ -241,6 +246,7 @@ pub(crate) fn resolve_turnip(
 /// 启用 Mesa 单文件着色器磁盘缓存并设置 Turnip `TU_DEBUG`。
 pub(crate) fn apply_mesa_cache_and_turnip_debug(
     settings: &GameSettings,
+    default_turnip_debug: &str,
     env: &mut BTreeMap<String, String>,
     prefix_env_paths: &mut BTreeMap<String, String>,
 ) {
@@ -271,8 +277,7 @@ pub(crate) fn apply_mesa_cache_and_turnip_debug(
             env.insert("TU_DEBUG".to_string(), custom.to_string());
         }
         None => {
-            // Adreno 7xx / Turnip 默认禁用 UBWC 并使用 sysmem，避免线性 AHB 场景切换黑格。
-            env.insert("TU_DEBUG".to_string(), "sysmem,noubwc".to_string());
+            env.insert("TU_DEBUG".to_string(), default_turnip_debug.to_string());
         }
     }
 }

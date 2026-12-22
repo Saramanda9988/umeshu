@@ -28,6 +28,7 @@ pub(crate) fn plan_opengl(
                 "zink".to_string(),
             );
             env.insert("LIBGL_ALWAYS_SOFTWARE".to_string(), "0".to_string());
+            env.insert("mesa_glthread".to_string(), "true".to_string());
             env.insert(
                 "MESA_SHADER_CACHE_DISABLE".to_string(),
                 "false".to_string(),
@@ -43,7 +44,14 @@ pub(crate) fn plan_opengl(
 
             use_turnip = resolve_turnip(settings.turnip, caps, &mut warnings);
             if use_turnip {
-                apply_mesa_cache_and_turnip_debug(settings, &mut env, &mut prefix_env_paths);
+                // OpenGL/Zink benefits substantially from Adreno GMEM tiling while
+                // keeping UBWC disabled for linear AHB swapchain compatibility.
+                apply_mesa_cache_and_turnip_debug(
+                    settings,
+                    "noubwc",
+                    &mut env,
+                    &mut prefix_env_paths,
+                );
             }
             live_controls = apply_live_fps_control(
                 settings,
