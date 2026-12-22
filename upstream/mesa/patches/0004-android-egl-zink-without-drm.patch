@@ -1,0 +1,92 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Umeshu Contributors <umeshu@local>
+Date: Tue, 22 Dec 2026 22:18:00 +0800
+Subject: [PATCH] egl/android,dri2: allow Zink EGL initialization without a DRM
+ device
+
+On Android devices with KGSL (/dev/kgsl-3d0) and no DRM render nodes
+(/dev/dri/renderD*), dri2_initialize_android() fails in droid_open_device()
+with "Failed to open any DRM device" even when Zink is requested via
+MESA_LOADER_DRIVER_OVERRIDE=zink (disp->Options.Zink).
+
+Allow dri2_initialize_android() to initialize a fd-less Zink DRI2 screen
+when disp->Options.Zink is set and no DRM device is available, wire
+pipe_loader_vk_probe_dri() as a HAVE_ZINK fallback in dri2_init_screen()
+for fd == -1, pass software=true to dri2_setup_device() when
+fd_render_gpu < 0, and request linear uncompressed AHB usage
+(SW_READ_OFTEN | SW_WRITE_RARELY) on fd-less Android Zink surfaces so
+Qualcomm Gralloc4 matches Turnip's linear dma-buf import.
+---
+ src/egl/drivers/dri2/platform_android.c | 25 +++++++++++++++++++++++--
+ src/gallium/frontends/dri/dri2.c        |  6 +++++-
+ 2 files changed, 28 insertions(+), 3 deletions(-)
+
+diff --git a/src/egl/drivers/dri2/platform_android.c b/src/egl/drivers/dri2/platform_android.c
+index 13a867b..79a1760 100644
+--- a/src/egl/drivers/dri2/platform_android.c
++++ b/src/egl/drivers/dri2/platform_android.c
+@@ -336,7 +336,11 @@ droid_create_surface(_EGLDisplay *disp, EGLint type, _EGLConfig *conf,
+          ((strcmp(dri2_dpy->driver_name, "kms_swrast") == 0) ||
+           (strcmp(dri2_dpy->driver_name, "swrast") == 0))
+             ? GRALLOC_USAGE_SW_READ_OFTEN | GRALLOC_USAGE_SW_WRITE_OFTEN
+-            : GRALLOC_USAGE_HW_RENDER;
++            : (strcmp(dri2_dpy->driver_name, "zink") == 0 &&
++               dri2_dpy->fd_render_gpu < 0)
++                 ? GRALLOC_USAGE_HW_RENDER | GRALLOC_USAGE_SW_READ_OFTEN |
++                      GRALLOC_USAGE_SW_WRITE_RARELY
++                 : GRALLOC_USAGE_HW_RENDER;
+ 
+       if (dri2_surf->base.ActiveRenderBuffer == EGL_SINGLE_BUFFER)
+          dri2_surf->gralloc_usage |= dri2_dpy->front_rendering_usage;
+@@ -1181,6 +1185,22 @@ dri2_initialize_android(_EGLDisplay *disp)
+    if (!force_pure_swrast)
+       device_opened = droid_open_device(disp, disp->Options.ForceSoftware);
+ 
++   if (!device_opened && !force_pure_swrast && disp->Options.Zink) {
++      dri2_dpy->driver_name = strdup("zink");
++      if (dri2_dpy->driver_name) {
++         dri2_dpy->loader_funcs = &droid_image_loader_funcs;
++         dri2_dpy->fd_render_gpu = -1;
++         dri2_detect_swrast_kopper(disp);
++
++         if (!dri2_create_screen(disp)) {
++            err = "DRI2: Failed to create zink screen";
++            goto cleanup;
++         }
++
++         device_opened = EGL_TRUE;
++      }
++   }
++
+    if ((!device_opened && disp->Options.ForceSoftware) ||
+        force_pure_swrast) {
+       dri2_dpy->driver_name = strdup("swrast");
+@@ -1204,7 +1224,8 @@ dri2_initialize_android(_EGLDisplay *disp)
+ 
+    dri2_dpy->fd_display_gpu = dri2_dpy->fd_render_gpu;
+ 
+-   if (!dri2_dpy->pure_swrast && !dri2_setup_device(disp, false)) {
++   if (!dri2_dpy->pure_swrast &&
++       !dri2_setup_device(disp, dri2_dpy->fd_render_gpu < 0)) {
+       err = "DRI2: failed to setup EGLDevice";
+       goto cleanup;
+    }
+diff --git a/src/gallium/frontends/dri/dri2.c b/src/gallium/frontends/dri/dri2.c
+index 8e317a4..3b96cb4 100644
+--- a/src/gallium/frontends/dri/dri2.c
++++ b/src/gallium/frontends/dri/dri2.c
+@@ -1646,9 +1646,13 @@ dri2_init_screen(struct dri_screen *screen, bool driver_name_is_inferred)
+    screen->can_share_buffer = true;
+ 
+ #ifdef HAVE_LIBDRM
+-   if (pipe_loader_drm_probe_fd(&screen->dev, screen->fd, false))
++   if (screen->fd != -1 && pipe_loader_drm_probe_fd(&screen->dev, screen->fd, false))
+       pscreen = pipe_loader_create_screen(screen->dev, driver_name_is_inferred);
+ #endif
++#ifdef HAVE_ZINK
++   if (!pscreen && screen->fd == -1 && pipe_loader_vk_probe_dri(&screen->dev))
++      pscreen = pipe_loader_create_screen(screen->dev, driver_name_is_inferred);
++#endif
+ 
+    return pscreen;
+ }

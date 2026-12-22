@@ -69,6 +69,7 @@ class ZinkAndroidConfigTest(unittest.TestCase):
         self.assertIn("0001-android-stub-static-hardware.patch", patch_names)
         self.assertIn("0002-zink-android-vulkan-library-env.patch", patch_names)
         self.assertIn("0003-meson-android-kgsl-zink-no-libdrm.patch", patch_names)
+        self.assertIn("0004-android-egl-zink-without-drm.patch", patch_names)
 
         checkout = upstream.UPSTREAM / "src" / "mesa"
         if (checkout / ".git").exists():
