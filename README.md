@@ -18,10 +18,51 @@ Umeshu is a Windows compatibility layer tuned for visual novels (galgames) and l
 ## How it works
 
 ```mermaid
-flowchart LR
-    M["Game manager"] -->|"detect / plan / overrides / hooks"| R["Umeshu runtime (Rust core + platform host)"]
-    R -->|"LaunchPlan"| W["Wine + FEX + DXVK / Zink / cnc-ddraw"]
-    W -->|"dirty regions / AHB swapchain"| V["Host game view"]
+flowchart TB
+    subgraph Managers["1. Game Managers"]
+        M1["LunaBox Mobile (Flutter plugin -> AAR)"]
+        M2["3rd-Party Android Managers (AIDL -> Plugin APK)"]
+        M3["Desktop Managers (Linux / macOS -> NDJSON)"]
+    end
+
+    subgraph Hosts["2. Platform Hosts & Lifecycle Hooks"]
+        AH["Android Host (platforms/android/umeshu) · Kotlin AAR, UmeshuHooks & host_jni"]
+        DH["Desktop Backend (umeshu-cli) · umeshu-backend & Host Wine"]
+    end
+
+    subgraph Core["3. Shared Rust Core (crates/)"]
+        P["umeshu-profile · Scan GameFacts & GameSettings"]
+        L["umeshu-launch · Build & Validate LaunchPlan + LaunchOverrides"]
+        H["umeshu-host · PrefixStore, Offline Registry, Template & Staging"]
+        P --> L --> H
+    end
+
+    subgraph Guest["4. Isolated Wine Game Process (No JVM)"]
+        W["Wine (upstream/wine) + FEX (WoW64 x86 / ARM64EC x64)"]
+        G2D["2D · GDI / cnc-ddraw (4-slot SHM dirty regions)"]
+        GD3D["D3D8-11 · DXVK / dxvk-native + vk_loader (Turnip / Vulkan)"]
+        GGL["OpenGL · umeshu-gl + Mesa Zink (Vulkan)"]
+        NAT["Native Acceleration · umeshu-sync, audio, midi, media & FFmpeg"]
+        W --> G2D
+        W --> GD3D
+        W --> GGL
+        W --- NAT
+    end
+
+    M1 --> AH
+    M2 --> AH
+    M3 --> DH
+
+    AH -->|"JNI / C ABI"| P
+    AH -->|"JNI / C ABI"| H
+    DH --> P
+    DH --> H
+
+    H -->|"Prepared Wine prefix + LaunchPlan"| W
+    AH <-->|"umeshu-protocol v2 socket (input, lifecycle, surface)"| W
+    G2D -->|"ANativeWindow"| AH
+    GD3D -->|"Linear AHB -> ASurfaceControl"| AH
+    GGL -->|"Linear AHB -> ASurfaceControl"| AH
 ```
 
 ## Repository layout
@@ -47,10 +88,6 @@ flowchart LR
 | `tools/` | Host verification, Android build, Wine pruning, prefix template and upstream source management scripts |
 | `upstream/` | `upstream/wine` Git submodule (Umeshu Wine fork) plus pinned upstream versions (`versions.toml`) and patches for Mesa, FFmpeg, DXVK and other components |
 | `docs/` | Architecture design, plugin integration guide, milestones and acceptance methods |
-
-## Plugin & Manager Integration
-
-LunaBox Mobile embeds the runtime AAR through the Flutter plugin in `bindings/flutter/umeshu`. Third-party Android managers discover and bind the standalone plugin APK. LunaBox Desktop runs `umeshu-backend` over NDJSON on Linux and macOS. See the [Plugin integration guide](docs/plugin-integration.md).
 
 ## Development
 
