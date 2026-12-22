@@ -771,6 +771,8 @@ def zink_android(args):
             "[properties]\n"
             "needs_exe_wrapper = true\n"
             f"pkg_config_libdir = {meson_quote(pc_dir)}\n\n"
+            "[built-in options]\n"
+            "cpp_link_args = ['-static-libstdc++', '-Wl,--exclude-libs,libc++_static.a', '-Wl,--exclude-libs,libc++abi.a']\n\n"
             "[host_machine]\n"
             "system = 'android'\n"
             "cpu_family = 'aarch64'\n"

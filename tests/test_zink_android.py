@@ -48,6 +48,7 @@ class ZinkAndroidConfigTest(unittest.TestCase):
             '"-Dexpat=disabled"',
             '"-Dxmlconfig=disabled"',
             '"-Dbuild-tests=false"',
+            "'-static-libstdc++'",
         )
         for flag in required_flags:
             with self.subTest(flag=flag):
