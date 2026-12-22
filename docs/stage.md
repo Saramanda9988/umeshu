@@ -7,19 +7,21 @@ Umeshu 首版目标是在 Android（骁龙与 Adreno）的单个 `SurfaceView` �
 | 位置 | 当前内容 | 职责 |
 | --- | --- | --- |
 | `crates/umeshu-profile` | PE 位数、7 类常见引擎、编码、代理 DLL、随包字体与光盘镜像识别，旧配置迁移 | 输出只读 `GameFacts` 与用户 `GameSettings`（均带 `schema_version`） |
-| `crates/umeshu-launch` | 跨平台启动规划器、校验器与 `SettingsSchema` | 合并 `GameFacts`、`GameSettings`、`DeviceCaps`，产出无分支可落地的 `LaunchPlan` |
+| `crates/umeshu-launch` | 跨平台启动规划器、声明式覆盖（`LaunchOverrides`）、校验器与 `SettingsSchema` | 合并 `GameFacts`、`GameSettings`、`DeviceCaps`，产出无分支可落地的 `LaunchPlan` |
 | `crates/umeshu-protocol` | v2 跨进程控制协议与同步维护的 C 头文件 | 定义握手、窗口几何、输入、生命周期、Surface 交付与确认消息 |
-| `crates/umeshu-host` | 宿主会话、等比/整数/拉伸视口与触控坐标、prefix 共享模块符号链接 | 供 Android JNI 复用视口计算与 prefix 共享模块链接 |
+| `crates/umeshu-host` | 宿主会话、视口与触控映射、`PrefixStore`、离线 Wine 注册表修补、prefix 模板/暂存操作与共享模块符号链接 | 通过 Rust 接口与 C ABI 同时供桌面端 `umeshu-cli` 与 Android JNI 复用 |
 | `crates/umeshu-cli` | 桌面后端可执行程序 `umeshu-backend`（CLI + NDJSON `serve`） | 供 Linux / macOS 游戏管理器探测环境、准备 prefix 与监管游戏进程 |
 | `crates/umeshu-audio` | 原生 DirectSound 混音、NEON 重采样与浮点归一化 | 通过 Wine Unix 侧提升 2D/视觉小说音频混音效率并消除爆音 |
 | `crates/umeshu-midi` | 基于 OxiSynth + `TimGM6mb.sf2` 的原生 MIDI 合成库 | 供 `wineaaudio`（winmm）与 `dmsynth`（DirectMusic）离线/低延迟合成 |
-| `crates/umeshu-media` | 原生 ARM64 视频解码（Android MediaCodec）与色彩空间转换 | 配合裁剪版 FFmpeg 供 `winedmo` / `winegstreamer` 播放游戏影片 |
+| `crates/umeshu-media` | 原生 ARM64 视频解码（`AMediaCodec` / 零拷贝 AHB）与色彩空间转换 | 配合裁剪版 FFmpeg 供 `winedmo` / `winegstreamer` 播放游戏影片 |
 | `crates/umeshu-sync` | 零堆分配跨进程 `memfd` + futex 用户态 `ntsync` | 供 `wineserver` 与 `ntdll.so` 在缺少 `/dev/ntsync` 时降低同步开销 |
-| `platforms/android/umeshu/` | 单一全量运行时 AAR（`io.umeshu:umeshu-runtime`）：Kotlin API、钩子、JNI、Vulkan WSI/Turnip、内置运行时包 | 提供 `UmeshuRuntime`、`UmeshuSurfaceView` 与 `UmeshuGameActivity` |
+| `crates/umeshu-gl` | 原生 ARM64 OpenGL（EGL / Mesa Zink）桥接、WGL 上下文状态机与帧率控制 | 供桌面 OpenGL 游戏在 Android 上直译至 Vulkan 呈现 |
+| `dxvk-native/` | 32 位 x86 COM 代理（`d3d8`–`d3d11` / `dxgi`）与 ARM64 原生 DXVK Unix 后端 | 降低 32 位 Direct3D 游戏转译开销并提供宿主模拟验证测试 |
+| `platforms/android/umeshu/` | 单一全量运行时 AAR（`io.umeshu:umeshu-runtime`）：瘦身 Kotlin API 壳、钩子、AIDL、分进程 C++（`cpp/{host,vk_loader,probe}`）与内置运行时包 | 提供 `UmeshuRuntime`、`UmeshuSurfaceView` 与 `UmeshuGameActivity` |
 | `apps/plugin-android/`、`apps/mobile/`、`bindings/flutter/umeshu/` | 独立 AIDL 插件 APK、Android 示例应用、Flutter 插件 | 分别服务第三方 Android 管理器、开发真机验收与 LunaBox 手机端 |
-| `upstream/`、`tests/`、`tools/` | `upstream/wine` 子模块、其余上游版本清单与补丁、x86/x64 PE 与 GDI 探针、验证与打包脚本 | 维护上游版本固定、Wine 裁剪、`verify.py` 宿主校验与 Release CI 打包 |
+| `upstream/`、`tests/`、`tools/` | `upstream/wine` 子模块、其余上游版本清单与补丁、x86/x64 PE/GDI/DXVK/MIDI 探针与 Python 单测、验证与打包脚本 | 维护上游版本固定、Wine 裁剪、`verify.py` 宿主校验与 Release CI 打包 |
 
-Cargo 工作区包含全部 9 个生产 crate。当前已完成原阶段 0（Bionic Wine + FEX 执行与跨进程 Surface 交付）、阶段 1A–1C 主干（`wineandroid.drv` 桥接、GDI 脏区、`cnc-ddraw`、DXVK + Turnip 线性 AHB 呈现与原生 `clock_nanosleep` 帧率控制、AAudio/MIDI/FFmpeg/`umeshu-sync` 接入）以及全量单包分发骨架；以下 5 个部分为首版剩余待补齐的基础功能与验收项。
+Cargo 工作区包含全部 10 个生产 crate。当前已完成原阶段 0（Bionic Wine + FEX 执行与跨进程 Surface 交付）、阶段 1A–1C 主干（`wineandroid.drv` 桥接、GDI 脏区、`cnc-ddraw`、DXVK / ARM64 原生 DXVK + Turnip 线性 AHB 呈现、`umeshu-gl` + Mesa Zink、原生 `clock_nanosleep` 帧率控制、AAudio/MIDI/FFmpeg/`umeshu-media`/`umeshu-sync` 接入）、Rust 核心下沉与 `platforms/android/` 目录整理以及全量单包分发骨架；以下 5 个部分为首版剩余待补齐的基础功能与验收项。
 
 ## 如何判断一次修改是否正确
 
