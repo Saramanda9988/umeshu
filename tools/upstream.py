@@ -5,12 +5,18 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import tomllib
 from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 UPSTREAM = ROOT / "upstream"
+FALLBACK_MIRRORS = {
+    "https://gitlab.freedesktop.org/mesa/mesa.git": (
+        "https://github.com/mirror/mesa.git",
+    ),
+}
 
 
 def load_versions():
@@ -18,10 +24,14 @@ def load_versions():
         return tomllib.load(manifest)
 
 
-def git(repo, *args, check=True):
+def git(repo, *args, check=True, timeout=None):
     # A status query must not rewrite the upstream index to refresh its timestamps.
-    result = subprocess.run(["git", "--no-optional-locks", "-C", repo, *args],
-                            capture_output=True, text=True, errors="replace")
+    try:
+        result = subprocess.run(["git", "--no-optional-locks", "-C", repo, *args],
+                                capture_output=True, text=True, errors="replace",
+                                timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"{repo.name}: git {args[0]} timed out after {timeout}s") from exc
     if check and result.returncode:
         raise RuntimeError(f"{repo.name}: git {args[0]}: {result.stderr.strip()}")
     return result
@@ -146,9 +156,42 @@ def table(rows):
             print(f"{row['name']}: {row['error']}")
 
 
-def checkout(repo, remote, rev):
+def fallback_remotes(remote):
+    return FALLBACK_MIRRORS.get(str(remote), ())
+
+
+def fetch_commit(repo, remote, rev, fallbacks=()):
+    remote_str = str(remote)
+    candidates = [remote_str, *fallbacks]
+    last_error = None
+    for index, candidate in enumerate(candidates):
+        is_http = candidate.startswith(("http://", "https://"))
+        has_more = index + 1 < len(candidates)
+        cmd = []
+        if is_http:
+            # Fail fast on stalled HTTP endpoints (e.g. freedesktop GitLab outages)
+            # so CI can immediately fall back to a mirror instead of hanging.
+            low_speed_time = "25" if has_more else "60"
+            cmd.extend(["-c", "http.lowSpeedLimit=1000", "-c", f"http.lowSpeedTime={low_speed_time}"])
+        cmd.extend(["fetch", "--no-tags", "--depth=1", candidate, rev])
+        timeout = 90 if (is_http and has_more) else None
+        try:
+            git(repo, *cmd, timeout=timeout)
+            return
+        except RuntimeError as exc:
+            last_error = exc
+            if has_more:
+                print(
+                    f"{repo.name}: fetch from {candidate} failed ({exc}); "
+                    f"falling back to {candidates[index + 1]}",
+                    file=sys.stderr,
+                )
+    raise last_error
+
+
+def checkout(repo, remote, rev, fallbacks=()):
     if git(repo, "cat-file", "-e", rev + "^{commit}", check=False).returncode:
-        git(repo, "fetch", "--no-tags", "--depth=1", remote, rev)
+        fetch_commit(repo, remote, rev, fallbacks=fallbacks)
     git(repo, "checkout", "--no-overwrite-ignore", "--detach", rev)
     if git(repo, "rev-parse", "HEAD").stdout.strip() != rev:
         raise RuntimeError(f"{repo.name}: checkout did not resolve to pinned commit {rev}")
@@ -164,7 +207,7 @@ def prepare_tree(destination, remote, rev, series=()):
         repo.mkdir()
         git(repo, "init", "--quiet")
         git(repo, "remote", "add", "origin", str(remote))
-        checkout(repo, "origin", rev)
+        checkout(repo, str(remote), rev, fallbacks=fallback_remotes(remote))
         for patch in series:
             git(repo, "apply", "--index", "--check", patch)
             git(repo, "apply", "--index", patch)
@@ -208,7 +251,7 @@ def fetch(name, component, apply_patches):
     elif row["state"] != "checkout" or row["dirty"]:
         raise RuntimeError(f"{name}: refusing to change dirty or invalid checkout {repo}")
     elif not row["matches_pin"]:
-        checkout(repo, component["url"], rev)
+        checkout(repo, component["url"], rev, fallbacks=fallback_remotes(component["url"]))
     row = inspect(name, component)
     if not row["matches_pin"] or row["dirty"]:
         raise RuntimeError(f"{name}: expected a clean checkout of {rev}")
