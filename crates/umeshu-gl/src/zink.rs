@@ -54,8 +54,10 @@ impl ZinkBackend {
     /// Attempt to dynamically open EGL and optional GL/glapi libraries without failing.
     #[must_use]
     pub fn probe() -> Option<Self> {
-        let egl_lib = try_dlopen_any(EGL_CANDIDATES)?;
-        let gl_lib = try_dlopen_any(GL_CANDIDATES).unwrap_or(ptr::null_mut());
+        let egl_candidates = egl_candidate_paths();
+        let egl_lib = try_dlopen_any(&egl_candidates)?;
+        let gl_candidates = gl_candidate_paths();
+        let gl_lib = try_dlopen_any(&gl_candidates).unwrap_or(ptr::null_mut());
 
         // SAFETY: `egl_lib` is a valid non-null handle from `dlopen`, and the symbol name is NUL-terminated.
         let egl_gpa_sym = unsafe { libc::dlsym(egl_lib, c"eglGetProcAddress".as_ptr()) };
@@ -146,9 +148,35 @@ impl ZinkBackend {
     }
 }
 
-fn try_dlopen_any(names: &[&str]) -> Option<*mut c_void> {
+fn candidate_paths_with_override(
+    override_val: Option<&str>,
+    defaults: &[&str],
+) -> Vec<String> {
+    let mut out = Vec::with_capacity(defaults.len() + 1);
+    if let Some(path) = override_val.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push(path.to_owned());
+    }
+    for name in defaults {
+        if !out.iter().any(|existing| existing == name) {
+            out.push((*name).to_owned());
+        }
+    }
+    out
+}
+
+fn egl_candidate_paths() -> Vec<String> {
+    let override_val = env::var("UMESHU_EGL_LIBRARY").ok();
+    candidate_paths_with_override(override_val.as_deref(), EGL_CANDIDATES)
+}
+
+fn gl_candidate_paths() -> Vec<String> {
+    let override_val = env::var("UMESHU_GL_DESKTOP_LIBRARY").ok();
+    candidate_paths_with_override(override_val.as_deref(), GL_CANDIDATES)
+}
+
+fn try_dlopen_any(names: &[String]) -> Option<*mut c_void> {
     for name in names {
-        let Ok(c_name) = CString::new(*name) else {
+        let Ok(c_name) = CString::new(name.as_str()) else {
             continue;
         };
         // SAFETY: `c_name` is a valid NUL-terminated string. `RTLD_NOW | RTLD_LOCAL`
@@ -168,4 +196,51 @@ fn detect_zink_configured() -> bool {
         .is_ok_and(|v| v.eq_ignore_ascii_case("zink"));
     let has_vk_loader = env::var_os("UMESHU_VULKAN_LIBRARY").is_some_and(|v| !v.is_empty());
     gallium_zink || loader_override_zink || has_vk_loader
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn egl_override_is_probed_before_defaults() {
+        let paths = candidate_paths_with_override(
+            Some("/data/app/io.umeshu/lib/arm64/libEGL_mesa.so"),
+            EGL_CANDIDATES,
+        );
+        assert_eq!(
+            paths[0],
+            "/data/app/io.umeshu/lib/arm64/libEGL_mesa.so"
+        );
+        assert_eq!(&paths[1..], EGL_CANDIDATES);
+    }
+
+    #[test]
+    fn empty_or_whitespace_override_falls_back_to_defaults() {
+        assert_eq!(
+            candidate_paths_with_override(None, EGL_CANDIDATES),
+            EGL_CANDIDATES
+        );
+        assert_eq!(
+            candidate_paths_with_override(Some(""), EGL_CANDIDATES),
+            EGL_CANDIDATES
+        );
+        assert_eq!(
+            candidate_paths_with_override(Some("   "), GL_CANDIDATES),
+            GL_CANDIDATES
+        );
+    }
+
+    #[test]
+    fn gl_desktop_override_is_probed_first_without_duplicates() {
+        let custom = candidate_paths_with_override(
+            Some("/data/app/io.umeshu/lib/arm64/libGL.so"),
+            GL_CANDIDATES,
+        );
+        assert_eq!(custom[0], "/data/app/io.umeshu/lib/arm64/libGL.so");
+        assert_eq!(&custom[1..], GL_CANDIDATES);
+
+        let dedup = candidate_paths_with_override(Some("libGL.so"), GL_CANDIDATES);
+        assert_eq!(dedup, GL_CANDIDATES);
+    }
 }

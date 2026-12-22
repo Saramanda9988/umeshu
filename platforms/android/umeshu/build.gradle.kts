@@ -34,14 +34,19 @@ android {
     buildFeatures { aidl = true }
 }
 
-// Bundle all-in-one native libraries (Rust + Wine Unix + Turnip) and compressed
-// runtime payload (Wine PE + FEX + DXVK + cnc-ddraw + MIDI) into the single AAR.
+// Bundle all-in-one native libraries (Rust + Wine Unix + Turnip + Mesa Zink) and
+// compressed runtime payload (Wine PE + FEX + DXVK + cnc-ddraw + MIDI) into the single AAR.
 val stagedRuntimeJniLibs = layout.buildDirectory.dir("generated/runtimeJniLibs")
 val stageRuntimeJniLibs by tasks.registering(Sync::class) {
     duplicatesStrategy = DuplicatesStrategy.EXCLUDE
     from("src/main/jniLibs")
     from(rootProject.file("../../target/turnip")) {
         include("libvulkan_freedreno.so")
+        into("arm64-v8a")
+    }
+    from(rootProject.file("../../target/zink")) {
+        include("*.so")
+        exclude("libEGL.so", "libGLESv2.so", "libGLESv1_CM.so", "libvulkan.so")
         into("arm64-v8a")
     }
     into(stagedRuntimeJniLibs)

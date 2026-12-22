@@ -35,8 +35,14 @@ internal class StagedRuntime(
     val umeshuMediaLib get() = File(nativeDir, "libumeshu_media.so").takeIf { it.isFile }
     val umeshuSyncLib get() = File(nativeDir, "libumeshu_sync.so").takeIf { it.isFile }
     val umeshuGlLib get() = File(nativeDir, "libumeshu_gl.so").takeIf { it.isFile }
-    val mesaZinkStaged get() = listOf("libEGL_mesa.so", "libgallium_dri.so", "zink_dri.so")
-        .any { File(nativeDir, it).isFile || File(turnipDir, it).isFile }
+    val mesaEglLib get() = listOf(nativeDir, turnipDir)
+        .firstNotNullOfOrNull { File(it, "libEGL_mesa.so").takeIf(File::isFile) }
+    val mesaGlDesktopLib get() = listOf(nativeDir, turnipDir)
+        .firstNotNullOfOrNull { File(it, "libGL.so").takeIf(File::isFile) }
+    val mesaGalliumDriLib get() = listOf(nativeDir, turnipDir).firstNotNullOfOrNull { dir ->
+        listOf("libgallium_dri.so", "zink_dri.so").map { File(dir, it) }.firstOrNull(File::isFile)
+    }
+    val mesaZinkStaged get() = mesaEglLib != null && mesaGalliumDriLib != null
 
     private fun driverPresent(name: String): Boolean = File(nativeDir, "libwine_$name.so").isFile ||
         wineDir.walkTopDown().onEnter { !Files.isSymbolicLink(it.toPath()) }.any { it.name == "$name.so" && it.isFile }

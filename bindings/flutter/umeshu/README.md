@@ -87,7 +87,7 @@ Future<String> play(String title, String gameDir) async {
 
 在启动前订阅 `Umeshu.instance.events`，通过事件的 `sessionId` 调用 `updateLiveSettings` 或 `stop`。订阅者可收到 `UmeshuLifecycleEvent`、`UmeshuFrameEvent` 和 `UmeshuExitEvent`。页面销毁时取消订阅。省略 `planJson` 时，游戏窗口会识别目录，并使用可选的 `settingsJson` 生成计划。要在启动时应用 `overridesJson`，应提供尚未应用这些修改的计划。
 
-组件安装与移除使用 AAR 标识符：`wine-pe`、`fex-wow64`、`fex-arm64ec`、`dxvk-x86`、`dxvk-x64`、`cnc-ddraw`、`turnip`、`midi-soundfont`。宿主可捕获 `UmeshuException`，根据 `code` 区分参数错误、文件缺失、会话结束、平台支持情况和内部错误。
+组件安装与移除使用 AAR 标识符：`wine-pe`、`fex-wow64`、`fex-arm64ec`、`dxvk-x86`、`dxvk-x86-native`、`dxvk-x64`、`cnc-ddraw`、`turnip`、`midi-soundfont`。宿主可捕获 `UmeshuException`，根据 `code` 区分参数错误、文件缺失、会话结束、平台支持情况和内部错误。
 
 ## 开发验证
 

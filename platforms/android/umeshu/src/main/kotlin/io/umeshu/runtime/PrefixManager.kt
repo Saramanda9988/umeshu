@@ -75,6 +75,9 @@ internal class PrefixManager(
 
             if (plan.env["UMESHU_GL_NATIVE"] == "1") {
                 runtime.umeshuGlLib?.let { put("UMESHU_GL_LIBRARY", it.path) }
+                runtime.mesaEglLib?.let { put("UMESHU_EGL_LIBRARY", it.path) }
+                runtime.mesaGlDesktopLib?.let { put("UMESHU_GL_DESKTOP_LIBRARY", it.path) }
+                runtime.mesaGalliumDriLib?.parentFile?.let { put("LIBGL_DRIVERS_PATH", it.path) }
             }
 
             for ((key, relPath) in plan.prefixEnvPaths) {

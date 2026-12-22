@@ -47,6 +47,28 @@ DXVK_PROBES = (
     "dxvk_probe_d3d9.exe",
     "dxvk_probe_d3d8.exe",
 )
+ZINK_ANDROID_REQUIRED_LIBS = (
+    "libEGL_mesa.so",
+    "libgallium_dri.so",
+)
+ZINK_ANDROID_OPTIONAL_LIBS = (
+    "libGLESv2_mesa.so",
+    "libGL.so",
+)
+ZINK_ANDROID_FORBIDDEN_LIBS = (
+    "libEGL.so",
+    "libGLESv2.so",
+    "libGLESv1_CM.so",
+    "libvulkan.so",
+)
+ZINK_ANDROID_FORBIDDEN_NEEDED = (
+    "libhardware.so",
+    "libcutils.so",
+    "libutils.so",
+    "libui.so",
+    "libdrm.so",
+    "libc++_shared.so",
+)
 WINE_BUILTIN_SIG = b"Wine builtin DLL" + b"\x00" * 16
 ASSETS = ROOT / "apps/mobile/src/main/assets/probes"
 REPORTS = "/sdcard/Android/data/io.umeshu.mobile/files/reports"
@@ -773,12 +795,17 @@ def zink_android(args):
                 "-Dandroid-libbacktrace=disabled",
                 "-Dandroid-libperfetto=disabled",
                 "-Dvulkan-drivers=",
+                "-Dfreedreno-kmds=kgsl",
                 "-Dgallium-drivers=zink",
+                "-Dgbm=disabled",
                 "-Dglx=disabled",
+                "-Dglvnd=disabled",
                 "-Dopengl=true",
                 "-Degl=enabled",
+                "-Degl-lib-suffix=_mesa",
                 "-Dgles1=disabled",
                 "-Dgles2=enabled",
+                "-Dgles-lib-suffix=_mesa",
                 "-Dllvm=disabled",
                 "-Dzstd=disabled",
                 "-Dexpat=disabled",
@@ -793,29 +820,74 @@ def zink_android(args):
         )
         subprocess.run([ninja, "-C", str(build_dir), "install"], check=True)
 
-        candidates = sorted(
-            p for p in install_dir.rglob("*.so")
-            if p.is_file() and p.name in (
-                "libEGL_mesa.so",
-                "libEGL.so",
-                "libGLESv2_mesa.so",
-                "libGLESv2.so",
-                "libGL.so",
-                "libgallium_dri.so",
-                "libglapi.so",
-                "zink_dri.so",
-            )
+        forbidden_found = sorted(
+            p.name for p in install_dir.rglob("*.so*")
+            if p.name in ZINK_ANDROID_FORBIDDEN_LIBS
         )
-        if not candidates:
-            # Fall back to staging every non-versioned shared library produced by Mesa.
-            candidates = sorted(p for p in (install_dir / "lib").rglob("*.so") if p.is_file() and not p.is_symlink())
-        if not candidates:
-            raise RuntimeError("Mesa Zink build did not produce any Android shared libraries")
+        if forbidden_found:
+            raise RuntimeError(
+                "Mesa Zink build produced forbidden Android system-shadowing libraries: "
+                + ", ".join(forbidden_found)
+            )
 
-        for so in candidates:
+        installed_sos = {
+            p.name: p
+            for p in sorted((install_dir / "lib").rglob("*.so"))
+            if p.is_file() and not p.is_symlink()
+        }
+        missing_required = [name for name in ZINK_ANDROID_REQUIRED_LIBS if name not in installed_sos]
+        if missing_required:
+            raise RuntimeError(
+                "Mesa Zink build is missing required libraries: "
+                + ", ".join(missing_required)
+                + f" (installed: {sorted(installed_sos)})"
+            )
+
+        def parse_dynamic_entries(path):
+            dyn = subprocess.run([str(readelf), "-d", str(path)], capture_output=True, text=True, check=True)
+            soname = None
+            needed = []
+            for line in dyn.stdout.splitlines():
+                if "(SONAME)" in line:
+                    match = re.search(r"\[([^\]]+)\]", line)
+                    if match:
+                        soname = match.group(1)
+                elif "(NEEDED)" in line:
+                    match = re.search(r"\[([^\]]+)\]", line)
+                    if match:
+                        needed.append(match.group(1))
+            return soname, needed
+
+        selected = {}
+        queue = [name for name in (*ZINK_ANDROID_REQUIRED_LIBS, *ZINK_ANDROID_OPTIONAL_LIBS) if name in installed_sos]
+        while queue:
+            name = queue.pop(0)
+            if name in selected:
+                continue
+            so = installed_sos[name]
+            selected[name] = so
+            _, needed = parse_dynamic_entries(so)
+            for dep in needed:
+                if dep in installed_sos and dep not in selected:
+                    queue.append(dep)
+
+        for name in sorted(selected):
+            if name in ZINK_ANDROID_FORBIDDEN_LIBS:
+                raise RuntimeError(f"Refusing to stage forbidden Android library {name}")
+            so = selected[name]
             hdr = subprocess.run([str(readelf), "-h", str(so)], capture_output=True, text=True, check=True)
             if "AArch64" not in hdr.stdout:
                 raise RuntimeError(f"{so.name} is not an AArch64 ELF binary")
+            soname, needed = parse_dynamic_entries(so)
+            print(f"{so.name}: SONAME={soname or '<none>'} NEEDED={needed}")
+            if soname and soname != so.name:
+                raise RuntimeError(f"{so.name} has mismatched SONAME {soname} (expected {so.name})")
+            bad_needed = [
+                dep for dep in needed
+                if dep in ZINK_ANDROID_FORBIDDEN_NEEDED or dep in ZINK_ANDROID_FORBIDDEN_LIBS
+            ]
+            if bad_needed:
+                raise RuntimeError(f"{so.name} links against forbidden Android libraries: {', '.join(bad_needed)}")
             stage_file(so, args.out_dir / so.name)
     return 0
 

@@ -63,7 +63,7 @@ def host(run):
         [
             sys.executable, "-m", "py_compile",
             "tools/build_android.py", "tools/upstream.py", "tools/wine_prune.py", "tools/verify.py",
-            "tests/test_wine_prune.py",
+            "tests/test_wine_prune.py", "tests/test_ffmpeg_codecs.py", "tests/test_zink_android.py",
             "dxvk-native/pe/stamp_wine_builtin.py",
         ],
     )

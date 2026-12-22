@@ -393,6 +393,64 @@ jobs:
           path: target/turnip/libvulkan_freedreno.so
           key: handoff-${{ github.run_id }}-turnip-arm64-${{ github.run_attempt }}
 
+  zink-arm64:
+    name: Build Mesa Zink OpenGL-on-Vulkan runtime (arm64-v8a)
+    needs: [prepare]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Mesa Zink runtime (arm64-v8a)
+        id: zink-cache
+        uses: actions/cache@v4
+        with:
+          path: target/zink
+          key: zink-v1-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.mesa_rev }}-${{ hashFiles('upstream/mesa/patches/**', 'tools/build_android.py') }}
+
+      - name: Install Mesa Zink build dependencies
+        if: steps.zink-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build pkg-config python3-pip python3-mako python3-yaml python3-packaging \
+            bison flex cmake
+          python3 -m pip install --user --break-system-packages 'meson>=1.5.0,<2.0'
+          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+          "${HOME}/.local/bin/meson" --version
+
+      - name: Install Android NDK ${{ env.ANDROID_NDK_VERSION }}
+        if: steps.zink-cache.outputs.cache-hit != 'true'
+        run: |
+          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          (yes || true) | "${SDKMANAGER}" --licenses >/dev/null || true
+          "${SDKMANAGER}" "ndk;${ANDROID_NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}" >> "${GITHUB_ENV}"
+
+      - name: Fetch pinned Mesa source and build Zink arm64-v8a runtime
+        if: steps.zink-cache.outputs.cache-hit != 'true'
+        run: |
+          python3 tools/upstream.py fetch --component mesa
+          python3 tools/upstream.py verify-pins
+          python3 tools/build_android.py zink-android --out-dir target/zink
+          ls -lh target/zink
+
+      - name: Verify Mesa Zink runtime (arm64-v8a)
+        run: |
+          test -s target/zink/libEGL_mesa.so
+          test -s target/zink/libgallium_dri.so
+          for forbidden in libEGL.so libGLESv2.so libGLESv1_CM.so libvulkan.so; do
+            if [ -e "target/zink/${forbidden}" ]; then
+              echo "::error::Forbidden system-shadowing library found in target/zink: ${forbidden}"
+              exit 1
+            fi
+          done
+
+      - name: Save Mesa Zink runtime (arm64-v8a) to run handoff cache
+        uses: actions/cache/save@v4
+        with:
+          path: target/zink
+          key: handoff-${{ github.run_id }}-zink-arm64-${{ github.run_attempt }}
+
   rust-host-arm64:
     name: Build umeshu-host (arm64-v8a)
     needs: [prepare]
@@ -917,8 +975,8 @@ jobs:
   android-packages:
     name: Build Android AARs, Maven repo, plugin APK and mobile APK (arm64-v8a)
     runs-on: ubuntu-24.04
-    needs: [prepare, pe-probes, dxvk-pe, dxvk-native-arm64, turnip-arm64, rust-host-arm64, fex-pe-arm64, wine-android-arm64, wine-prefix-template]
-    if: ${{ !failure() && !cancelled() && needs.prepare.result == 'success' && needs.pe-probes.result == 'success' && needs.dxvk-pe.result == 'success' && needs.dxvk-native-arm64.result == 'success' && needs.turnip-arm64.result == 'success' && needs.rust-host-arm64.result == 'success' && needs.wine-prefix-template.result == 'success' }}
+    needs: [prepare, pe-probes, dxvk-pe, dxvk-native-arm64, turnip-arm64, zink-arm64, rust-host-arm64, fex-pe-arm64, wine-android-arm64, wine-prefix-template]
+    if: ${{ !failure() && !cancelled() && needs.prepare.result == 'success' && needs.pe-probes.result == 'success' && needs.dxvk-pe.result == 'success' && needs.dxvk-native-arm64.result == 'success' && needs.turnip-arm64.result == 'success' && needs.zink-arm64.result == 'success' && needs.rust-host-arm64.result == 'success' && needs.wine-prefix-template.result == 'success' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -1016,6 +1074,28 @@ jobs:
           restore-keys: |
             handoff-${{ github.run_id }}-turnip-arm64-
           fail-on-cache-miss: true
+
+      - name: Restore Mesa Zink runtime (arm64-v8a) from run handoff cache
+        uses: actions/cache/restore@v4
+        with:
+          path: target/zink
+          key: handoff-${{ github.run_id }}-zink-arm64-${{ github.run_attempt }}
+          restore-keys: |
+            handoff-${{ github.run_id }}-zink-arm64-
+          fail-on-cache-miss: true
+
+      - name: Stage Mesa Zink libraries into the single runtime AAR
+        run: |
+          test -s target/zink/libEGL_mesa.so
+          test -s target/zink/libgallium_dri.so
+          for forbidden in libEGL.so libGLESv2.so libGLESv1_CM.so libvulkan.so; do
+            if [ -e "target/zink/${forbidden}" ]; then
+              echo "::error::Refusing to stage forbidden system-shadowing library: ${forbidden}"
+              exit 1
+            fi
+          done
+          mkdir -p platforms/android/umeshu/src/main/jniLibs/arm64-v8a
+          cp target/zink/*.so platforms/android/umeshu/src/main/jniLibs/arm64-v8a/
 
       - name: Restore native Rust libraries (arm64-v8a) from run handoff cache
         uses: actions/cache/restore@v4
@@ -1153,9 +1233,13 @@ jobs:
               "libumeshu_media.so", "libumeshu_sync.so", "libumeshu_gl.so",
               "libumeshu_android_jni.so",
               "libumeshu_vk_loader.so", "libvulkan_freedreno.so",
+              "libEGL_mesa.so", "libgallium_dri.so",
               "libdxvk_dxgi.so", "libdxvk_d3d11.so", "libdxvk_d3d10core.so",
               "libdxvk_d3d9.so", "libdxvk_d3d8.so", "libwine_dxvk_native.so",
           }
+          if Path("target/zink/libGLESv2_mesa.so").is_file():
+              native.add("libGLESv2_mesa.so")
+          forbidden_system_libs = {"libEGL.so", "libGLESv2.so", "libGLESv1_CM.so", "libvulkan.so"}
           wine = {file.name for file in jni_dir.glob("*.so") if file.name not in native}
           if wine:
               wine.update({
@@ -1228,10 +1312,16 @@ jobs:
                   entries = archive.namelist()
               (Path("target") / report).write_text("\n".join(entries) + "\n", encoding="utf-8")
               missing = (required_apk | extra).difference(entries)
+              forbidden_apk = {
+                  "lib/arm64-v8a/" + name for name in forbidden_system_libs
+              }.intersection(entries)
               other_abis = {e for e in entries if e.startswith("lib/") and e != "lib/"
                             and not e.startswith("lib/arm64-v8a/")}
-              if missing or other_abis:
-                  raise SystemExit(f"{apk}: missing {sorted(missing)}, unexpected ABI entries {sorted(other_abis)}")
+              if missing or forbidden_apk or other_abis:
+                  raise SystemExit(
+                      f"{apk}: missing {sorted(missing)}, forbidden {sorted(forbidden_apk)}, "
+                      f"unexpected ABI entries {sorted(other_abis)}"
+                  )
               if not (outputs / "release" / f"{app}-release-unsigned.apk").is_file():
                   raise SystemExit(f"Missing release APK for {app}")
 
@@ -1242,8 +1332,11 @@ jobs:
               with ZipFile(aar) as archive:
                   entries = set(archive.namelist())
               missing = required_aar.difference(entries)
-              if missing:
-                  raise SystemExit(f"{aar}: missing {sorted(missing)}")
+              forbidden_aar = {
+                  "jni/arm64-v8a/" + name for name in forbidden_system_libs
+              }.intersection(entries)
+              if missing or forbidden_aar:
+                  raise SystemExit(f"{aar}: missing {sorted(missing)}, forbidden {sorted(forbidden_aar)}")
 
           repo = Path("platforms/android/build/maven-repo/io/umeshu/umeshu-runtime")
           published = repo / version / f"umeshu-runtime-{version}.aar"
@@ -1418,7 +1511,7 @@ jobs:
               "",
               f"- **Channel**: {channel_label} (`{codename}`)",
               f"- **Version**: `{version}` (Tag: `{tag}`)",
-              f"- **Upstream**: Wine `{versions['wine']['version']}` · FEX `{versions['fex']['version']}` · DXVK `{versions['dxvk']['version']}` · cnc-ddraw `{versions['cnc-ddraw']['version']}` · Mesa Turnip `{versions['mesa']['version']}` · FFmpeg `{versions['ffmpeg']['version']}`",
+              f"- **Upstream**: Wine `{versions['wine']['version']}` · FEX `{versions['fex']['version']}` · DXVK `{versions['dxvk']['version']}` · cnc-ddraw `{versions['cnc-ddraw']['version']}` · Mesa Turnip / Zink `{versions['mesa']['version']}` · FFmpeg `{versions['ffmpeg']['version']}`",
               f"- **Embedded Android runtime components**: {', '.join(f'`{k}` ({v})' for k, v in sorted(bundle_comps.items())) or 'none'}",
               "",
               "### Deliverables",
@@ -1471,6 +1564,7 @@ jobs:
       - dxvk-pe
       - dxvk-native-arm64
       - turnip-arm64
+      - zink-arm64
       - rust-host-arm64
       - desktop-backend
       - fex-pe-arm64
