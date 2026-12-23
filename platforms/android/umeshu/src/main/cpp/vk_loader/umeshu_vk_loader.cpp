@@ -29,6 +29,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "umeshu_hwvulkan.h"
 #include "umeshu_socket.h"
 
 namespace {
@@ -94,63 +95,6 @@ static_assert(offsetof(UmeshuNativeWindowBuffer, usage) == 104, "ANativeWindowBu
 static_assert(sizeof(UmeshuNativeWindowBuffer) == 168, "ANativeWindowBuffer 64-bit size");
 #endif
 
-// AOSP Android Vulkan HAL ABI (hardware/hardware.h & hardware/hwvulkan.h).
-// Mesa built with -Dplatforms=android exports only the HAL_MODULE_INFO_SYM ("HMI")
-// symbol via vulkan-android.sym rather than vk_icdGetInstanceProcAddr.
-struct UmeshuHwDevice;
-struct UmeshuHwModule;
-
-struct UmeshuHwModuleMethods {
-    int (*open)(const UmeshuHwModule *module, const char *id, UmeshuHwDevice **device);
-};
-
-struct UmeshuHwModule {
-    uint32_t tag;
-    uint16_t module_api_version;
-    uint16_t hal_api_version;
-    const char *id;
-    const char *name;
-    const char *author;
-    UmeshuHwModuleMethods *methods;
-    void *dso;
-#if defined(__LP64__)
-    uint64_t reserved[32 - 7];
-#else
-    uint32_t reserved[32 - 7];
-#endif
-};
-
-struct UmeshuHwDevice {
-    uint32_t tag;
-    uint32_t version;
-    UmeshuHwModule *module;
-#if defined(__LP64__)
-    uint64_t reserved[12];
-#else
-    uint32_t reserved[12];
-#endif
-    int (*close)(UmeshuHwDevice *device);
-};
-
-struct UmeshuHwVulkanModule {
-    UmeshuHwModule common;
-};
-
-struct UmeshuHwVulkanDevice {
-    UmeshuHwDevice common;
-    PFN_vkEnumerateInstanceExtensionProperties EnumerateInstanceExtensionProperties;
-    PFN_vkCreateInstance CreateInstance;
-    PFN_vkGetInstanceProcAddr GetInstanceProcAddr;
-};
-
-#if defined(__LP64__)
-static_assert(offsetof(UmeshuHwModule, methods) == 32, "hw_module_t::methods 64-bit offset");
-static_assert(sizeof(UmeshuHwModule) == 248, "hw_module_t 64-bit size");
-static_assert(sizeof(UmeshuHwDevice) == 120, "hw_device_t 64-bit size");
-static_assert(offsetof(UmeshuHwVulkanDevice, GetInstanceProcAddr) == 136,
-              "hwvulkan_device_t::GetInstanceProcAddr 64-bit offset");
-#endif
-
 // AOSP / Mesa VK_ANDROID_native_buffer ABI (spec version 11).
 constexpr const char *kAndroidNativeBufferExt = "VK_ANDROID_native_buffer";
 // External video AHardwareBuffer sampling extensions & entry points (must pass through untouched).
@@ -200,9 +144,12 @@ using PFN_vk_icdNegotiateLoaderICDInterfaceVersion = VkResult (VKAPI_PTR *)(uint
 // ANativeWindow query / perform opcodes matching system/window.h and umeshu_bridge.c.
 constexpr int kNwQueryWidth = 0;
 constexpr int kNwQueryHeight = 1;
+constexpr int kNwQueryFormat = 2;
 constexpr int kNwQueryMinUndequeuedBuffers = 3;
 constexpr int kNwQueryDefaultWidth = 6;
 constexpr int kNwQueryDefaultHeight = 7;
+constexpr int kNwQueryConsumerUsageBits = 10;
+constexpr int kNwQueryIsValid = 17;
 constexpr int kNwQueryMaxBufferCount = 21;
 
 constexpr int kNwPerformSetUsage = 0;
@@ -378,6 +325,7 @@ using PFN_AHardwareBuffer_to_ANativeWindowBuffer =
 using PFN_AHardwareBuffer_getNativeHandle =
     const UmeshuNativeHandle *(*)(const AHardwareBuffer *buffer);
 
+std::once_flag g_nativewindow_once;
 std::once_flag g_icd_once;
 void *g_icd_handle = nullptr;
 UmeshuHwVulkanDevice *g_hal_device = nullptr;
@@ -426,8 +374,8 @@ uint32_t query_physical_device_external_ahb_exts(InstanceState *inst, VkPhysical
     return flags;
 }
 
-void init_icd() {
-    std::call_once(g_icd_once, []() {
+void init_nativewindow_symbols() {
+    std::call_once(g_nativewindow_once, []() {
         if (void *nw = dlopen("libnativewindow.so", RTLD_NOW | RTLD_LOCAL)) {
             g_anb_get_ahb = reinterpret_cast<PFN_ANativeWindowBuffer_getHardwareBuffer>(
                 dlsym(nw, "ANativeWindowBuffer_getHardwareBuffer"));
@@ -444,7 +392,12 @@ void init_icd() {
                     dlsym(nw, "_ZN7android38AHardwareBuffer_to_ANativeWindowBufferEPK15AHardwareBuffer"));
             }
         }
+    });
+}
 
+void init_icd() {
+    init_nativewindow_symbols();
+    std::call_once(g_icd_once, []() {
         const char *env_path = std::getenv("UMESHU_VULKAN_DRIVER");
         const char *path = (env_path && env_path[0]) ? env_path : "libvulkan_freedreno.so";
         g_icd_handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
@@ -1921,6 +1874,7 @@ struct UmeshuSocketNativeWindow {
 
     bool ensureSlotsLocked() {
         if (!slots_dirty && !slots.empty()) return true;
+        init_nativewindow_symbols();
         if (!g_ahb_get_native_handle && !g_ahb_to_anb) {
             __android_log_print(ANDROID_LOG_ERROR, kLogTag,
                                 "Neither AHardwareBuffer_getNativeHandle nor AHardwareBuffer_to_ANativeWindowBuffer available in libnativewindow.so");
@@ -2054,7 +2008,16 @@ int sock_win_query(const UmeshuNativeWindow *win, int what, int *value) {
     case kNwQueryDefaultHeight:
         *value = static_cast<int>(w->height);
         return 0;
+    case kNwQueryFormat:
+        *value = w->hal_format;
+        return 0;
     case kNwQueryMinUndequeuedBuffers:
+        *value = 1;
+        return 0;
+    case kNwQueryConsumerUsageBits:
+        *value = static_cast<int>(w->usage & 0xffffffffULL);
+        return 0;
+    case kNwQueryIsValid:
         *value = 1;
         return 0;
     case kNwQueryMaxBufferCount:
@@ -2246,7 +2209,9 @@ int32_t umeshu_dxvk_create_vulkan_surface(
     void *pfn_vk_get_instance_proc_addr,
     void *vk_instance,
     uint64_t *out_vk_surface) {
-    init_icd();
+    // Only resolve libnativewindow.so AHB helpers here; never call init_icd()
+    // so system Vulkan (libvulkan.so) does not attempt to dlopen Turnip.
+    init_nativewindow_symbols();
     if (!out_vk_surface || !vk_instance) return static_cast<int32_t>(VK_ERROR_INITIALIZATION_FAILED);
     *out_vk_surface = 0;
 
@@ -2258,7 +2223,13 @@ int32_t umeshu_dxvk_create_vulkan_surface(
             gipa(instance, "vkCreateAndroidSurfaceKHR"));
     }
     if (!create_surface) {
-        create_surface = shim_vkCreateAndroidSurfaceKHR;
+        if (find_instance(instance) != nullptr) {
+            create_surface = shim_vkCreateAndroidSurfaceKHR;
+        } else {
+            __android_log_print(ANDROID_LOG_ERROR, kLogTag,
+                                "vkCreateAndroidSurfaceKHR missing for external VkInstance");
+            return static_cast<int32_t>(VK_ERROR_EXTENSION_NOT_PRESENT);
+        }
     }
 
     UmeshuSocketNativeWindow *win = create_socket_native_window(hwnd, width, height);
