@@ -1,0 +1,31 @@
+{
+  "$schema": "https://nitro.margelo.com/nitro.schema.json",
+  "cxxNamespace": [
+    "umeshu"
+  ],
+  "ios": {
+    "iosModuleName": "Umeshu"
+  },
+  "android": {
+    "androidNamespace": [
+      "umeshu"
+    ],
+    "androidCxxLibName": "Umeshu"
+  },
+  "autolinking": {
+    "UmeshuHost": {
+      "ios": {
+        "language": "swift",
+        "implementationClassName": "HybridUmeshuHost"
+      },
+      "android": {
+        "language": "kotlin",
+        "implementationClassName": "HybridUmeshuHost"
+      }
+    }
+  },
+  "ignorePaths": [
+    "**/node_modules",
+    "**/lib"
+  ]
+}

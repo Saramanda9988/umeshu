@@ -1,0 +1,57 @@
+{
+  "name": "react-native-umeshu",
+  "version": "0.1.0",
+  "description": "React Native Nitro Module binding for the Umeshu Windows game runtime on Android.",
+  "main": "lib/index.js",
+  "module": "lib/index.js",
+  "types": "lib/index.d.ts",
+  "react-native": "src/index.ts",
+  "source": "src/index.ts",
+  "files": [
+    "src",
+    "lib",
+    "nitrogen",
+    "android/build.gradle",
+    "android/gradle.properties",
+    "android/fix-prefab.gradle",
+    "android/CMakeLists.txt",
+    "android/src",
+    "ios/**/*.h",
+    "ios/**/*.m",
+    "ios/**/*.mm",
+    "ios/**/*.cpp",
+    "ios/**/*.swift",
+    "react-native.config.js",
+    "nitro.json",
+    "Umeshu.podspec",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "specs": "nitrogen --logLevel=\"info\"",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json",
+    "test": "tsc -p tsconfig.test.json && node --test .test-dist/__tests__/umeshu.test.js",
+    "clean": "rm -rf android/build lib .test-dist tsconfig.tsbuildinfo"
+  },
+  "keywords": [
+    "react-native",
+    "nitro",
+    "nitro-modules",
+    "umeshu",
+    "wine",
+    "android"
+  ],
+  "license": "AGPL-3.0",
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "nitrogen": "^0.37.2",
+    "react-native-nitro-modules": "^0.37.2",
+    "typescript": "^5.8.3"
+  },
+  "peerDependencies": {
+    "react": "*",
+    "react-native": ">=0.76.0",
+    "react-native-nitro-modules": "^0.37.0"
+  }
+}

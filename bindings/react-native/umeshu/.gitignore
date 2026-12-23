@@ -1,0 +1,9 @@
+node_modules/
+lib/
+.test-dist/
+android/build/
+android/.cxx/
+android/.gradle/
+*.tsbuildinfo
+package-lock.json
+pnpm-lock.yaml
