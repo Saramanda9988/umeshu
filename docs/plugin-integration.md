@@ -116,6 +116,10 @@ fun updateDisplay(handle: GameHandle) =
 
 **Flutter 应用。** `bindings/flutter/umeshu` 提供 Dart 包 `umeshu`，Android 端调用上述单一全量 AAR，iOS 端的所有方法报告 `unsupported`。宿主应用的 Android 配置与本节相同。插件在附加到 Flutter 引擎时以 `UmeshuRuntimeConfig.forRoot` 配置运行时，根目录默认为 `filesDir/umeshu`，可由应用的 `io.umeshu.flutter.RUNTIME_ROOT` 元数据修改。`Umeshu.instance.launch` 以 `startActivityForResult` 打开 AAR 中的 `UmeshuGameActivity`，游戏结束后返回会话结果。`events` 流提供生命周期、帧统计和退出事件。插件从 `mavenLocal()` 或环境变量 `UMESHU_MAVEN_REPO` 指定的目录解析 `io.umeshu:umeshu-runtime`。用法与生成代码的方法见该目录的 README。
 
+**React Native 应用（Nitro Modules）。** `bindings/react-native/umeshu` 提供基于 `react-native-nitro-modules` 与 `nitrogen` 的包 `react-native-umeshu`，API 与错误码同 Flutter 绑定保持一致。Android 端通过 `HybridUmeshuHost` 调用单一全量 AAR 并打开 `UmeshuGameActivity`，运行时根目录默认 `filesDir/umeshu`（可通过 `io.umeshu.rn.RUNTIME_ROOT` 元数据覆盖），通过 `addEventListener` 订阅会话事件；iOS 端保留相同 TypeScript 接口并报告 `unsupported`。依赖与生成步骤见 `bindings/react-native/umeshu/README.md`（使用 `pnpm` 管理）。
+
+**Go / MyGo 应用。** `bindings/mygo/umeshu` 提供零 CGO、零外部 Go 依赖的 Go 模块（同时适配 [`egoist/mygo`](https://github.com/egoist/mygo) 桌面与移动端）：桌面端（Linux / macOS）通过常驻 `umeshu-backend serve` NDJSON RPC 与 `prepare` / `launch` 子进程监管会话；Android 端随包携带 `mygo-plugin.json` 与 `android/UmeshuPlugin.kt`（通过 `mygo.Native(umeshu.PluginID)` 接入 `io.umeshu:umeshu-runtime` AAR）；MyGo Web 前端可通过 `mygo.Bind(umeshu.NewService(client))` 或 `mygo.Use(mygo.Plugin{Name: umeshu.PluginID, Service: ...})` 配合 `bindings/mygo/umeshu/js`（`@umeshu/mygo`）调用。详情见 `bindings/mygo/umeshu/README.md`。
+
 ## 2. Android 独立插件 APK 接入（第三方多后端游戏管理器）
 
 安装 `:plugin-android` 生成的 `io.umeshu.plugin`。调试 APK 可用于开发，发行用的 `plugin-android-release-unsigned.apk` 须先签名。管理器在自己的清单中声明服务查询，使包可见性过滤允许它发现兼容后端。

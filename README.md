@@ -84,6 +84,8 @@ flowchart TB
 | `apps/plugin-android/` | Self-contained Android backend APK `:plugin-android` (`io.umeshu.plugin`) for third-party game managers |
 | `apps/mobile/` | Android sample app `:mobile` (`io.umeshu.mobile`), the first consumer of the runtime API |
 | `bindings/flutter/umeshu/` | Flutter plugin `umeshu` that calls the runtime AAR and launches the shared game Activity; iOS reports unsupported |
+| `bindings/react-native/umeshu/` | React Native Nitro Module `react-native-umeshu` (`react-native-nitro-modules` + Nitrogen) wrapping the Android runtime AAR; iOS reports unsupported |
+| `bindings/mygo/umeshu/` | Zero-CGO Go & [MyGo](https://github.com/egoist/mygo) binding covering desktop `umeshu-backend` NDJSON supervision, MyGo mobile Android plugin (`mygo-plugin.json`), and MyGo web frontend IPC (`@umeshu/mygo`) |
 | `tests/` | x86/x64 PE console probes, Win32 GDI & DXVK probes, MIDI probe and Python verification unit tests |
 | `tools/` | Host verification, Android build, Wine pruning, prefix template and upstream source management scripts |
 | `upstream/` | `upstream/wine` Git submodule (Umeshu Wine fork) plus pinned upstream versions (`versions.toml`) and patches for Mesa, FFmpeg, DXVK and other components |
