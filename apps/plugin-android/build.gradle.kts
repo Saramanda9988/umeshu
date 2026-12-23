@@ -22,7 +22,7 @@ android {
         ndk { abiFilters += "arm64-v8a" }
     }
     packaging { jniLibs { useLegacyPackaging = true } }
-    androidResources { noCompress += "zip" }
+    androidResources { noCompress += "zst" }
 }
 
 dependencies {

@@ -7,6 +7,7 @@
 准备 Python 3.11 或更高版本、JDK 17、Android SDK Platform 35、Build Tools 34.0.0、Platform Tools、NDK 27.2.12479018 和 CMake 3.22.1。设置 `ANDROID_HOME` 指向 SDK。Rust 需要 `aarch64-linux-android` 目标，`tests/pe-probe/` 中的探针需要支持 i686 与 x86_64 的 MinGW-w64 或 llvm-mingw。从仓库根目录运行以下命令。
 
 ```sh
+python3 tools/upstream.py fetch --component zstd
 python3 tools/build_android.py check-env
 python3 tools/build_android.py pe-probes --out-dir target/pe-probe
 python3 tools/build_android.py rust-android
@@ -19,7 +20,9 @@ Gradle 将 `target/pe-probe/` 中的 `pe_probe_x86.exe` 和 `pe_probe_x64.exe` �
 
 ## 准备全量运行时单包（Wine、FEX、DXVK、Turnip）
 
-运行 x86 和 x64 游戏及探针需要面向 Bionic 构建的 ARM64 Wine 与 FEX 翻译模块。GitHub Actions 的 `Release (Sea / Umi)` 工作流（`.github/workflows/release.yml`）会将所有原生 `.so`（Rust、Wine Unix 加载器/wineserver/Unix 库、FreeType、FFmpeg、Turnip）暂存到 `platforms/android/umeshu/src/main/jniLibs/arm64-v8a/`，并调用 `python3 tools/build_android.py runtime-bundle` 将 Wine PE、FEX（`libwow64fex.dll`、`libarm64ecfex.dll`）、DXVK、cnc-ddraw 和 MIDI 音色库打包为单一归档 `assets/runtime/umeshu-runtime-bundle.zip` 嵌入 `:umeshu` AAR 与 APK 中。
+打包运行时需要 `zstd` 命令。发布构建使用 [versions.toml](../../upstream/versions.toml) 指定的版本。首次从旧版 ZIP 迁移时，请重新运行 `runtime-bundle` 打包步骤，确保清单和 `.zip.zst` 文件来自同一次构建。Android 宿主的 JNI 库包含解码器，使用 AAR 的应用无需另行安装解码库。
+
+运行 x86 和 x64 游戏及探针需要面向 Bionic 构建的 ARM64 Wine 与 FEX 翻译模块。GitHub Actions 的 `Release (Sea / Umi)` 工作流（`.github/workflows/release.yml`）会将所有原生 `.so`（Rust、Wine Unix 加载器/wineserver/Unix 库、FreeType、FFmpeg、Turnip）暂存到 `platforms/android/umeshu/src/main/jniLibs/arm64-v8a/`，并调用 `python3 tools/build_android.py runtime-bundle` 将 Wine PE、FEX（`libwow64fex.dll`、`libarm64ecfex.dll`）、DXVK、cnc-ddraw 和 MIDI 音色库打包为单一归档 `assets/runtime/umeshu-runtime-bundle.zip.zst` 嵌入 `:umeshu` AAR 与 APK 中。
 
 应用首次查询后端就绪状态或启动游戏时，`RuntimeComponentManager.ensureBundledRuntimeInstalled()` 会自动按版本戳一次性解压该内置归档至私有目录（`wine/`、`fex/`、`runtime/`），实现开箱即用，无需手动组装组件。
 

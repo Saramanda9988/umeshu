@@ -11,6 +11,7 @@ import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.COPY_ATTRIBUTES
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
+import java.security.DigestInputStream
 import java.security.MessageDigest
 import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
@@ -239,7 +240,7 @@ class RuntimeComponentManager(
     }
 
     /**
-     * Extracts the all-in-one runtime payload packaged in AAR/APK assets (`assets/runtime/umeshu-runtime-bundle.zip`)
+     * Extracts the all-in-one runtime payload packaged in AAR/APK assets (`assets/runtime/umeshu-runtime-bundle.zip.zst`)
      * into writable runtime directories on first use or after an app/AAR upgrade.
      * Returns `true` if extraction ran, `false` if already up to date or no bundle is embedded.
      */
@@ -248,6 +249,7 @@ class RuntimeComponentManager(
         if (isBundledRuntimeCurrent(manifest)) return@runCatching false
         withWriterLock {
             if (isBundledRuntimeCurrent(manifest)) return@withWriterLock false
+            require(manifest.getInt("schema_version") == 2) { "Unsupported runtime bundle format" }
             val bundleVersion = manifest.optNullableString("bundle_version")
             val expectedSha = manifest.getString("sha256")
             val components = manifest.optJSONObject("components") ?: JSONObject()
@@ -260,8 +262,10 @@ class RuntimeComponentManager(
                 val fexFiles = mutableListOf<String>()
                 val runtimeFiles = mutableListOf<String>()
 
-                context.assets.open(BUNDLED_ARCHIVE_ASSET).buffered().use { raw ->
-                    ZipInputStream(raw).use { zis ->
+                val digest = MessageDigest.getInstance("SHA-256")
+                context.assets.open(BUNDLED_ARCHIVE_ASSET).use { raw ->
+                    val decoded = BundleInputStream(DigestInputStream(raw, digest))
+                    ZipInputStream(decoded).use { zis ->
                         while (true) {
                             val entry = zis.nextEntry ?: break
                             val clean = entry.name.removePrefix("./").removeSuffix("/")
@@ -285,8 +289,11 @@ class RuntimeComponentManager(
                                 bucketList.add(relPath)
                             }
                         }
+                        decoded.finish()
                     }
                 }
+                val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+                require(actualSha.equals(expectedSha, ignoreCase = true)) { "Runtime bundle SHA-256 mismatch" }
 
                 if (wineFiles.isNotEmpty()) {
                     val wineRoot = writableRoot(WINE_PE)
@@ -657,7 +664,7 @@ class RuntimeComponentManager(
     private companion object {
         val componentLock = Any()
         val reservedRuntimeDirs = setOf("midi", "dxvk", "probes")
-        const val BUNDLED_ARCHIVE_ASSET = "runtime/umeshu-runtime-bundle.zip"
+        const val BUNDLED_ARCHIVE_ASSET = "runtime/umeshu-runtime-bundle.zip.zst"
         const val BUNDLED_MANIFEST_ASSET = "runtime/umeshu-runtime-bundle.json"
         const val BUNDLE_STAMP_FILE = ".umeshu-bundle-stamp.json"
     }

@@ -1194,6 +1194,12 @@ jobs:
       - name: Fetch verified MIDI bank and license
         run: python3 tools/upstream.py fetch --component timgm6mb
 
+      - name: Prepare pinned Zstandard compressor and Android decoder
+        run: |
+          python3 tools/upstream.py fetch --component zstd
+          make -C upstream/src/zstd/programs -j2 zstd
+          echo "$PWD/upstream/src/zstd/programs" >> "$GITHUB_PATH"
+
       - name: Assemble embedded all-in-one runtime bundle
         run: |
           WINE_TAR=""
@@ -1210,6 +1216,18 @@ jobs:
             ARGS+=(--prefix-template target/prefix-template/prefix-template.tar.xz)
           fi
           python3 "${ARGS[@]}"
+
+      - name: Test the streaming decoder with valid and damaged runtime bundles
+        run: |
+          out=target/bundle-test
+          src=platforms/android/umeshu/src/main
+          mkdir -p "$out"
+          cc -shared -fPIC -O2 -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" \
+            -Iupstream/src/zstd/lib upstream/src/zstd/build/single_file_libs/zstddeclib-in.c \
+            "$src/cpp/host/bundle_jni.c" -o "$out/libumeshu_android_jni.so"
+          javac -d "$out" "$src/java/io/umeshu/runtime/BundleInputStream.java" tests/runtime-bundle/BundleStreamTest.java
+          java -Djava.library.path="$out" -cp "$out" io.umeshu.runtime.BundleStreamTest \
+            target/runtime-bundle/umeshu-runtime-bundle.zip.zst
 
       - name: Build all-in-one runtime AAR, plugin APKs and mobile APKs
         working-directory: platforms/android
@@ -1235,10 +1253,13 @@ jobs:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           python3 - <<'PY'
+          import hashlib
           import json
           import os
+          import subprocess
+          import tempfile
           from pathlib import Path
-          from zipfile import ZipFile
+          from zipfile import ZIP_STORED, ZipFile
 
           version = os.environ["RELEASE_VERSION"]
           jni_dir = Path("platforms/android/umeshu/src/main/jniLibs/arm64-v8a")
@@ -1263,8 +1284,11 @@ jobs:
                   "libwine_winedmo.so", "libwine_winegstreamer.so",
                   "libavutil.so", "libavcodec.so", "libavformat.so",
               })
+          bundle = Path("target/runtime-bundle/umeshu-runtime-bundle.zip.zst")
+          asset = f"assets/runtime/{bundle.name}"
           required_assets = {
-              "assets/runtime/umeshu-runtime-bundle.zip",
+              asset,
+              "assets/licenses/zstd-LICENSE.txt",
               "assets/runtime/umeshu-runtime-bundle.json",
           }
           required_apk = {"lib/arm64-v8a/" + name for name in native | wine} | required_assets
@@ -1272,8 +1296,25 @@ jobs:
 
           bundle_manifest = json.loads(Path("target/runtime-bundle/umeshu-runtime-bundle.json").read_text(encoding="utf-8"))
           bundle_comps = bundle_manifest["components"]
-          with ZipFile("target/runtime-bundle/umeshu-runtime-bundle.zip") as bz:
-              b_entries = set(bz.namelist())
+          if bundle_manifest["schema_version"] != 2 or bundle_manifest["size_bytes"] != bundle.stat().st_size:
+              raise SystemExit("Unexpected runtime bundle manifest")
+          with tempfile.TemporaryFile() as decoded:
+              subprocess.run(["zstd", "-qdc", bundle], check=True, stdout=decoded)
+              with ZipFile(decoded) as bz:
+                  b_entries = set(bz.namelist())
+
+          def verify_bundle(archive):
+              if json.loads(archive.read("assets/runtime/umeshu-runtime-bundle.json")) != bundle_manifest:
+                  raise SystemExit(f"{archive.filename}: stale runtime manifest")
+              if asset.removesuffix(".zst") in archive.namelist():
+                  raise SystemExit(f"{archive.filename}: duplicate legacy bundle")
+              if str(archive.filename).endswith(".apk") and archive.getinfo(asset).compress_type != ZIP_STORED:
+                  raise SystemExit(f"{archive.filename}: runtime bundle compressed twice")
+              with archive.open(asset) as stream:
+                  digest = hashlib.file_digest(stream, "sha256").hexdigest()
+              if digest != bundle_manifest["sha256"]:
+                  raise SystemExit(f"{archive.filename}: runtime bundle SHA-256 mismatch")
+
           expected_bundle = {
               "runtime/ddraw.dll",
               "runtime/midi/TimGM6mb.sf2",
@@ -1306,7 +1347,7 @@ jobs:
               expected_bundle.add("fex/libarm64ecfex.dll")
           missing_bundle = expected_bundle.difference(b_entries)
           if missing_bundle:
-              raise SystemExit(f"umeshu-runtime-bundle.zip missing {sorted(missing_bundle)}")
+              raise SystemExit(f"umeshu-runtime-bundle.zip.zst missing {sorted(missing_bundle)}")
 
           mobile_probes = {f"assets/probes/{probe}_{arch}.exe"
                            for probe in ("pe_probe", "gdi_probe") for arch in ("x86", "x64")}
@@ -1323,6 +1364,7 @@ jobs:
               outputs = Path("apps") / app / "build/outputs/apk"
               apk = outputs / "debug" / f"{app}-debug.apk"
               with ZipFile(apk) as archive:
+                  verify_bundle(archive)
                   entries = archive.namelist()
               (Path("target") / report).write_text("\n".join(entries) + "\n", encoding="utf-8")
               missing = (required_apk | extra).difference(entries)
@@ -1336,14 +1378,15 @@ jobs:
                       f"{apk}: missing {sorted(missing)}, forbidden {sorted(forbidden_apk)}, "
                       f"unexpected ABI entries {sorted(other_abis)}"
                   )
-              if not (outputs / "release" / f"{app}-release-unsigned.apk").is_file():
-                  raise SystemExit(f"Missing release APK for {app}")
+              with ZipFile(outputs / "release" / f"{app}-release-unsigned.apk") as archive:
+                  verify_bundle(archive)
 
           for variant in ("debug", "release"):
               aar = Path(f"platforms/android/umeshu/build/outputs/aar/umeshu-{variant}.aar")
               if not aar.is_file():
                   raise SystemExit(f"Missing {aar}")
               with ZipFile(aar) as archive:
+                  verify_bundle(archive)
                   entries = set(archive.namelist())
               missing = required_aar.difference(entries)
               forbidden_aar = {

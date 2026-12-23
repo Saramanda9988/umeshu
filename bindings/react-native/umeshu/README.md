@@ -24,7 +24,7 @@ android {
         }
     }
     aaptOptions {
-        noCompress "zip"
+        noCompress "zst"
     }
 }
 ```

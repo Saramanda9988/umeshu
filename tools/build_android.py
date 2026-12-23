@@ -13,7 +13,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
+from zipfile import ZipFile, ZipInfo
 
 import upstream
 from verify import check_pe
@@ -172,7 +172,7 @@ def check_env(args):
     record("Android NDK r26+", version >= (26,), f"{ndk} ({revision})" if ndk else "set ANDROID_NDK_HOME or install SDK ndk")
     linker = ndk_linker(ndk)
     record(NDK_CC, linker, linker or "NDK host prebuilt missing")
-    for name in ("cmake", "ninja"):
+    for name in ("cmake", "ninja", "zstd"):
         executable(name, "--version")
     executable("java", "-version")
     wrapper = ROOT / "platforms/android/gradlew"
@@ -1247,7 +1247,7 @@ def runtime_bundle(args):
     versions = upstream.load_versions()
     out_dir = args.out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    archive_path = out_dir / "umeshu-runtime-bundle.zip"
+    archive_path = out_dir / "umeshu-runtime-bundle.zip.zst"
     manifest_path = out_dir / "umeshu-runtime-bundle.json"
 
     components = {}
@@ -1255,14 +1255,15 @@ def runtime_bundle(args):
 
     def add_bytes(zf, arcname, data, bucket):
         info = ZipInfo(arcname, date_time=(2026, 1, 1, 0, 0, 0))
-        info.compress_type = ZIP_DEFLATED
-        zf.writestr(info, data, compress_type=ZIP_DEFLATED, compresslevel=9)
+        zf.writestr(info, data)
         raw_total, count = stats.get(bucket, (0, 0))
         stats[bucket] = (raw_total + len(data), count + 1)
 
     with tempfile.TemporaryDirectory(dir=out_dir) as scratch:
-        staged_zip = Path(scratch) / archive_path.name
-        with ZipFile(staged_zip, "w", compression=ZIP_DEFLATED, compresslevel=9) as zf:
+        # Keep local sizes and CRCs in the ZIP headers for Android ZipInputStream.
+        # One Zstandard frame can reuse data across related Wine DLLs.
+        staged_zip = Path(scratch) / "bundle.zip"
+        with ZipFile(staged_zip, "w") as zf:
             if args.wine_tar and args.wine_tar.is_file():
                 with tarfile.open(args.wine_tar, "r:*") as tf:
                     members = sorted(
@@ -1356,25 +1357,27 @@ def runtime_bundle(args):
         if not components:
             raise RuntimeError("No runtime components found to package into runtime bundle")
 
-        digest = hashlib.sha256()
-        with staged_zip.open("rb") as fh:
-            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-                digest.update(chunk)
-        zip_sha256 = digest.hexdigest()
-        zip_size = staged_zip.stat().st_size
-        staged_zip.replace(archive_path)
+        staged = Path(scratch) / archive_path.name
+        subprocess.run(
+            ["zstd", "-q", "-19", "--single-thread", "--check", "-o", str(staged), str(staged_zip)],
+            check=True,
+        )
+        with staged.open("rb") as fh:
+            sha256 = hashlib.file_digest(fh, "sha256").hexdigest()
+        archive_size = staged.stat().st_size
+        staged.replace(archive_path)
 
     manifest = {
-        "schema_version": 1,
+        "schema_version": 2,
         "bundle_version": args.version,
-        "sha256": zip_sha256,
-        "size_bytes": zip_size,
+        "sha256": sha256,
+        "size_bytes": archive_size,
         "components": components,
     }
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
     raw_total = sum(v[0] for v in stats.values())
-    print(f"Bundle: {archive_path} ({zip_size / (1024 * 1024):.2f} MiB compressed, {raw_total / (1024 * 1024):.2f} MiB raw)")
+    print(f"Bundle: {archive_path} ({archive_size / (1024 * 1024):.2f} MiB compressed, {raw_total / (1024 * 1024):.2f} MiB raw)")
     for comp_id, (raw_bytes, count) in sorted(stats.items()):
         print(f"  {comp_id:16s}  {count:4d} file(s)  {raw_bytes / (1024 * 1024):6.2f} MiB raw")
     print(f"Manifest: {manifest_path}")

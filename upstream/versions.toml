@@ -81,3 +81,10 @@ notice_url = "https://raw.githubusercontent.com/arbruijn/TimGM6mb/7a5b35d47baf5b
 notice_sha256 = "78a5fd45b3c6ecb568ed7ea1aaa36bc9a6c6e034bd2364790232706a89a57d6f"
 license = "GPL-2.0-only"
 role = "Compact General MIDI sound bank for winmm and DirectMusic (TimGM6mb)"
+
+[zstd]
+url = "https://github.com/facebook/zstd.git"
+version = "v1.5.7"
+rev = "f8745da6ff1ad1e7bab384bd1f9d742439278e99"
+license = "BSD-3-Clause"
+role = "Android 宿主安装内置运行时所用的 Zstandard 流式解码器"

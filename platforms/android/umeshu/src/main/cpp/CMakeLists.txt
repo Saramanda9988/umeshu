@@ -10,9 +10,18 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(crates "${CMAKE_CURRENT_SOURCE_DIR}/../../../../../../crates")
 include_directories("${crates}/umeshu-protocol/include")
 
-add_library(umeshu_android_jni SHARED host/host_jni.cpp)
+# Compile only the upstream decoder into the host library, never the game process.
+set(zstd "${CMAKE_CURRENT_SOURCE_DIR}/../../../../../../upstream/src/zstd")
+if(NOT EXISTS "${zstd}/lib/zstd.h")
+    message(FATAL_ERROR "Run python3 tools/upstream.py fetch --component zstd from the repository root")
+endif()
+add_library(umeshu_zstd STATIC "${zstd}/build/single_file_libs/zstddeclib-in.c")
+target_include_directories(umeshu_zstd PUBLIC "${zstd}/lib")
+target_compile_options(umeshu_zstd PRIVATE -Os -fvisibility=hidden -ffunction-sections -fdata-sections)
+
+add_library(umeshu_android_jni SHARED host/host_jni.cpp host/bundle_jni.c)
 target_include_directories(umeshu_android_jni PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/host")
-target_link_libraries(umeshu_android_jni PRIVATE android binder_ndk log dl)
+target_link_libraries(umeshu_android_jni PRIVATE android binder_ndk log dl umeshu_zstd)
 set(host_prebuilt "${CMAKE_CURRENT_SOURCE_DIR}/../jniLibs/${ANDROID_ABI}/libumeshu_host.so")
 if(EXISTS "${host_prebuilt}")
     # Rust cdylibs may omit DT_SONAME. Link by basename for Android's runtime loader.

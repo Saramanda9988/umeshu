@@ -15,7 +15,7 @@ and uses this script to:
    (synchronized with `crates/umeshu-host/src/wine_registry.rs`), strip CI host user artifacts
    and duplicate PE/NLS/WinMD binaries, and pack a deterministic `.tar.xz`.
 3. `verify`: validate the resulting template archive before bundling it into
-   `umeshu-runtime-bundle.zip`.
+   `umeshu-runtime-bundle.zip.zst`.
 """
 
 from __future__ import annotations

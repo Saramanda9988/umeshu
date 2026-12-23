@@ -27,8 +27,8 @@ android {
         }
     }
     androidResources {
-        // The embedded runtime bundle ZIP is already DEFLATE-9 compressed.
-        noCompress += "zip"
+        // Stream the compressed runtime from the APK without a second compression layer.
+        noCompress += "zst"
     }
     publishing { singleVariant("release") { withSourcesJar() } }
     buildFeatures { aidl = true }
@@ -56,8 +56,12 @@ android.sourceSets["main"].jniLibs.setSrcDirs(listOf(stagedRuntimeJniLibs))
 val stagedRuntimeAssets = layout.buildDirectory.dir("generated/runtimeAssets")
 val stageRuntimeAssets by tasks.registering(Sync::class) {
     into(stagedRuntimeAssets)
+    from(rootProject.file("../../upstream/src/zstd/LICENSE")) {
+        rename { "zstd-LICENSE.txt" }
+        into("licenses")
+    }
     from(rootProject.file("../../target/runtime-bundle")) {
-        include("umeshu-runtime-bundle.zip", "umeshu-runtime-bundle.json")
+        include("umeshu-runtime-bundle.zip.zst", "umeshu-runtime-bundle.json")
         into("runtime")
     }
 }

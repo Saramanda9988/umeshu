@@ -10,7 +10,7 @@
 
 Android CI 将单一全量运行时模块归入 `umeshu-aar-arm64-v8a`（对应唯一 Maven 产物 `io.umeshu:umeshu-runtime`），将自包含独立插件和移动示例分别归入 `umeshu-plugin-apk-arm64-v8a` 和 `umeshu-mobile-arm64-v8a`。GitHub Release 同时发布 `umeshu-maven-repo-<tag>.tar.gz`、`umeshu-runtime-<tag>.aar`、独立插件与示例 APK、桌面端 `umeshu-desktop-linux-x86_64-*.tar.gz` / `umeshu-desktop-macos-arm64-*.tar.gz` 以及 `SHA256SUMS.txt`；两个 APK 归档各带一份包内容清单，供管理器核对组件。
 
-**Android 开箱即用的单包结构。** 系统对可写目录中的本机可执行文件施加执行限制。单一 AAR（`io.umeshu:umeshu-runtime`）在 `jni/arm64-v8a/` 中内置 6 个 Rust 原生库（`libumeshu_host.so`、`libumeshu_audio.so`、`libumeshu_midi.so`、`libumeshu_media.so`、`libumeshu_sync.so`、`libumeshu_gl.so`）、JNI（`libumeshu_android_jni.so`）、`libumeshu_vk_loader.so`、Turnip（`libvulkan_freedreno.so`）、ARM64 原生 DXVK（`libdxvk_*.so`、`libwine_dxvk_native.so`）以及 Wine 的 `libwine_unix.so`、`libwineserver.so`、`libwine_*.so`、FreeType 与裁剪版 FFmpeg，随 APK 安装到 `applicationInfo.nativeLibraryDir`。同时在 `assets/runtime/` 中内置 `umeshu-runtime-bundle.zip` 与 `umeshu-runtime-bundle.json`（含 Wine PE、FEX x86/x64、DXVK x32/x32-native/x64、cnc-ddraw 和 `TimGM6mb.sf2` MIDI 音色库）。首次调用 `backendInfo()`、`deviceCaps()` 或启动游戏时，运行时自动按版本戳将内嵌归档原子解压到 `wineDir`、`fexDir` 和 `runtimeDir`，宿主管理器无需自行下载或拼装组件；如需替换单个组件（例如自定义 Turnip 驱动或音色库），仍可通过 `rt.components` 覆盖安装。
+**Android 开箱即用的单包结构。** 系统对可写目录中的本机可执行文件施加执行限制。单一 AAR（`io.umeshu:umeshu-runtime`）在 `jni/arm64-v8a/` 中内置 6 个 Rust 原生库（`libumeshu_host.so`、`libumeshu_audio.so`、`libumeshu_midi.so`、`libumeshu_media.so`、`libumeshu_sync.so`、`libumeshu_gl.so`）、JNI（`libumeshu_android_jni.so`）、`libumeshu_vk_loader.so`、Turnip（`libvulkan_freedreno.so`）、ARM64 原生 DXVK（`libdxvk_*.so`、`libwine_dxvk_native.so`）以及 Wine 的 `libwine_unix.so`、`libwineserver.so`、`libwine_*.so`、FreeType 与裁剪版 FFmpeg，随 APK 安装到 `applicationInfo.nativeLibraryDir`。同时在 `assets/runtime/` 中内置 `umeshu-runtime-bundle.zip.zst` 与 `umeshu-runtime-bundle.json`（含 Wine PE、FEX x86/x64、DXVK x32/x32-native/x64、cnc-ddraw 和 `TimGM6mb.sf2` MIDI 音色库）。首次调用 `backendInfo()`、`deviceCaps()` 或启动游戏时，运行时自动按版本戳将内嵌归档原子解压到 `wineDir`、`fexDir` 和 `runtimeDir`，宿主管理器无需自行下载或拼装组件；如需替换单个组件（例如自定义 Turnip 驱动或音色库），仍可通过 `rt.components` 覆盖安装。
 
 ## 1. Android AAR 嵌入接入（LunaBox 手机端）
 
@@ -43,7 +43,7 @@ android {
         ndk { abiFilters += "arm64-v8a" }
     }
     packaging { jniLibs { useLegacyPackaging = true } }
-    androidResources { noCompress += "zip" }
+    androidResources { noCompress += "zst" }
 }
 ```
 
