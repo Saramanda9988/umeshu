@@ -1,0 +1,14 @@
+{
+  "mobile": {
+    "id": "umeshu",
+    "ios": {
+      "sources": ["ios/*.swift"],
+      "class": "UmeshuPlugin"
+    },
+    "android": {
+      "sources": ["android/*.kt"],
+      "class": "UmeshuPlugin",
+      "dependencies": ["io.umeshu:umeshu-runtime:0.1.0"]
+    }
+  }
+}
