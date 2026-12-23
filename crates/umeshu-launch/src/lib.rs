@@ -1672,13 +1672,10 @@ mod tests {
             p.env.get("LIBGL_ALWAYS_SOFTWARE").map(String::as_str),
             Some("0")
         );
-        assert_eq!(
-            p.env.get("mesa_glthread").map(String::as_str),
-            Some("true")
-        );
+        assert!(!p.env.contains_key("mesa_glthread"));
         assert_eq!(
             p.env.get("TU_DEBUG").map(String::as_str),
-            Some("noubwc")
+            Some("sysmem,noubwc")
         );
         assert_eq!(
             p.env.get("MESA_SHADER_CACHE_DISABLE").map(String::as_str),
