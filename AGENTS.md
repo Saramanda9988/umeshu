@@ -7,6 +7,7 @@
 - MUST 上游源码管理规则：Wine 在独立 fork（`https://github.com/Saramanda9988/wine`，分支 `umeshu-11.0`）中维护并通过 git submodule 固定在 `upstream/wine`（裁剪模块通过 `configure` 开关进行，不直接删除上游源码目录）；FEX、DXVK、cnc-ddraw、Mesa、FreeType、FFmpeg 不修改上游源码本身，改动以补丁形式放在 `upstream/<名称>/patches/`，并在 `upstream/versions.toml` 中固定版本。
 - MUST 运行在游戏进程内的代码（`umeshu-sync`、`umeshu_vk_loader`、Wine 驱动）不安装信号处理器、不引入带运行时的依赖；`umeshu-sync` 不分配内存。
 - MUST 跨进程消息只在 `umeshu-protocol` 中定义，不兼容的改动递增 `PROTOCOL_VERSION`。
+- MUST 提交信息格式：使用 `<操作>(<模块>): 具体信息` 模板（操作如 `feat` / `fix` / `perf` / `refactor` / `ci` / `docs` / `chore` / `test`；多模块用逗号分隔，例如 `fix(launch): ...`、`chore(wine): ...`、`docs(agents): ...`），不要省略操作类型直接写 `模块: ...`。
 - SHOULD 新增依赖前说明理由；与 Android 无关的逻辑（如 `umeshu-profile`）保持可在桌面上测试。
 
 平台目标为 Android、Linux 和 macOS。Android 面向高通骁龙与 Adreno GPU 的 ARM64 设备，按系统与驱动能力选择后端，首批跨品牌验证骁龙 8 Gen 2 和 8 Gen 3。桌面适配按宿主架构分别验证。
