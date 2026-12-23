@@ -1766,4 +1766,121 @@ mod tests {
             .unwrap();
         assert!(gfx_field.options.iter().any(|o| o.value == "opengl"));
     }
+
+    #[test]
+    fn resolve_turnip_auto_uses_probe_results_and_falls_back_on_mali() {
+        let dxvk_facts = base_facts(
+            EngineKind::UnityIl2Cpp,
+            ExecutableArch::X64,
+            GraphicsPath::DxvkVulkan,
+        );
+        let gl_facts = base_facts(
+            EngineKind::GenericWindows,
+            ExecutableArch::X64,
+            GraphicsPath::OpenGlVulkan,
+        );
+
+        // 1. MediaTek / Mali device with bundled Turnip staged, but kgsl inaccessible
+        //    and Turnip probe failed -> auto must select system Vulkan cleanly.
+        let mut mali_caps = android_caps();
+        mali_caps.soc_model = "MT6989".to_string();
+        mali_caps.gpu = "Mali-G720-Immortalis MC12".to_string();
+        mali_caps.kgsl_accessible = false;
+        mali_caps.turnip_vulkan = None;
+        mali_caps.system_vulkan = Some(VulkanCaps {
+            device_name: "Mali-G720-Immortalis MC12".to_string(),
+            api_version: 0x0040_3000,
+            driver_version: 1,
+            shader_int64: true,
+            external_memory_ahb: true,
+        });
+
+        let mali_dxvk = plan(&dxvk_facts, &GameSettings::default(), &mali_caps).unwrap();
+        assert!(!mali_dxvk.use_turnip);
+        assert!(!mali_dxvk.env.contains_key("TU_DEBUG"));
+        assert!(mali_dxvk.warnings.is_empty(), "{:?}", mali_dxvk.warnings);
+
+        let mali_gl = plan(&gl_facts, &GameSettings::default(), &mali_caps).unwrap();
+        assert!(!mali_gl.use_turnip);
+        assert!(!mali_gl.env.contains_key("TU_DEBUG"));
+        assert!(mali_gl.warnings.is_empty(), "{:?}", mali_gl.warnings);
+
+        // 2. Adreno device with kgsl accessible, but Turnip probe failed (e.g. unsupported GPU)
+        //    -> auto must still fall back to usable system Vulkan.
+        let mut unsupported_adreno = android_caps();
+        unsupported_adreno.gpu = "Adreno (TM) 830".to_string();
+        unsupported_adreno.kgsl_accessible = true;
+        unsupported_adreno.turnip_vulkan = None;
+        let p_adreno_fallback =
+            plan(&dxvk_facts, &GameSettings::default(), &unsupported_adreno).unwrap();
+        assert!(!p_adreno_fallback.use_turnip);
+        assert!(
+            p_adreno_fallback.warnings.is_empty(),
+            "{:?}",
+            p_adreno_fallback.warnings
+        );
+
+        // 3. Mali device with only Vulkan 1.1 system driver:
+        //    - OpenGL/Zink (min 1.1) falls back cleanly with no warning.
+        //    - DXVK (min 1.3) falls back to system Vulkan and emits a clear warning.
+        let mut mali_vk11 = mali_caps.clone();
+        mali_vk11.system_vulkan = Some(VulkanCaps {
+            device_name: "Mali-G57 MC2".to_string(),
+            api_version: 0x0040_1000,
+            driver_version: 1,
+            shader_int64: false,
+            external_memory_ahb: true,
+        });
+        let p_mali_vk11_gl = plan(&gl_facts, &GameSettings::default(), &mali_vk11).unwrap();
+        assert!(!p_mali_vk11_gl.use_turnip);
+        assert!(
+            p_mali_vk11_gl.warnings.is_empty(),
+            "{:?}",
+            p_mali_vk11_gl.warnings
+        );
+        let p_mali_vk11_dxvk = plan(&dxvk_facts, &GameSettings::default(), &mali_vk11).unwrap();
+        assert!(!p_mali_vk11_dxvk.use_turnip);
+        assert!(
+            p_mali_vk11_dxvk
+                .warnings
+                .iter()
+                .any(|w| w.contains("below backend requirements")),
+            "{:?}",
+            p_mali_vk11_dxvk.warnings
+        );
+
+        // 4. Both Turnip and system Vulkan probes failed -> false + clear warning.
+        let mut no_vk = mali_caps.clone();
+        no_vk.system_vulkan = None;
+        let p_no_vk = plan(&dxvk_facts, &GameSettings::default(), &no_vk).unwrap();
+        assert!(!p_no_vk.use_turnip);
+        assert!(
+            p_no_vk
+                .warnings
+                .iter()
+                .any(|w| w.contains("Neither bundled Turnip nor system Vulkan is usable")),
+            "{:?}",
+            p_no_vk.warnings
+        );
+
+        // 5. Explicit turnip=on on Mali warns that kgsl is inaccessible (not just "not staged").
+        let p_mali_forced = plan(
+            &dxvk_facts,
+            &GameSettings {
+                turnip: TriState::On,
+                ..GameSettings::default()
+            },
+            &mali_caps,
+        )
+        .unwrap();
+        assert!(p_mali_forced.use_turnip);
+        assert!(
+            p_mali_forced
+                .warnings
+                .iter()
+                .any(|w| w.contains("/dev/kgsl-3d0")),
+            "{:?}",
+            p_mali_forced.warnings
+        );
+    }
 }

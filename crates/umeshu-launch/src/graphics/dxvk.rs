@@ -3,10 +3,13 @@
 use super::{GraphicsPlanOutput, effective_fps_cap};
 use crate::{
     DeviceCaps, HostArch, LiveControlsPlan, Platform, StageFile, StageMode, SurfaceBackendKind,
-    WriteFile,
+    VulkanCaps, WriteFile,
 };
 use std::collections::BTreeMap;
 use umeshu_profile::{ExecutableArch, GameSettings, TriState};
+
+pub(crate) const VK_API_VERSION_1_1: u32 = (1 << 22) | (1 << 12);
+pub(crate) const VK_API_VERSION_1_3: u32 = (1 << 22) | (3 << 12);
 
 const DXVK_CORE_DLLS: &[&str] = &["d3d9.dll", "d3d11.dll", "dxgi.dll"];
 const DXVK_NATIVE_REQUIRED_DLLS: &[&str] = &["dxgi.dll", "d3d11.dll"];
@@ -99,8 +102,8 @@ pub(crate) fn plan_dxvk(
         overwrite: true,
     });
 
-    // Turnip 选择逻辑（仅 Android 平台生效）
-    let use_turnip = resolve_turnip(settings.turnip, caps, &mut warnings);
+    // Turnip 选择逻辑（仅 Android 平台生效；DXVK 要求 Vulkan 1.3）
+    let use_turnip = resolve_turnip(settings.turnip, caps, VK_API_VERSION_1_3, &mut warnings);
     let mut live_controls = LiveControlsPlan::default();
 
     if use_turnip {
@@ -213,9 +216,14 @@ fn stage_dxvk_set(
     }
 }
 
+fn vulkan_caps_meets(vk: &VulkanCaps, min_api_version: u32) -> bool {
+    !vk.device_name.trim().is_empty() && vk.api_version >= min_api_version
+}
+
 pub(crate) fn resolve_turnip(
     pref: TriState,
     caps: &DeviceCaps,
+    min_api_version: u32,
     warnings: &mut Vec<String>,
 ) -> bool {
     if caps.platform != Platform::Android {
@@ -225,21 +233,95 @@ pub(crate) fn resolve_turnip(
         return false;
     }
 
-    let turnip_ready = caps.available_components.turnip
+    let turnip_staged = caps.available_components.turnip
         && caps.available_components.wine_vulkan
         && caps.available_components.vk_loader;
+    let turnip_probed_any = caps
+        .turnip_vulkan
+        .as_ref()
+        .is_some_and(|vk| vulkan_caps_meets(vk, VK_API_VERSION_1_1));
+    let turnip_meets = caps
+        .turnip_vulkan
+        .as_ref()
+        .is_some_and(|vk| vulkan_caps_meets(vk, min_api_version));
+    let system_probed_any = caps
+        .system_vulkan
+        .as_ref()
+        .is_some_and(|vk| vulkan_caps_meets(vk, VK_API_VERSION_1_1));
+    let system_meets = caps
+        .system_vulkan
+        .as_ref()
+        .is_some_and(|vk| vulkan_caps_meets(vk, min_api_version));
+    let turnip_usable = turnip_staged && caps.kgsl_accessible && turnip_meets;
+
     match pref {
         TriState::On => {
-            if !turnip_ready {
+            if !turnip_staged {
                 warnings.push(
                     "turnip=on requested, but native winevulkan, Turnip, or vk_loader is not staged"
+                        .to_string(),
+                );
+            } else if !caps.kgsl_accessible {
+                warnings.push(
+                    "turnip=on requested, but /dev/kgsl-3d0 is not accessible on this device"
+                        .to_string(),
+                );
+            } else if !turnip_probed_any {
+                warnings.push(
+                    "turnip=on requested, but bundled Turnip Vulkan probe failed on this device"
+                        .to_string(),
+                );
+            } else if !turnip_meets {
+                warnings.push(
+                    "turnip=on requested, but bundled Turnip Vulkan API version is below backend requirements"
                         .to_string(),
                 );
             }
             true
         }
-        TriState::Off => false,
-        TriState::Auto => turnip_ready,
+        TriState::Off => {
+            if !system_probed_any {
+                warnings.push(
+                    "turnip=off requested, but system Vulkan driver is unavailable on this device"
+                        .to_string(),
+                );
+            } else if !system_meets {
+                warnings.push(
+                    "turnip=off requested, but system Vulkan API version is below backend requirements"
+                        .to_string(),
+                );
+            }
+            false
+        }
+        TriState::Auto => {
+            if turnip_usable {
+                true
+            } else if system_meets {
+                false
+            } else if turnip_staged
+                && caps.kgsl_accessible
+                && turnip_probed_any
+                && !system_probed_any
+            {
+                warnings.push(
+                    "Bundled Turnip Vulkan API version is below backend requirements and system Vulkan is unavailable"
+                        .to_string(),
+                );
+                true
+            } else if system_probed_any {
+                warnings.push(
+                    "Bundled Turnip is unusable on this device and system Vulkan API version is below backend requirements"
+                        .to_string(),
+                );
+                false
+            } else {
+                warnings.push(
+                    "Neither bundled Turnip nor system Vulkan is usable on this device; Vulkan rendering may fail"
+                        .to_string(),
+                );
+                false
+            }
+        }
     }
 }
 

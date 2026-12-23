@@ -164,7 +164,7 @@ pub fn apply_overrides(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AvailableComponents, DeviceCaps, HostArch, Platform, plan};
+    use crate::{AvailableComponents, DeviceCaps, HostArch, Platform, VulkanCaps, plan};
     use umeshu_profile::{
         BundledConfigs, EngineKind, ExecutableArch, GameFacts, GameSettings, GraphicsPath,
         PROFILE_SCHEMA_VERSION, TextLocale,
@@ -201,6 +201,20 @@ mod tests {
                 fex_wow64: true,
                 ..Default::default()
             },
+            system_vulkan: Some(VulkanCaps {
+                device_name: "Adreno (TM) 740".into(),
+                api_version: 0x0040_3000,
+                driver_version: 1,
+                shader_int64: true,
+                external_memory_ahb: true,
+            }),
+            turnip_vulkan: use_turnip.then(|| VulkanCaps {
+                device_name: "Turnip Adreno (TM) 740".into(),
+                api_version: 0x0040_3000,
+                driver_version: 2,
+                shader_int64: true,
+                external_memory_ahb: true,
+            }),
             ..Default::default()
         };
         plan(&facts, &GameSettings::default(), &caps).expect("sample plan")

@@ -1,7 +1,9 @@
 //! 原生 OpenGL（`umeshu-gl` + Mesa Zink -> Vulkan）图形通路规划逻辑。
 
 use super::GraphicsPlanOutput;
-use super::dxvk::{apply_live_fps_control, apply_mesa_cache_and_turnip_debug, resolve_turnip};
+use super::dxvk::{
+    VK_API_VERSION_1_1, apply_live_fps_control, apply_mesa_cache_and_turnip_debug, resolve_turnip,
+};
 use crate::{DeviceCaps, LiveControlsPlan, Platform, SurfaceBackendKind};
 use std::collections::BTreeMap;
 use umeshu_profile::{ExecutableArch, GameSettings};
@@ -41,7 +43,7 @@ pub(crate) fn plan_opengl(
                 "mesa-cache".to_string(),
             );
 
-            use_turnip = resolve_turnip(settings.turnip, caps, &mut warnings);
+            use_turnip = resolve_turnip(settings.turnip, caps, VK_API_VERSION_1_1, &mut warnings);
             if use_turnip {
                 // Keep sysmem,noubwc on Android OpenGL/Zink as well: GMEM tiling
                 // and mesa_glthread=true can trigger Turnip/Zink VK_ERROR_DEVICE_LOST
