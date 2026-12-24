@@ -72,6 +72,7 @@ class ZinkAndroidConfigTest(unittest.TestCase):
         self.assertIn("0004-android-egl-zink-without-drm.patch", patch_names)
         self.assertIn("0005-android-egl-opengl-and-dmabuf-without-libdrm.patch", patch_names)
         self.assertIn("0006-egl-dri2-gl31-compat-when-supported.patch", patch_names)
+        self.assertIn("0007-zink-android-bo-cache-and-device-lost.patch", patch_names)
 
         checkout = upstream.UPSTREAM / "src" / "mesa"
         if (checkout / ".git").exists():
