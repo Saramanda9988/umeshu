@@ -355,7 +355,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: target/turnip/libvulkan_freedreno.so
-          key: turnip-v2-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.mesa_rev }}-${{ hashFiles('upstream/mesa/patches/**') }}
+          key: turnip-v3-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.mesa_rev }}-${{ hashFiles('upstream/mesa/patches/**', 'tools/build_android.py') }}
 
       - name: Install Mesa Turnip build dependencies
         if: steps.turnip-cache.outputs.cache-hit != 'true'

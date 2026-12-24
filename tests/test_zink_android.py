@@ -111,6 +111,24 @@ class ZinkAndroidConfigTest(unittest.TestCase):
         self.assertIn('"libEGL_mesa.so", "libgallium_dri.so"', text)
         self.assertIn("forbidden_system_libs", text)
 
+    def test_turnip_statically_links_libcxx_and_cache_tracks_build_script(self) -> None:
+        text = BUILD_ANDROID.read_text(encoding="utf-8")
+        marker = "def turnip(args):"
+        idx = text.find(marker)
+        self.assertNotEqual(idx, -1, "turnip() not found in tools/build_android.py")
+        next_def = text.find("\ndef ", idx + len(marker))
+        body = text[idx:next_def] if next_def != -1 else text[idx:]
+
+        self.assertIn("'-static-libstdc++'", body)
+        self.assertIn("ZINK_ANDROID_FORBIDDEN_NEEDED", body)
+        self.assertIn("libc++_shared.so", build_android.ZINK_ANDROID_FORBIDDEN_NEEDED)
+
+        wf = RELEASE_YML.read_text(encoding="utf-8")
+        self.assertIn(
+            "key: turnip-v3-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.mesa_rev }}-${{ hashFiles('upstream/mesa/patches/**', 'tools/build_android.py') }}",
+            wf,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

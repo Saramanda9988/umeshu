@@ -1,6 +1,7 @@
 #ifndef UMESHU_HOST_VULKAN_PROBE_HPP
 #define UMESHU_HOST_VULKAN_PROBE_HPP
 
+#include <android/log.h>
 #include <jni.h>
 #include <vulkan/vulkan.h>
 #include <dlfcn.h>
@@ -253,6 +254,14 @@ Java_io_umeshu_runtime_UmeshuHostBridge_nativeProbeVulkan(JNIEnv *env, jobject, 
     umeshu_probe::Report report;
     if (path.find('\0') == std::string::npos) umeshu_probe::inspect(path.c_str(), report);
     else report.error = "NUL in Vulkan library path";
+    if (!report.available && !report.error.empty()) {
+        __android_log_print(
+            ANDROID_LOG_WARN,
+            "umeshu_host",
+            "Vulkan probe(%s) failed: %s",
+            path.empty() ? "system" : path.c_str(),
+            report.error.c_str());
+    }
     const std::string text = umeshu_probe::json(report);
     const jsize length = static_cast<jsize>(text.size());
     jbyteArray bytes = env->NewByteArray(length);

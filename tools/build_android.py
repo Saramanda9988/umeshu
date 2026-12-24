@@ -651,6 +651,8 @@ def turnip(args):
             "[properties]\n"
             "needs_exe_wrapper = true\n"
             f"pkg_config_libdir = {meson_quote(pc_dir)}\n\n"
+            "[built-in options]\n"
+            "cpp_link_args = ['-static-libstdc++', '-Wl,--exclude-libs,libc++_static.a', '-Wl,--exclude-libs,libc++abi.a']\n\n"
             "[host_machine]\n"
             "system = 'android'\n"
             "cpu_family = 'aarch64'\n"
@@ -705,11 +707,20 @@ def turnip(args):
         if "AArch64" not in hdr.stdout:
             raise RuntimeError(f"{so.name} is not an AArch64 ELF binary")
         dyn = subprocess.run([str(readelf), "-d", str(so)], capture_output=True, text=True, check=True)
-        needed = [line.strip() for line in dyn.stdout.splitlines() if "(NEEDED)" in line]
-        for line in needed:
+        needed_lines = [line.strip() for line in dyn.stdout.splitlines() if "(NEEDED)" in line]
+        for line in needed_lines:
             print(line)
-        if any("libhardware.so" in line for line in needed):
-            raise RuntimeError(f"{so.name} unexpectedly links against libhardware.so")
+        needed = [
+            match.group(1)
+            for line in needed_lines
+            for match in [re.search(r"\[([^\]]+)\]", line)]
+            if match
+        ]
+        bad_needed = [dep for dep in needed if dep in ZINK_ANDROID_FORBIDDEN_NEEDED]
+        if bad_needed:
+            raise RuntimeError(
+                f"{so.name} links against forbidden Android libraries: {', '.join(bad_needed)}"
+            )
         syms = subprocess.run([str(readelf), "--dyn-syms", str(so)], capture_output=True, text=True, check=True)
         if " HMI" not in syms.stdout and " vk_icdGetInstanceProcAddr" not in syms.stdout:
             raise RuntimeError(f"{so.name} exports neither Android HAL HMI nor vk_icdGetInstanceProcAddr")
