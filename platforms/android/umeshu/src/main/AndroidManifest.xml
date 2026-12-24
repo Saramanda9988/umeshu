@@ -3,6 +3,7 @@
         <activity
             android:name="io.umeshu.runtime.ui.UmeshuGameActivity"
             android:exported="false"
+            android:screenOrientation="sensorLandscape"
             android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen"
             android:launchMode="singleTask"
             android:enableOnBackInvokedCallback="true"
