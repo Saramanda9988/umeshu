@@ -48,12 +48,16 @@ pub(crate) fn plan_opengl(
                 // Keep sysmem,noubwc on Android OpenGL/Zink as well: GMEM tiling
                 // and mesa_glthread=true can trigger Turnip/Zink VK_ERROR_DEVICE_LOST
                 // GPU hangs on Adreno 7xx with linear AHB swapchains.
+                // Also disable Zink's Turnip-only renderpass reordering (ZINK_DEBUG=norp):
+                // track_renderpasses targets GMEM tiling (disabled on desktop GPUs) and
+                // causes Adreno 740 VK_ERROR_DEVICE_LOST under sysmem,noubwc.
                 apply_mesa_cache_and_turnip_debug(
                     settings,
                     "sysmem,noubwc",
                     &mut env,
                     &mut prefix_env_paths,
                 );
+                env.insert("ZINK_DEBUG".to_string(), "norp".to_string());
             }
             live_controls = apply_live_fps_control(
                 settings,

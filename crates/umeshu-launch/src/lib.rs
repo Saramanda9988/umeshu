@@ -1677,6 +1677,7 @@ mod tests {
             p.env.get("TU_DEBUG").map(String::as_str),
             Some("sysmem,noubwc")
         );
+        assert_eq!(p.env.get("ZINK_DEBUG").map(String::as_str), Some("norp"));
         assert_eq!(
             p.env.get("MESA_SHADER_CACHE_DISABLE").map(String::as_str),
             Some("false")
@@ -1803,6 +1804,7 @@ mod tests {
         let mali_gl = plan(&gl_facts, &GameSettings::default(), &mali_caps).unwrap();
         assert!(!mali_gl.use_turnip);
         assert!(!mali_gl.env.contains_key("TU_DEBUG"));
+        assert!(!mali_gl.env.contains_key("ZINK_DEBUG"));
         assert!(mali_gl.warnings.is_empty(), "{:?}", mali_gl.warnings);
 
         // 2. Adreno device with kgsl accessible, but Turnip probe failed (e.g. unsupported GPU)
