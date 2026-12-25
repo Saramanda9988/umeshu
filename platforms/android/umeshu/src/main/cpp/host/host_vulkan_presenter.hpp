@@ -1,6 +1,6 @@
 #pragma once
 
-#include "umeshu_host.h"
+#include "umeshu_display.h"
 
 #include <android/hardware_buffer.h>
 #include <atomic>
@@ -22,7 +22,7 @@ struct PresentOutcome {
     PresentAction action = PresentAction::FallbackPassthrough;
     AHardwareBuffer *output_ahb = nullptr; // Borrowed until the next presenter call.
     uint32_t output_w = 0, output_h = 0;
-    umeshu_pixel_rect damage_rect{};
+    umeshu_display_rect damage_rect{};
     int release_fence_fd = -1; // Caller transfers to SurfaceControl or closes.
     std::shared_ptr<OutputRelease> release;
 };
@@ -39,7 +39,7 @@ public:
     void set_dedup_enabled(bool enabled);
     bool available() const { return available_; }
     bool has_retained_input() const;
-    umeshu_damage_stats stats() const;
+    umeshu_display_stats stats() const;
 
     // Consumes acquire_fence_fd on every outcome except FallbackPassthrough.
     PresentOutcome process_frame(uint32_t slot_index, uint32_t generation, AHardwareBuffer *ahb,
@@ -50,7 +50,7 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
     bool available_ = false;
-    umeshu_damage_stats final_stats_{};
+    umeshu_display_stats final_stats_{};
 };
 
 } // namespace umeshu_host

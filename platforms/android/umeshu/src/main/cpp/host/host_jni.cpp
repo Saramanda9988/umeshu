@@ -2,6 +2,8 @@
 #include "umeshu_binder.hpp"
 #include "umeshu_socket.h"
 #include "host_vulkan_presenter.hpp"
+#include "umeshu_display.h"
+#include "umeshu_host.h"
 #include <dlfcn.h>
 #include <new>
 #include <algorithm>
@@ -135,7 +137,7 @@ struct Session {
     AHardwareBuffer *vk_current_ahb = nullptr;
     std::unique_ptr<umeshu_host::HostVulkanPresenter> vk_presenter;
     std::shared_ptr<umeshu_host::OutputRelease> vk_current_release;
-    uint32_t vk_upscaler_mode = UMESHU_UPSCALER_OFF;
+    uint32_t vk_upscaler_mode = UMESHU_DISPLAY_UPSCALER_OFF;
     bool vk_damage_overlay = false;
     bool vk_dedup_enabled = true;
     int32_t vk_src_w = 0, vk_src_h = 0;
@@ -294,7 +296,7 @@ bool sync_buffer_geometry(Session &s) {
 }
 
 void refresh_presenter_stats(Session &s) {
-    const auto stats = s.vk_presenter ? s.vk_presenter->stats() : umeshu_damage_stats{};
+    const auto stats = s.vk_presenter ? s.vk_presenter->stats() : umeshu_display_stats{};
     s.stat_dedup_frames.store(stats.deduplicated_frames, std::memory_order_relaxed);
     s.stat_inc_frames.store(stats.incremental_frames, std::memory_order_relaxed);
     s.stat_full_frames.store(stats.full_frames, std::memory_order_relaxed);
@@ -532,7 +534,7 @@ void submit_ahb(Session &s, AHardwareBuffer *ahb, int32_t w, int32_t h, int fenc
         ASurfaceTransaction_setGeometry(tx, s.vk_surface, src, dst, 0);
     }
     ASurfaceTransaction_setBuffer(tx, s.vk_surface, ahb, fence_fd); // Transfers fd ownership.
-    const auto &d = outcome.damage_rect;
+    const umeshu_display_rect &d = outcome.damage_rect;
     if (d.width && d.height) {
         using SetDamage = void (*)(ASurfaceTransaction *, ASurfaceControl *, const ARect *, uint32_t);
         static const auto set_damage = reinterpret_cast<SetDamage>(
@@ -1132,7 +1134,7 @@ extern "C" JNIEXPORT jboolean JNICALL HOST(nativeSetScalingMode)(JNIEnv *env, jo
 
 extern "C" JNIEXPORT jboolean JNICALL HOST(nativeSetUpscalerMode)(JNIEnv *, jobject, jlong handle, jint mode) {
     auto s = lookup(handle);
-    if (!s || mode < 0 || mode > 2) return false;
+    if (!s || uint32_t(mode) > UMESHU_DISPLAY_UPSCALER_ANIME4K_FAST) return false;
     std::lock_guard render(s->render_mutex);
     if (s->vk_upscaler_mode != uint32_t(mode)) {
         s->vk_upscaler_mode = uint32_t(mode);

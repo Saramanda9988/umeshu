@@ -19,8 +19,10 @@ add_library(umeshu_zstd STATIC "${zstd}/build/single_file_libs/zstddeclib-in.c")
 target_include_directories(umeshu_zstd PUBLIC "${zstd}/lib")
 target_compile_options(umeshu_zstd PRIVATE -Os -fvisibility=hidden -ffunction-sections -fdata-sections)
 
-add_library(umeshu_android_jni SHARED host/host_jni.cpp host/host_vulkan_presenter.cpp host/bundle_jni.c)
-target_include_directories(umeshu_android_jni PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/host" "${crates}/umeshu-host/include")
+add_library(umeshu_android_jni SHARED host/host_jni.cpp host/host_vulkan_presenter.cpp host/bundle_jni.c
+    "${crates}/umeshu-display/cpp/umeshu_vk_display_core.cpp")
+target_include_directories(umeshu_android_jni PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/host" "${crates}/umeshu-host/include"
+    "${crates}/umeshu-display/include" "${crates}/umeshu-display/cpp" "${crates}/umeshu-display/shaders")
 target_link_libraries(umeshu_android_jni PRIVATE android binder_ndk log dl umeshu_zstd)
 set(host_prebuilt "${CMAKE_CURRENT_SOURCE_DIR}/../jniLibs/${ANDROID_ABI}/libumeshu_host.so")
 if(EXISTS "${host_prebuilt}")
@@ -29,6 +31,15 @@ if(EXISTS "${host_prebuilt}")
     set_property(TARGET umeshu_android_jni APPEND PROPERTY LINK_DEPENDS "${host_prebuilt}")
     target_compile_definitions(umeshu_android_jni PRIVATE UMESHU_HAS_RUST_HOST=1)
     target_link_libraries(umeshu_android_jni PRIVATE umeshu_host)
+endif()
+
+set(display_prebuilt "${CMAKE_CURRENT_SOURCE_DIR}/../jniLibs/${ANDROID_ABI}/libumeshu_display.so")
+if(EXISTS "${display_prebuilt}")
+    # Rust cdylibs may omit DT_SONAME. Link by basename for Android's runtime loader.
+    target_link_directories(umeshu_android_jni PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../jniLibs/${ANDROID_ABI}")
+    set_property(TARGET umeshu_android_jni APPEND PROPERTY LINK_DEPENDS "${display_prebuilt}")
+    target_compile_definitions(umeshu_android_jni PRIVATE UMESHU_HAS_RUST_DISPLAY=1)
+    target_link_libraries(umeshu_android_jni PRIVATE umeshu_display)
 endif()
 
 add_executable(umeshu_exec_probe probe/exec_probe_main.c)

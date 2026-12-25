@@ -1,0 +1,78 @@
+#pragma once
+
+#ifndef VK_NO_PROTOTYPES
+#define VK_NO_PROTOTYPES
+#endif
+#include <vulkan/vulkan.h>
+
+#include "umeshu_display.h"
+
+#include <memory>
+
+namespace umeshu_display {
+
+// Borrows the device and records into the caller's command buffers. Serialize
+// frames and wait for outstanding work before reconfiguration or destruction.
+// The caller owns queue submission, external image ownership and presentation.
+class VkDisplayCore {
+public:
+    VkDisplayCore();
+    ~VkDisplayCore();
+    VkDisplayCore(const VkDisplayCore &) = delete;
+    VkDisplayCore &operator=(const VkDisplayCore &) = delete;
+
+    bool init(VkDevice device, PFN_vkGetDeviceProcAddr gdpa,
+              const VkPhysicalDeviceMemoryProperties &mem_props,
+              const VkPhysicalDeviceLimits &limits, uint32_t pool_slots);
+    void destroy();
+
+    void set_upscaler_mode(uint32_t mode);
+    void set_damage_overlay(bool enabled);
+    void set_dedup_enabled(bool enabled);
+    void invalidate(bool discard_input = false);
+    bool has_retained_input() const;
+    bool can_run_diff() const;
+    bool outputs_need_recreate() const;
+    void clear_outputs_dirty();
+    bool needs_output_pool() const;
+    uint32_t upscaler_mode() const;
+    bool damage_overlay() const;
+    uint32_t width() const;
+    uint32_t height() const;
+    uint32_t out_width() const;
+    uint32_t out_height() const;
+    umeshu_display_stats stats() const;
+
+    // Configure after init and after size, filter or overlay changes. A rebuild
+    // also invalidates external output slots. Dedup changes apply immediately.
+    bool configure(uint32_t width, uint32_t height, bool *out_resized = nullptr,
+                   bool *out_outputs_rebuilt = nullptr);
+
+    // Reset after the previous frame completes, including on forced refresh.
+    // Sample current_view in GENERAL. Wait for diff completion before planning.
+    void reset_diff_state();
+    void record_tile_diff(VkCommandBuffer cmd, VkImageView current_view);
+    umeshu_display_decision plan_from_diff(bool ran_diff);
+
+    // On skipped frames, omit the remaining commands. Otherwise update the
+    // retained input before rendering. Invalidate with discard_input on failure.
+    // Source images must be transfer-readable. A retained reprocess may pass
+    // a null current image. Outputs must be acquired for transfer writes.
+    void record_update_prev_input(VkCommandBuffer cmd, VkImage current_img,
+                                  VkImageLayout current_layout, const umeshu_display_rect &rect);
+    void record_render_to_output(VkCommandBuffer cmd, VkImage current_img, VkImageLayout current_layout,
+                                 VkImage output_img, VkImageView output_view, VkImageLayout &output_layout,
+                                 umeshu_display_decision &decision, umeshu_display_rect &slot_overlay_rect,
+                                 bool is_retained_reprocess);
+    void record_copy_retained_input(VkCommandBuffer cmd, VkImage dst_img, VkImageLayout dst_layout);
+
+    // The caller owns the allocation, including when importing external memory.
+    bool allocate_memory(VkDeviceMemory &memory, VkDeviceSize size, uint32_t bits,
+                         VkMemoryPropertyFlags flags, const void *chain = nullptr) const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace umeshu_display
