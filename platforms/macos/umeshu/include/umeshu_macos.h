@@ -1,0 +1,93 @@
+#ifndef UMESHU_MACOS_H
+#define UMESHU_MACOS_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "umeshu_host.h"
+#include "umeshu_display.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define UMESHU_MAC_API __attribute__((visibility("default")))
+typedef struct UmeshuMacHost UmeshuMacHost;
+
+struct umeshu_macos_stats {
+    uint64_t presented_frames;
+    uint64_t deduplicated_frames;
+    uint64_t incremental_frames;
+    uint64_t full_frames;
+    uint32_t content_width, content_height;
+    uint32_t last_dirty_tiles, last_total_tiles;
+    uint32_t metal_active;
+};
+
+UMESHU_MAC_API UmeshuMacHost *umeshu_macos_host_new(uint32_t content_w, uint32_t content_h);
+/* Stop external callers first. Free on the main thread when using an AppKit view. */
+UMESHU_MAC_API void umeshu_macos_host_free(UmeshuMacHost *host);
+/* Main thread. Transfer the retained result to ARC with __bridge_transfer. */
+UMESHU_MAC_API void *umeshu_macos_host_create_view(UmeshuMacHost *host, double width_pt, double height_pt);
+/* The host retains this CALayer and controls its frame, filters and contents.
+ * Attach, setters, mapping and stats return 1 on success, 0 for invalid arguments.
+ * Viewport and pointer coordinates are in backing pixels from the top left.
+ * out_rect4 is optional and receives x, y, width, height. */
+UMESHU_MAC_API int32_t umeshu_macos_host_attach_layer(UmeshuMacHost *host, void *ca_layer);
+UMESHU_MAC_API int32_t umeshu_macos_host_set_view_size(UmeshuMacHost *host, uint32_t view_w_px,
+    uint32_t view_h_px, double backing_scale, int32_t *out_rect4);
+UMESHU_MAC_API int32_t umeshu_macos_host_set_scaling_mode(UmeshuMacHost *host, uint32_t mode,
+    int32_t *out_rect4);
+UMESHU_MAC_API int32_t umeshu_macos_host_set_upscaler_mode(UmeshuMacHost *host, uint32_t mode);
+UMESHU_MAC_API int32_t umeshu_macos_host_set_damage_overlay(UmeshuMacHost *host, int32_t enabled);
+UMESHU_MAC_API int32_t umeshu_macos_host_set_dedup_enabled(UmeshuMacHost *host, int32_t enabled);
+UMESHU_MAC_API int32_t umeshu_macos_host_map_pointer(const UmeshuMacHost *host, float view_x_px,
+    float view_y_px, int32_t *out_cx, int32_t *out_cy);
+
+/* Synchronous. Supply a complete, immutable frame until return. Rectangles are
+ * optional hints. Returns 1 on presentation, 0 on skip, negative errno on error. */
+UMESHU_MAC_API int32_t umeshu_macos_host_present_rgba(UmeshuMacHost *host, const uint8_t *rgba_pixels,
+    uint32_t width, uint32_t height, uint32_t stride_pixels,
+    const struct umeshu_dirty_rect *dirty_rects, uint32_t dirty_count);
+UMESHU_MAC_API int32_t umeshu_macos_host_present_iosurface(UmeshuMacHost *host, uint32_t io_surface_id,
+    uint32_t width, uint32_t height, const struct umeshu_dirty_rect *dirty_rects, uint32_t dirty_count);
+
+/* Socket operations and config writes return 0 on success or negative errno. */
+UMESHU_MAC_API int32_t umeshu_macos_host_start_socket(UmeshuMacHost *host, const char *socket_path,
+    uint32_t display_w, uint32_t display_h, uint32_t max_refresh_mhz);
+UMESHU_MAC_API void umeshu_macos_host_stop_socket(UmeshuMacHost *host);
+UMESHU_MAC_API int32_t umeshu_macos_host_send_input(UmeshuMacHost *host, uint8_t kind,
+    int32_t x, int32_t y, uint32_t code, int32_t value);
+UMESHU_MAC_API int32_t umeshu_macos_host_send_lifecycle(UmeshuMacHost *host, uint32_t command, uint32_t epoch);
+UMESHU_MAC_API int32_t umeshu_macos_host_get_stats(const UmeshuMacHost *host, struct umeshu_macos_stats *out_stats);
+UMESHU_MAC_API int32_t umeshu_macos_write_display_config(const char *path, uint32_t upscaler_mode,
+    int32_t dedup_enabled, int32_t damage_overlay);
+
+#ifdef __cplusplus
+}
+#endif
+
+#ifdef __OBJC__
+#import <AppKit/AppKit.h>
+UMESHU_MAC_API
+@interface UmeshuMetalView : NSView
+@end
+#endif
+#undef UMESHU_MAC_API
+
+#ifdef UMESHU_MACOS_INTERNAL
+#include <memory>
+#include <mutex>
+
+struct Compositor;
+struct HostServer;
+struct UmeshuMacHost {
+    std::unique_ptr<Compositor> display;
+    std::mutex socket_mutex;
+    std::shared_ptr<HostServer> server;
+    uint32_t generation = 0;
+    void resize_content(uint32_t w, uint32_t h);
+};
+#endif
+
+#endif /* UMESHU_MACOS_H */

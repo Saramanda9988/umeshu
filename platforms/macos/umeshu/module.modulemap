@@ -1,0 +1,5 @@
+framework module UmeshuRuntime {
+    umbrella header "umeshu_macos.h"
+    export *
+    module * { export * }
+}

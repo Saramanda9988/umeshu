@@ -1,0 +1,493 @@
+#import <UmeshuRuntime/umeshu_macos.h>
+#import <QuartzCore/QuartzCore.h>
+#import <IOSurface/IOSurface.h>
+#include <fcntl.h>
+#include <unistd.h>
+
+static const char help[] = R"(Usage: umeshu-player [--game-dir DIR] [--exe PATH] [options]
+  --runtime-dir DIR       Runtime containing wine/bin, FEX, MoltenVK and display
+  --backend PATH          Default: umeshu-backend beside this executable
+  --prefix-root DIR       Default: ~/Library/Application Support/Umeshu/Prefixes
+  --prefix-id ID          Override the game's prefix identifier
+  --title TEXT            Window title
+  --icon PATH             Dock icon
+  --codepage auto|932|936|950|utf8
+  --upscaler off|fsr1|anime4k_fast
+  --scaling fit|integer|stretch
+  --fps N                 0 or 15..120
+  --damage-overlay        Highlight changing tiles
+  --fast-forward-toggle   Click to toggle Ctrl instead of holding the button
+  --width N --height N    Initial size in points (960 x 600)
+  --self-test             Run offscreen checks and print JSON
+  --help, -h              Show this help
+With no game argument the player opens a file chooser.
+)";
+
+static NSArray *filters() {
+    return @[ @"off", @"fsr1", @"anime4k_fast" ];
+}
+static NSArray *scales() {
+    return @[ @"fit", @"integer", @"stretch" ];
+}
+static NSDictionary *locales() {
+    return @{@"932" : @"ja_jp_sjis", @"936" : @"zh_cn_gbk", @"950" : @"zh_tw_big5", @"utf8" : @"utf8"};
+}
+
+static NSMutableDictionary *parse(NSArray<NSString *> *args) {
+    NSMutableDictionary *opts =
+        [@{@"width" : @960,
+           @"height" : @600,
+           @"scaling" : @"fit",
+           @"codepage" : @"auto",
+           @"upscaler" : @"off"} mutableCopy];
+    NSArray *strings = @[
+        @"game-dir", @"exe", @"runtime-dir", @"backend", @"prefix-root", @"prefix-id", @"title", @"icon",
+        @"codepage", @"upscaler", @"scaling"
+    ];
+    for (NSUInteger i = 1; i < args.count; ++i) {
+        NSString *arg = args[i];
+        if (![arg hasPrefix:@"--"]) return nil;
+        NSString *key = [arg substringFromIndex:2];
+        if ([@[ @"self-test", @"damage-overlay", @"fast-forward-toggle" ] containsObject:key]) {
+            opts[key] = @YES;
+            continue;
+        }
+        if (++i >= args.count || !args[i].length || [args[i] hasPrefix:@"--"]) return nil;
+        NSString *v = args[i];
+        if ([strings containsObject:key]) {
+            opts[key] = v;
+        } else if ([@[ @"width", @"height", @"fps" ] containsObject:key]) {
+            if ([v rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"0123456789"]
+                                               .invertedSet]
+                    .location != NSNotFound)
+                return nil;
+            NSInteger n = v.integerValue;
+            if ([key isEqual:@"fps"] ? (n && (n < 15 || n > 120)) : (n < 1 || n > 16384)) return nil;
+            opts[key] = @(n);
+        } else return nil;
+    }
+    if (![filters() containsObject:opts[@"upscaler"]] || ![scales() containsObject:opts[@"scaling"]] ||
+        (![opts[@"codepage"] isEqual:@"auto"] && !locales()[opts[@"codepage"]]))
+        return nil;
+    return opts;
+}
+
+static NSString *absolute(NSString *path) {
+    path = path.stringByExpandingTildeInPath;
+    if (!path.isAbsolutePath)
+        path = [NSFileManager.defaultManager.currentDirectoryPath stringByAppendingPathComponent:path];
+    return path.stringByStandardizingPath;
+}
+
+static NSString *runtimeDir(NSDictionary *opts) {
+    NSString *path = opts[@"runtime-dir"] ?: NSProcessInfo.processInfo.environment[@"UMESHU_RUNTIME_DIR"];
+    if (path.length) return absolute(path);
+    NSBundle *bundle = NSBundle.mainBundle;
+    NSString *resources = [bundle.resourcePath stringByAppendingPathComponent:@"runtime"];
+    NSString *sibling =
+        [bundle.executablePath.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"runtime"];
+    NSString *external =
+        [bundle.bundlePath.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"runtime"];
+    for (NSString *candidate in @[ resources, sibling, external ])
+        if ([NSFileManager.defaultManager
+                isExecutableFileAtPath:[candidate stringByAppendingPathComponent:@"wine/bin/wine"]])
+            return candidate;
+    return [NSFileManager.defaultManager fileExistsAtPath:resources] ? resources : sibling;
+}
+
+static NSString *sessionDirectory() {
+    char dir[] = "/tmp/umeshu-player.XXXXXX";
+    return mkdtemp(dir) ? @(dir) : nil;
+}
+
+static int selfTest() {
+    NSString *dir = sessionDirectory();
+    NSString *config = [dir stringByAppendingPathComponent:@"display.conf"];
+    auto host = umeshu_macos_host_new(32, 16);
+    CALayer *layer = [CALayer layer];
+    int32_t rect[4]{}, x, y;
+    uint8_t pixels[32 * 16 * 4]{};
+    auto present = [&] { return umeshu_macos_host_present_rgba(host, pixels, 32, 16, 32, nullptr, 0); };
+    bool ok = dir && host && umeshu_macos_host_attach_layer(host, (__bridge void *)layer) &&
+              umeshu_macos_host_set_view_size(host, 128, 128, 2, rect) && rect[1] == 32 &&
+              umeshu_macos_host_map_pointer(host, 64, 64, &x, &y) && x == 16 && y == 8 && present() == 1 &&
+              present() == 0;
+    pixels[0] = 255;
+    pixels[3] = 255;
+    ok = ok && present() == 1 && layer.contents;
+    bool surface = layer.contents && CFGetTypeID((__bridge CFTypeRef)layer.contents) == IOSurfaceGetTypeID();
+    if (surface) {
+        auto sid = IOSurfaceGetID((__bridge IOSurfaceRef)layer.contents);
+        ok = ok && umeshu_macos_host_present_iosurface(host, sid, 32, 16, nullptr, 0) == 0;
+    }
+    auto matches = [&](NSString *expected) {
+        return [[NSString stringWithContentsOfFile:config encoding:NSUTF8StringEncoding
+                                             error:nil] isEqual:expected];
+    };
+    bool live = dir && !umeshu_macos_write_display_config(config.fileSystemRepresentation, 0, 1, 0) &&
+                matches(@"upscaler=off\ndedup=1\ndamage_overlay=0\n") &&
+                !umeshu_macos_write_display_config(config.fileSystemRepresentation, 2, 0, 1) &&
+                matches(@"upscaler=anime4k_fast\ndedup=0\ndamage_overlay=1\n");
+    umeshu_macos_stats s{};
+    ok = ok && live && umeshu_macos_host_get_stats(host, &s) && s.full_frames == 1 &&
+         s.incremental_frames == 1 && s.deduplicated_frames >= 1;
+    umeshu_macos_host_free(host);
+    if (dir) [NSFileManager.defaultManager removeItemAtPath:dir error:nil];
+    NSDictionary *report = @{
+        @"ok" : @(ok),
+        @"iosurface" : @(surface),
+        @"metal_active" : @(s.metal_active),
+        @"presented_frames" : @(s.presented_frames),
+        @"deduplicated_frames" : @(s.deduplicated_frames),
+        @"full_frames" : @(s.full_frames),
+        @"incremental_frames" : @(s.incremental_frames),
+        @"live_config" : @(live)
+    };
+    NSData *json = [NSJSONSerialization dataWithJSONObject:report options:NSJSONWritingSortedKeys error:nil];
+    fwrite(json.bytes, 1, json.length, stdout);
+    puts("");
+    return ok ? 0 : 1;
+}
+
+@interface Player : NSObject <NSApplicationDelegate, NSWindowDelegate>
+@property(nonatomic, strong) NSMutableDictionary *options;
+@property(nonatomic) int status;
+- (void)fast:(BOOL)enabled;
+@end
+
+@interface FastButton : NSButton
+@property(nonatomic, weak) Player *player;
+@property(nonatomic) BOOL toggle;
+@end
+@implementation FastButton
+- (void)mouseDown:(NSEvent *)event {
+    if (!_toggle) [_player fast:YES];
+    [super mouseDown:event];
+    if (!_toggle) [_player fast:NO];
+}
+@end
+
+@implementation Player {
+    UmeshuMacHost *_host;
+    NSWindow *_window;
+    NSString *_dir, *_config;
+    NSPipe *_control;
+    NSTask *_task;
+    NSMenu *_upscalers, *_scaling;
+    NSMenuItem *_damageItem, *_dedupItem, *_fastItem;
+    FastButton *_fastButton;
+    NSUInteger _mode, _scale;
+    BOOL _hud, _dedup, _fast, _running, _quitting;
+    uint32_t _epoch;
+}
+
+- (NSMenuItem *)item:(NSString *)title menu:(NSMenu *)menu action:(SEL)action key:(NSString *)key {
+    NSMenuItem *item = [menu addItemWithTitle:title action:action keyEquivalent:key];
+    item.target = self;
+    return item;
+}
+
+- (NSMenu *)submenu:(NSString *)title parent:(NSMenu *)parent {
+    NSMenuItem *item = [parent addItemWithTitle:title action:nil keyEquivalent:@""];
+    item.submenu = [[NSMenu alloc] initWithTitle:title];
+    return item.submenu;
+}
+
+- (void)refresh {
+    for (NSMenuItem *item in _upscalers.itemArray)
+        item.state = item.tag == NSInteger(_mode);
+    for (NSMenuItem *item in _scaling.itemArray)
+        item.state = item.tag == NSInteger(_scale);
+    _dedupItem.state = _dedup;
+    _damageItem.state = _hud;
+    _fastItem.state = _fast;
+    _fastButton.contentTintColor = _fast ? NSColor.systemYellowColor : NSColor.whiteColor;
+}
+
+- (BOOL)applyDisplay {
+    int rc = umeshu_macos_write_display_config(_config.fileSystemRepresentation, uint32_t(_mode), _dedup, _hud);
+    if (rc) {
+        fprintf(stderr, "display.conf: %s\n", strerror(-rc));
+        NSBeep();
+        return NO;
+    }
+    umeshu_macos_host_set_upscaler_mode(_host, uint32_t(_mode));
+    umeshu_macos_host_set_damage_overlay(_host, _hud);
+    umeshu_macos_host_set_dedup_enabled(_host, _dedup);
+    [self refresh];
+    return YES;
+}
+
+- (void)upscale:(NSMenuItem *)sender {
+    NSUInteger before = _mode;
+    _mode = sender.tag;
+    if (![self applyDisplay]) _mode = before;
+}
+- (void)scale:(NSMenuItem *)sender {
+    _scale = sender.tag;
+    umeshu_macos_host_set_scaling_mode(_host, uint32_t(_scale), nullptr);
+    [self refresh];
+}
+- (void)damage:(id)sender {
+    _hud = !_hud;
+    if (![self applyDisplay]) _hud = !_hud;
+}
+- (void)deduplicate:(id)sender {
+    _dedup = !_dedup;
+    if (![self applyDisplay]) _dedup = !_dedup;
+}
+- (void)fast:(BOOL)enabled {
+    if (_fast == enabled) return;
+    _fast = enabled;
+    umeshu_macos_host_send_input(_host, enabled ? UMESHU_INPUT_KEY_DOWN : UMESHU_INPUT_KEY_UP, 0, 0, 0x11, 0);
+    [self refresh];
+}
+- (void)toggleFast:(id)sender {
+    [self fast:!_fast];
+}
+- (void)showOptions:(NSButton *)button {
+    NSMenu *menu = [[NSApp.mainMenu itemAtIndex:1].submenu copy];
+    [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, NSHeight(button.bounds)) inView:button];
+}
+- (void)quit:(id)sender {
+    [NSApp terminate:self];
+}
+
+- (void)controls {
+    NSMenu *bar = [NSMenu new];
+    NSMenu *app = [self submenu:@"UmeshuPlayer" parent:bar];
+    [self item:@"Quit UmeshuPlayer…" menu:app action:@selector(quit:) key:@"q"];
+    NSMenu *game = [self submenu:@"Game" parent:bar];
+    _upscalers = [self submenu:@"Upscaler" parent:game];
+    _scaling = [self submenu:@"Scaling" parent:game];
+    for (NSInteger i = 0; i < 3; ++i) {
+        [self item:@[ @"Off", @"FSR 1", @"Anime4K Fast" ][i] menu:_upscalers action:@selector(upscale:) key:@""]
+            .tag = i;
+        [self item:@[ @"Fit", @"Integer", @"Stretch" ][i] menu:_scaling action:@selector(scale:) key:@""].tag =
+            i;
+    }
+    _dedupItem = [self item:@"Skip Unchanged Frames" menu:game action:@selector(deduplicate:) key:@"d"];
+    _damageItem = [self item:@"Damage HUD" menu:game action:@selector(damage:) key:@"h"];
+    [game addItem:NSMenuItem.separatorItem];
+    _fastItem = [self item:@"Fast Forward" menu:game action:@selector(toggleFast:) key:@"f"];
+    [game addItem:NSMenuItem.separatorItem];
+    [self item:@"Close Game…" menu:game action:@selector(quit:) key:@"w"];
+    NSApp.mainMenu = bar;
+
+    NSView *root = _window.contentView;
+    NSView *pill = [[NSView alloc] initWithFrame:NSMakeRect(NSWidth(root.bounds) - 134, 14, 120, 36)];
+    pill.autoresizingMask = NSViewMinXMargin | NSViewMaxYMargin;
+    pill.wantsLayer = YES;
+    pill.layer.backgroundColor = [NSColor colorWithWhite:0.13 alpha:0.78].CGColor;
+    pill.layer.cornerRadius = 18;
+    pill.layer.borderWidth = 0.5;
+    pill.layer.borderColor = [NSColor colorWithWhite:1 alpha:0.25].CGColor;
+    [root addSubview:pill];
+    _fastButton = [[FastButton alloc] initWithFrame:NSZeroRect];
+    _fastButton.player = self;
+    _fastButton.toggle = [_options[@"fast-forward-toggle"] boolValue];
+    NSArray<NSButton *> *buttons = @[ _fastButton, [NSButton new], [NSButton new] ];
+    NSArray *icons = @[ @"forward.fill", @"slider.horizontal.3", @"power" ];
+    NSArray *labels = @[ @"Fast Forward", @"Display Settings", @"Quit" ];
+    for (NSUInteger i = 0; i < buttons.count; ++i) {
+        NSButton *b = buttons[i];
+        b.frame = NSMakeRect(6 + i * 36, 2, 36, 32);
+        b.bordered = NO;
+        b.imagePosition = NSImageOnly;
+        b.image = [NSImage imageWithSystemSymbolName:icons[i] accessibilityDescription:labels[i]];
+        b.contentTintColor = NSColor.whiteColor;
+        b.toolTip = labels[i];
+        b.target = self;
+        b.action = i == 2               ? @selector(quit:)
+                   : i == 1             ? @selector(showOptions:)
+                   : _fastButton.toggle ? @selector(toggleFast:)
+                                        : nullptr;
+        [pill addSubview:b];
+    }
+    [self refresh];
+}
+
+- (BOOL)chooseGame {
+    NSString *game = _options[@"game-dir"], *exe = _options[@"exe"];
+    if (!game && !exe) {
+        NSOpenPanel *panel = NSOpenPanel.openPanel;
+        panel.canChooseDirectories = YES;
+        panel.prompt = @"Play";
+        panel.message = @"Choose a game folder or Windows executable";
+        if ([panel runModal] != NSModalResponseOK) return NO;
+        if (panel.URL.hasDirectoryPath) game = panel.URL.path;
+        else exe = panel.URL.path;
+    }
+    game = game ? absolute(game) : absolute(exe).stringByDeletingLastPathComponent;
+    if (exe) {
+        NSString *full = (!_options[@"game-dir"] || exe.isAbsolutePath)
+                             ? absolute(exe)
+                             : absolute([game stringByAppendingPathComponent:exe]);
+        NSString *base = [game stringByAppendingString:@"/"];
+        if (![full hasPrefix:base] || full.length <= base.length) {
+            fprintf(stderr, "--exe must be within --game-dir\n");
+            _status = 2;
+            return NO;
+        }
+        _options[@"exe"] = [full substringFromIndex:base.length];
+    }
+    _options[@"game-dir"] = game;
+    return YES;
+}
+
+- (void)launch:(NSString *)socket {
+    NSString *bin = NSBundle.mainBundle.executablePath.stringByDeletingLastPathComponent;
+    NSString *backend = _options[@"backend"] ?: [bin stringByAppendingPathComponent:@"umeshu-backend"];
+    NSString *prefix = _options[@"prefix-root"] ?: @"~/Library/Application Support/Umeshu/Prefixes";
+    NSString *runtime = runtimeDir(_options);
+    NSDictionary *env = @{@"UMESHU_HOST_SOCKET" : socket, @"UMESHU_DISPLAY_CONFIG_FILE" : _config};
+    NSMutableDictionary *settings = [@{
+        @"env_overrides" : env,
+        @"upscaler" : _options[@"upscaler"],
+        @"scaling" : _options[@"scaling"],
+        @"fast_forward_mode" : _options[@"fast-forward-toggle"] ? @"toggle" : @"hold"
+    } mutableCopy];
+    settings[@"prefix_id"] = _options[@"prefix-id"];
+    settings[@"executable"] = _options[@"exe"];
+    settings[@"text_locale"] = locales()[_options[@"codepage"]];
+    settings[@"frame_rate_cap"] = _options[@"fps"];
+    NSData *json = [NSJSONSerialization dataWithJSONObject:settings options:0 error:nil];
+    NSString *text = [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
+    NSMutableDictionary *environment = [NSProcessInfo.processInfo.environment mutableCopy];
+    [environment addEntriesFromDictionary:env];
+    environment[@"UMESHU_RUNTIME_DIR"] = runtime;
+    _task = [NSTask new];
+    _task.executableURL = [NSURL fileURLWithPath:absolute(backend)];
+    _task.arguments = @[
+        @"launch", @"--game-dir", _options[@"game-dir"], @"--runtime-dir", runtime, @"--prefix-root",
+        absolute(prefix), @"--settings-json", text
+    ];
+    _task.environment = environment;
+    _control = [NSPipe pipe];
+    fcntl(_control.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1);
+    _task.standardInput = _control;
+    _running = YES;
+    NSTask *task = _task;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            NSError *error = nil;
+            int status = 1;
+            if ([task launchAndReturnError:&error]) {
+                [task waitUntilExit];
+                status = task.terminationStatus;
+            } else fprintf(stderr, "umeshu-backend: %s\n", error.localizedDescription.UTF8String);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self->_running = NO;
+                self.status = status;
+                if (self->_quitting) [NSApp replyToApplicationShouldTerminate:YES];
+                else [NSApp terminate:self];
+            });
+        }
+    });
+}
+
+- (void)applicationDidFinishLaunching:(NSNotification *)notification {
+    [NSApp activate];
+    if (![self chooseGame]) {
+        [NSApp terminate:self];
+        return;
+    }
+    uint32_t w = [_options[@"width"] unsignedIntValue], h = [_options[@"height"] unsignedIntValue];
+    _mode = [filters() indexOfObject:_options[@"upscaler"]];
+    _scale = [scales() indexOfObject:_options[@"scaling"]];
+    _hud = [_options[@"damage-overlay"] boolValue];
+    _dedup = YES;
+    _dir = sessionDirectory();
+    _config = [_dir stringByAppendingPathComponent:@"display.conf"];
+    NSString *socket = [_dir stringByAppendingPathComponent:@"host.sock"];
+    _host = umeshu_macos_host_new(w, h);
+    int rc = umeshu_macos_host_start_socket(_host, socket.fileSystemRepresentation, w, h, 60000);
+    if (rc || ![self applyDisplay]) {
+        if (rc) fprintf(stderr, "host socket: %s\n", strerror(-rc));
+        _status = 1;
+        [NSApp terminate:self];
+        return;
+    }
+    umeshu_macos_host_set_scaling_mode(_host, uint32_t(_scale), nullptr);
+    _window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, w, h)
+                                          styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                                                    NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable
+                                            backing:NSBackingStoreBuffered
+                                              defer:NO];
+    _window.releasedWhenClosed = NO;
+    _window.delegate = self;
+    _window.title = _options[@"title"] ?: [_options[@"game-dir"] lastPathComponent];
+    if (_options[@"icon"]) {
+        NSImage *icon = [[NSImage alloc] initWithContentsOfFile:absolute(_options[@"icon"])];
+        if (icon) NSApp.applicationIconImage = icon;
+    }
+    _window.contentView = (__bridge_transfer UmeshuMetalView *)umeshu_macos_host_create_view(_host, w, h);
+    [self controls];
+    [_window center];
+    [_window makeKeyAndOrderFront:self];
+    [_window makeFirstResponder:_window.contentView];
+    [self launch:socket];
+}
+
+- (void)applicationDidBecomeActive:(NSNotification *)note {
+    if (_host) umeshu_macos_host_send_lifecycle(_host, UMESHU_LIFECYCLE_RESUME_FOREGROUND, ++_epoch);
+}
+- (void)applicationWillResignActive:(NSNotification *)note {
+    [self fast:NO];
+    if (_host && !_quitting)
+        umeshu_macos_host_send_lifecycle(_host, UMESHU_LIFECYCLE_PREPARE_BACKGROUND, ++_epoch);
+}
+- (BOOL)windowShouldClose:(NSWindow *)sender {
+    [NSApp terminate:self];
+    return NO;
+}
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
+    if (!_running) return NSTerminateNow;
+    if (_quitting) return NSTerminateLater;
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = @"Quit the game?";
+    alert.informativeText = @"Any unsaved progress will be lost.";
+    [alert addButtonWithTitle:@"Quit"];
+    [alert addButtonWithTitle:@"Cancel"];
+    if ([alert runModal] != NSAlertFirstButtonReturn) return NSTerminateCancel;
+    if (!_running) return NSTerminateNow;
+    _quitting = YES;
+    [self fast:NO];
+    umeshu_macos_host_send_lifecycle(_host, UMESHU_LIFECYCLE_REQUEST_SHUTDOWN, ++_epoch);
+    // The backend owns the Wine child, prefix lock and wineserver cleanup.
+    NSError *error = nil;
+    NSData *stop = [@"{\"cmd\":\"stop\"}\n" dataUsingEncoding:NSUTF8StringEncoding];
+    if (![_control.fileHandleForWriting writeData:stop error:&error])
+        fprintf(stderr, "backend stop: %s\n", error.localizedDescription.UTF8String);
+    return NSTerminateLater;
+}
+- (void)applicationWillTerminate:(NSNotification *)notification {
+    umeshu_macos_host_free(_host);
+    _host = nullptr;
+    if (_dir) [NSFileManager.defaultManager removeItemAtPath:_dir error:nil];
+    if (_status) exit(_status);
+}
+@end
+
+int main() {
+    @autoreleasepool {
+        NSArray *args = NSProcessInfo.processInfo.arguments;
+        if ([args containsObject:@"--help"] || [args containsObject:@"-h"]) {
+            puts(help);
+            return 0;
+        }
+        NSMutableDictionary *opts = parse(args);
+        if (!opts) {
+            fputs(help, stderr);
+            return 2;
+        }
+        if (opts[@"self-test"]) return selfTest();
+        NSApplication *app = NSApplication.sharedApplication;
+        [app setActivationPolicy:NSApplicationActivationPolicyRegular];
+        Player *player = [Player new];
+        player.options = opts;
+        app.delegate = player;
+        [app run];
+        return player.status;
+    }
+}
