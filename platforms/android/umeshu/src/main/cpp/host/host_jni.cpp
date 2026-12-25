@@ -1,9 +1,9 @@
 #include "host_vulkan_probe.hpp"
 #include "umeshu_binder.hpp"
 #include "umeshu_socket.h"
-#ifdef UMESHU_HAS_RUST_HOST
-#include "umeshu_host.h"
-#endif
+#include "host_vulkan_presenter.hpp"
+#include <dlfcn.h>
+#include <new>
 #include <algorithm>
 #include <atomic>
 #include <climits>
@@ -133,6 +133,12 @@ struct Session {
     ANativeWindow *host_window = nullptr;
     ASurfaceControl *vk_surface = nullptr;
     AHardwareBuffer *vk_current_ahb = nullptr;
+    std::unique_ptr<umeshu_host::HostVulkanPresenter> vk_presenter;
+    std::shared_ptr<umeshu_host::OutputRelease> vk_current_release;
+    uint32_t vk_upscaler_mode = UMESHU_UPSCALER_OFF;
+    bool vk_damage_overlay = false;
+    bool vk_dedup_enabled = true;
+    int32_t vk_src_w = 0, vk_src_h = 0;
     bool vk_visible = false;
     bool vk_geom_dirty = true;
     uint32_t surface_gen = 0, surface_producer = 0, surface_flags = 0;
@@ -148,6 +154,9 @@ struct Session {
     int32_t last_ack_status = 0;
     // Lock-free telemetry mirrors read by the UI thread without contending on render_mutex.
     std::atomic<uint64_t> stat_frames{0};
+    std::atomic<uint64_t> stat_dedup_frames{0}, stat_inc_frames{0}, stat_full_frames{0};
+    std::atomic<uint32_t> stat_dirty_tiles{0}, stat_total_tiles{0};
+    std::atomic<bool> stat_presenter_active{false};
     std::atomic<int64_t> stat_width{0}, stat_height{0}, stat_pid{0}, stat_peers{0},
                          stat_gen{0}, stat_ack_state{0}, stat_ack_status{0};
 #ifdef UMESHU_HAS_RUST_HOST
@@ -284,7 +293,21 @@ bool sync_buffer_geometry(Session &s) {
     return true;
 }
 
+void refresh_presenter_stats(Session &s) {
+    const auto stats = s.vk_presenter ? s.vk_presenter->stats() : umeshu_damage_stats{};
+    s.stat_dedup_frames.store(stats.deduplicated_frames, std::memory_order_relaxed);
+    s.stat_inc_frames.store(stats.incremental_frames, std::memory_order_relaxed);
+    s.stat_full_frames.store(stats.full_frames, std::memory_order_relaxed);
+    s.stat_dirty_tiles.store(stats.last_dirty_tiles, std::memory_order_relaxed);
+    s.stat_total_tiles.store(stats.last_total_tiles, std::memory_order_relaxed);
+    s.stat_presenter_active.store(s.vk_presenter && s.vk_presenter->available(), std::memory_order_relaxed);
+}
+
 void release_vk_surface(Session &s) {
+    if (s.vk_presenter) s.vk_presenter->invalidate(true);
+    s.vk_current_release.reset();
+    s.vk_src_w = s.vk_src_h = 0;
+    s.stat_presenter_active.store(false, std::memory_order_relaxed);
     if (s.vk_surface) {
         if (ASurfaceTransaction *tx = ASurfaceTransaction_create()) {
             ASurfaceTransaction_setVisibility(tx, s.vk_surface, ASURFACE_TRANSACTION_VISIBILITY_HIDE);
@@ -307,7 +330,8 @@ void update_vk_surface_geometry(Session &s) {
     if (s.vk_surface && s.vk_visible && s.width > 0 && s.height > 0 &&
         s.vp_rect[2] > 0 && s.vp_rect[3] > 0) {
         if (ASurfaceTransaction *tx = ASurfaceTransaction_create()) {
-            ARect src{0, 0, s.width, s.height};
+            ARect src{0, 0, s.vk_src_w > 0 ? s.vk_src_w : s.width,
+                      s.vk_src_h > 0 ? s.vk_src_h : s.height};
             ARect dst{s.vp_rect[0], s.vp_rect[1], s.vp_rect[0] + s.vp_rect[2], s.vp_rect[1] + s.vp_rect[3]};
             ASurfaceTransaction_setGeometry(tx, s.vk_surface, src, dst, 0);
             ASurfaceTransaction_apply(tx);
@@ -321,6 +345,7 @@ void update_vk_surface_geometry(Session &s) {
 
 bool set_view_size(Session &s, jint w, jint h) {
     if (s.view_w == w && s.view_h == h && !s.needs_full_clear && s.vp_rect[2] > 0 && s.vp_rect[3] > 0) return true;
+    if (s.vk_presenter) s.vk_presenter->invalidate();
     s.view_w = w;
     s.view_h = h;
     s.needs_full_clear = true;
@@ -365,6 +390,7 @@ bool set_content_size(Session &s, uint32_t w, uint32_t h) {
 #ifdef UMESHU_HAS_RUST_HOST
     if (!umeshu_host_session_set_content_size(s.geometry, w, h)) return false;
 #endif
+    if (s.vk_presenter) s.vk_presenter->invalidate(true);
     s.width = w;
     s.height = h;
     s.stat_width.store(w, std::memory_order_relaxed);
@@ -475,6 +501,89 @@ void present_shared_frame(Session &s, const Peer::Slot &slot, const umeshu_frame
     }
 }
 
+// The callback may run after detach. It holds no Session pointer or render lock.
+struct PreviousOutput {
+    ASurfaceControl *surface;
+    std::shared_ptr<umeshu_host::OutputRelease> release;
+};
+
+void output_released(void *context, ASurfaceTransactionStats *stats) {
+    std::unique_ptr<PreviousOutput> previous(static_cast<PreviousOutput *>(context));
+    previous->release->fd.store(ASurfaceTransactionStats_getPreviousReleaseFenceFd(stats, previous->surface));
+    ASurfaceControl_release(previous->surface);
+}
+
+void submit_ahb(Session &s, AHardwareBuffer *ahb, int32_t w, int32_t h, int fence_fd,
+                const umeshu_host::PresentOutcome &outcome, uint32_t slot_index) {
+    ASurfaceTransaction *tx = ASurfaceTransaction_create();
+    if (!tx) {
+        if (fence_fd >= 0) close(fence_fd);
+        if (s.vk_presenter) s.vk_presenter->invalidate(true);
+        return;
+    }
+    AHardwareBuffer_acquire(ahb);
+    const bool configure_layer = !s.vk_visible || s.vk_geom_dirty || s.vk_src_w != w || s.vk_src_h != h;
+    ARect dst{s.vp_rect[0], s.vp_rect[1], s.vp_rect[0] + s.vp_rect[2], s.vp_rect[1] + s.vp_rect[3]};
+    if (configure_layer) {
+        ASurfaceTransaction_setVisibility(tx, s.vk_surface, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
+        ASurfaceTransaction_setZOrder(tx, s.vk_surface, 1);
+        ASurfaceTransaction_setBufferTransparency(tx, s.vk_surface, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
+        ARect src{0, 0, w, h};
+        ASurfaceTransaction_setGeometry(tx, s.vk_surface, src, dst, 0);
+    }
+    ASurfaceTransaction_setBuffer(tx, s.vk_surface, ahb, fence_fd); // Transfers fd ownership.
+    const auto &d = outcome.damage_rect;
+    if (d.width && d.height) {
+        using SetDamage = void (*)(ASurfaceTransaction *, ASurfaceControl *, const ARect *, uint32_t);
+        static const auto set_damage = reinterpret_cast<SetDamage>(
+            dlsym(RTLD_DEFAULT, "ASurfaceTransaction_setDamageRegion"));
+        if (set_damage) {
+            ARect rect{int32_t(d.x), int32_t(d.y), int32_t(d.x + d.width), int32_t(d.y + d.height)};
+            set_damage(tx, s.vk_surface, &rect, 1);
+        }
+    }
+    if (s.vk_current_release) {
+        auto *previous = new (std::nothrow) PreviousOutput{s.vk_surface, s.vk_current_release};
+        if (previous) {
+            ASurfaceControl_acquire(s.vk_surface);
+            ASurfaceTransaction_setOnComplete(tx, previous, output_released);
+        }
+    }
+    ASurfaceTransaction_apply(tx);
+    ASurfaceTransaction_delete(tx);
+    if (s.vk_current_ahb) AHardwareBuffer_release(s.vk_current_ahb);
+    s.vk_current_ahb = ahb;
+    s.vk_current_release = outcome.release;
+    s.vk_src_w = w;
+    s.vk_src_h = h;
+    if (!s.vk_visible) {
+        __android_log_print(ANDROID_LOG_INFO, "umeshu_host",
+            "presented first Vulkan AHB frame %dx%d -> dst(%d,%d,%d,%d) slot=%u",
+            w, h, dst.left, dst.top, dst.right, dst.bottom, slot_index);
+    }
+    s.vk_visible = true;
+    s.vk_geom_dirty = false;
+    ++s.presented_frames;
+    s.stat_frames.store(s.presented_frames, std::memory_order_relaxed);
+}
+
+void sync_presenter_settings(Session &s) {
+    s.vk_presenter->set_upscaler_mode(s.vk_upscaler_mode);
+    s.vk_presenter->set_damage_overlay(s.vk_damage_overlay);
+    s.vk_presenter->set_dedup_enabled(s.vk_dedup_enabled);
+}
+
+void refresh_retained_frame(Session &s) {
+    if (!s.vk_presenter) return;
+    sync_presenter_settings(s);
+    if (!s.vk_surface || !s.vk_visible || !s.vk_presenter->has_retained_input() ||
+        s.vp_rect[2] <= 0 || s.vp_rect[3] <= 0) return;
+    const auto result = s.vk_presenter->reprocess_retained_frame();
+    refresh_presenter_stats(s);
+    if (result.action == umeshu_host::PresentAction::PresentOutputAhb)
+        submit_ahb(s, result.output_ahb, result.output_w, result.output_h, result.release_fence_fd, result, 0);
+}
+
 void present_ahb_frame(Session &s, const Peer::Slot &slot, const umeshu_frame_present_payload &f, int acquire_fence_fd) {
     struct FenceGuard {
         int fd;
@@ -495,37 +604,38 @@ void present_ahb_frame(Session &s, const Peer::Slot &slot, const umeshu_frame_pr
         }
     }
     if (!s.vk_visible || s.needs_full_clear) {
+        if (s.vk_presenter) s.vk_presenter->invalidate();
         clear_host_window_black(s.host_window);
         s.needs_full_clear = false;
         s.cleared_buffers = 0;
     }
-    ASurfaceTransaction *tx = ASurfaceTransaction_create();
-    if (!tx) return;
-    AHardwareBuffer_acquire(slot.ahb);
-    const bool configure_layer = !s.vk_visible || s.vk_geom_dirty;
-    ARect dst{s.vp_rect[0], s.vp_rect[1], s.vp_rect[0] + s.vp_rect[2], s.vp_rect[1] + s.vp_rect[3]};
-    if (configure_layer) {
-        ASurfaceTransaction_setVisibility(tx, s.vk_surface, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
-        ASurfaceTransaction_setZOrder(tx, s.vk_surface, 1);
-        ASurfaceTransaction_setBufferTransparency(tx, s.vk_surface, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
-        ARect src{0, 0, int32_t(slot.width), int32_t(slot.height)};
-        ASurfaceTransaction_setGeometry(tx, s.vk_surface, src, dst, 0);
+    if (!s.vk_presenter) {
+        s.vk_presenter.reset(new (std::nothrow) umeshu_host::HostVulkanPresenter());
+        if (s.vk_presenter) sync_presenter_settings(s);
     }
-    ASurfaceTransaction_setBuffer(tx, s.vk_surface, slot.ahb, fence.fd);
-    fence.fd = -1; // ASurfaceTransaction_setBuffer takes ownership of acquire_fence_fd.
-    ASurfaceTransaction_apply(tx);
-    ASurfaceTransaction_delete(tx);
-    if (s.vk_current_ahb) AHardwareBuffer_release(s.vk_current_ahb);
-    s.vk_current_ahb = slot.ahb;
-    if (!s.vk_visible) {
-        __android_log_print(ANDROID_LOG_INFO, "umeshu_host",
-            "presented first Vulkan AHB frame %ux%u -> dst(%d,%d,%d,%d) slot=%u",
-            slot.width, slot.height, dst.left, dst.top, dst.right, dst.bottom, f.slot_index);
+    umeshu_host::PresentOutcome outcome;
+    if (s.vk_presenter && s.vk_presenter->available()) {
+        outcome = s.vk_presenter->process_frame(f.slot_index, f.generation, slot.ahb,
+                                                 slot.width, slot.height, fence.fd);
     }
-    s.vk_visible = true;
-    s.vk_geom_dirty = false;
-    ++s.presented_frames;
-    s.stat_frames.store(s.presented_frames, std::memory_order_relaxed);
+    refresh_presenter_stats(s);
+    using umeshu_host::PresentAction;
+    if (outcome.action != PresentAction::FallbackPassthrough) fence.fd = -1;
+    switch (outcome.action) {
+    case PresentAction::Skip:
+        return;
+    case PresentAction::PresentOutputAhb:
+        submit_ahb(s, outcome.output_ahb, outcome.output_w, outcome.output_h,
+                   outcome.release_fence_fd, outcome, f.slot_index);
+        return;
+    case PresentAction::PresentOriginal:
+        submit_ahb(s, slot.ahb, slot.width, slot.height, outcome.release_fence_fd, outcome, f.slot_index);
+        return;
+    case PresentAction::FallbackPassthrough:
+        submit_ahb(s, slot.ahb, slot.width, slot.height, fence.fd, outcome, f.slot_index);
+        fence.fd = -1;
+        return;
+    }
 }
 
 template<class T>
@@ -885,6 +995,7 @@ extern "C" JNIEXPORT void JNICALL HOST(nativeDestroyHostSession)(JNIEnv *, jobje
     for (int fd : s->wake_pipe) if (fd >= 0) close(fd);
     std::lock_guard render(s->render_mutex);
     release_vk_surface(*s);
+    s->vk_presenter.reset();
     if (s->host_window) ANativeWindow_release(s->host_window);
     s->host_window = nullptr;
     s->buf_w = s->buf_h = 0;
@@ -986,6 +1097,7 @@ extern "C" JNIEXPORT jboolean JNICALL HOST(nativeSetScalingMode)(JNIEnv *env, jo
     auto s = lookup(handle);
     if (!s || mode < 0 || mode > 2 || (out && env->GetArrayLength(out) < 4)) return false;
     std::lock_guard render(s->render_mutex);
+    if (s->vk_presenter) s->vk_presenter->invalidate();
 #ifdef UMESHU_HAS_RUST_HOST
     int32_t rc = umeshu_host_session_set_scaling_mode(s->geometry, uint32_t(mode), s->vp_rect);
     if (rc < 0) return false;
@@ -1016,6 +1128,51 @@ extern "C" JNIEXPORT jboolean JNICALL HOST(nativeSetScalingMode)(JNIEnv *env, jo
         return !env->ExceptionCheck();
     }
     return true;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL HOST(nativeSetUpscalerMode)(JNIEnv *, jobject, jlong handle, jint mode) {
+    auto s = lookup(handle);
+    if (!s || mode < 0 || mode > 2) return false;
+    std::lock_guard render(s->render_mutex);
+    if (s->vk_upscaler_mode != uint32_t(mode)) {
+        s->vk_upscaler_mode = uint32_t(mode);
+        refresh_retained_frame(*s);
+    }
+    return true;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL HOST(nativeSetDamageOverlay)(JNIEnv *, jobject, jlong handle, jboolean enabled) {
+    auto s = lookup(handle);
+    if (!s) return false;
+    std::lock_guard render(s->render_mutex);
+    if (s->vk_damage_overlay != bool(enabled)) {
+        s->vk_damage_overlay = enabled;
+        refresh_retained_frame(*s);
+    }
+    return true;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL HOST(nativeSetFrameDedupEnabled)(JNIEnv *, jobject, jlong handle, jboolean enabled) {
+    auto s = lookup(handle);
+    if (!s) return false;
+    std::lock_guard render(s->render_mutex);
+    s->vk_dedup_enabled = enabled;
+    if (s->vk_presenter) s->vk_presenter->set_dedup_enabled(enabled);
+    return true;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL HOST(nativeGetPresenterStats)(JNIEnv *env, jobject, jlong handle,
+        jlongArray out) {
+    auto s = lookup(handle);
+    if (!s || !out || env->GetArrayLength(out) < 6) return false;
+    jlong stats[] = {jlong(s->stat_dedup_frames.load(std::memory_order_relaxed)),
+                     jlong(s->stat_inc_frames.load(std::memory_order_relaxed)),
+                     jlong(s->stat_full_frames.load(std::memory_order_relaxed)),
+                     s->stat_dirty_tiles.load(std::memory_order_relaxed),
+                     s->stat_total_tiles.load(std::memory_order_relaxed),
+                     s->stat_presenter_active.load(std::memory_order_relaxed)};
+    env->SetLongArrayRegion(out, 0, 6, stats);
+    return !env->ExceptionCheck();
 }
 
 extern "C" JNIEXPORT jboolean JNICALL HOST(nativeMapTouch)(JNIEnv *env, jobject, jlong handle,
