@@ -18,6 +18,7 @@ import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import android.window.OnBackInvokedCallback
@@ -33,6 +34,7 @@ import io.umeshu.runtime.SurfaceSnapshot
 import io.umeshu.runtime.TouchMode
 import io.umeshu.runtime.UmeshuHooks
 import io.umeshu.runtime.UmeshuSurfaceView
+import io.umeshu.runtime.UpscalerMode
 import io.umeshu.runtime.ui.UmeshuSessions.Session
 import java.io.File
 import java.io.FileNotFoundException
@@ -242,6 +244,9 @@ class UmeshuGameActivity : Activity() {
         val drawer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.END
+        }
+        val drawerScroll = ScrollView(this).apply {
+            addView(drawer)
             visibility = View.GONE
         }
 
@@ -296,8 +301,8 @@ class UmeshuGameActivity : Activity() {
         }
         val kbChip = chip("KB") { surfaceView.toggleSoftKeyboard() }
         val menuChip = chip("Menu") { view ->
-            val open = drawer.visibility != View.VISIBLE
-            drawer.visibility = if (open) View.VISIBLE else View.GONE
+            val open = drawerScroll.visibility != View.VISIBLE
+            drawerScroll.visibility = if (open) View.VISIBLE else View.GONE
             view.text = if (open) "Close" else "Menu"
         }
 
@@ -354,6 +359,24 @@ class UmeshuGameActivity : Activity() {
                     ?.onFailure { Toast.makeText(this, it.message, Toast.LENGTH_SHORT).show() }
             },
         )
+        addDrawerItem(
+            chip("Upscale: ${plan.presentation.upscalerMode.label}") { view ->
+                val modes = UpscalerMode.entries
+                val next = modes[(surfaceView.snapshot.upscalerMode.ordinal + 1) % modes.size]
+                owner.handle?.updateLiveSettings(LiveSettingsPatch(upscaler = next))
+                    ?.onSuccess { view.text = "Upscale: ${next.label}" }
+                    ?.onFailure { Toast.makeText(this, it.message, Toast.LENGTH_SHORT).show() }
+            },
+        )
+        fun damageLabel(enabled: Boolean) = "Damage HUD: ${if (enabled) "On" else "Off"}"
+        addDrawerItem(
+            chip(damageLabel(plan.env["UMESHU_DAMAGE_OVERLAY"] == "1")) { view ->
+                val next = !surfaceView.snapshot.damageOverlay
+                owner.handle?.updateLiveSettings(LiveSettingsPatch(damageOverlay = next))
+                    ?.onSuccess { view.text = damageLabel(next) }
+                    ?.onFailure { Toast.makeText(this, it.message, Toast.LENGTH_SHORT).show() }
+            },
+        )
         val caps = listOf(0, 30, 60, 120)
         var cap = plan.liveControls.initialTargetFps ?: 0
         fun fpsLabel() = "FPS: ${if (cap == 0) "∞" else cap.toString()}"
@@ -371,7 +394,7 @@ class UmeshuGameActivity : Activity() {
         addDrawerItem(chip("Exit", bgColor = 0xCC991B1B.toInt()) { confirmStop() })
 
         container.addView(quickBar)
-        container.addView(drawer)
+        container.addView(drawerScroll)
 
         val baseMargin = dp(10)
         container.setPadding(baseMargin, baseMargin, baseMargin, baseMargin)

@@ -16,6 +16,7 @@ data class LaunchOverrides(
     val touchMode: TouchMode? = null,
     val fastForwardMode: FastForwardMode? = null,
     val frameRateCap: Int? = null,
+    val upscaler: UpscalerMode? = null,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("schema_version", schemaVersion)
@@ -30,6 +31,7 @@ data class LaunchOverrides(
         .put("touch_mode", touchMode?.wire ?: JSONObject.NULL)
         .put("fast_forward_mode", fastForwardMode?.wire ?: JSONObject.NULL)
         .put("frame_rate_cap", frameRateCap ?: JSONObject.NULL)
+        .put("upscaler", upscaler?.wire ?: JSONObject.NULL)
 
     fun applyTo(plan: LaunchPlan): LaunchPlan {
         val raw = UmeshuHostBridge.nativeApplyLaunchOverrides(
@@ -64,6 +66,7 @@ data class LaunchOverrides(
                 touchMode = obj.optNullableString("touch_mode")?.let(TouchMode::fromWire),
                 fastForwardMode = obj.optNullableString("fast_forward_mode")?.let(FastForwardMode::fromWire),
                 frameRateCap = obj.optNullableInt("frame_rate_cap"),
+                upscaler = obj.optNullableString("upscaler")?.let(UpscalerMode::fromWire),
             )
         }
 

@@ -43,6 +43,7 @@ class UmeshuSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
     private val viewport = IntArray(4)
     private val pointer = IntArray(3)
     private val ack = LongArray(8)
+    private val presenterStats = LongArray(6)
     private val poll = Runnable { pollFrames() }
     private var softKeyboardVisible = false
     private var activeMouseButton = 0
@@ -91,6 +92,9 @@ class UmeshuSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
         session = handle
         delivery = surfaceDelivery
         Host.nativeSetScalingMode(session, snapshot.scalingMode.nativeId, viewport)
+        Host.nativeSetUpscalerMode(session, snapshot.upscalerMode.nativeId)
+        Host.nativeSetDamageOverlay(session, snapshot.damageOverlay)
+        Host.nativeSetFrameDedupEnabled(session, snapshot.frameDedupEnabled)
         snapshot = snapshot.copy(rendererPid = rendererPid, deliveryReason = null)
         sendLifecycle(if (foreground) P.LIFECYCLE_RESUME_FOREGROUND else P.LIFECYCLE_PREPARE_BACKGROUND)
         deliverSurface()
@@ -109,6 +113,12 @@ class UmeshuSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
             contentHeight = 0,
             peerCount = 0,
             fastForwardActive = false,
+            deduplicatedFrames = 0,
+            incrementalFrames = 0,
+            fullFrames = 0,
+            lastDirtyTiles = 0,
+            lastTotalTiles = 0,
+            presenterActive = false,
         )
     }
 
@@ -136,6 +146,30 @@ class UmeshuSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
         snapshot = snapshot.copy(scalingMode = mode)
         if (session != 0L) {
             Host.nativeSetScalingMode(session, mode.nativeId, viewport)
+        }
+    }
+
+    fun setUpscalerMode(mode: UpscalerMode) {
+        if (closed || snapshot.upscalerMode == mode) return
+        snapshot = snapshot.copy(upscalerMode = mode)
+        if (session != 0L) {
+            Host.nativeSetUpscalerMode(session, mode.nativeId)
+        }
+    }
+
+    fun setDamageOverlay(enabled: Boolean) {
+        if (closed || snapshot.damageOverlay == enabled) return
+        snapshot = snapshot.copy(damageOverlay = enabled)
+        if (session != 0L) {
+            Host.nativeSetDamageOverlay(session, enabled)
+        }
+    }
+
+    fun setFrameDedupEnabled(enabled: Boolean) {
+        if (closed || snapshot.frameDedupEnabled == enabled) return
+        snapshot = snapshot.copy(frameDedupEnabled = enabled)
+        if (session != 0L) {
+            Host.nativeSetFrameDedupEnabled(session, enabled)
         }
     }
 
@@ -328,10 +362,24 @@ class UmeshuSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
                 val pid = ack[3].toInt().takeIf { it > 0 }
                 val count = ack[4].toInt()
                 val error = if (ack[6].toInt() == P.ACK_FAILED || ack[7] != 0L) "Renderer failed (${ack[7]})" else null
+                val hasStats = Host.nativeGetPresenterStats(session, presenterStats)
+                val deduplicated = if (hasStats) presenterStats[0] else snapshot.deduplicatedFrames
+                val incremental = if (hasStats) presenterStats[1] else snapshot.incrementalFrames
+                val full = if (hasStats) presenterStats[2] else snapshot.fullFrames
+                val dirtyTiles = if (hasStats) presenterStats[3].toInt() else snapshot.lastDirtyTiles
+                val totalTiles = if (hasStats) presenterStats[4].toInt() else snapshot.lastTotalTiles
+                val active = if (hasStats) presenterStats[5] != 0L else snapshot.presenterActive
                 if (snapshot.frame != frame || snapshot.contentWidth != w || snapshot.contentHeight != h ||
-                    snapshot.rendererPid != pid || snapshot.peerCount != count || snapshot.deliveryReason != error) {
-                    snapshot = snapshot.copy(frame = frame, contentWidth = w, contentHeight = h, rendererPid = pid,
-                        peerCount = count, deliveryReason = error)
+                    snapshot.rendererPid != pid || snapshot.peerCount != count || snapshot.deliveryReason != error ||
+                    snapshot.deduplicatedFrames != deduplicated || snapshot.incrementalFrames != incremental ||
+                    snapshot.fullFrames != full || snapshot.lastDirtyTiles != dirtyTiles ||
+                    snapshot.lastTotalTiles != totalTiles || snapshot.presenterActive != active) {
+                    snapshot = snapshot.copy(
+                        frame = frame, contentWidth = w, contentHeight = h, rendererPid = pid,
+                        peerCount = count, deliveryReason = error,
+                        deduplicatedFrames = deduplicated, incrementalFrames = incremental, fullFrames = full,
+                        lastDirtyTiles = dirtyTiles, lastTotalTiles = totalTiles, presenterActive = active,
+                    )
                 }
             }
             if (snapshot.deliveryMode != null) postDelayed(poll, HOST_POLL_INTERVAL_MS)

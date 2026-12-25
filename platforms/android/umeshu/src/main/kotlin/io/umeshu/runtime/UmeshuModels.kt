@@ -16,6 +16,9 @@ private fun JSONObject.optStringOrDefault(key: String, default: String): String 
 internal fun JSONObject.optNullableInt(key: String): Int? =
     if (!has(key) || isNull(key)) null else getInt(key)
 
+private fun JSONObject.optNullableBoolean(key: String): Boolean? =
+    if (!has(key) || isNull(key)) null else getBoolean(key)
+
 internal fun JSONObject.optStringList(key: String): List<String> {
     val arr = optJSONArray(key) ?: return emptyList()
     return List(arr.length()) { arr.getString(it) }
@@ -53,6 +56,16 @@ enum class ScalingMode(val wire: String, val nativeId: Int) {
     companion object {
         fun fromWire(value: String?): ScalingMode =
             entries.firstOrNull { it.wire.equals(value?.trim(), ignoreCase = true) } ?: FIT
+    }
+}
+
+enum class UpscalerMode(val wire: String, val nativeId: Int, val label: String) {
+    OFF("off", 0, "Off"),
+    FSR1("fsr1", 1, "FSR 1.0"),
+    ANIME4K_FAST("anime4k_fast", 2, "Anime4K Fast");
+
+    companion object {
+        fun fromWire(raw: String?): UpscalerMode = entries.firstOrNull { it.wire == raw } ?: OFF
     }
 }
 
@@ -222,6 +235,8 @@ data class GameSettings(
     val dxvkConfOverrides: Map<String, String> = emptyMap(),
     val wineDebug: String? = null,
 ) {
+    val upscalerMode: UpscalerMode get() = UpscalerMode.fromWire(upscaler)
+
     fun toJson(): JSONObject = JSONObject().apply {
         put("schema_version", schemaVersion)
         put("executable", executable ?: JSONObject.NULL)
@@ -598,6 +613,8 @@ data class PresentationPlan(
     val touchMode: TouchMode = TouchMode.DIRECT,
     val fastForwardMode: FastForwardMode = FastForwardMode.HOLD,
 ) {
+    val upscalerMode: UpscalerMode get() = UpscalerMode.fromWire(upscaler)
+
     fun toJson(): JSONObject = JSONObject()
         .put("scaling", scaling.wire)
         .put("upscaler", upscaler)
@@ -841,18 +858,27 @@ data class SettingsSchema(
  * @property scaling Host viewport scaling mode (`null` unchanged).
  * @property touchMode Touchscreen pointer mapping mode (`null` unchanged).
  * @property fastForwardMode Visual novel fast-forward trigger mode (`null` unchanged).
+ * @property upscaler Presentation upscaler (`null` unchanged).
+ * @property damageOverlay Show dirty tiles for debugging (`null` unchanged).
+ * @property frameDedup Skip duplicate frames (`null` unchanged).
  */
 data class LiveSettingsPatch(
     val frameRateCap: Int? = null,
     val scaling: ScalingMode? = null,
     val touchMode: TouchMode? = null,
     val fastForwardMode: FastForwardMode? = null,
+    val upscaler: UpscalerMode? = null,
+    val damageOverlay: Boolean? = null,
+    val frameDedup: Boolean? = null,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("frame_rate_cap", frameRateCap ?: JSONObject.NULL)
         .put("scaling", scaling?.wire ?: JSONObject.NULL)
         .put("touch_mode", touchMode?.wire ?: JSONObject.NULL)
         .put("fast_forward_mode", fastForwardMode?.wire ?: JSONObject.NULL)
+        .put("upscaler", upscaler?.wire ?: JSONObject.NULL)
+        .put("damage_overlay", damageOverlay ?: JSONObject.NULL)
+        .put("frame_dedup", frameDedup ?: JSONObject.NULL)
 
     companion object {
         fun fromJson(obj: JSONObject): LiveSettingsPatch = LiveSettingsPatch(
@@ -860,6 +886,9 @@ data class LiveSettingsPatch(
             scaling = obj.optNullableString("scaling")?.let(ScalingMode::fromWire),
             touchMode = obj.optNullableString("touch_mode")?.let(TouchMode::fromWire),
             fastForwardMode = obj.optNullableString("fast_forward_mode")?.let(FastForwardMode::fromWire),
+            upscaler = obj.optNullableString("upscaler")?.let(UpscalerMode::fromWire),
+            damageOverlay = obj.optNullableBoolean("damage_overlay"),
+            frameDedup = obj.optNullableBoolean("frame_dedup"),
         )
 
         fun fromJson(json: String): LiveSettingsPatch = fromJson(JSONObject(json))

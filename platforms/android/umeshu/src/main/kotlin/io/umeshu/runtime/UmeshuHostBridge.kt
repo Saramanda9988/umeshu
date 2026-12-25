@@ -14,10 +14,14 @@ object UmeshuHostBridge {
     external fun nativeSetContentSize(handle: Long, contentW: Int, contentH: Int): Boolean
     external fun nativeSetViewSize(handle: Long, viewW: Int, viewH: Int, outRect: IntArray): Boolean
     external fun nativeSetScalingMode(handle: Long, mode: Int, outRect: IntArray): Boolean
+    external fun nativeSetUpscalerMode(handle: Long, mode: Int): Boolean
+    external fun nativeSetDamageOverlay(handle: Long, enabled: Boolean): Boolean
+    external fun nativeSetFrameDedupEnabled(handle: Long, enabled: Boolean): Boolean
     external fun nativeMapTouch(handle: Long, viewX: Float, viewY: Float, outMapped: IntArray): Boolean
     external fun nativeAttachHostSurface(handle: Long, surface: Surface, generation: Int, viewW: Int, viewH: Int, producer: Int, flags: Int): Int
     external fun nativeDetachHostSurface(handle: Long, generation: Int, reason: Int): Int
     external fun nativeGetHostSnapshot(handle: Long, outStats: LongArray): Boolean
+    external fun nativeGetPresenterStats(handle: Long, outStats: LongArray): Boolean
     external fun nativeSendSurfaceDelivered(handle: Long, generation: Int, width: Int, height: Int, producer: Int, deliveryMode: Int, flags: Int): Int
     external fun nativeSendSurfaceRelease(handle: Long, generation: Int, reason: Int): Int
     external fun nativeSendProducerSwitch(handle: Long, generation: Int, targetProducer: Int, flags: Int): Int

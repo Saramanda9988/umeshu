@@ -76,12 +76,16 @@ internal class GameSession(
             if (request.stopRequested || stateSnapshot is GameState.Exited || stateSnapshot is GameState.Failed) {
                 return Result.failure(IllegalStateException("Game session is not active"))
             }
-            if (patch.scaling != null || patch.touchMode != null || patch.fastForwardMode != null) {
+            if (patch.scaling != null || patch.touchMode != null || patch.fastForwardMode != null ||
+                patch.upscaler != null || patch.damageOverlay != null || patch.frameDedup != null) {
                 val viewResult = runCatching {
                     runOnMainSync {
                         patch.scaling?.let(surfaceView::setScalingMode)
                         patch.touchMode?.let(surfaceView::setTouchMode)
                         patch.fastForwardMode?.let(surfaceView::setFastForwardMode)
+                        patch.upscaler?.let(surfaceView::setUpscalerMode)
+                        patch.damageOverlay?.let(surfaceView::setDamageOverlay)
+                        patch.frameDedup?.let(surfaceView::setFrameDedupEnabled)
                     }
                 }
                 if (viewResult.isFailure) return viewResult
@@ -260,6 +264,10 @@ internal class GameSession(
                 surfaceView.setBackend(planAfterHook.surfaceBackend)
                 surfaceView.setUseTurnip(planAfterHook.useTurnip)
                 surfaceView.setScalingMode(planAfterHook.presentation.scaling)
+                surfaceView.setUpscalerMode(planAfterHook.presentation.upscalerMode)
+                surfaceView.setDamageOverlay(planAfterHook.env["UMESHU_DAMAGE_OVERLAY"] == "1")
+                val dedup = planAfterHook.env["UMESHU_VK_DEDUP"]?.lowercase()
+                surfaceView.setFrameDedupEnabled(dedup !in listOf("0", "off", "false"))
                 surfaceView.setTouchMode(planAfterHook.presentation.touchMode)
                 surfaceView.setFastForwardMode(planAfterHook.presentation.fastForwardMode)
                 surfaceView.attachSession(hostHandle)

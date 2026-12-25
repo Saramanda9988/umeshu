@@ -69,4 +69,13 @@ data class SurfaceSnapshot(
     val touchMode: TouchMode = TouchMode.DIRECT,
     val fastForwardMode: FastForwardMode = FastForwardMode.HOLD,
     val fastForwardActive: Boolean = false,
+    val upscalerMode: UpscalerMode = UpscalerMode.OFF,
+    val damageOverlay: Boolean = false,
+    val frameDedupEnabled: Boolean = true,
+    val deduplicatedFrames: Long = 0,
+    val incrementalFrames: Long = 0,
+    val fullFrames: Long = 0,
+    val lastDirtyTiles: Int = 0,
+    val lastTotalTiles: Int = 0,
+    val presenterActive: Boolean = false,
 )
