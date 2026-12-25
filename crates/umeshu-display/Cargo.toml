@@ -1,0 +1,16 @@
+[package]
+name = "umeshu-display"
+description = "Cross-platform incremental damage tracker, GPU upscaling shaders, and Vulkan compute display core"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+umeshu-profile = { path = "../umeshu-profile" }

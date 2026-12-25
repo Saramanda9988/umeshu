@@ -1,4 +1,4 @@
-"""Check the Android Vulkan presenter's embedded compute shaders and bindings."""
+"""Check Vulkan compute shader bindings and the Rust and C++ modules."""
 from pathlib import Path
 import re
 import shutil
@@ -8,9 +8,11 @@ import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-SHADERS = ROOT / "platforms/android/umeshu/src/main/cpp/host/shaders"
-COMPILER = ROOT / "tools/compile_host_shaders.py"
-UMBRELLA = "all_host_shaders_spv.h"
+DISPLAY = ROOT / "crates/umeshu-display"
+SHADERS = DISPLAY / "shaders"
+RUST_MODULE = DISPLAY / "src/shaders_spv.rs"
+COMPILER = ROOT / "tools/compile_display_shaders.py"
+UMBRELLA = "all_display_shaders_spv.h"
 UPSCALE_PUSH = "src_w src_h dst_w dst_h full_frame tiles_x"
 
 # Descriptor names in binding order, then push constants in byte order.
@@ -39,13 +41,24 @@ def find_tool(name: str) -> str | None:
     return shutil.which(name) or shutil.which(name, path="/opt/homebrew/bin")
 
 
-class HostShaderTest(unittest.TestCase):
+class DisplayShaderTest(unittest.TestCase):
     def test_shader_files_and_umbrella(self) -> None:
         self.assertEqual({p.stem for p in SHADERS.glob("*.comp")}, set(INTERFACES))
         headers = sorted(f"{name}_spv.h" for name in INTERFACES)
         self.assertEqual({p.name for p in SHADERS.glob("*_spv.h")}, {*headers, UMBRELLA})
         umbrella = (SHADERS / UMBRELLA).read_text(encoding="ascii")
         self.assertEqual(re.findall(r'^#include "(.+)"$', umbrella, re.MULTILINE), headers)
+
+    def test_cpp_umbrella(self) -> None:
+        source = f'#include "{UMBRELLA}"\n'
+        for name in INTERFACES:
+            symbol = f"umeshu_display_shaders::kShader_{name}_spv"
+            source += f'static_assert({symbol}[0] == 0x07230203, "{name} magic");\n'
+            source += f'static_assert({symbol}_words * 4 == {symbol}_bytes, "{name} size");\n'
+        subprocess.run(
+            ["c++", "-std=c++11", "-fsyntax-only", "-I", SHADERS, "-x", "c++", "-"],
+            input=source, text=True, check=True,
+        )
 
     def shader_words(self, name: str) -> list[int]:
         header = (SHADERS / f"{name}_spv.h").read_text(encoding="ascii")
@@ -57,12 +70,18 @@ class HostShaderTest(unittest.TestCase):
         body = header.split(declaration, 1)[1].split("};", 1)[0]
         return [int(word, 16) for word in body.strip().rstrip(",").split(",")]
 
-    def test_spirv_headers(self) -> None:
+    def test_rust_and_cpp_spirv_match(self) -> None:
+        rust = RUST_MODULE.read_text(encoding="ascii")
+        constants = re.findall(r"pub const (\w+)_SPV: &\[u32\] = &\[([^\]]+)\];", rust)
+        self.assertCountEqual([key for key, _ in constants], [name.upper() for name in INTERFACES])
+        bodies = dict(constants)
         for name in INTERFACES:
             with self.subTest(shader=name):
                 words = self.shader_words(name)
                 self.assertGreater(len(words), 5)  # Module header plus instructions.
                 self.assertEqual(words[0], 0x07230203)
+                body = bodies[name.upper()].strip().rstrip(",")
+                self.assertEqual([int(word, 16) for word in body.split(",")], words)
 
     def test_compiled_interfaces(self) -> None:
         disassembler = find_tool("spirv-dis")
@@ -99,9 +118,10 @@ class HostShaderTest(unittest.TestCase):
                     types = " ".join("%float" if f == "sharpness" else "%uint" for f in push.split())
                     self.assertIn(f"%Push = OpTypeStruct {types}\n", asm)
 
-    def test_generated_headers_are_current(self) -> None:
-        if not find_tool("glslangValidator"):
-            self.skipTest("glslangValidator unavailable")
+    def test_generated_files_are_current(self) -> None:
+        for tool in ("glslangValidator", "spirv-val"):
+            if not find_tool(tool):
+                self.skipTest(f"{tool} unavailable")
         result = subprocess.run(
             [sys.executable, COMPILER, "--check"], cwd=ROOT, text=True,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
