@@ -12,7 +12,7 @@ branch = "umeshu-11.0"
 version = "wine-11.0"
 upstream_rev = "db11d0fe6a169c457e23d007e20404643d067aa8"
 license = "LGPL-2.1-or-later"
-role = "Windows 用户态与 WoW64；ARM64 宿主可使用 ARM64EC，Android Unix 侧面向 Bionic（Umeshu Wine fork，作为 git submodule 位于 upstream/wine）"
+role = "Android ARM64 与 macOS Apple Silicon 的 Windows 用户态、WoW64 与 ARM64EC 支持，Android 使用 Bionic，macOS 使用原生窗口驱动与 CoreAudio"
 
 [freetype]
 url = "https://gitlab.freedesktop.org/freetype/freetype.git"
@@ -33,32 +33,39 @@ url = "https://github.com/FEX-Emu/FEX.git"
 version = "FEX-2611.1"
 rev = "4f9c1f1e36443d22d7655477e34f51b95b685bf1"
 license = "MIT"
-role = "x86 / x64 转译：libwow64fex.dll、libarm64ecfex.dll"
+role = "Android ARM64 与 macOS Apple Silicon 的 x86 和 x64 转译组件 libwow64fex.dll、libarm64ecfex.dll"
 
 [dxvk]
 url = "https://github.com/doitsujin/dxvk.git"
 version = "v3.1.1"
 rev = "b1a1c99ab52b687cf950d62c88bc2fa316b41663"
 license = "Zlib"
-role = "D3D9 / D3D11 → Vulkan"
+role = "Android ARM64 上将 D3D9 和 D3D11 调用转换为 Vulkan 调用的 x86 和 x64 DLL"
 
 # Proton 11.0's pinned DXVK commit includes the ARM64EC build used by its
 # ARM64 package. It is kept separate from the Android x32/x64 build so that
-# Android remains on the tested FEX-backed DLLs while desktop ARM64 can use
+# Android remains on the tested FEX-backed DLLs while macOS can use
 # native ARM64EC DXVK for x64 games.
 [dxvk-arm64ec]
 url = "https://github.com/doitsujin/dxvk.git"
 version = "proton-11.0-arm64ec"
 rev = "4ea31ab2500c3f4fb790c3c3b886112348ba32fe"
 license = "Zlib"
-role = "Proton ARM64EC D3D9 / D3D11 → Vulkan DLLs for ARM64 desktop Wine"
+role = "macOS Apple Silicon 上供 Wine 使用的 Proton ARM64EC 版 DXVK，支持 D3D9 和 D3D11"
+
+[moltenvk]
+url = "https://github.com/KhronosGroup/MoltenVK.git"
+version = "v1.4.2"
+rev = "db66022459ffb663aa2b50f6b018bc2e124f5edf"
+license = "Apache-2.0"
+role = "macOS Apple Silicon 上将 Vulkan 调用转换为 Metal 调用，供 Wine 和 DXVK 使用"
 
 [cnc-ddraw]
 url = "https://github.com/FunkyFr3sh/cnc-ddraw.git"
 version = "v7.1.0.0"
 rev = "541b5de218ec3fbd6ea91e606ebfadc07c1786b0"
 license = "MIT"
-role = "DirectDraw，首版验证 GDI 渲染器"
+role = "Android ARM64 与 macOS Apple Silicon 的 DirectDraw 支持，首版验证 GDI 渲染器"
 
 [mesa]
 url = "https://gitlab.freedesktop.org/mesa/mesa.git"

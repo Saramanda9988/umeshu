@@ -530,8 +530,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-24.04
-            target: linux-x86_64
           - os: macos-15
             target: macos-arm64
     runs-on: ${{ matrix.os }}
@@ -555,12 +553,25 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-desktop-
 
-      - name: Build umeshu-backend (${{ matrix.target }})
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Vulkan headers
+        run: brew install vulkan-headers
+
+      - name: Build desktop runtime (${{ matrix.target }})
         run: |
           cargo build --release --locked -p umeshu-cli --bin umeshu-backend
+          python3 tools/build_macos.py display-layer
+          python3 tools/build_macos.py bundle --version "${{ needs.prepare.outputs.version }}"
+          BUNDLE="umeshu-desktop-${{ matrix.target }}"
+          for file in libumeshu_display.dylib libumeshu_display_vk_layer.dylib umeshu_display_layer.json; do
+            test -s "target/macos-build/${BUNDLE}/runtime/display/${file}"
+          done
           OUT_DIR="target/release-inputs/desktop/${{ matrix.target }}"
           mkdir -p "${OUT_DIR}"
-          tar -C target/release -czf "${OUT_DIR}/umeshu-backend-${{ needs.prepare.outputs.tag }}-${{ matrix.target }}.tar.gz" umeshu-backend
+          COPYFILE_DISABLE=1 tar -czf "${OUT_DIR}/${BUNDLE}-${{ needs.prepare.outputs.tag }}.tar.gz" -C target/macos-build "${BUNDLE}"
           ls -lh "${OUT_DIR}/"
 
       - name: Save desktop backend (${{ matrix.target }}) to run handoff cache
@@ -1458,16 +1469,6 @@ jobs:
           key: handoff-${{ github.run_id }}-android-deliverables-${{ github.run_attempt }}
           restore-keys: |
             handoff-${{ github.run_id }}-android-deliverables-
-          fail-on-cache-miss: true
-
-      - name: Restore desktop backend (linux-x86_64) from run handoff cache
-        uses: actions/cache/restore@v4
-        with:
-          path: target/release-inputs/desktop/linux-x86_64
-          key: handoff-${{ github.run_id }}-desktop-linux-x86_64-${{ github.run_attempt }}
-          restore-keys: |
-            handoff-${{ github.run_id }}-desktop-linux-x86_64-
-          enableCrossOsArchive: true
           fail-on-cache-miss: true
 
       - name: Restore desktop backend (macos-arm64) from run handoff cache

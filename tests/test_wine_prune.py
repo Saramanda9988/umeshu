@@ -1,4 +1,4 @@
-"""Unit tests for tools/wine_prune.py D3DX / D3DCompiler pruning rules."""
+"""Unit tests for Wine platform profiles and module pruning rules."""
 from pathlib import Path
 import sys
 import tempfile
@@ -11,14 +11,47 @@ sys.path.insert(0, str(ROOT / "tools"))
 import wine_prune  # noqa: E402
 
 
-def _all_seed_modules() -> list[str]:
-    return [mod for group in wine_prune.SEED_KEEP_GROUPS.values() for mod in group]
+def _all_seed_modules(platform: str = "android") -> list[str]:
+    return [mod for group in wine_prune.seed_keep_groups(platform).values() for mod in group]
 
 
 class WinePrunePolicyTest(unittest.TestCase):
     def test_seed_keep_groups_has_no_duplicates(self) -> None:
-        all_seeds = _all_seed_modules()
-        self.assertEqual(len(all_seeds), len(set(all_seeds)), "duplicate module in SEED_KEEP_GROUPS")
+        for platform in ("android", "macos"):
+            with self.subTest(platform=platform):
+                all_seeds = _all_seed_modules(platform)
+                self.assertEqual(len(all_seeds), len(set(all_seeds)), "duplicate module in SEED_KEEP_GROUPS")
+
+    def test_platform_drivers_and_configure_flags(self) -> None:
+        android = set(_all_seed_modules())
+        macos = set(_all_seed_modules("macos"))
+        self.assertEqual(android, set(_all_seed_modules("android")))
+        self.assertEqual(android - macos, {"dlls/wineandroid.drv", "dlls/wineaaudio.drv"})
+        self.assertEqual(macos - android, {"dlls/winemac.drv", "dlls/winecoreaudio.drv"})
+        self.assertTrue({
+            "dlls/winevulkan", "dlls/vulkan-1", "dlls/opengl32", "dlls/wow64", "dlls/wow64cpu",
+            "dlls/wow64win", "dlls/xtajit64", "dlls/d3d11", "dlls/d3dx9_43", "dlls/msvcrt",
+            "dlls/winegstreamer", "dlls/shell32",
+        }.issubset(android & macos))
+
+        # Exercise the resolver even on CI checkouts without a Wine submodule.
+        with tempfile.TemporaryDirectory() as tmp:
+            wine_dir = Path(tmp)
+            (wine_dir / "configure.ac").write_text(
+                "".join(f"WINE_CONFIG_MAKEFILE({mod})\n" for mod in sorted(android | macos)),
+                encoding="utf-8",
+            )
+            default = wine_prune.resolve_profile(wine_dir)
+            self.assertEqual(default, wine_prune.resolve_profile(wine_dir, platform="android"))
+            self.assertEqual(set(default["keep_modules"]), android)
+            self.assertIn("--without-coreaudio", default["extra_configure_flags"])
+            profile = wine_prune.resolve_profile(wine_dir, platform="macos")
+            self.assertEqual(set(profile["keep_modules"]), macos)
+            self.assertEqual(set(profile["disabled_modules"]), android - macos)
+            flags = profile["extra_configure_flags"]
+            self.assertNotIn("--without-coreaudio", flags)
+            for flag in ("--disable-win16", "--disable-po", "--without-x", "--without-wayland", "--with-coreaudio"):
+                self.assertIn(flag, flags)
 
     def test_i386_only_modules_has_no_duplicates_and_all_seeded(self) -> None:
         i386_only = list(wine_prune.I386_ONLY_MODULES)
@@ -94,15 +127,22 @@ class WinePrunePolicyTest(unittest.TestCase):
     def test_resolve_profile_on_available_wine_tree(self) -> None:
         fork_dir = ROOT / "upstream" / "wine"
         vanilla_dir = ROOT / "upstream" / "src" / "wine"
-        if (fork_dir / "configure.ac").is_file():
-            profile = wine_prune.resolve_profile(fork_dir)
-        elif (vanilla_dir / "configure.ac").is_file():
+        wine_dir = fork_dir if (fork_dir / "configure.ac").is_file() else vanilla_dir
+        if not (wine_dir / "configure.ac").is_file():
+            self.skipTest("neither upstream/wine nor upstream/src/wine configure.ac is present")
+        if wine_dir == vanilla_dir:
             with self.assertRaises(RuntimeError) as ctx:
                 wine_prune.resolve_profile(vanilla_dir)
             self.assertIn("dlls/wineaaudio.drv", str(ctx.exception))
-            profile = wine_prune.resolve_profile(vanilla_dir, allow_missing_fork_modules=True)
-        else:
-            self.skipTest("neither upstream/wine nor upstream/src/wine configure.ac is present")
+        profile = wine_prune.resolve_profile(wine_dir, allow_missing_fork_modules=wine_dir == vanilla_dir)
+
+        macos = wine_prune.resolve_profile(wine_dir, platform="macos")
+        self.assertEqual(macos["dangling_forwarders"], [])
+        self.assertEqual(macos["missing_wineboot_delayimports"], [])
+        self.assertIn("dlls/winemac.drv", macos["keep_modules"])
+        self.assertIn("dlls/winecoreaudio.drv", macos["keep_modules"])
+        self.assertNotIn("dlls/wineandroid.drv", macos["keep_modules"])
+        self.assertNotIn("dlls/wineaaudio.drv", macos["keep_modules"])
 
         self.assertEqual(profile["dangling_forwarders"], [])
         self.assertEqual(profile["missing_wineboot_delayimports"], [])

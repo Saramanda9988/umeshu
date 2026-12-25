@@ -1,0 +1,250 @@
+"""Build and stage the Apple Silicon desktop runtime with Python 3.11+."""
+import argparse
+import json
+import os
+from pathlib import Path
+import platform
+import plistlib
+import shlex
+import shutil
+import subprocess
+import tempfile
+
+import upstream
+
+ROOT = Path(__file__).resolve().parents[1]
+TARGET = ROOT / "target"
+BUILD = TARGET / "macos-build"
+RUNTIME = TARGET / "macos-runtime"
+MACOS_TARGET = "arm64-apple-darwin"
+BUNDLE = "umeshu-desktop-macos-arm64"
+CPP = ROOT / "crates/umeshu-display/cpp"
+DISPLAY_LIB = "libumeshu_display.dylib"
+LAYER_LIB = "libumeshu_display_vk_layer.dylib"
+LAYER_JSON = "umeshu_display_layer.json"
+COMPONENTS = ("wine", "fex", "dxvk", "cnc-ddraw", "moltenvk")
+
+
+def vulkan_include():
+    candidates = []
+    if os.environ.get("VULKAN_SDK"):
+        candidates.append(Path(os.environ["VULKAN_SDK"]) / "include")
+    candidates.extend([Path("/opt/homebrew/include"), Path("/usr/local/include")])
+    if shutil.which("brew"):
+        proc = subprocess.run(["brew", "--prefix", "vulkan-headers"], capture_output=True, text=True)
+        if proc.returncode == 0:
+            candidates.append(Path(proc.stdout.strip()) / "include")
+    for directory in candidates:
+        if all((directory / "vulkan" / name).is_file() for name in ("vulkan.h", "vk_layer.h")):
+            return directory.resolve()
+    return None
+
+
+def apple_silicon():
+    return platform.system() == "Darwin" and platform.machine() == "arm64"
+
+
+def check_env(args):
+    checks = []
+
+    def record(name, available, detail, *, optional=False):
+        checks.append(dict(name=name, available=bool(available), detail=str(detail), optional=optional))
+
+    record(MACOS_TARGET, apple_silicon(), platform.platform())
+    for name in ("clang", "clang++", "cargo", "make", "codesign", "install_name_tool"):
+        path = shutil.which(name)
+        record(name, path, path or "executable missing")
+    include = vulkan_include()
+    record("vulkan-headers", include, include or "brew install vulkan-headers or set VULKAN_SDK")
+    wine = ROOT / "upstream/wine"
+    initialized = all((wine / name).is_file() for name in ("configure", "configure.ac"))
+    record("upstream/wine", initialized, wine if initialized else "git submodule update --init upstream/wine")
+    search = os.environ.get("PATH", os.defpath)
+    if os.environ.get("LLVM_MINGW"):
+        search = str(Path(os.environ["LLVM_MINGW"]) / "bin") + os.pathsep + search
+    for cpu in ("arm64ec", "aarch64", "i686", "x86_64"):
+        compiler = shutil.which(f"{cpu}-w64-mingw32-clang", path=search)
+        record(f"llvm-mingw {cpu}", compiler, compiler or "optional PE compiler", optional=True)
+
+    print(f"{'CHECK':32}  {'STATE':7}  DETAILS")
+    for row in checks:
+        state = "ok" if row["available"] else "missing"
+        print(f"{row['name']:32}  {state:7}  {row['detail']}")
+    ready = all(row["available"] or row["optional"] for row in checks)
+    report = TARGET / "harness/macos-env.json"
+    report.parent.mkdir(parents=True, exist_ok=True)
+    report.write_text(json.dumps(dict(host=platform.platform(), ready=ready, checks=checks), indent=2) + "\n")
+    print(report)
+    return 2 if args.strict and not ready else 0
+
+
+def output_dir(path):
+    path = path.resolve()
+    for protected in (ROOT / "upstream/src", ROOT / "upstream/wine"):
+        if path.is_relative_to(protected.resolve()):
+            raise RuntimeError(f"Cannot stage build output in an upstream checkout: {path}")
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def display_layer(args):
+    if not apple_silicon():
+        raise RuntimeError(f"Building the display layer requires a native {MACOS_TARGET} host")
+    for source in (CPP / "Makefile", CPP / LAYER_JSON):
+        if not source.is_file():
+            raise RuntimeError(f"Missing display layer build input: {source}")
+    include = vulkan_include()
+    if not include:
+        raise RuntimeError("Missing Vulkan headers. Run brew install vulkan-headers or set VULKAN_SDK")
+    out = output_dir(args.out_dir)
+    subprocess.run(["cargo", "build", "--release", "-p", "umeshu-display", "--locked"], cwd=ROOT, check=True)
+    release = ROOT / os.environ.get("CARGO_TARGET_DIR", "target") / "release"
+    TARGET.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=TARGET) as scratch:
+        stage = Path(scratch)
+        rust = stage / DISPLAY_LIB
+        shutil.copy2(release / DISPLAY_LIB, rust)
+        # The layer inherits this install name at link time. Keep Cargo's cached dylib intact.
+        subprocess.run(["install_name_tool", "-id", f"@loader_path/{DISPLAY_LIB}", rust], check=True)
+        subprocess.run(["codesign", "--force", "--sign", "-", rust], check=True)
+        relative = os.path.relpath(stage, CPP)
+        subprocess.run([
+            "make", "-C", "crates/umeshu-display/cpp", "macos-layer",
+            "USE_RUST_DISPLAY=1", f"RUST_LIB_DIR={relative}", f"OUT={relative}", f"INCLUDE={include}",
+        ], cwd=ROOT, check=True)
+        for name in (DISPLAY_LIB, LAYER_LIB, LAYER_JSON):
+            shutil.copy2(stage / name, out / name)
+            print(out / name)
+    return 0
+
+
+WINE_COMMANDS = r'''
+scripts=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+src="$root/upstream/wine"
+prefix="$root/target/macos-runtime/wine"
+export LC_ALL=C
+test "$(uname -s)-$(uname -m)" = Darwin-arm64 || { echo "Requires Apple Silicon macOS" >&2; exit 1; }
+test -f "$src/configure" || { echo "Run git submodule update --init upstream/wine" >&2; exit 1; }
+test "$(git -C "$src" rev-parse HEAD)" = "$revision" || { echo "Unexpected Wine revision" >&2; exit 1; }
+if [ -n "${LLVM_MINGW:-}" ]; then
+    export PATH="$PATH:$LLVM_MINGW/bin"
+fi
+mkdir -p "$root/target/macos-build"
+work=$(mktemp -d "$root/target/macos-build/wine.XXXXXX")
+printf 'Build directory: %s\n' "$work"
+cd "$work"
+python3 "$root/tools/wine_prune.py" --platform macos verify
+# Includes --disable-win16 --disable-po --without-x --without-wayland and --with-coreaudio.
+flags=$(python3 "$root/tools/wine_prune.py" --platform macos flags)
+# win32u.so opens Vulkan from wine/lib/wine/aarch64-unix. Prefer the Vulkan
+# loader for layer support and keep its name relative when the bundle moves.
+for lib in libvulkan.1.dylib libvulkan.dylib libMoltenVK.dylib; do
+    if [ -f "$root/target/macos-runtime/moltenvk/$lib" ]; then
+        export ac_cv_lib_soname_vulkan="@loader_path/../../../../moltenvk/$lib"
+        break
+    fi
+done
+# Keep framework options on the Unix side, separate from the PE toolchain.
+frameworks="-framework AppKit -framework CoreAudio -framework Metal -framework QuartzCore"
+CC="$(xcrun --find clang)" CXX="$(xcrun --find clang++)" \
+    CFLAGS="${WINE_CFLAGS:--Os}" CROSSCFLAGS="${WINE_CROSSCFLAGS:--Os}" \
+    LDFLAGS="${LDFLAGS:-} $frameworks" \
+    "$src/configure" --build="$target" --prefix="$prefix" --enable-archs=arm64ec,aarch64,i386 \
+    --disable-tests --with-vulkan $flags
+make -j"${JOBS:-$(sysctl -n hw.ncpu)}" all
+make install-lib
+python3 "$root/tools/wine_prune.py" --platform macos prune-nls "$prefix"
+test -x "$prefix/bin/wineserver"
+# Wine 11 starts child processes with the architecture-specific loader.
+for loader in "$prefix/bin/wine" "$prefix/lib/wine/aarch64-unix/wine"; do
+    codesign --force --sign "${CODESIGN_IDENTITY:--}" --options runtime \
+        --entitlements "$scripts/wine-entitlements.plist" "$loader"
+done
+'''
+
+
+def wine_plan(args):
+    revision = upstream.submodule_pin("upstream/wine")
+    if not revision:
+        raise RuntimeError("Missing Wine submodule pin")
+    directory = output_dir(args.out_dir)
+    plist = directory / "wine-entitlements.plist"
+    plist.write_bytes(plistlib.dumps({
+        "com.apple.security.cs.allow-jit": True,
+        "com.apple.security.cs.allow-unsigned-executable-memory": True,
+    }))
+    script = directory / "build_wine_macos.sh"
+    script.write_text(
+        "#!/bin/sh\nset -eu\n"
+        f"root={shlex.quote(str(ROOT))}\nrevision={revision}\ntarget={MACOS_TARGET}\n" + WINE_COMMANDS,
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    print(plist)
+    print(script)
+    return 0
+
+
+def bundle(args):
+    out = output_dir(args.out_dir)
+    destination = out / BUNDLE
+    runtime = args.runtime_dir.resolve()
+    display = args.display_dir or runtime / "display"
+    for source in (args.backend, display / DISPLAY_LIB, display / LAYER_LIB, display / LAYER_JSON):
+        if not source.is_file() or not source.stat().st_size:
+            raise RuntimeError(f"Missing or empty bundle input: {source}")
+    if destination.exists() and not (destination / "manifest.json").is_file():
+        raise RuntimeError(f"Refusing to replace an unrecognized directory: {destination}")
+
+    with tempfile.TemporaryDirectory(dir=out) as scratch:
+        stage = Path(scratch) / BUNDLE
+        (stage / "bin").mkdir(parents=True)
+        shutil.copy2(args.backend, stage / "bin/umeshu-backend")
+        (stage / "runtime/display").mkdir(parents=True)
+        for name in (DISPLAY_LIB, LAYER_LIB, LAYER_JSON):
+            shutil.copy2(display / name, stage / "runtime/display" / name)
+        components = ["display"]
+        for name in COMPONENTS:
+            source = runtime / name
+            if source.is_dir():
+                shutil.copytree(source, stage / "runtime" / name, symlinks=True)
+                components.append(name)
+        manifest = dict(version=args.version, target=MACOS_TARGET, backend="bin/umeshu-backend",
+                        runtime="runtime", components=components)
+        (stage / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        if destination.exists():
+            destination.rename(Path(scratch) / "previous")
+        stage.rename(destination)
+    print(destination)
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(required=True)
+    env = commands.add_parser("check-env", help="report macOS build prerequisites")
+    env.add_argument("--strict", action="store_true", help="exit 2 for missing required tools or sources")
+    env.set_defaults(run=check_env)
+    display = commands.add_parser("display-layer", help="build and stage the Rust display library and Vulkan layer")
+    display.add_argument("--out-dir", type=Path, default=RUNTIME / "display")
+    display.set_defaults(run=display_layer)
+    plan = commands.add_parser("wine-plan", help="generate a pinned out-of-tree Wine build and JIT entitlements")
+    plan.add_argument("--out-dir", type=Path, default=BUILD / "scripts")
+    plan.set_defaults(run=wine_plan)
+    package = commands.add_parser("bundle", help=f"assemble {BUNDLE} from staged files")
+    package.add_argument("--version", default="0.1.0")
+    package.add_argument("--backend", type=Path, default=TARGET / "release/umeshu-backend")
+    package.add_argument("--runtime-dir", type=Path, default=RUNTIME,
+                         help="staging root with display and optional " + ", ".join(COMPONENTS))
+    package.add_argument("--display-dir", type=Path, help="override the staged display directory")
+    package.add_argument("--out-dir", type=Path, default=BUILD, help="parent directory of the desktop bundle")
+    package.set_defaults(run=bundle)
+    args = parser.parse_args()
+    try:
+        return args.run(args)
+    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as exc:
+        parser.exit(1, f"{parser.prog}: {exc}\n")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

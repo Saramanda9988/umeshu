@@ -62,7 +62,7 @@ def host(run):
         "python-syntax",
         [
             sys.executable, "-m", "py_compile",
-            "tools/build_android.py", "tools/compile_display_shaders.py", "tools/upstream.py",
+            "tools/build_android.py", "tools/build_macos.py", "tools/compile_display_shaders.py", "tools/upstream.py",
             "tools/wine_prune.py", "tools/verify.py",
             "tests/test_wine_prune.py", "tests/test_ffmpeg_codecs.py", "tests/test_display_shaders.py",
             "tests/test_zink_android.py",
@@ -75,6 +75,9 @@ def host(run):
     )
     if (ROOT / "upstream/wine/configure.ac").is_file():
         run.command("wine-prune-verify", [sys.executable, "tools/wine_prune.py", "verify"])
+        run.command("wine-prune-macos", [sys.executable, "tools/wine_prune.py", "--platform", "macos", "verify"])
+    if (ROOT / "crates/umeshu-display/cpp/Makefile").is_file():
+        run.command("umeshu-display-vk-layer", ["make", "-C", "crates/umeshu-display/cpp", "host-test"])
     if (ROOT / "dxvk-native/Makefile").is_file():
         run.command("dxvk-native-host", ["make", "-C", "dxvk-native", "host-test"])
         run.command(

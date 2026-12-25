@@ -3,7 +3,7 @@
 Instead of deleting upstream Wine directories (which would cause massive merge
 conflicts on upstream Wine upgrades), Umeshu maintains a curated allowlist of
 Wine modules needed for visual novels, 2D games, fan-translation hook proxies,
-and lightweight 64-bit Unity titles on Android.
+and lightweight 64-bit Unity titles on Android and macOS.
 
 All hard IMPORTS dependencies of kept modules are automatically added via
 transitive closure so neither compilation nor runtime DLL loading breaks.
@@ -151,8 +151,11 @@ SEED_KEEP_GROUPS: dict[str, tuple[str, ...]] = {
         "dlls/winhttp",
         "dlls/dhcpcsvc",
     ),
-    "android_display_vulkan_and_d3d": (
+    "platform_drivers": (
         "dlls/wineandroid.drv",
+        "dlls/wineaaudio.drv",
+    ),
+    "display_vulkan_and_d3d": (
         "dlls/winevulkan",
         "dlls/vulkan-1",
         "dlls/opengl32",
@@ -234,7 +237,6 @@ SEED_KEEP_GROUPS: dict[str, tuple[str, ...]] = {
         "dlls/winexinput.sys",
     ),
     "audio_midi_and_xaudio": (
-        "dlls/wineaaudio.drv",
         "dlls/mmdevapi",
         "dlls/winmm",
         "dlls/avrt",
@@ -441,6 +443,23 @@ EXTRA_CONFIGURE_FLAGS: tuple[str, ...] = (
 )
 
 
+MACOS_CONFIGURE_FLAGS = (
+    "--disable-win16",
+    "--disable-po",
+    "--without-x",
+    "--without-wayland",
+    "--with-coreaudio",
+)
+
+
+def seed_keep_groups(platform: str = "android") -> dict[str, tuple[str, ...]]:
+    if platform == "android":
+        return SEED_KEEP_GROUPS
+    if platform == "macos":
+        return {**SEED_KEEP_GROUPS, "platform_drivers": ("dlls/winemac.drv", "dlls/winecoreaudio.drv")}
+    raise ValueError(f"Unknown Wine platform: {platform}")
+
+
 def _get_var(text: str, name: str) -> str:
     match = re.search(rf"^\s*{name}\s*=\s*(.*)$", text, re.M)
     return match.group(1).strip() if match else ""
@@ -490,6 +509,7 @@ def _effective_source_bytes(module_dir: Path, parent: str, sources: list[str]) -
 def resolve_profile(
     wine_dir: Path = WINE_DIR,
     *,
+    platform: str = "android",
     allow_missing_fork_modules: bool = False,
 ) -> dict:
     conf_path = wine_dir / "configure.ac"
@@ -540,7 +560,7 @@ def resolve_profile(
 
     seed_keep: set[str] = set()
     duplicates: list[str] = []
-    for mods in SEED_KEEP_GROUPS.values():
+    for mods in seed_keep_groups(platform).values():
         for mod in mods:
             if mod in seed_keep:
                 duplicates.append(mod)
@@ -658,7 +678,7 @@ def resolve_profile(
         "total_src_bytes": total_src,
         "kept_src_bytes": kept_src,
         "cut_src_bytes": cut_src,
-        "extra_configure_flags": list(EXTRA_CONFIGURE_FLAGS),
+        "extra_configure_flags": list(MACOS_CONFIGURE_FLAGS if platform == "macos" else EXTRA_CONFIGURE_FLAGS),
     }
 
 
@@ -715,6 +735,8 @@ def prune_installed_nls(install_dir: Path) -> tuple[int, int]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--platform", choices=("android", "macos"), default="android",
+                        help="select native drivers and configure options (default: android)")
     parser.add_argument(
         "--wine-dir",
         type=Path,
@@ -747,6 +769,7 @@ def main() -> int:
 
     profile = resolve_profile(
         args.wine_dir,
+        platform=args.platform,
         allow_missing_fork_modules=args.allow_missing_fork_modules,
     )
     if args.command == "verify":
