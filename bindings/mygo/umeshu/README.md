@@ -2,15 +2,19 @@
 
 面向纯 Go 应用以及 [`egoist/mygo`](https://github.com/egoist/mygo) 桌面端与移动端应用的 Umeshu 绑定（Go 模块 `github.com/Saramanda9988/umeshu/bindings/mygo/umeshu`）。
 
-核心 Go 包**零 CGO、零外部 Go 依赖**，一套 API 同时覆盖：
+核心 Go 包无需 CGO 和外部 Go 依赖，支持 macOS 和 Android。
 
-- **纯 Go / MyGo 桌面端（Linux / macOS）**：通过常驻 `umeshu-backend serve`（NDJSON RPC）与 `umeshu-backend prepare` / `launch` 子进程查询能力、规划、管理 prefix、监管会话并实时调整帧率与停止游戏。
-- **MyGo 移动端（Android / iOS）**：包根目录自带 `mygo-plugin.json`、`android/UmeshuPlugin.kt`（对接 `io.umeshu:umeshu-runtime` AAR）与 `ios/UmeshuPlugin.swift`（`isSupported` 返回 `false`，其余调用返回 `unsupported`）。`mygo.Native(umeshu.PluginID)` 满足 `umeshu.NativeBridge` 结构接口，无需额外胶水层即可接入。
-- **MyGo Web 前端**：`umeshu.NewService(client)` 可直接交给 `mygo.Bind(...)` 自动生成 TypeScript 客户端，或通过 `mygo.Use(mygo.Plugin{Name: umeshu.PluginID, Service: ...})` 搭配 [`js/`](js)（`@umeshu/mygo`）调用。
+**macOS 桌面端**面向 Apple Silicon。纯 Go 和 MyGo 应用通过常驻的 `umeshu-backend serve` 查询设备能力、生成启动方案并管理 Wine 前缀，使用 `prepare` 和 `launch` 子命令准备前缀并启动游戏。
 
-## 1. 纯 Go / MyGo 桌面端使用
+**Android 移动端**通过 `android/UmeshuPlugin.kt` 调用 `io.umeshu:umeshu-runtime` AAR。`mygo.Native(umeshu.PluginID)` 实现了 `umeshu.NativeBridge` 接口。iOS 插件仅提供占位实现，`isSupported` 返回 `false`。
 
-先构建或下载 `umeshu-backend`（`cargo build --release -p umeshu-cli`），再在 Go 中创建客户端：
+**MyGo Web 前端**可以通过 `mygo.Bind(umeshu.NewService(client))` 生成 TypeScript 客户端，也可以通过 `mygo.Use` 注册服务并搭配 [`@umeshu/mygo`](js) 调用。
+
+## 1. 在 macOS 上使用 Go 和 MyGo
+
+使用 `cargo build --release -p umeshu-cli` 构建 `umeshu-backend`，并准备配套的 ARM64 运行时目录。目录中的 `wine/bin` 提供 Wine 和 wineserver，`fex` 提供 WoW64 和 ARM64EC 翻译器。Vulkan 游戏使用 `moltenvk` 中的 MoltenVK 和 `display` 中的 `umeshu-display` Vulkan 呈现层。DXVK 优先使用 `dxvk/arm64ec` 中的 64 位 DLL，缺少该版本时使用 `dxvk/x64`。
+
+示例通过 `Options.RuntimeDir` 指定运行时目录。省略该字段时，后端依次检查 `UMESHU_RUNTIME_DIR`、相对于后端可执行文件所在目录的 `../runtime` 和 `runtime`。后端仅使用随包提供或显式指定的 Wine 工具。
 
 ```go
 package main
@@ -27,6 +31,7 @@ func main() {
 	ctx := context.Background()
 	client := umeshu.New(umeshu.Options{
 		BackendPath: "/path/to/umeshu-backend",
+		RuntimeDir:  "/path/to/runtime",
 		PrefixRoot:  "/path/to/prefixes",
 	})
 	defer client.Close()
@@ -71,9 +76,9 @@ func main() {
 }
 ```
 
-## 2. 在 MyGo 应用中使用（桌面 + Android）
+## 2. 在 MyGo 应用中使用 macOS 和 Android 后端
 
-### 统一初始化（桌面自动走 `umeshu-backend`，Android 自动走原生插件）
+### 初始化客户端
 
 ```go
 package main
@@ -87,11 +92,11 @@ func main() {
 	client := umeshu.New(umeshu.Options{
 		BackendPath: "/path/to/umeshu-backend", // 桌面端使用
 		PrefixRoot:  "/path/to/prefixes",       // 桌面端使用
-		Native:      mygo.Native(umeshu.PluginID), // Android / iOS 自动接管
+		Native:      mygo.Native(umeshu.PluginID), // Android 使用原生插件
 	})
 	defer client.Close()
 
-	// 方式 A：直接 Bind，由 `mygo generate` 自动生成强类型 TS 客户端
+	// 通过 Bind 注册服务，由 mygo generate 生成 TypeScript 客户端
 	mygo.Bind(umeshu.NewService(client))
 
 	// 方式 B：作为 MyGo Plugin 注册，前端通过 `@umeshu/mygo` 调用

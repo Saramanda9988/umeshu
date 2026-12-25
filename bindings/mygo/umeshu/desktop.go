@@ -270,7 +270,7 @@ func (d *desktopDriver) rpc(ctx context.Context, method string, params any) (jso
 }
 
 func (d *desktopDriver) isSupported(ctx context.Context) (bool, error) {
-	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+	if runtime.GOOS != "darwin" {
 		return false, nil
 	}
 	if _, err := d.backendBinary(); err != nil {

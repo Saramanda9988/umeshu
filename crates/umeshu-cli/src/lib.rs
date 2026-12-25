@@ -1,4 +1,5 @@
-//! Desktop Wine backend for game managers on Linux and macOS.
+//! macOS backend for Apple Silicon game managers using bundled ARM64 Wine,
+//! FEX, MoltenVK and the umeshu-display Vulkan Present Layer.
 
 pub mod overrides;
 mod paths;

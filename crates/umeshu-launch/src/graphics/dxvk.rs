@@ -96,9 +96,15 @@ pub(crate) fn plan_dxvk(
         "dxvk-cache".to_string(),
     );
 
+    // macOS uses DXVK's limiter. Turnip handles its own live FPS control.
+    let fps = if caps.platform == Platform::Macos {
+        effective_fps_cap(settings.frame_rate_cap)
+    } else {
+        0
+    };
     write_files.push(WriteFile {
         target_in_prefix: "dxvk.conf".to_string(),
-        contents: build_dxvk_conf(&settings.dxvk_conf_overrides),
+        contents: build_dxvk_conf_with_fps(&settings.dxvk_conf_overrides, fps),
         overwrite: true,
     });
 
@@ -134,11 +140,10 @@ pub(crate) fn plan_dxvk(
     }
 }
 
-/// Return true when ARM64 Android or ARM64 Linux has the in-process ARM64
-/// native DXVK backend and x86 PE proxy DLLs staged.
+/// Only Android ARM64 supports the native DXVK backend and x86 PE proxies.
 fn select_x86_native(caps: &DeviceCaps) -> bool {
-    caps.host_arch == HostArch::Aarch64
-        && matches!(caps.platform, Platform::Android | Platform::Linux)
+    caps.platform == Platform::Android
+        && caps.host_arch == HostArch::Aarch64
         && caps.available_components.dxvk_x86_native
 }
 
@@ -168,20 +173,13 @@ fn stage_x86_native_set(copy_to_overrides: bool, out: &mut Vec<StageFile>) {
     }
 }
 
-/// Select the x64 DXVK variant for the current desktop host.
-///
-/// Proton's ARM64 build places ARM64EC/ARM64X DLLs in the `aarch64-windows`
-/// tree. ARM64 Linux and macOS use that variant when present, while Android
-/// keeps the existing x64 DLLs because its tested runtime executes them with
-/// FEX. The x64 fallback preserves the existing desktop setup.
+/// Apple Silicon prefers ARM64EC DXVK and can run x64 DLLs through FEX.
 fn select_x64_variant(caps: &DeviceCaps) -> (&'static str, bool) {
-    let arm64ec_host = caps.host_arch == HostArch::Aarch64
-        && matches!(caps.platform, Platform::Macos | Platform::Linux);
-    if arm64ec_host {
-        if caps.available_components.dxvk_arm64ec {
-            return ("arm64ec", true);
-        }
-        return ("x64", caps.available_components.dxvk_x64);
+    if caps.platform == Platform::Macos
+        && caps.host_arch == HostArch::Aarch64
+        && caps.available_components.dxvk_arm64ec
+    {
+        return ("arm64ec", true);
     }
     ("x64", caps.available_components.dxvk_x64)
 }
@@ -392,9 +390,14 @@ pub(crate) fn apply_live_fps_control(
 /// 生成受 Umeshu 管理的 `dxvk.conf` 文本，并合并用户额外覆盖项。
 #[must_use]
 pub fn build_dxvk_conf(overrides: &BTreeMap<String, String>) -> String {
+    build_dxvk_conf_with_fps(overrides, 0)
+}
+
+fn build_dxvk_conf_with_fps(overrides: &BTreeMap<String, String>, fps: u32) -> String {
+    let fps = fps.to_string();
     let base_defaults = [
-        ("d3d9.maxFrameRate", "0"),
-        ("dxgi.maxFrameRate", "0"),
+        ("d3d9.maxFrameRate", fps.as_str()),
+        ("dxgi.maxFrameRate", fps.as_str()),
         ("dxvk.latencySleep", "False"),
     ];
 

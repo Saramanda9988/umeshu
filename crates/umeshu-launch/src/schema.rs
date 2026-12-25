@@ -368,7 +368,7 @@ pub fn settings_schema() -> SettingsSchema {
                 options: tri_state_options(),
                 default_value: json!("auto"),
                 requires_restart: true,
-                description: "Controls FEX_TSOENABLED on Android ARM64; auto enables TSO to avoid weak-memory lock stalls.".to_string(),
+                description: "Controls FEX_TSOENABLED on ARM64 Android and macOS. Auto enables TSO to avoid weak-memory lock stalls.".to_string(),
             },
             SettingFieldSchema {
                 key: "fex_x87_reduced_precision".to_string(),
@@ -378,7 +378,7 @@ pub fn settings_schema() -> SettingsSchema {
                 options: tri_state_options(),
                 default_value: json!("auto"),
                 requires_restart: true,
-                description: "Controls FEX_X87REDUCEDPRECISION on Android ARM64; auto enables for x86 executables.".to_string(),
+                description: "Controls FEX_X87REDUCEDPRECISION on ARM64 Android and macOS. Auto enables it for x86 executables.".to_string(),
             },
             SettingFieldSchema {
                 key: "dxvk_conf_overrides".to_string(),

@@ -117,21 +117,7 @@ pub fn build_desktop_env(
     runtime: &Runtime,
 ) -> Result<BTreeMap<String, String>> {
     let mut vars = BTreeMap::new();
-    for key in [
-        "HOME",
-        "USER",
-        "LOGNAME",
-        "PATH",
-        "TMPDIR",
-        "DISPLAY",
-        "WAYLAND_DISPLAY",
-        "XAUTHORITY",
-        "XDG_RUNTIME_DIR",
-        "XDG_DATA_DIRS",
-        "DBUS_SESSION_BUS_ADDRESS",
-        "PULSE_SERVER",
-        "LANG",
-    ] {
+    for key in ["HOME", "USER", "LOGNAME", "PATH", "TMPDIR", "LANG"] {
         if let Ok(value) = env::var(key) {
             vars.insert(key.to_owned(), value);
         }
@@ -170,6 +156,47 @@ pub fn build_desktop_env(
             .or_insert_with(|| overrides.display().to_string());
     }
     vars.extend(plan.env.clone());
+    if let Some(root) = &runtime.runtime_dir {
+        let root = std::path::absolute(root)?;
+        let icd = root.join("moltenvk/MoltenVK_icd.json");
+        if icd.is_file() {
+            for key in ["VK_ICD_FILENAMES", "VK_DRIVER_FILES"] {
+                vars.entry(key.into())
+                    .or_insert_with(|| icd.display().to_string());
+            }
+        }
+        let vk_loader = root.join("moltenvk/libvulkan.1.dylib");
+        if vk_loader.is_file() {
+            vars.entry("UMESHU_VULKAN_LIBRARY".into())
+                .or_insert_with(|| vk_loader.display().to_string());
+        }
+        let display = root.join("display");
+        if plan.env.contains_key("VK_INSTANCE_LAYERS")
+            && display.join("umeshu_display_layer.json").is_file()
+        {
+            vars.entry("VK_LAYER_PATH".into())
+                .or_insert_with(|| display.display().to_string());
+        }
+        let mut dirs: Vec<_> = ["wine/lib", "moltenvk", "display"]
+            .iter()
+            .map(|subdir| root.join(subdir))
+            .filter(|dir| dir.is_dir())
+            .collect();
+        const FALLBACK: &str = "DYLD_FALLBACK_LIBRARY_PATH";
+        if let Some(extra) = vars
+            .get(FALLBACK)
+            .map(Into::into)
+            .or_else(|| env::var_os(FALLBACK))
+        {
+            dirs.extend(env::split_paths(&extra));
+        }
+        if !dirs.is_empty() {
+            vars.insert(
+                FALLBACK.into(),
+                env::join_paths(dirs)?.to_string_lossy().into_owned(),
+            );
+        }
+    }
     Ok(vars)
 }
 

@@ -296,8 +296,8 @@ func TestDesktopClientAndService(t *testing.T) {
 	defer cancel()
 
 	ok, err := client.IsSupported(ctx)
-	if err != nil || !ok {
-		t.Fatalf("IsSupported() = (%v, %v), want (true, nil)", ok, err)
+	if want := runtime.GOOS == "darwin"; err != nil || ok != want {
+		t.Fatalf("IsSupported() = (%v, %v), want (%v, nil)", ok, err, want)
 	}
 
 	info, err := client.BackendInfo(ctx)

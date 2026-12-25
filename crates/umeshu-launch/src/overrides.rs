@@ -109,6 +109,13 @@ pub fn apply_overrides(
     }
     if let Some(mode) = overrides.upscaler {
         plan.presentation.upscaler = mode;
+        if !overrides
+            .env_overrides
+            .contains_key("UMESHU_DISPLAY_UPSCALER")
+            && let Some(filter) = plan.env.get_mut("UMESHU_DISPLAY_UPSCALER")
+        {
+            *filter = mode.as_str().into();
+        }
     }
     if let Some(mode) = overrides.touch_mode {
         plan.presentation.touch_mode = mode;

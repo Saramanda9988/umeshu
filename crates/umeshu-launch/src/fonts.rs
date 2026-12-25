@@ -282,7 +282,7 @@ pub(crate) fn plan_fonts_and_drivers(
                 value: RegistryValue::String("android".to_string()),
             });
         }
-        Platform::Linux | Platform::Macos => {
+        Platform::Macos => {
             if settings.audio_driver == AudioDriver::Disabled {
                 registry.push(RegistryEntry {
                     path: WINE_DRIVERS_REG_PATH.to_string(),
@@ -486,7 +486,6 @@ fn build_font_stamp_key(
 ) -> String {
     let platform_str = match platform {
         Platform::Android => "android",
-        Platform::Linux => "linux",
         Platform::Macos => "macos",
     };
     let smooth_str = match smoothing {

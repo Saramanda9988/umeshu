@@ -44,18 +44,32 @@ impl Game {
         Self { root, game }
     }
     fn cmd(&self) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_umeshu-backend"));
+        self.backend(Path::new(env!("CARGO_BIN_EXE_umeshu-backend")))
+    }
+    fn backend(&self, binary: &Path) -> Command {
+        let mut cmd = Command::new(binary);
         cmd.current_dir(&self.root);
+        for key in [
+            "UMESHU_RUNTIME_DIR",
+            "UMESHU_WINE",
+            "WINELOADER",
+            "WINESERVER",
+        ] {
+            cmd.env_remove(key);
+        }
         cmd
     }
     fn output(&self, args: &[&str]) -> Output {
         self.cmd().args(args).output().unwrap()
     }
     fn json(&self, args: &[&str]) -> Value {
-        let out = self.output(args);
+        self.run_json(self.cmd().args(args))
+    }
+    fn run_json(&self, command: &mut Command) -> Value {
+        let out = command.output().unwrap();
         assert!(
             out.status.success(),
-            "{args:?}: {}",
+            "{command:?}: {}",
             String::from_utf8_lossy(&out.stderr)
         );
         serde_json::from_slice(&out.stdout).unwrap()
@@ -83,6 +97,10 @@ echo "$1" >> "$WINEPREFIX/calls"
 case "$1" in
 wineboot)
     test "$2" = --init
+    if test "${CHECK_FEX:-}" = yes; then
+        test -s "$WINEPREFIX/drive_c/windows/system32/xtajit.dll"
+        test -s "$WINEPREFIX/drive_c/windows/system32/xtajit64.dll"
+    fi
     mkdir -p "$WINEPREFIX/drive_c/windows/syswow64" "$WINEPREFIX/drive_c/windows/fonts"
     touch "$WINEPREFIX/drive_c/windows/syswow64/kernel32.dll"
     touch "$WINEPREFIX/booted"
@@ -205,6 +223,185 @@ fn overrides_merge_grouped_dlls_files_commands_and_presentation() {
 }
 
 #[test]
+fn bundled_discovery_ignores_path_and_honors_tool_and_directory_overrides() {
+    let g = Game::new(0x8664);
+    g.install_tools();
+    let bin = g.root.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let backend = bin.join("umeshu-backend");
+    fs::copy(env!("CARGO_BIN_EXE_umeshu-backend"), &backend).unwrap();
+    let info = || {
+        let mut cmd = g.backend(&backend);
+        cmd.env("PATH", &g.root).arg("info");
+        cmd
+    };
+    let missing = g.run_json(&mut info());
+    assert_eq!(missing["missing_components"], json!(["wine", "wineserver"]));
+    let sibling = g.run_json(info().arg("--wine").arg("./wine"));
+    assert_eq!(
+        sibling["wineserver_binary"],
+        json!(g.root.join("wineserver"))
+    );
+    let loader = g.run_json(info().env("WINELOADER", "./wine"));
+    assert_eq!(loader["wine_version"], "wine-test");
+    for dir in ["bin/runtime", "runtime"] {
+        let tools = g.root.join(dir).join("wine/bin");
+        fs::create_dir_all(&tools).unwrap();
+        for name in ["wine64", "wineserver"] {
+            g.script(
+                &format!("{dir}/wine/bin/{name}"),
+                "#!/bin/sh\necho bundled\n",
+            );
+        }
+        let bundled = g.run_json(&mut info());
+        assert_eq!(bundled["wine_binary"], json!(tools.join("wine64")));
+        assert_eq!(
+            bundled["wineserver_binary"],
+            json!(tools.join("wineserver"))
+        );
+        assert_eq!(bundled["wine_version"], "bundled");
+    }
+    g.script("runtime/wine/bin/wine", "#!/bin/sh\necho preferred\n");
+    assert_eq!(g.run_json(&mut info())["wine_version"], "preferred");
+    let from_env = g.run_json(info().env("UMESHU_RUNTIME_DIR", "bin/runtime"));
+    assert_eq!(
+        from_env["wine_binary"],
+        json!(bin.join("runtime/wine/bin/wine64"))
+    );
+    let explicit = g.run_json(
+        info()
+            .env("UMESHU_RUNTIME_DIR", "bin/runtime")
+            .env("UMESHU_WINE", "./absent")
+            .args(["--runtime-dir", "runtime", "--wine", "./wine"]),
+    );
+    assert_eq!(explicit["wine_version"], "wine-test");
+    assert_eq!(
+        explicit["wineserver_binary"],
+        json!(g.root.join("runtime/wine/bin/wineserver"))
+    );
+    let tools = g.run_json(
+        info()
+            .env("UMESHU_WINE", "./wine")
+            .env("WINELOADER", "./absent")
+            .env("WINESERVER", "./wineserver"),
+    );
+    assert_eq!(tools["wine_version"], "wine-test");
+    assert_eq!(tools["wineserver_binary"], json!(g.root.join("wineserver")));
+}
+
+#[test]
+fn bundled_prepare_wires_vulkan_and_stages_fex_before_wineboot() {
+    let g = Game::new(0x8664);
+    g.install_tools();
+    let runtime = g.root.join("runtime");
+    fs::create_dir_all(runtime.join("wine/bin")).unwrap();
+    fs::create_dir(runtime.join("wine/lib")).unwrap();
+    for tool in ["wine", "wineserver"] {
+        fs::rename(g.root.join(tool), runtime.join("wine/bin").join(tool)).unwrap();
+    }
+    for file in [
+        "moltenvk/MoltenVK_icd.json",
+        "moltenvk/libMoltenVK.dylib",
+        "display/umeshu_display_layer.json",
+        "display/libumeshu_display_vk_layer.dylib",
+        "fex/libwow64fex.dll",
+        "fex/libarm64ecfex.dll",
+    ] {
+        let path = runtime.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, file).unwrap();
+    }
+    let mut caps = g.json(&["caps", "--runtime-dir", "runtime"]);
+    // Exercise the Apple Silicon plan on any CI architecture.
+    caps["host_arch"] = json!("aarch64");
+    caps["system_fonts"] = json!([]);
+    fs::write(g.root.join("caps.json"), caps.to_string()).unwrap();
+    let mut plan = g.json(&[
+        "plan",
+        "--game-dir",
+        "game",
+        "--caps-file",
+        "caps.json",
+        "--settings-json",
+        r#"{"graphics_override":"dxvk","upscaler":"fsr1","frame_rate_cap":45}"#,
+    ]);
+    assert_eq!(plan["env"]["FEX_TSOENABLED"], "1");
+    assert_eq!(plan["env"]["UMESHU_MOLTENVK"], "1");
+    assert_eq!(plan["env"]["VK_INSTANCE_LAYERS"], "VK_LAYER_UMESHU_display");
+    plan["env"]["CHECK_FEX"] = json!("yes");
+    g.save_plan(&plan);
+    let args = [
+        "prepare",
+        "--runtime-dir",
+        "runtime",
+        "--game-dir",
+        "game",
+        "--prefix-root",
+        "prefixes",
+        "--plan-file",
+        "plan.json",
+    ];
+    let excluded = [
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "XAUTHORITY",
+        "XDG_RUNTIME_DIR",
+        "XDG_DATA_DIRS",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "PULSE_SERVER",
+    ];
+    let report = g.run_json(
+        g.cmd()
+            .args(args)
+            .envs(excluded.map(|key| (key, "unused")))
+            .env("DYLD_FALLBACK_LIBRARY_PATH", "/extra/lib"),
+    );
+    let env = &report["env"];
+    for key in excluded {
+        assert!(env.get(key).is_none(), "{key} was forwarded");
+    }
+    for key in ["VK_ICD_FILENAMES", "VK_DRIVER_FILES"] {
+        assert_eq!(env[key], json!(runtime.join("moltenvk/MoltenVK_icd.json")));
+    }
+    assert_eq!(env["VK_LAYER_PATH"], json!(runtime.join("display")));
+    let paths: Vec<_> =
+        std::env::split_paths(env["DYLD_FALLBACK_LIBRARY_PATH"].as_str().unwrap()).collect();
+    assert_eq!(
+        paths,
+        [
+            runtime.join("wine/lib"),
+            runtime.join("moltenvk"),
+            runtime.join("display"),
+            PathBuf::from("/extra/lib")
+        ]
+    );
+    let system = g.prefix().join("drive_c/windows/system32");
+    assert_eq!(
+        fs::read_to_string(system.join("xtajit.dll")).unwrap(),
+        "fex/libwow64fex.dll"
+    );
+    assert_eq!(
+        fs::read_to_string(system.join("xtajit64.dll")).unwrap(),
+        "fex/libarm64ecfex.dll"
+    );
+    let conf = fs::read_to_string(g.prefix().join("dxvk.conf")).unwrap();
+    assert!(conf.contains("d3d9.maxFrameRate = 45\n"));
+    assert!(conf.contains("dxgi.maxFrameRate = 45\n"));
+
+    plan["env"]["VK_DRIVER_FILES"] = json!("/custom.json");
+    plan["env"]["VK_ICD_FILENAMES"] = json!("/custom-icd.json");
+    plan["env"]
+        .as_object_mut()
+        .unwrap()
+        .remove("VK_INSTANCE_LAYERS");
+    g.save_plan(&plan);
+    let dry = g.run_json(g.cmd().args(args).arg("--dry-run"));
+    assert_eq!(dry["env"]["VK_DRIVER_FILES"], "/custom.json");
+    assert_eq!(dry["env"]["VK_ICD_FILENAMES"], "/custom-icd.json");
+    assert!(dry["env"].get("VK_LAYER_PATH").is_none());
+}
+
+#[test]
 fn probe_respects_overrides_and_complete_component_sets() {
     let g = Game::new(0x8664);
     g.install_tools();
@@ -237,6 +434,8 @@ fn probe_respects_overrides_and_complete_component_sets() {
         "dxvk/arm64ec/dxgi.dll",
         "libwine_winevulkan.so",
         "fex/libwow64fex.dll",
+        "moltenvk/MoltenVK_icd.json",
+        "display/libumeshu_display_vk_layer.dylib",
     ] {
         let path = g.root.join("assets").join(file);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -252,8 +451,10 @@ fn probe_respects_overrides_and_complete_component_sets() {
     assert_eq!(a["wine_vulkan"], true);
     assert_eq!(a["fex_wow64"], true);
     assert_eq!(a["fex_arm64ec"], false);
+    assert_eq!(a["moltenvk"], false);
+    assert_eq!(a["display_vk_layer"], false);
     assert!(c["page_size"].as_u64().unwrap().is_power_of_two());
-    assert_eq!(c["platform"], std::env::consts::OS);
+    assert_eq!(c["platform"], "macos");
 }
 
 #[test]

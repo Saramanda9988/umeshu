@@ -81,12 +81,9 @@ pub(crate) fn plan_opengl(
         }
         Platform::Macos => {
             warnings.push(
-                "macOS host Wine uses Apple OpenGL (capped at OpenGL 4.1 Core / 2.1 Compatibility); games requiring newer OpenGL features may need MoltenVK/Zink or Linux"
+                "Bundled Wine on macOS uses Apple OpenGL, limited to OpenGL 4.1 Core and 2.1 Compatibility. Games requiring newer features may need Zink with MoltenVK."
                     .to_string(),
             );
-        }
-        Platform::Linux => {
-            // Desktop Linux uses host Wine's opengl32 backed by the system GL/Zink driver.
         }
     }
 

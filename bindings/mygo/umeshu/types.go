@@ -1,9 +1,9 @@
 // Package umeshu provides Go and MyGo (https://github.com/egoist/mygo) bindings
 // for the Umeshu Windows compatibility layer.
 //
-// On desktop (Linux and macOS), it drives the native `umeshu-backend` binary
-// over line-delimited JSON (NDJSON) with zero CGO dependencies, usable from
-// any Go application as well as MyGo desktop apps (native UI or web frontend).
+// On macOS with Apple Silicon, Go and MyGo apps communicate with umeshu-backend
+// over line-delimited JSON (NDJSON) without CGO. The runtime bundles ARM64 Wine,
+// FEX, MoltenVK and the umeshu-display Vulkan Present Layer.
 //
 // On Android under MyGo mobile, importing this package automatically registers
 // the bundled `mygo-plugin.json` Kotlin bridge (`android/UmeshuPlugin.kt`)
@@ -168,7 +168,7 @@ type BackendReadiness struct {
 	Components    []ComponentStatus `json:"components"`
 }
 
-// BackendInfo unifies metadata reported by both Android AAR and desktop umeshu-backend.
+// BackendInfo unifies metadata from the Android AAR and the macOS backend.
 type BackendInfo struct {
 	BackendID           string            `json:"backend_id"`
 	DisplayName         string            `json:"display_name,omitempty"`
@@ -229,7 +229,7 @@ type GameFacts struct {
 
 // PlanRequest configures launch planning.
 // On Android, pass FactsJSON (and optional SettingsJSON / OverridesJSON).
-// On desktop, either FactsJSON or GameDir may be provided, along with optional
+// On macOS, either FactsJSON or GameDir may be provided, along with optional
 // inline JSON or file paths.
 type PlanRequest struct {
 	GameDir       string          `json:"game_dir,omitempty"`
@@ -265,7 +265,7 @@ func (p PrefixInfo) LastModified() time.Time {
 	return time.UnixMilli(p.LastModifiedMS).UTC()
 }
 
-// PrepareRequest configures desktop prefix preparation (`umeshu-backend prepare`).
+// PrepareRequest configures macOS prefix preparation (`umeshu-backend prepare`).
 type PrepareRequest struct {
 	GameDir    string          `json:"game_dir"`
 	PrefixRoot string          `json:"prefix_root,omitempty"`
@@ -274,7 +274,7 @@ type PrepareRequest struct {
 	DryRun     bool            `json:"dry_run,omitempty"`
 }
 
-// LaunchRequest configures a game launch on desktop or Android.
+// LaunchRequest configures a game launch on macOS or Android.
 type LaunchRequest struct {
 	Title         string          `json:"title"`
 	GameDir       string          `json:"game_dir"`

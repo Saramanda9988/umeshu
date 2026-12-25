@@ -1,8 +1,8 @@
 //! 跨平台 Wine 启动方案规划器、校验器与设置模式清单。
 //!
 //! 给定只读游戏事实（[`GameFacts`]）、用户设置（[`GameSettings`]）与宿主设备能力
-//! （[`DeviceCaps`]），纯计算输出确定性的 [`LaunchPlan`]，供 Android/Linux/macOS
-//! 执行器按声明落地文件、注册表和进程参数。
+//! （[`DeviceCaps`]），生成确定性的 [`LaunchPlan`]，供 Android 和 macOS
+//! 执行器配置文件、注册表和进程参数。
 
 pub mod fonts;
 pub mod graphics;
@@ -39,9 +39,7 @@ const fn default_launch_schema_version() -> u32 {
 pub enum Platform {
     /// Android 平台（Bionic Wine + FEX + Turnip/系统 Vulkan）。
     Android,
-    /// Linux 桌面平台。
-    Linux,
-    /// macOS 桌面平台。
+    /// macOS Apple Silicon，使用随包提供的 ARM64 Wine、FEX 和 MoltenVK。
     Macos,
 }
 
@@ -94,6 +92,10 @@ pub struct AvailableComponents {
     pub wine_vulkan: bool,
     /// 是否已暂存 `libumeshu_vk_loader.so`。
     pub vk_loader: bool,
+    /// MoltenVK ICD 清单与 `libMoltenVK.dylib` 是否齐备。
+    pub moltenvk: bool,
+    /// umeshu-display Vulkan 呈现层清单与 `libumeshu_display_vk_layer.dylib` 是否齐备。
+    pub display_vk_layer: bool,
     /// 是否已暂存原生 OpenGL 桥接库（`libumeshu_gl.so`）。
     pub opengl_native: bool,
     /// 是否已暂存 Mesa Zink OpenGL-on-Vulkan 运行库。
@@ -171,12 +173,12 @@ impl Default for DeviceCaps {
     fn default() -> Self {
         Self {
             schema_version: LAUNCH_SCHEMA_VERSION,
-            platform: Platform::Linux,
-            host_arch: HostArch::X86_64,
+            platform: Platform::Macos,
+            host_arch: HostArch::Aarch64,
             soc_model: String::new(),
             gpu: String::new(),
             api_level: 0,
-            page_size: 4096,
+            page_size: 16384,
             kgsl_accessible: false,
             display: DisplayCaps::default(),
             available_components: AvailableComponents::default(),
@@ -471,9 +473,16 @@ pub fn plan(
             .unwrap_or_else(|| "-all,err+all".to_string()),
     );
 
-    // 3. FEX 翻译器暂存与环境变量（仅 Android ARM64）
-    if caps.platform == Platform::Android && caps.host_arch == HostArch::Aarch64 {
-        apply_android_fex(facts, settings, caps, arch, &mut env, &mut stage_files, &mut warnings);
+    // 3. ARM64 宿主的 FEX 翻译器与环境变量
+    if caps.host_arch == HostArch::Aarch64 {
+        apply_arm64_fex(
+            settings,
+            caps,
+            arch,
+            &mut env,
+            &mut stage_files,
+            &mut warnings,
+        );
     }
 
     // 4. 图形通路规划（GDI / cnc-ddraw / DXVK）
@@ -483,6 +492,25 @@ pub fn plan(
     stage_files.extend(gfx.stage_files);
     write_files.extend(gfx.write_files);
     warnings.extend(gfx.warnings);
+
+    if caps.platform == Platform::Macos && gfx.surface_backend == SurfaceBackendKind::Vulkan {
+        if caps.available_components.moltenvk {
+            env.insert("UMESHU_MOLTENVK".into(), "1".into());
+        } else {
+            warnings.push("Bundled MoltenVK is not staged".into());
+        }
+        if caps.available_components.display_vk_layer {
+            env.insert(
+                "VK_INSTANCE_LAYERS".into(),
+                "VK_LAYER_UMESHU_display".into(),
+            );
+            env.insert(
+                "UMESHU_DISPLAY_UPSCALER".into(),
+                settings.upscaler.as_str().into(),
+            );
+            env.insert("UMESHU_DISPLAY_DEDUP".into(), "1".into());
+        }
+    }
 
     // 5. 合并 WINEDLLOVERRIDES：代理 Hook DLL -> 图形后端 DLL -> 用户覆盖 -> 默认禁用项
     let winedlloverrides = build_winedlloverrides(
@@ -555,8 +583,7 @@ fn resolve_arch(facts: &GameFacts, settings: &GameSettings) -> ExecutableArch {
     facts.arch
 }
 
-fn apply_android_fex(
-    _facts: &GameFacts,
+fn apply_arm64_fex(
     settings: &GameSettings,
     caps: &DeviceCaps,
     arch: ExecutableArch,
@@ -786,6 +813,7 @@ mod tests {
                 mesa_zink: true,
                 fex_wow64: true,
                 fex_arm64ec: true,
+                ..Default::default()
             },
             system_vulkan: Some(VulkanCaps {
                 device_name: "Adreno (TM) 740".to_string(),
@@ -1333,65 +1361,157 @@ mod tests {
         }
     }
 
-    #[test]
-    fn desktop_linux_skips_fex_turnip_and_android_driver() {
-        let facts = base_facts(
-            EngineKind::Artemis,
-            ExecutableArch::X86,
-            GraphicsPath::DxvkVulkan,
-        );
-        let linux_caps = DeviceCaps {
-            platform: Platform::Linux,
-            host_arch: HostArch::X86_64,
+    fn macos_caps() -> DeviceCaps {
+        DeviceCaps {
             available_components: AvailableComponents {
+                fex_wow64: true,
+                fex_arm64ec: true,
                 dxvk_x86: true,
-                turnip: true,
-                vk_loader: true,
-                ..AvailableComponents::default()
+                dxvk_x64: true,
+                dxvk_arm64ec: true,
+                moltenvk: true,
+                display_vk_layer: true,
+                ..Default::default()
             },
             ..DeviceCaps::default()
-        };
-        let p = plan(&facts, &GameSettings::default(), &linux_caps).unwrap();
-        assert!(!p.env.contains_key("FEX_TSOENABLED"));
-        assert!(!p.env.contains_key("FEX_X87REDUCEDPRECISION"));
-        assert!(!p.use_turnip);
-        assert!(!p.env.contains_key("TU_DEBUG"));
-        assert!(
-            !p.registry
-                .iter()
-                .any(|r| r.path.ends_with("Drivers") && r.name == "Graphics")
-        );
+        }
     }
 
     #[test]
-    fn macos_arm64_prefers_arm64ec_dxvk_for_x64_games() {
+    fn macos_arm64_stages_both_fex_translators_for_each_guest() {
+        let mut caps = macos_caps();
+        assert_eq!(caps.platform, Platform::Macos);
+        assert_eq!(caps.host_arch, HostArch::Aarch64);
+        assert_eq!(caps.page_size, 16384);
+        for arch in [ExecutableArch::X86, ExecutableArch::X64] {
+            let facts = base_facts(EngineKind::Artemis, arch, GraphicsPath::GdiDirtySurface);
+            let p = plan(&facts, &GameSettings::default(), &caps).unwrap();
+            for (source, target, guest) in [
+                ("libwow64fex.dll", "xtajit.dll", ExecutableArch::X86),
+                ("libarm64ecfex.dll", "xtajit64.dll", ExecutableArch::X64),
+            ] {
+                assert!(p.stage_files.iter().any(|file| {
+                    file.asset_id == format!("fex/{source}")
+                        && file.target_in_prefix == format!("drive_c/windows/system32/{target}")
+                        && file.mode == StageMode::Copy
+                        && file.optional == (guest != arch)
+                }));
+            }
+            assert_eq!(p.env["FEX_TSOENABLED"], "1");
+            assert_eq!(p.env["FEX_HALFBARRIERTSOENABLED"], "1");
+            assert_eq!(p.env["FEX_VECTORTSOENABLED"], "0");
+            assert_eq!(p.env["FEX_MEMCPYSETTSOENABLED"], "0");
+            assert_eq!(p.env["FEX_MULTIBLOCK"], "1");
+            assert_eq!(
+                p.env.get("FEX_X87REDUCEDPRECISION").map(String::as_str),
+                (arch == ExecutableArch::X86).then_some("1")
+            );
+            assert!(!p.env.contains_key("UMESHU_MOLTENVK"));
+            assert!(!p.env.contains_key("VK_INSTANCE_LAYERS"));
+            assert!(!p.registry.iter().any(|r| r.name == "Graphics"));
+        }
+        let facts = base_facts(
+            EngineKind::Artemis,
+            ExecutableArch::X86,
+            GraphicsPath::GdiDirtySurface,
+        );
+        let settings = GameSettings {
+            fex_tso: TriState::Off,
+            fex_x87_reduced_precision: TriState::Off,
+            ..Default::default()
+        };
+        let p = plan(&facts, &settings, &caps).unwrap();
+        assert_eq!(p.env["FEX_TSOENABLED"], "0");
+        assert_eq!(p.env["FEX_X87REDUCEDPRECISION"], "0");
+        assert!(!p.env.contains_key("FEX_HALFBARRIERTSOENABLED"));
+        caps.host_arch = HostArch::X86_64;
+        let p = plan(&facts, &settings, &caps).unwrap();
+        assert!(!p.env.keys().any(|key| key.starts_with("FEX_")));
+        assert!(!p.stage_files.iter().any(|s| s.asset_id.starts_with("fex/")));
+    }
+
+    #[test]
+    fn macos_arm64_prefers_arm64ec_dxvk_and_enables_bundled_vulkan() {
         let facts = base_facts(
             EngineKind::UnityIl2Cpp,
             ExecutableArch::X64,
             GraphicsPath::DxvkVulkan,
         );
-        let mut caps = android_caps();
-        caps.platform = Platform::Macos;
-        caps.host_arch = HostArch::Aarch64;
-        caps.available_components.dxvk_x86 = false;
-        caps.available_components.dxvk_x64 = true;
-        caps.available_components.dxvk_arm64ec = true;
-        caps.available_components.turnip = false;
-        caps.available_components.vk_loader = false;
-
-        let p = plan(&facts, &GameSettings::default(), &caps).unwrap();
-        assert!(
-            p.stage_files
-                .iter()
-                .any(|s| s.asset_id == "dxvk/arm64ec/d3d11.dll"
-                    && s.target_in_prefix == "drive_c/windows/system32/d3d11.dll")
-        );
+        let mut caps = macos_caps();
+        let settings = GameSettings {
+            upscaler: UpscalerMode::Anime4kFast,
+            frame_rate_cap: Some(45),
+            ..Default::default()
+        };
+        let p = plan(&facts, &settings, &caps).unwrap();
+        assert!(!p.use_turnip);
+        assert!(!p.env.contains_key("TU_DEBUG"));
+        assert_eq!(p.env["UMESHU_MOLTENVK"], "1");
+        assert_eq!(p.env["VK_INSTANCE_LAYERS"], "VK_LAYER_UMESHU_display");
+        assert_eq!(p.env["UMESHU_DISPLAY_UPSCALER"], "anime4k_fast");
+        assert_eq!(p.env["UMESHU_DISPLAY_DEDUP"], "1");
+        assert!(p.stage_files.iter().any(|s| {
+            s.asset_id == "dxvk/arm64ec/d3d11.dll"
+                && s.target_in_prefix == "drive_c/windows/system32/d3d11.dll"
+        }));
         assert!(
             !p.stage_files
                 .iter()
+                .any(|s| s.asset_id.starts_with("dxvk/x64/"))
+        );
+        assert!(p.env["WINEDLLOVERRIDES"].contains("d3d11=n,b"));
+        let overrides = LaunchOverrides {
+            upscaler: Some(UpscalerMode::Off),
+            ..Default::default()
+        };
+        let p = apply_overrides(p, &overrides).unwrap();
+        assert_eq!(p.env["UMESHU_DISPLAY_UPSCALER"], "off");
+
+        caps.available_components.dxvk_arm64ec = false;
+        caps.available_components.moltenvk = false;
+        caps.available_components.display_vk_layer = false;
+        let p = plan(&facts, &settings, &caps).unwrap();
+        assert!(
+            p.stage_files
+                .iter()
                 .any(|s| s.asset_id == "dxvk/x64/d3d11.dll")
         );
-        assert!(p.env.get("WINEDLLOVERRIDES").is_some_and(|v| v.contains("d3d11=n,b")));
+        assert!(
+            p.warnings
+                .iter()
+                .any(|w| w.contains("MoltenVK is not staged"))
+        );
+        assert!(!p.env.contains_key("UMESHU_MOLTENVK"));
+        assert!(!p.env.contains_key("VK_INSTANCE_LAYERS"));
+        assert!(!p.env.contains_key("UMESHU_DISPLAY_UPSCALER"));
+        assert!(!p.env.contains_key("UMESHU_DISPLAY_DEDUP"));
+    }
+
+    #[test]
+    fn macos_dxvk_uses_effective_cap_and_respects_per_api_overrides() {
+        let facts = base_facts(
+            EngineKind::GenericWindows,
+            ExecutableArch::X86,
+            GraphicsPath::DxvkVulkan,
+        );
+        for (cap, expected) in [(None, 60), (Some(0), 0), (Some(45), 45), (Some(150), 120)] {
+            let settings = GameSettings {
+                frame_rate_cap: cap,
+                dxvk_conf_overrides: BTreeMap::from([("dxgi.maxFrameRate".into(), "30".into())]),
+                ..Default::default()
+            };
+            let p = plan(&facts, &settings, &macos_caps()).unwrap();
+            let conf = p
+                .write_files
+                .iter()
+                .find(|w| w.target_in_prefix == "dxvk.conf")
+                .unwrap();
+            assert!(
+                conf.contents
+                    .contains(&format!("d3d9.maxFrameRate = {expected}\n"))
+            );
+            assert!(conf.contents.contains("dxgi.maxFrameRate = 30\n"));
+        }
     }
 
     #[test]
@@ -1452,19 +1572,8 @@ mod tests {
         let p = plan(&facts, &GameSettings::default(), &caps).unwrap();
         assert_native_plan(&p);
 
-        // ARM64 Linux also uses the x32-native proxy set and native-only overrides.
-        let mut linux_arm64_caps = caps.clone();
-        linux_arm64_caps.platform = Platform::Linux;
-        linux_arm64_caps.available_components.turnip = false;
-        linux_arm64_caps.available_components.vk_loader = false;
-        let lp = plan(&facts, &GameSettings::default(), &linux_arm64_caps).unwrap();
-        assert_native_plan(&lp);
-
-        // macOS Apple Silicon must not opt into the Android/Linux x32-native path.
-        let mut mac_caps = caps;
-        mac_caps.platform = Platform::Macos;
-        mac_caps.available_components.turnip = false;
-        mac_caps.available_components.vk_loader = false;
+        let mut mac_caps = macos_caps();
+        mac_caps.available_components.dxvk_x86_native = true;
         let mp = plan(&facts, &GameSettings::default(), &mac_caps).unwrap();
         assert!(!mp.env.contains_key("DXVK_WSI_DRIVER"));
         assert!(mp.stage_files.iter().any(|s| s.asset_id == "dxvk/x32/d3d11.dll"));
@@ -1795,6 +1904,8 @@ mod tests {
         assert!(legacy_caps.turnip);
         assert!(!legacy_caps.opengl_native);
         assert!(!legacy_caps.mesa_zink);
+        assert!(!legacy_caps.moltenvk);
+        assert!(!legacy_caps.display_vk_layer);
 
         // Schema exposes opengl override option.
         let schema = settings_schema();

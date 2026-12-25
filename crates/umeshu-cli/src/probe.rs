@@ -1,4 +1,4 @@
-//! Locate desktop Wine tools and collect planner capabilities.
+//! Locate the bundled macOS runtime and collect planner capabilities.
 
 use serde::Serialize;
 use std::{
@@ -16,7 +16,7 @@ pub struct Runtime {
     pub wine: Option<PathBuf>,
     /// Executable wineserver, when available.
     pub wineserver: Option<PathBuf>,
-    /// Root of the optional staged component tree.
+    /// Root of the bundled Wine and component tree.
     pub runtime_dir: Option<PathBuf>,
 }
 
@@ -24,30 +24,37 @@ fn executable(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
-fn locate(
-    explicit: Option<&Path>,
-    vars: &[&str],
-    names: &[&str],
-    dirs: &[PathBuf],
-) -> Option<PathBuf> {
-    let configured = explicit.map(Path::to_owned).or_else(|| {
-        vars.iter()
-            .find_map(|key| env::var_os(key).map(PathBuf::from))
-    });
-    let candidates = match configured {
-        Some(path) if path.components().count() == 1 && !path.is_absolute() => {
-            dirs.iter().map(|d| d.join(&path)).collect()
-        }
-        Some(path) => vec![path],
-        None => dirs
-            .iter()
-            .flat_map(|d| names.iter().map(move |n| d.join(n)))
-            .collect(),
-    };
-    candidates
+fn configured(explicit: Option<&Path>, vars: &[&str]) -> Option<PathBuf> {
+    explicit.map(Path::to_owned).or_else(|| {
+        vars.iter().find_map(|key| {
+            env::var_os(key)
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        })
+    })
+}
+
+fn bundled_runtime() -> Option<PathBuf> {
+    let exe = env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    dir.parent()
         .into_iter()
-        .find(|p| executable(p))
-        .and_then(|p| std::path::absolute(p).ok())
+        .chain([dir])
+        .map(|base| base.join("runtime"))
+        .find(|path| path.is_dir())
+}
+
+fn locate(configured: Option<PathBuf>, dir: Option<&Path>, names: &[&str]) -> Option<PathBuf> {
+    match configured {
+        Some(path) => std::path::absolute(path).ok().filter(|p| executable(p)),
+        None => {
+            let dir = dir?;
+            names
+                .iter()
+                .map(|name| dir.join(name))
+                .find(|p| executable(p))
+        }
+    }
 }
 
 impl Runtime {
@@ -57,37 +64,24 @@ impl Runtime {
         server: Option<&Path>,
         runtime_dir: Option<&Path>,
     ) -> Self {
-        let mut dirs: Vec<_> = env::var_os("PATH")
-            .iter()
-            .flat_map(env::split_paths)
-            .collect();
-        if cfg!(target_os = "macos") {
-            dirs.extend(
-                [
-                    "/opt/homebrew/bin",
-                    "/usr/local/bin",
-                    "/Applications/Wine Stable.app/Contents/Resources/wine/bin",
-                    "/Applications/Wine Devel.app/Contents/Resources/wine/bin",
-                    "/Applications/Wine Staging.app/Contents/Resources/wine/bin",
-                ]
-                .map(PathBuf::from),
-            );
-        }
+        let runtime_dir = configured(runtime_dir, &["UMESHU_RUNTIME_DIR"])
+            .or_else(bundled_runtime)
+            .and_then(|path| std::path::absolute(path).ok());
+        let bin = runtime_dir.as_ref().map(|root| root.join("wine/bin"));
         let wine = locate(
-            wine,
-            &["UMESHU_WINE", "WINELOADER"],
+            configured(wine, &["UMESHU_WINE", "WINELOADER"]),
+            bin.as_deref(),
             &["wine", "wine64"],
-            &dirs,
         );
-        if let Some(parent) = wine.as_deref().and_then(Path::parent) {
-            dirs.insert(0, parent.to_owned());
-        }
+        let wineserver = locate(
+            configured(server, &["WINESERVER"]),
+            bin.as_deref().or_else(|| wine.as_deref()?.parent()),
+            &["wineserver"],
+        );
         Self {
             wine,
-            wineserver: locate(server, &["WINESERVER"], &["wineserver"], &dirs),
-            runtime_dir: runtime_dir
-                .map(Path::to_owned)
-                .or_else(|| env::var_os("UMESHU_RUNTIME_DIR").map(PathBuf::from)),
+            wineserver,
+            runtime_dir,
         }
     }
 
@@ -160,6 +154,9 @@ impl Runtime {
                 dxvk_x86_native,
                 dxvk_x64: dxvk("x64"),
                 dxvk_arm64ec: dxvk("arm64ec"),
+                moltenvk: has("moltenvk/MoltenVK_icd.json") && has("moltenvk/libMoltenVK.dylib"),
+                display_vk_layer: has("display/umeshu_display_layer.json")
+                    && has("display/libumeshu_display_vk_layer.dylib"),
                 wine_vulkan,
                 opengl_native,
                 mesa_zink,
@@ -174,12 +171,9 @@ impl Runtime {
 }
 
 fn platform() -> Platform {
-    if cfg!(target_os = "macos") {
-        Platform::Macos
-    } else {
-        Platform::Linux
-    }
+    Platform::Macos
 }
+
 fn arch() -> HostArch {
     if cfg!(target_arch = "aarch64") {
         HostArch::Aarch64
@@ -189,22 +183,12 @@ fn arch() -> HostArch {
 }
 
 fn fonts() -> Vec<SystemFontInfo> {
-    let (mut dirs, user) = if cfg!(target_os = "macos") {
-        (
-            vec![
-                PathBuf::from("/System/Library/Fonts"),
-                "/Library/Fonts".into(),
-            ],
-            "Library/Fonts",
-        )
-    } else {
-        (
-            vec![PathBuf::from("/usr/share/fonts")],
-            ".local/share/fonts",
-        )
-    };
+    let mut dirs = vec![
+        PathBuf::from("/System/Library/Fonts"),
+        "/Library/Fonts".into(),
+    ];
     if let Some(home) = env::var_os("HOME") {
-        dirs.push(Path::new(&home).join(user));
+        dirs.push(Path::new(&home).join("Library/Fonts"));
     }
     let mut found = Vec::new();
     while let Some(dir) = dirs.pop() {
