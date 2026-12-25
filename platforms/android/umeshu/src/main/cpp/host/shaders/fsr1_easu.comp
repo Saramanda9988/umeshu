@@ -1,0 +1,152 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uInput;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D uOutput;
+layout(std430, set = 0, binding = 2) readonly buffer ActiveTiles {
+    uint packed_coords[];
+} active_tiles;
+layout(std430, set = 0, binding = 3) readonly buffer DiffState {
+    uint dirty_tile_count;
+    uint bbox_min_tx;
+    uint bbox_min_ty;
+    uint bbox_max_tx;
+    uint bbox_max_ty;
+    uint active_tile_count;
+    uint reserved0;
+    uint reserved1;
+    uint dirty_bitmap[];
+} diff_state;
+
+layout(push_constant) uniform Push {
+    uint src_w;
+    uint src_h;
+    uint dst_w;
+    uint dst_h;
+    uint full_frame;
+    uint tiles_x;
+} pc;
+
+vec4 source(ivec2 p) {
+    ivec2 last = ivec2(pc.src_w, pc.src_h) - 1;
+    return texelFetch(uInput, clamp(p, ivec2(0), last), 0);
+}
+
+// FidelityFX FSR 1.0 EASU uses twice the green-weighted luma.
+float luma(vec4 c) {
+    return dot(c.rgb, vec3(0.5, 1.0, 0.5));
+}
+
+// Estimate the gradient and its consistency on each axis. Opposing slopes
+// cancel at the center of a thin line, reducing the kernel's anisotropy.
+vec3 edge(float center, vec2 left_top, vec2 right_bottom) {
+    vec2 gradient = right_bottom - left_top;
+    vec2 slope = max(abs(center - left_top), abs(right_bottom - center));
+    vec2 strength = min(abs(gradient) / max(slope, vec2(1e-6)), vec2(1.0));
+    return vec3(gradient, dot(strength, strength));
+}
+
+struct Kernel {
+    mat2 transform;
+    float lobe;
+    float max_radius_sq;
+};
+
+Kernel makeKernel(vec3 estimate) {
+    float norm_sq = dot(estimate.xy, estimate.xy);
+    vec2 normal = norm_sq < 1.0 / 32768.0 ? vec2(1.0, 0.0)
+                                         : estimate.xy * inversesqrt(norm_sq);
+    vec2 tangent = vec2(-normal.y, normal.x);
+    float strength = 0.25 * estimate.z * estimate.z;
+    float stretch = 1.0 / max(abs(normal.x), abs(normal.y));
+    vec2 scale = mix(vec2(1.0), vec2(stretch, 0.5), strength);
+    mat2 transform = transpose(mat2(normal * scale.x, tangent * scale.y));
+    float lobe = mix(0.5, 0.21, strength);
+    return Kernel(transform, lobe, 1.0 / lobe);
+}
+
+void tap(inout vec4 sum, inout float total, Kernel kernel, vec2 offset, vec4 color) {
+    vec2 v = kernel.transform * offset;
+    float r2 = min(dot(v, v), kernel.max_radius_sq);
+    // Polynomial Lanczos2 approximation with an edge-dependent window.
+    float base = 1.0 - 0.4 * r2;
+    float window = 1.0 - kernel.lobe * r2;
+    float weight = (1.5625 * base * base - 0.5625) * window * window;
+    sum += weight * color;
+    total += weight;
+}
+
+vec4 easu(ivec2 dst) {
+    vec2 ratio = vec2(pc.src_w, pc.src_h) / vec2(pc.dst_w, pc.dst_h);
+    vec2 pos = (vec2(dst) + 0.5) * ratio - 0.5;
+    ivec2 p = ivec2(floor(pos));
+    vec2 t = fract(pos);
+
+    // Twelve samples around the central f, g, j, k quad.
+    //   b c
+    // e f g h
+    // i j k l
+    //   n o
+    vec4 b = source(p + ivec2( 0, -1));
+    vec4 c = source(p + ivec2( 1, -1));
+    vec4 e = source(p + ivec2(-1,  0));
+    vec4 f = source(p);
+    vec4 g = source(p + ivec2( 1,  0));
+    vec4 h = source(p + ivec2( 2,  0));
+    vec4 i = source(p + ivec2(-1,  1));
+    vec4 j = source(p + ivec2( 0,  1));
+    vec4 k = source(p + ivec2( 1,  1));
+    vec4 l = source(p + ivec2( 2,  1));
+    vec4 n = source(p + ivec2( 0,  2));
+    vec4 o = source(p + ivec2( 1,  2));
+
+    float lf = luma(f), lg = luma(g), lj = luma(j), lk = luma(k);
+    vec3 ef = edge(lf, vec2(luma(e), luma(b)), vec2(lg, lj));
+    vec3 eg = edge(lg, vec2(lf, luma(c)), vec2(luma(h), lk));
+    vec3 ej = edge(lj, vec2(luma(i), lf), vec2(lk, luma(n)));
+    vec3 ek = edge(lk, vec2(lj, lg), vec2(luma(l), luma(o)));
+    Kernel kernel = makeKernel(mix(mix(ef, eg, t.x), mix(ej, ek, t.x), t.y));
+
+    vec4 sum = vec4(0.0);
+    float total = 0.0;
+    tap(sum, total, kernel, vec2( 0, -1) - t, b);
+    tap(sum, total, kernel, vec2( 1, -1) - t, c);
+    tap(sum, total, kernel, vec2(-1,  0) - t, e);
+    tap(sum, total, kernel, vec2( 0,  0) - t, f);
+    tap(sum, total, kernel, vec2( 1,  0) - t, g);
+    tap(sum, total, kernel, vec2( 2,  0) - t, h);
+    tap(sum, total, kernel, vec2(-1,  1) - t, i);
+    tap(sum, total, kernel, vec2( 0,  1) - t, j);
+    tap(sum, total, kernel, vec2( 1,  1) - t, k);
+    tap(sum, total, kernel, vec2( 2,  1) - t, l);
+    tap(sum, total, kernel, vec2( 0,  2) - t, n);
+    tap(sum, total, kernel, vec2( 1,  2) - t, o);
+
+    vec4 lo = min(min(f, g), min(j, k));
+    vec4 hi = max(max(f, g), max(j, k));
+    return clamp(sum / max(total, 1e-6), lo, hi);
+}
+
+void main() {
+    uvec2 tile;
+    if (pc.full_frame != 0u) {
+        tile = gl_WorkGroupID.xy;
+        if (tile.x >= pc.tiles_x) return;
+    } else {
+        uint list_idx = gl_WorkGroupID.y * 65535u + gl_WorkGroupID.x;
+        if (list_idx >= diff_state.active_tile_count) return;
+        uint packed = active_tiles.packed_coords[list_idx];
+        tile = uvec2(packed & 0xFFFFu, packed >> 16u);
+    }
+
+    ivec2 dst_base = ivec2(tile * 16u + gl_LocalInvocationID.xy * 2u);
+    for (int y = 0; y < 2; ++y) {
+        for (int x = 0; x < 2; ++x) {
+            ivec2 dst_pos = dst_base + ivec2(x, y);
+            if (all(lessThan(dst_pos, ivec2(pc.dst_w, pc.dst_h)))) {
+                imageStore(uOutput, dst_pos, easu(dst_pos));
+            }
+        }
+    }
+}

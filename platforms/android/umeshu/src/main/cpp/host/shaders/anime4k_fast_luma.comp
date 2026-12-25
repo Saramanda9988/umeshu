@@ -1,0 +1,64 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uInput;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D uGrad;
+layout(std430, set = 0, binding = 2) readonly buffer ActiveTiles {
+    uint packed_coords[];
+} active_tiles;
+layout(std430, set = 0, binding = 3) readonly buffer DiffState {
+    uint dirty_tile_count;
+    uint bbox_min_tx;
+    uint bbox_min_ty;
+    uint bbox_max_tx;
+    uint bbox_max_ty;
+    uint active_tile_count;
+    uint reserved0;
+    uint reserved1;
+    uint dirty_bitmap[];
+} diff_state;
+
+layout(push_constant) uniform Push {
+    uint src_w;
+    uint src_h;
+    uint full_frame;
+    uint tiles_x;
+    uint reserved0;
+    uint reserved1;
+} pc;
+
+float luma(ivec2 p) {
+    ivec2 last = ivec2(pc.src_w, pc.src_h) - 1;
+    vec3 rgb = texelFetch(uInput, clamp(p, ivec2(0), last), 0).rgb;
+    return dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+}
+
+void main() {
+    uvec2 tile;
+    if (pc.full_frame != 0u) {
+        tile = gl_WorkGroupID.xy;
+        if (tile.x >= pc.tiles_x) return;
+    } else {
+        uint list_idx = gl_WorkGroupID.y * 65535u + gl_WorkGroupID.x;
+        if (list_idx >= diff_state.active_tile_count) return;
+        uint packed = active_tiles.packed_coords[list_idx];
+        tile = uvec2(packed & 0xFFFFu, packed >> 16u);
+    }
+
+    ivec2 p = ivec2(tile * 8u + gl_LocalInvocationID.xy);
+    if (p.x >= int(pc.src_w) || p.y >= int(pc.src_h)) return;
+
+    float tl = luma(p + ivec2(-1, -1));
+    float tc = luma(p + ivec2( 0, -1));
+    float tr = luma(p + ivec2( 1, -1));
+    float ml = luma(p + ivec2(-1,  0));
+    float mr = luma(p + ivec2( 1,  0));
+    float bl = luma(p + ivec2(-1,  1));
+    float bc = luma(p + ivec2( 0,  1));
+    float br = luma(p + ivec2( 1,  1));
+
+    float gx = (tr - tl) + 2.0 * (mr - ml) + (br - bl);
+    float gy = (bl - tl) + 2.0 * (bc - tc) + (br - tr);
+    imageStore(uGrad, p, vec4(luma(p), gx, gy, length(vec2(gx, gy))));
+}

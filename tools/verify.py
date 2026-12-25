@@ -62,8 +62,10 @@ def host(run):
         "python-syntax",
         [
             sys.executable, "-m", "py_compile",
-            "tools/build_android.py", "tools/upstream.py", "tools/wine_prune.py", "tools/verify.py",
-            "tests/test_wine_prune.py", "tests/test_ffmpeg_codecs.py", "tests/test_zink_android.py",
+            "tools/build_android.py", "tools/compile_host_shaders.py", "tools/upstream.py",
+            "tools/wine_prune.py", "tools/verify.py",
+            "tests/test_wine_prune.py", "tests/test_ffmpeg_codecs.py", "tests/test_host_shaders.py",
+            "tests/test_zink_android.py",
             "dxvk-native/pe/stamp_wine_builtin.py",
         ],
     )

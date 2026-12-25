@@ -1,0 +1,64 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rgba8) uniform image2D uOutput;
+layout(std430, set = 0, binding = 1) readonly buffer ActiveTiles {
+    uint packed_coords[];
+} active_tiles;
+layout(std430, set = 0, binding = 2) readonly buffer DiffState {
+    uint dirty_tile_count;
+    uint bbox_min_tx;
+    uint bbox_min_ty;
+    uint bbox_max_tx;
+    uint bbox_max_ty;
+    uint active_tile_count;
+    uint reserved0;
+    uint reserved1;
+    uint dirty_bitmap[];
+} diff_state;
+
+layout(push_constant) uniform Push {
+    uint dst_w;
+    uint dst_h;
+    uint scale_factor;
+    uint full_frame;
+    uint tiles_x;
+    uint color_abgr;
+} pc;
+
+void main() {
+    uvec2 tile;
+    if (pc.full_frame != 0u) {
+        tile = gl_WorkGroupID.xy;
+        if (tile.x >= pc.tiles_x) return;
+    } else {
+        uint list_idx = gl_WorkGroupID.y * 65535u + gl_WorkGroupID.x;
+        if (list_idx >= diff_state.active_tile_count) return;
+        uint packed = active_tiles.packed_coords[list_idx];
+        tile = uvec2(packed & 0xFFFFu, packed >> 16u);
+    }
+
+    // unpackUnorm4x8 maps the least significant byte to red.
+    vec4 color = unpackUnorm4x8(pc.color_abgr);
+    if (color.a == 0.0) return;
+
+    uint tile_px = 8u * pc.scale_factor;
+    uvec2 base = gl_LocalInvocationID.xy * pc.scale_factor;
+    for (uint sy = 0u; sy < pc.scale_factor; ++sy) {
+        for (uint sx = 0u; sx < pc.scale_factor; ++sx) {
+            uvec2 local = base + uvec2(sx, sy);
+            if (local.x != 0u && local.y != 0u &&
+                local.x != tile_px - 1u && local.y != tile_px - 1u) continue;
+
+            uvec2 dst_pos = tile * tile_px + local;
+            if (dst_pos.x >= pc.dst_w || dst_pos.y >= pc.dst_h) continue;
+
+            vec4 pixel = imageLoad(uOutput, ivec2(dst_pos));
+            float background = pixel.a * (1.0 - color.a);
+            float alpha = color.a + background;
+            vec3 rgb = (color.rgb * color.a + pixel.rgb * background) / alpha;
+            imageStore(uOutput, ivec2(dst_pos), vec4(rgb, alpha));
+        }
+    }
+}

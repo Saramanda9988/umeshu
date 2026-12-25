@@ -1,0 +1,51 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) buffer DiffState {
+    uint dirty_tile_count;
+    uint bbox_min_tx;
+    uint bbox_min_ty;
+    uint bbox_max_tx;
+    uint bbox_max_ty;
+    uint active_tile_count;
+    uint reserved0;
+    uint reserved1;
+    uint dirty_bitmap[];
+} diff_state;
+layout(std430, set = 0, binding = 1) writeonly buffer ActiveTiles {
+    uint packed_coords[];
+} active_tiles;
+
+layout(push_constant) uniform Push {
+    uint tiles_x;
+    uint tiles_y;
+    uint radius_tiles;
+    uint force_all;
+} pc;
+
+bool nearDirtyTile(uvec2 tile) {
+    uvec2 last = uvec2(pc.tiles_x, pc.tiles_y) - 1u;
+    uvec2 radius = uvec2(pc.radius_tiles);
+    uvec2 lo = tile - min(radius, tile);
+    uvec2 hi = tile + min(radius, last - tile);
+    for (uint y = lo.y; y <= hi.y; ++y) {
+        for (uint x = lo.x; x <= hi.x; ++x) {
+            uint tile_idx = y * pc.tiles_x + x;
+            uint word = diff_state.dirty_bitmap[tile_idx >> 5u];
+            if ((word & (1u << (tile_idx & 31u))) != 0u) return true;
+        }
+    }
+    return false;
+}
+
+void main() {
+    uint tx = gl_GlobalInvocationID.x;
+    uint ty = gl_GlobalInvocationID.y;
+    if (tx >= pc.tiles_x || ty >= pc.tiles_y) return;
+
+    if (pc.force_all != 0u || nearDirtyTile(uvec2(tx, ty))) {
+        uint idx = atomicAdd(diff_state.active_tile_count, 1u);
+        active_tiles.packed_coords[idx] = (tx & 0xFFFFu) | ((ty & 0xFFFFu) << 16u);
+    }
+}

@@ -1,0 +1,27 @@
+#version 450
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer DiffState {
+    uint dirty_tile_count;
+    uint bbox_min_tx;
+    uint bbox_min_ty;
+    uint bbox_max_tx;
+    uint bbox_max_ty;
+    uint active_tile_count;
+    uint reserved0;
+    uint reserved1;
+    uint dirty_bitmap[];
+} diff_state;
+layout(std430, set = 0, binding = 1) writeonly buffer IndirectCmd {
+    uint x;
+    uint y;
+    uint z;
+} cmd;
+
+void main() {
+    uint n = diff_state.active_tile_count;
+    cmd.x = min(n, 65535u);
+    cmd.y = (n + 65534u) / 65535u;
+    cmd.z = 1u;
+}

@@ -1,0 +1,80 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uEasu;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D uOutput;
+layout(std430, set = 0, binding = 2) readonly buffer ActiveTiles {
+    uint packed_coords[];
+} active_tiles;
+layout(std430, set = 0, binding = 3) readonly buffer DiffState {
+    uint dirty_tile_count;
+    uint bbox_min_tx;
+    uint bbox_min_ty;
+    uint bbox_max_tx;
+    uint bbox_max_ty;
+    uint active_tile_count;
+    uint reserved0;
+    uint reserved1;
+    uint dirty_bitmap[];
+} diff_state;
+
+layout(push_constant) uniform Push {
+    uint dst_w;
+    uint dst_h;
+    uint full_frame;
+    uint tiles_x;
+    float sharpness;
+    uint reserved;
+} pc;
+
+vec4 source(ivec2 p) {
+    ivec2 last = ivec2(pc.dst_w, pc.dst_h) - 1;
+    return texelFetch(uEasu, clamp(p, ivec2(0), last), 0);
+}
+
+vec4 rcas(ivec2 p) {
+    vec4 center = source(p);
+    vec3 top = source(p + ivec2(0, -1)).rgb;
+    vec3 left = source(p + ivec2(-1, 0)).rgb;
+    vec3 right = source(p + ivec2(1, 0)).rgb;
+    vec3 bottom = source(p + ivec2(0, 1)).rgb;
+
+    // Bound the negative lobe against both black and white for each channel.
+    vec3 lo = min(min(top, bottom), min(left, right));
+    vec3 hi = max(max(top, bottom), max(left, right));
+    vec3 black = min(lo, center.rgb) / max(4.0 * hi, vec3(1e-6));
+    vec3 white = (1.0 - max(hi, center.rgb)) / max(4.0 * (1.0 - lo), vec3(1e-6));
+    vec3 limit = min(black, white);
+
+    // FidelityFX RCAS uses the most restrictive channel for all three.
+    // Zero stops selects maximum sharpening. The host default is 0.2 stops.
+    float stops = isnan(pc.sharpness) || isinf(pc.sharpness)
+                ? 0.2 : clamp(pc.sharpness, 0.0, 2.0);
+    float lobe = -clamp(min(limit.r, min(limit.g, limit.b)), 0.0, 0.1875) * exp2(-stops);
+    vec3 rgb = (center.rgb + lobe * (top + bottom + left + right)) / (1.0 + 4.0 * lobe);
+    return vec4(clamp(rgb, 0.0, 1.0), center.a);
+}
+
+void main() {
+    uvec2 tile;
+    if (pc.full_frame != 0u) {
+        tile = gl_WorkGroupID.xy;
+        if (tile.x >= pc.tiles_x) return;
+    } else {
+        uint list_idx = gl_WorkGroupID.y * 65535u + gl_WorkGroupID.x;
+        if (list_idx >= diff_state.active_tile_count) return;
+        uint packed = active_tiles.packed_coords[list_idx];
+        tile = uvec2(packed & 0xFFFFu, packed >> 16u);
+    }
+
+    ivec2 dst_base = ivec2(tile * 16u + gl_LocalInvocationID.xy * 2u);
+    for (int y = 0; y < 2; ++y) {
+        for (int x = 0; x < 2; ++x) {
+            ivec2 dst_pos = dst_base + ivec2(x, y);
+            if (all(lessThan(dst_pos, ivec2(pc.dst_w, pc.dst_h)))) {
+                imageStore(uOutput, dst_pos, rcas(dst_pos));
+            }
+        }
+    }
+}
