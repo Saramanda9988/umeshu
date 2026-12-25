@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 128 128">
+  <title>Umeshu · Sea</title>
+  <path fill="#fff" d="M44 0H84C99.3 0 106.9 0 114.7 5.2C118 7.4 120.6 10 122.8 13.3C128 21.1 128 28.7 128 44V84C128 99.3 128 106.9 122.8 114.7C120.6 118 118 120.6 114.7 122.8C106.9 128 99.3 128 84 128H44C28.7 128 21.1 128 13.3 122.8C10 120.6 7.4 118 5.2 114.7C0 106.9 0 99.3 0 84V44C0 28.7 0 21.1 5.2 13.3C7.4 10 10 7.4 13.3 5.2C21.1 0 28.7 0 44 0Z"/>
+  <g transform="translate(64 64) scale(1.03) translate(-48 -47)">
+    <g fill="none" stroke="#142741" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round">
+      <ellipse cx="62" cy="11" rx="14" ry="5"/>
+      <path d="M48 11C48 18 55 21 55 28C55 35 44 36 40 48M76 11C76 18 69 21 69 28C69 36 87 38 87 73Q87 82 77 82H45"/>
+      <path stroke="#008C9D" d="M46 63C56 47 65 70 76 54"/>
+      <ellipse cx="21" cy="60" rx="15.5" ry="5"/>
+      <path d="M5.5 60Q7 77 14 80V85Q21 87 28 85V80Q35 77 36.5 60"/>
+    </g>
+  </g>
+</svg>

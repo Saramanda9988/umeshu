@@ -1,8 +1,5 @@
 <h1 align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="public/umi/logo-dark.svg">
-    <img src="public/umi/logo-light.svg" width="280" alt="Umeshu">
-  </picture>
+  <img src="public/hero.webp" width="100%" alt="Umeshu — Run x86 and x64 Windows games on ARM64 platforms, optimized for visual novels and similar games.">
 </h1>
 
 <p align="center"><em>Plum wine — a flavor of Wine.</em></p>
@@ -13,6 +10,14 @@ Point your launcher at a game folder. Umeshu finds the executable, prepares a se
 
 > [!NOTE]
 > Umeshu is under active development. APIs, settings and game compatibility may change.
+
+## Features
+
+- **Ready to play**: no Wine desktop, file manager or container setup; launching a game takes you straight into it
+- **Low power**: dirty-region presentation, frame-rate throttling, user-space sync (`umeshu-sync`) to cut multi-process overhead, and native ARM64 audio/MIDI/video/graphics acceleration
+- **Built for game managers**: loaded as a runtime plugin by game managers and launchers, driven by a structured launch plan and declarative overrides, with stable C ABI headers
+- **Launch lifecycle hooks**: modify the environment before and after launch; Umeshu adapts to all kinds of fan translation patches rather than individual games
+- **Locale, fonts and disc images**: per-game code page and region, font mapping, and disc image detection
 
 ## Platforms
 
