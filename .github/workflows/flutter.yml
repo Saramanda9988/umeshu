@@ -2,13 +2,13 @@ name: Flutter plugin checks
 
 on:
   push:
-    paths:
+    branches: ['**']
+    paths: &flutter_paths
       - 'bindings/flutter/**'
       - '.github/workflows/flutter.yml'
+      - '!**/*.md'
   pull_request:
-    paths:
-      - 'bindings/flutter/**'
-      - '.github/workflows/flutter.yml'
+    paths: *flutter_paths
 
 permissions:
   contents: read

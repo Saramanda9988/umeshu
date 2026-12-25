@@ -45,7 +45,8 @@
 | Android / macOS 构建、打包与设备报告采集脚本 | `tools/build_android.py`、`tools/build_macos.py`、`tools/build_prefix_template.py` | [upstream-and-build.md](upstream-and-build.md) |
 | 上游拉取与 pin 校验、Wine 裁剪与 NLS 同步、着色器编译生成 | `tools/upstream.py`、`tools/wine_prune.py`、`tools/compile_display_shaders.py` | [upstream-and-build.md](upstream-and-build.md) |
 | Python 单元校验、PE/GDI/DXVK/MIDI/运行时包探针 | `tests/` | [workflow.md](workflow.md) |
-| CI 验证与 Release 打包工作流 | `.github/workflows/`（`host.yml`、`flutter.yml`、`release.yml`） | [upstream-and-build.md](upstream-and-build.md) |
+| 宿主验证与发布打包 | `.github/workflows/host.yml`、`.github/workflows/release.yml` | [upstream-and-build.md](upstream-and-build.md) |
+| 框架绑定验证 | `.github/workflows/` 下的 `flutter.yml`、`mygo.yml`、`react-native.yml` | [platforms-and-bindings.md](platforms-and-bindings.md) |
 
 ## 文档分层目录
 

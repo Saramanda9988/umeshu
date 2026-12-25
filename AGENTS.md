@@ -19,6 +19,7 @@ Umeshu 是主要面向ARM64平台的视觉小说与轻量 2D/3D Windows 游戏�
 | `platforms/macos/` | macOS 嵌入式 `UmeshuRuntime.framework`（C ABI + `UmeshuMetalView`）与独立播放器 `UmeshuPlayer.app` |
 | `apps/` | `apps/mobile/`（Android 验证应用）与 `apps/plugin-android/`（独立 AIDL 插件 APK） |
 | `bindings/` | 面向外部框架的绑定包（`flutter/`、`mygo/`、`react-native/`） |
+| `.github/workflows/` | 宿主与各框架绑定按变更文件分别执行检查，`release.yml` 负责发布打包 |
 | `upstream/` | `upstream/wine`（git submodule，fork 分支 `umeshu-11.0`）、`upstream/versions.toml` 与其余上游补丁目录 `upstream/<名称>/patches/` |
 | `tools/` | 验证（`verify.py`）、构建打包（`build_android.py`、`build_macos.py`、`build_prefix_template.py`）、上游同步（`upstream.py`）、Wine 裁剪（`wine_prune.py`）与着色器生成（`compile_display_shaders.py`） |
 | `tests/` | Python 单测、x86/x64 PE/GDI/DXVK 探针、MIDI 与运行时包测试 |

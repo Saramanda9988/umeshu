@@ -1,7 +1,32 @@
 name: Host checks
-on: [push, pull_request]
+
+on:
+  push:
+    branches: ['**']
+    paths: &host_paths
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/**'
+      - 'rust-toolchain*'
+      - 'crates/**'
+      - 'dxvk-native/**'
+      - 'platforms/macos/**'
+      # The macOS host and its tests include this shared header.
+      - 'platforms/android/umeshu/src/main/cpp/host/umeshu_socket.h'
+      - 'tools/**'
+      - 'tests/**'
+      - 'upstream/**'
+      - '.gitmodules'
+      - '.github/workflows/host.yml'
+      # tests/test_zink_android.py checks the release configuration.
+      - '.github/workflows/release.yml'
+      - '!**/*.md'
+  pull_request:
+    paths: *host_paths
+
 permissions:
   contents: read
+
 jobs:
   host:
     strategy:

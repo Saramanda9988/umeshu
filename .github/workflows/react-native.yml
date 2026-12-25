@@ -1,0 +1,36 @@
+name: React Native plugin checks
+
+on:
+  push:
+    branches: ['**']
+    paths: &react_native_paths
+      - 'bindings/react-native/**'
+      - '.github/workflows/react-native.yml'
+      - '!**/*.md'
+  pull_request:
+    paths: *react_native_paths
+
+permissions:
+  contents: read
+
+jobs:
+  react-native:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: bindings/react-native/umeshu
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm install --global pnpm@11.1.2
+      - run: pnpm install --no-frozen-lockfile
+      - name: Verify generated Nitrogen bindings
+        run: |
+          pnpm run specs
+          git add -A -- nitrogen/generated
+          git diff --cached --exit-code -- nitrogen/generated
+      - run: pnpm run typecheck
+      - run: pnpm run build
+      - run: pnpm test

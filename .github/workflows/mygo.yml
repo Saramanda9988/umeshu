@@ -1,0 +1,49 @@
+name: MyGo plugin checks
+
+on:
+  push:
+    branches: ['**']
+    paths: &mygo_paths
+      - 'bindings/mygo/**'
+      - '.github/workflows/mygo.yml'
+      - '!**/*.md'
+  pull_request:
+    paths: *mygo_paths
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: bindings/mygo/umeshu
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: bindings/mygo/umeshu/go.mod
+          cache: false
+      - run: go vet ./...
+      - name: Build backend for integration tests
+        run: cargo build --locked -p umeshu-cli --bin umeshu-backend
+        working-directory: .
+      - run: go test -v ./...
+        env:
+          UMESHU_BACKEND: ${{ github.workspace }}/target/debug/umeshu-backend
+
+  frontend:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: bindings/mygo/umeshu/js
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm install --global pnpm@11.1.2
+      - run: pnpm install --no-frozen-lockfile
+      - run: pnpm run typecheck
+      - run: pnpm run build
