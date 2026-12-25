@@ -51,6 +51,28 @@ mod tests {
     }
 
     #[test]
+    fn upscaler_modes_round_trip_and_describe_the_filter() {
+        assert_eq!(UpscalerMode::default(), UpscalerMode::Off);
+        for (mode, name, raw, scale, radius, tiles) in [
+            (UpscalerMode::Off, "off", 0, 1, 0, 0),
+            (UpscalerMode::Fsr1, "fsr1", 1, 2, 2, 1),
+            (UpscalerMode::Anime4kFast, "anime4k_fast", 2, 2, 6, 1),
+        ] {
+            let json = serde_json::to_value(mode).unwrap();
+            assert_eq!(json, name);
+            assert_eq!(serde_json::from_value::<UpscalerMode>(json).unwrap(), mode);
+            assert_eq!(mode.as_str(), name);
+            assert_eq!(mode.to_raw(), raw);
+            assert_eq!(UpscalerMode::from_raw(raw), Some(mode));
+            assert_eq!(mode.scale_factor(), scale);
+            assert_eq!(mode.receptive_field_px(), radius);
+            assert_eq!(mode.expand_radius_tiles(), tiles);
+        }
+        assert_eq!(UpscalerMode::from_raw(3), None);
+        assert_eq!(UpscalerMode::from_raw(u32::MAX), None);
+    }
+
+    #[test]
     fn parses_pe32_and_pe64_headers() {
         assert_eq!(
             parse_pe_arch(&fake_pe_header(0x014c)),

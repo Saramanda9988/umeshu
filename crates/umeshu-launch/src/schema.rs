@@ -239,7 +239,11 @@ pub fn settings_schema() -> SettingsSchema {
                 group: SettingGroup::Graphics,
                 label: "Upscaler".to_string(),
                 field_type: SettingFieldType::Enum,
-                options: vec![opt("off", "Off")],
+                options: vec![
+                    opt("off", "Off"),
+                    opt("fsr1", "FSR 1.0 (2x)"),
+                    opt("anime4k_fast", "Anime4K Fast (2x)"),
+                ],
                 default_value: json!("off"),
                 requires_restart: false,
                 description: "Post-processing upscaler filter.".to_string(),

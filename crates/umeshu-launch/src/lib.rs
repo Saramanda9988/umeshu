@@ -1619,6 +1619,44 @@ mod tests {
     }
 
     #[test]
+    fn schema_lists_live_upscaler_options() {
+        let schema = settings_schema();
+        let field = schema.fields.iter().find(|f| f.key == "upscaler").unwrap();
+        assert!(!field.requires_restart);
+        assert_eq!(field.default_value, "off");
+        let options: Vec<_> = field
+            .options
+            .iter()
+            .map(|o| (o.value.as_str(), o.label.as_str()))
+            .collect();
+        assert_eq!(
+            options,
+            [
+                ("off", "Off"),
+                ("fsr1", "FSR 1.0 (2x)"),
+                ("anime4k_fast", "Anime4K Fast (2x)"),
+            ]
+        );
+    }
+
+    #[test]
+    fn presentation_plan_propagates_upscaler() {
+        let facts = base_facts(
+            EngineKind::GenericWindows,
+            ExecutableArch::X86,
+            GraphicsPath::DxvkVulkan,
+        );
+        for upscaler in [UpscalerMode::Fsr1, UpscalerMode::Anime4kFast] {
+            let settings = GameSettings {
+                upscaler,
+                ..Default::default()
+            };
+            let planned = plan(&facts, &settings, &android_caps()).unwrap();
+            assert_eq!(planned.presentation.upscaler, upscaler);
+        }
+    }
+
+    #[test]
     fn presentation_plan_propagates_touch_and_fast_forward_modes() {
         let facts = base_facts(
             EngineKind::Kirikiri,

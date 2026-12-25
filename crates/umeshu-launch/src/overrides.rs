@@ -3,7 +3,7 @@
 use crate::{LAUNCH_SCHEMA_VERSION, LaunchError, LaunchPlan, StageFile, WriteFile, validate_plan};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use umeshu_profile::{FastForwardMode, ScalingMode, TouchMode};
+use umeshu_profile::{FastForwardMode, ScalingMode, TouchMode, UpscalerMode};
 
 /// 外部游戏管理器在规划之后施加的声明式启动覆盖项。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,6 +27,8 @@ pub struct LaunchOverrides {
     pub extra_pre_commands: Vec<Vec<String>>,
     /// 覆盖画面缩放模式。
     pub scaling: Option<ScalingMode>,
+    /// 覆盖超分辨率滤镜模式。
+    pub upscaler: Option<UpscalerMode>,
     /// 覆盖触控输入映射模式。
     pub touch_mode: Option<TouchMode>,
     /// 覆盖视觉小说快进快捷键模式。
@@ -47,6 +49,7 @@ impl Default for LaunchOverrides {
             extra_write_files: Vec::new(),
             extra_pre_commands: Vec::new(),
             scaling: None,
+            upscaler: None,
             touch_mode: None,
             fast_forward_mode: None,
             frame_rate_cap: None,
@@ -103,6 +106,9 @@ pub fn apply_overrides(
     }
     if let Some(mode) = overrides.scaling {
         plan.presentation.scaling = mode;
+    }
+    if let Some(mode) = overrides.upscaler {
+        plan.presentation.upscaler = mode;
     }
     if let Some(mode) = overrides.touch_mode {
         plan.presentation.touch_mode = mode;
@@ -218,6 +224,19 @@ mod tests {
             ..Default::default()
         };
         plan(&facts, &GameSettings::default(), &caps).expect("sample plan")
+    }
+
+    #[test]
+    fn upscaler_override_can_enable_preserve_and_disable_filter() {
+        let base = sample_plan(GraphicsPath::DxvkVulkan, true, false);
+        let enable = serde_json::from_str(r#"{"upscaler":"anime4k_fast"}"#).unwrap();
+        let enabled = apply_overrides(base, &enable).unwrap();
+        assert_eq!(enabled.presentation.upscaler, UpscalerMode::Anime4kFast);
+        let unchanged = apply_overrides(enabled, &LaunchOverrides::default()).unwrap();
+        assert_eq!(unchanged.presentation.upscaler, UpscalerMode::Anime4kFast);
+        let disable = serde_json::from_str(r#"{"upscaler":"off"}"#).unwrap();
+        let disabled = apply_overrides(unchanged, &disable).unwrap();
+        assert_eq!(disabled.presentation.upscaler, UpscalerMode::Off);
     }
 
     #[test]

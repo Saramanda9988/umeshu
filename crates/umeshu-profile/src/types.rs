@@ -147,10 +147,69 @@ pub enum ScalingMode {
 /// 后处理超分辨率滤镜模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[repr(u32)]
 pub enum UpscalerMode {
     /// 关闭超分辨率滤镜。
     #[default]
-    Off,
+    Off = 0,
+    /// FSR 1.0 空间上采样与锐化。
+    Fsr1 = 1,
+    /// Anime4K 快速模式。
+    Anime4kFast = 2,
+}
+
+impl UpscalerMode {
+    /// 配置文件中的模式名称。
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Fsr1 => "fsr1",
+            Self::Anime4kFast => "anime4k_fast",
+        }
+    }
+
+    /// 宿主 C 接口使用的模式编号。
+    #[must_use]
+    pub const fn to_raw(self) -> u32 {
+        self as u32
+    }
+
+    /// 解析宿主传入的模式编号。
+    #[must_use]
+    pub const fn from_raw(raw: u32) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Off),
+            1 => Some(Self::Fsr1),
+            2 => Some(Self::Anime4kFast),
+            _ => None,
+        }
+    }
+
+    /// 输出宽高相对输入的倍率。
+    #[must_use]
+    pub const fn scale_factor(self) -> u32 {
+        match self {
+            Self::Off => 1,
+            Self::Fsr1 | Self::Anime4kFast => 2,
+        }
+    }
+
+    /// 以输入像素计的滤镜感受野半径。
+    #[must_use]
+    pub const fn receptive_field_px(self) -> u32 {
+        match self {
+            Self::Off => 0,
+            Self::Fsr1 => 2,
+            Self::Anime4kFast => 6,
+        }
+    }
+
+    /// 覆盖感受野所需的 8×8 分块圈数。
+    #[must_use]
+    pub const fn expand_radius_tiles(self) -> u32 {
+        self.receptive_field_px().div_ceil(8)
+    }
 }
 
 /// 游戏窗口展示模式偏好。
