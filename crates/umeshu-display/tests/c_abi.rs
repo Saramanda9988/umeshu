@@ -164,13 +164,90 @@ fn damage_tracker_rejects_invalid_calls_without_advancing() {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+fn parse_json_string_array(slice: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = slice.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            ']' => break,
+            '"' => {
+                let mut value = String::new();
+                while let Some(ch) = chars.next() {
+                    match ch {
+                        '"' => break,
+                        '\\' => match chars.next() {
+                            Some('"') => value.push('"'),
+                            Some('\\') => value.push('\\'),
+                            Some('/') => value.push('/'),
+                            Some(other) => value.push(other),
+                            None => break,
+                        },
+                        other => value.push(other),
+                    }
+                }
+                out.push(value);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn find_display_cdylib() -> std::path::PathBuf {
+    use std::{path::PathBuf, process::Command};
+
+    // Cargo reports the real cdylib path even with per-unit build directories.
+    let profile = if cfg!(debug_assertions) {
+        "dev"
+    } else {
+        "release"
+    };
+    let build = Command::new(env!("CARGO"))
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args([
+            "build",
+            "--offline",
+            "--locked",
+            "-p",
+            "umeshu-display",
+            "--lib",
+            "--profile",
+            profile,
+            "--message-format=json-render-diagnostics",
+        ])
+        .output()
+        .expect("build umeshu-display cdylib");
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let stdout = String::from_utf8(build.stdout).expect("cargo json output is valid UTF-8");
+    for line in stdout.lines() {
+        if !line.contains("\"compiler-artifact\"") || !line.contains("\"umeshu_display\"") {
+            continue;
+        }
+        if let Some((_, rest)) = line.split_once("\"filenames\":")
+            && let Some((_, items)) = rest.split_once('[')
+        {
+            for path in parse_json_string_array(items) {
+                if path.ends_with(std::env::consts::DLL_SUFFIX) {
+                    return PathBuf::from(path);
+                }
+            }
+        }
+    }
+    panic!("umeshu_display cdylib not found in cargo build output");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn c11_client_links_and_calls_display_library() {
-    use std::{env, fs, path::Path, process::Command};
+    use std::{fs, path::Path, process::Command};
 
-    // Cargo places the cdylib beside the integration test executable.
-    let test = env::current_exe().unwrap();
-    let deps = test.parent().unwrap();
+    let library = find_display_cdylib();
+    let lib_dir = library.parent().unwrap();
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
     fs::create_dir_all(dir).unwrap();
     let exe = dir.join(format!("umeshu_display_abi_{}", std::process::id()));
@@ -221,10 +298,8 @@ int main(void) {
         .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-I"])
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("include"))
         .arg(&source)
-        .arg("-L")
-        .arg(deps)
-        .arg("-lumeshu_display")
-        .arg(format!("-Wl,-rpath,{}", deps.display()))
+        .arg(&library)
+        .arg(format!("-Wl,-rpath,{}", lib_dir.display()))
         .arg("-o")
         .arg(&exe)
         .output()

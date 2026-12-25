@@ -11,6 +11,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - name: Install Vulkan headers
+        if: runner.os == 'macOS'
+        run: brew install vulkan-headers
       - run: rustup update stable && rustup default stable && rustup component add clippy
       - run: python3 tools/verify.py host
       - uses: actions/upload-artifact@v4
