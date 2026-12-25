@@ -4,6 +4,8 @@
 
 <p align="center"><em>Plum wine — a flavor of Wine.</em></p>
 
+> The character appearing in the picture is Takahara Umi from the game "Summer Pockets"
+
 Umeshu is a Wine-based runtime for x86 and x64 Windows games on Android, Linux and macOS. It focuses on visual novels and lightweight 2D and 3D games.
 
 Point your launcher at a game folder. Umeshu finds the executable, prepares a separate Wine environment and opens the game. Per-game settings let you adjust text encoding, fonts and launch options for fan translations.
