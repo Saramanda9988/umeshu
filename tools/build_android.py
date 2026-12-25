@@ -915,6 +915,7 @@ def rust_android(args):
         [
             "cargo", "build", "--locked", "--release",
             "-p", "umeshu-host",
+            "-p", "umeshu-display",
             "-p", "umeshu-audio",
             "-p", "umeshu-midi",
             "-p", "umeshu-media",
@@ -929,7 +930,15 @@ def rust_android(args):
     )
     jni_dir = ROOT / "platforms/android/umeshu/src/main/jniLibs/arm64-v8a"
     strip = linker.parent / "llvm-strip"
-    for library in ("libumeshu_host.so", "libumeshu_audio.so", "libumeshu_midi.so", "libumeshu_media.so", "libumeshu_sync.so", "libumeshu_gl.so"):
+    for library in (
+        "libumeshu_host.so",
+        "libumeshu_display.so",
+        "libumeshu_audio.so",
+        "libumeshu_midi.so",
+        "libumeshu_media.so",
+        "libumeshu_sync.so",
+        "libumeshu_gl.so",
+    ):
         staged = jni_dir / library
         stage_file(TARGET / ANDROID_TARGET / "release" / library, staged)
         if strip.is_file() and os.access(strip, os.X_OK):
@@ -1476,7 +1485,7 @@ def main():
     zink_cmd = commands.add_parser("zink-android", help="build pinned Mesa Zink OpenGL-on-Vulkan runtime for Android arm64-v8a")
     zink_cmd.add_argument("--out-dir", type=Path, default=TARGET / "zink", help="destination (default: target/zink)")
     zink_cmd.set_defaults(run=zink_android)
-    commands.add_parser("rust-android", help="build and stage the Android host library").set_defaults(run=rust_android)
+    commands.add_parser("rust-android", help="build and stage the Android Rust libraries").set_defaults(run=rust_android)
     commands.add_parser("wine-fex-plan", help="write pinned out-of-tree build scripts").set_defaults(run=wine_fex_plan)
     bundle = commands.add_parser("runtime-bundle", help="package Wine PE, FEX, DXVK, cnc-ddraw and MIDI into one bundle archive")
     bundle.add_argument("--version", default="0.1.0", help="bundle version string (default: 0.1.0)")

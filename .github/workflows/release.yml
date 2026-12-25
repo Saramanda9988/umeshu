@@ -466,7 +466,7 @@ jobs:
           key: handoff-${{ github.run_id }}-zink-arm64-${{ github.run_attempt }}
 
   rust-host-arm64:
-    name: Build umeshu-host (arm64-v8a)
+    name: Build Android Rust libraries (arm64-v8a)
     needs: [prepare]
     runs-on: ubuntu-24.04
     steps:
@@ -498,10 +498,11 @@ jobs:
           "${SDKMANAGER}" "ndk;${ANDROID_NDK_VERSION}"
           echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}" >> "${GITHUB_ENV}"
 
-      - name: Cross-compile libumeshu_host/audio/midi/media/sync/gl.so for arm64-v8a
+      - name: Cross-compile and verify Rust libraries for arm64-v8a
         run: |
           python3 tools/build_android.py rust-android
-          for name in libumeshu_host.so libumeshu_audio.so libumeshu_midi.so libumeshu_media.so libumeshu_sync.so libumeshu_gl.so; do
+          for name in libumeshu_host.so libumeshu_display.so libumeshu_audio.so libumeshu_midi.so \
+                      libumeshu_media.so libumeshu_sync.so libumeshu_gl.so; do
             SO="platforms/android/umeshu/src/main/jniLibs/arm64-v8a/${name}"
             echo "=== ${SO} ==="
             ls -lh "${SO}"
@@ -514,6 +515,7 @@ jobs:
         with:
           path: |
             platforms/android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_host.so
+            platforms/android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_display.so
             platforms/android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_audio.so
             platforms/android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_midi.so
             platforms/android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_media.so
@@ -1116,6 +1118,7 @@ jobs:
         with:
           path: |
             platforms/android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_host.so
+            platforms/android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_display.so
             platforms/android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_audio.so
             platforms/android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_midi.so
             platforms/android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_media.so
@@ -1264,7 +1267,7 @@ jobs:
           version = os.environ["RELEASE_VERSION"]
           jni_dir = Path("platforms/android/umeshu/src/main/jniLibs/arm64-v8a")
           native = {
-              "libumeshu_host.so", "libumeshu_audio.so", "libumeshu_midi.so",
+              "libumeshu_host.so", "libumeshu_display.so", "libumeshu_audio.so", "libumeshu_midi.so",
               "libumeshu_media.so", "libumeshu_sync.so", "libumeshu_gl.so",
               "libumeshu_android_jni.so",
               "libumeshu_vk_loader.so", "libvulkan_freedreno.so",
