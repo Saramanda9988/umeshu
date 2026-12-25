@@ -1,0 +1,12 @@
+{
+  "file_format_version": "1.2.0",
+  "layer": {
+    "name": "VK_LAYER_UMESHU_display",
+    "type": "GLOBAL",
+    "library_path": "./libumeshu_display_vk_layer.dylib",
+    "api_version": "1.1.0",
+    "implementation_version": "1",
+    "description": "Umeshu incremental Vulkan display",
+    "disable_environment": { "UMESHU_DISPLAY_LAYER_DISABLE": "1" }
+  }
+}

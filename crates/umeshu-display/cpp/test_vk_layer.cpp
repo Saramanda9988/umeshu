@@ -1,0 +1,909 @@
+// Test through the negotiated dispatch interface. No loader, window or GPU required.
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#define VK_NO_PROTOTYPES
+#include <vulkan/vulkan.h>
+#include <vulkan/vk_layer.h>
+#include "all_display_shaders_spv.h"
+
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+#include <unistd.h>
+
+namespace {
+template<class T> T info(VkStructureType type) {
+    T x{};
+    x.sType = type;
+    return x;
+}
+
+// A synchronous ICD. Track owned handles (including pool children), binary
+// signals, image layouts and one representative input pixel at (16,16).
+struct Dispatch { void *key; };
+Dispatch instance_data{&instance_data}, gpu_data{&instance_data};
+Dispatch device_data{&device_data}, queue_data{&device_data};
+auto instance = reinterpret_cast<VkInstance>(&instance_data);
+auto gpu = reinterpret_cast<VkPhysicalDevice>(&gpu_data);
+auto device = reinterpret_cast<VkDevice>(&device_data);
+auto queue = reinterpret_cast<VkQueue>(&queue_data);
+using Alloc = const VkAllocationCallbacks *;
+std::set<void *> live, signals;
+std::map<void *, std::vector<void *>> children;
+std::map<VkImage, VkImageCreateInfo> images;
+std::map<VkImage, VkImageLayout> layouts;
+std::map<VkImageView, VkImage> views;
+std::map<VkImage, int> pixels;
+std::map<VkSwapchainKHR, std::array<VkImage, 3>> swaps;
+std::map<VkDeviceMemory, std::vector<uint32_t>> mapped;
+std::map<VkBuffer, VkDeviceMemory> bindings;
+std::map<VkDescriptorSet, VkBuffer> diff_buffers;
+std::map<VkShaderModule, std::string> shaders;
+std::map<VkPipeline, std::string> pipelines;
+std::map<VkDescriptorSet, std::array<VkImageView, 2>> inputs;
+VkSwapchainCreateInfoKHR last{};
+VkDescriptorSet bound_set{};
+std::string pipeline;
+std::vector<std::string> dispatches;
+std::vector<VkExtent3D> copies;
+uint32_t acquired = 0, presented = 0, empty_submits = 0, callbacks = 0;
+uint32_t max_extent = 4096, fail_view = 0;
+bool storage = false, fail_swap = false;
+VkResult acquire_result = VK_SUCCESS;
+
+template<class T> T make(void *parent = nullptr) {
+    auto p = new Dispatch{&device_data};
+    live.insert(p);
+    if (parent) children[parent].push_back(p);
+    return reinterpret_cast<T>(p);
+}
+void drop(void *p) {
+    assert(live.erase(p) == 1);
+    signals.erase(p);
+    for (auto child : children[p]) drop(child);
+    children.erase(p);
+    delete static_cast<Dispatch *>(p);
+}
+void signal(void *p) { if (p) assert(signals.insert(p).second); }
+void consume(void *p) { assert(signals.erase(p) == 1); }
+
+VkResult CreateInstance(const VkInstanceCreateInfo *ci, Alloc, VkInstance *out) {
+    assert(!static_cast<const VkLayerInstanceCreateInfo *>(ci->pNext)->u.pLayerInfo);
+    *out = instance;
+    return VK_SUCCESS;
+}
+void DestroyInstance(VkInstance i, Alloc) { assert(i == instance); }
+VkResult CreateDevice(VkPhysicalDevice g, const VkDeviceCreateInfo *ci, Alloc, VkDevice *out) {
+    assert(g == gpu && !static_cast<const VkLayerDeviceCreateInfo *>(ci->pNext)->u.pLayerInfo);
+    *out = device;
+    return VK_SUCCESS;
+}
+void DestroyDevice(VkDevice h, Alloc) { assert(h == device && live.empty()); }
+VkResult set_loader(VkDevice d, void *p) {
+    assert(d == device);
+    static_cast<Dispatch *>(p)->key = &device_data;
+    ++callbacks;
+    return VK_SUCCESS;
+}
+void GetPhysicalDeviceProperties(VkPhysicalDevice, VkPhysicalDeviceProperties *p) {
+    p->limits.maxImageDimension2D = 8192;
+    p->limits.maxStorageBufferRange = 1u << 26;
+}
+void GetPhysicalDeviceMemoryProperties(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties *p) {
+    p->memoryTypeCount = 1;
+    p->memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+}
+void GetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice, uint32_t *count, VkQueueFamilyProperties *p) {
+    *count = 2;
+    if (p) p[1].queueFlags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+}
+VkResult GetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice, VkSurfaceKHR, VkSurfaceCapabilitiesKHR *c) {
+    c->maxImageExtent = {max_extent, max_extent};
+    c->supportedUsageFlags = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if (storage) c->supportedUsageFlags |= VK_IMAGE_USAGE_STORAGE_BIT;
+    return VK_SUCCESS;
+}
+void GetDeviceQueue(VkDevice, uint32_t family, uint32_t index, VkQueue *out) {
+    assert(family == 1 && !index);
+    *out = queue;
+}
+void GetDeviceQueue2(VkDevice d, const VkDeviceQueueInfo2 *i, VkQueue *out) {
+    GetDeviceQueue(d, i->queueFamilyIndex, i->queueIndex, out);
+}
+
+#define CREATE(t) VkResult Create##t(VkDevice, const Vk##t##CreateInfo *, Alloc, Vk##t *p) { \
+    *p = make<Vk##t>(); return VK_SUCCESS; }
+#define DESTROY(t) void Destroy##t(VkDevice, Vk##t p, Alloc) { drop(p); }
+#define SIMPLE(t) CREATE(t) DESTROY(t)
+SIMPLE(CommandPool)
+SIMPLE(Fence)
+SIMPLE(Semaphore)
+SIMPLE(Sampler)
+SIMPLE(Buffer)
+SIMPLE(DescriptorPool)
+SIMPLE(DescriptorSetLayout)
+SIMPLE(PipelineLayout)
+DESTROY(Image)
+DESTROY(ImageView)
+DESTROY(ShaderModule)
+DESTROY(Pipeline)
+#undef CREATE
+#undef DESTROY
+#undef SIMPLE
+
+VkResult CreateImage(VkDevice, const VkImageCreateInfo *ci, Alloc, VkImage *p) {
+    *p = make<VkImage>();
+    images[*p] = *ci;
+    layouts[*p] = VK_IMAGE_LAYOUT_UNDEFINED;
+    pixels[*p] = -1;
+    return VK_SUCCESS;
+}
+VkResult CreateImageView(VkDevice, const VkImageViewCreateInfo *ci, Alloc, VkImageView *p) {
+    if (fail_view && !--fail_view) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    *p = make<VkImageView>();
+    views[*p] = ci->image;
+    return VK_SUCCESS;
+}
+void GetImageMemoryRequirements(VkDevice, VkImage, VkMemoryRequirements *r) { *r = {4096, 16, 1}; }
+void GetBufferMemoryRequirements(VkDevice, VkBuffer, VkMemoryRequirements *r) { *r = {4096, 16, 1}; }
+VkResult AllocateMemory(VkDevice, const VkMemoryAllocateInfo *, Alloc, VkDeviceMemory *p) {
+    *p = make<VkDeviceMemory>();
+    return VK_SUCCESS;
+}
+void FreeMemory(VkDevice, VkDeviceMemory p, Alloc) { drop(p); }
+VkResult BindImageMemory(VkDevice, VkImage, VkDeviceMemory, VkDeviceSize) { return VK_SUCCESS; }
+VkResult BindBufferMemory(VkDevice, VkBuffer b, VkDeviceMemory m, VkDeviceSize) {
+    bindings[b] = m;
+    return VK_SUCCESS;
+}
+VkResult MapMemory(VkDevice, VkDeviceMemory m, VkDeviceSize, VkDeviceSize size, VkMemoryMapFlags, void **p) {
+    mapped[m].resize(size / 4);
+    *p = mapped[m].data();
+    return VK_SUCCESS;
+}
+void UnmapMemory(VkDevice, VkDeviceMemory p) { assert(mapped.erase(p)); }
+VkResult CreateShaderModule(VkDevice, const VkShaderModuleCreateInfo *ci, Alloc, VkShaderModule *p) {
+    using namespace umeshu_display_shaders;
+    *p = make<VkShaderModule>();
+#define IDENTIFY(n) if (ci->codeSize == sizeof(kShader_##n##_spv) && \
+        !std::memcmp(ci->pCode, kShader_##n##_spv, ci->codeSize)) shaders[*p] = #n
+    IDENTIFY(tile_diff);
+    IDENTIFY(tile_expand);
+    IDENTIFY(tile_finalize_indirect);
+    IDENTIFY(fsr1_easu);
+    IDENTIFY(fsr1_rcas);
+    IDENTIFY(anime4k_fast_luma);
+    IDENTIFY(anime4k_fast_upscale);
+    IDENTIFY(damage_overlay);
+#undef IDENTIFY
+    assert(!shaders[*p].empty());
+    return VK_SUCCESS;
+}
+VkResult CreateComputePipelines(VkDevice, VkPipelineCache, uint32_t n, const VkComputePipelineCreateInfo *ci,
+                                Alloc, VkPipeline *p) {
+    assert(n == 1);
+    *p = make<VkPipeline>();
+    pipelines[*p] = shaders.at(ci->stage.module);
+    return VK_SUCCESS;
+}
+VkResult AllocateDescriptorSets(VkDevice, const VkDescriptorSetAllocateInfo *ci, VkDescriptorSet *set) {
+    *set = make<VkDescriptorSet>(ci->descriptorPool);
+    return VK_SUCCESS;
+}
+void UpdateDescriptorSets(VkDevice, uint32_t n, const VkWriteDescriptorSet *w, uint32_t, const VkCopyDescriptorSet *) {
+    if (n == 3 && w[2].pBufferInfo) diff_buffers[w[2].dstSet] = w[2].pBufferInfo->buffer;
+    for (uint32_t i = 0; i < n; ++i)
+        if (w[i].pImageInfo && i < 2) inputs[w[i].dstSet][i] = w[i].pImageInfo->imageView;
+}
+VkResult AllocateCommandBuffers(VkDevice, const VkCommandBufferAllocateInfo *ci, VkCommandBuffer *p) {
+    *p = make<VkCommandBuffer>(ci->commandPool);
+    return VK_SUCCESS;
+}
+VkResult ResetCommandPool(VkDevice, VkCommandPool, VkCommandPoolResetFlags) { return VK_SUCCESS; }
+VkResult BeginCommandBuffer(VkCommandBuffer, const VkCommandBufferBeginInfo *) { return VK_SUCCESS; }
+VkResult EndCommandBuffer(VkCommandBuffer) { return VK_SUCCESS; }
+void CmdBindPipeline(VkCommandBuffer, VkPipelineBindPoint, VkPipeline p) { pipeline = pipelines.at(p); }
+void CmdBindDescriptorSets(VkCommandBuffer, VkPipelineBindPoint, VkPipelineLayout, uint32_t, uint32_t,
+                           const VkDescriptorSet *set, uint32_t, const uint32_t *) { bound_set = *set; }
+void CmdPushConstants(VkCommandBuffer, VkPipelineLayout, VkShaderStageFlags, uint32_t, uint32_t, const void *) {}
+void CmdPipelineBarrier(VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags, VkDependencyFlags,
+                        uint32_t, const VkMemoryBarrier *, uint32_t, const VkBufferMemoryBarrier *,
+                        uint32_t n, const VkImageMemoryBarrier *b) {
+    for (uint32_t i = 0; i < n; ++i) {
+        assert(layouts[b[i].image] == b[i].oldLayout);
+        layouts[b[i].image] = b[i].newLayout;
+    }
+}
+void CmdCopyImage(VkCommandBuffer, VkImage a, VkImageLayout al, VkImage b, VkImageLayout bl,
+                  uint32_t n, const VkImageCopy *r) {
+    assert(n == 1 && layouts[a] == al && layouts[b] == bl && r->extent.width && r->extent.height);
+    pixels[b] = pixels[a];
+    copies.push_back(r->extent);
+}
+void CmdBlitImage(VkCommandBuffer, VkImage a, VkImageLayout al, VkImage b, VkImageLayout bl,
+                  uint32_t n, const VkImageBlit *, VkFilter) {
+    assert(n == 1 && layouts[a] == al && layouts[b] == bl);
+    pixels[b] = pixels[a];
+}
+void CmdDispatch(VkCommandBuffer, uint32_t x, uint32_t y, uint32_t z) {
+    assert(x && y && z);
+    dispatches.push_back(pipeline);
+    if (pipeline == "tile_diff") {
+        assert(x == 8 && y == 6);
+        auto &words = mapped.at(bindings.at(diff_buffers.at(bound_set)));
+        assert(!words[0] && words[1] == UINT32_MAX && !words[8]);
+        auto &v = inputs.at(bound_set);
+        auto a = views.at(v[0]), b = views.at(v[1]);
+        assert(layouts[a] == VK_IMAGE_LAYOUT_GENERAL && layouts[b] == VK_IMAGE_LAYOUT_GENERAL);
+        if (pixels[a] != pixels[b]) {
+            words[0] = 1;
+            words[1] = words[2] = words[3] = words[4] = 2;
+            words[8] = 1u << (2 * x + 2);
+        }
+    }
+}
+void CmdDispatchIndirect(VkCommandBuffer, VkBuffer, VkDeviceSize) { dispatches.push_back(pipeline + "*"); }
+
+VkResult QueueSubmit(VkQueue q, uint32_t n, const VkSubmitInfo *s, VkFence f) {
+    assert(q == queue);
+    for (uint32_t i = 0; i < n; ++i) {
+        if (!s[i].commandBufferCount) ++empty_submits;
+        for (uint32_t j = 0; j < s[i].waitSemaphoreCount; ++j) {
+            assert(s[i].pWaitDstStageMask[j]);
+            consume(s[i].pWaitSemaphores[j]);
+        }
+        for (uint32_t j = 0; j < s[i].signalSemaphoreCount; ++j) signal(s[i].pSignalSemaphores[j]);
+    }
+    signal(f);
+    return VK_SUCCESS;
+}
+VkResult WaitForFences(VkDevice, uint32_t n, const VkFence *f, VkBool32, uint64_t) {
+    assert(n == 1 && signals.count(*f));
+    return VK_SUCCESS;
+}
+VkResult ResetFences(VkDevice, uint32_t n, const VkFence *f) {
+    assert(n == 1);
+    consume(*f);
+    return VK_SUCCESS;
+}
+VkResult DeviceWaitIdle(VkDevice) { return VK_SUCCESS; }
+
+VkResult CreateSwapchainKHR(VkDevice, const VkSwapchainCreateInfoKHR *ci, Alloc, VkSwapchainKHR *p) {
+    if (fail_swap) {
+        fail_swap = false;
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    last = *ci;
+    *p = make<VkSwapchainKHR>();
+    for (auto &im : swaps[*p]) {
+        im = make<VkImage>(*p);
+        layouts[im] = VK_IMAGE_LAYOUT_UNDEFINED;
+    }
+    return VK_SUCCESS;
+}
+void DestroySwapchainKHR(VkDevice, VkSwapchainKHR s, Alloc) {
+    assert(swaps.erase(s));
+    drop(s);
+}
+VkResult GetSwapchainImagesKHR(VkDevice, VkSwapchainKHR s, uint32_t *n, VkImage *out) {
+    *n = out ? std::min(*n, 3u) : 3;
+    if (out) std::copy_n(swaps.at(s).begin(), *n, out);
+    return *n == 3 ? VK_SUCCESS : VK_INCOMPLETE;
+}
+VkResult AcquireNextImageKHR(VkDevice, VkSwapchainKHR, uint64_t, VkSemaphore sem, VkFence f, uint32_t *i) {
+    if (acquire_result < 0) return acquire_result;
+    constexpr uint32_t order[] = {2, 0, 2, 1, 0};
+    *i = order[acquired++ % 5];
+    signal(sem);
+    signal(f);
+    return acquire_result;
+}
+VkResult AcquireNextImage2KHR(VkDevice d, const VkAcquireNextImageInfoKHR *ci, uint32_t *i) {
+    return AcquireNextImageKHR(d, ci->swapchain, ci->timeout, ci->semaphore, ci->fence, i);
+}
+#ifdef VK_KHR_present_wait
+uint64_t waited_id = 0;
+VkResult WaitForPresentKHR(VkDevice, VkSwapchainKHR, uint64_t id, uint64_t) {
+    waited_id = id;
+    return VK_SUCCESS;
+}
+#endif
+VkResult QueuePresentKHR(VkQueue q, const VkPresentInfoKHR *p) {
+#ifdef VK_EXT_swapchain_maintenance1
+    for (auto n = static_cast<const VkBaseInStructure *>(p->pNext); n; n = n->pNext)
+        if (n->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT)
+            signal(*reinterpret_cast<const VkSwapchainPresentFenceInfoEXT *>(n)->pFences);
+#endif
+    assert(q == queue && p->swapchainCount == 1 && p->waitSemaphoreCount == 1);
+    consume(*p->pWaitSemaphores);
+    auto image = swaps.at(*p->pSwapchains).at(*p->pImageIndices);
+    assert(layouts[image] == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    if (p->pResults) *p->pResults = VK_SUCCESS;
+    ++presented;
+    return VK_SUCCESS;
+}
+
+#define PROC(f) if (!std::strcmp(entry, "vk" #f)) \
+    return reinterpret_cast<PFN_vkVoidFunction>(static_cast<PFN_vk##f>(f))
+PFN_vkVoidFunction gdpa(VkDevice, const char *entry) {
+#ifdef VK_KHR_present_wait
+    PROC(WaitForPresentKHR);
+#endif
+    PROC(DestroyDevice); PROC(GetDeviceQueue); PROC(GetDeviceQueue2);
+    PROC(CreateSwapchainKHR); PROC(DestroySwapchainKHR); PROC(GetSwapchainImagesKHR);
+    PROC(AcquireNextImageKHR); PROC(AcquireNextImage2KHR); PROC(QueuePresentKHR);
+    PROC(QueueSubmit); PROC(WaitForFences); PROC(ResetFences); PROC(DeviceWaitIdle);
+    PROC(CreateCommandPool); PROC(DestroyCommandPool); PROC(AllocateCommandBuffers); PROC(ResetCommandPool);
+    PROC(BeginCommandBuffer); PROC(EndCommandBuffer); PROC(CreateFence); PROC(DestroyFence);
+    PROC(CreateSemaphore); PROC(DestroySemaphore); PROC(CreateImage); PROC(DestroyImage);
+    PROC(GetImageMemoryRequirements); PROC(BindImageMemory); PROC(CreateImageView); PROC(DestroyImageView);
+    PROC(CreateBuffer); PROC(DestroyBuffer); PROC(GetBufferMemoryRequirements); PROC(BindBufferMemory);
+    PROC(AllocateMemory); PROC(FreeMemory); PROC(MapMemory); PROC(UnmapMemory); PROC(CreateSampler);
+    PROC(DestroySampler); PROC(CreateDescriptorPool); PROC(DestroyDescriptorPool); PROC(AllocateDescriptorSets);
+    PROC(UpdateDescriptorSets); PROC(CreateDescriptorSetLayout); PROC(DestroyDescriptorSetLayout);
+    PROC(CreatePipelineLayout); PROC(DestroyPipelineLayout); PROC(CreateShaderModule); PROC(DestroyShaderModule);
+    PROC(CreateComputePipelines); PROC(DestroyPipeline); PROC(CmdPipelineBarrier); PROC(CmdCopyImage);
+    PROC(CmdBlitImage); PROC(CmdBindPipeline); PROC(CmdBindDescriptorSets); PROC(CmdPushConstants);
+    PROC(CmdDispatch); PROC(CmdDispatchIndirect);
+    return nullptr;
+}
+PFN_vkVoidFunction gipa(VkInstance, const char *entry) {
+    PROC(CreateInstance); PROC(DestroyInstance); PROC(CreateDevice);
+    PROC(GetPhysicalDeviceProperties); PROC(GetPhysicalDeviceMemoryProperties);
+    PROC(GetPhysicalDeviceQueueFamilyProperties); PROC(GetPhysicalDeviceSurfaceCapabilitiesKHR);
+    return nullptr;
+}
+#undef PROC
+
+VkNegotiateLayerInterface api{};
+#define INSTANCE(f) reinterpret_cast<PFN_vk##f>(api.pfnGetInstanceProcAddr(instance, "vk" #f))
+#define DEVICE(f) reinterpret_cast<PFN_vk##f>(api.pfnGetDeviceProcAddr(device, "vk" #f))
+#define OK(call) assert((call) == VK_SUCCESS)
+void start() {
+    api.sType = LAYER_NEGOTIATE_INTERFACE_STRUCT;
+    api.loaderLayerInterfaceVersion = 3;
+    OK(vkNegotiateLoaderLayerInterfaceVersion(&api));
+    assert(api.loaderLayerInterfaceVersion == 2 && api.pfnGetDeviceProcAddr && api.pfnGetInstanceProcAddr);
+    uint32_t n = 0;
+    auto enumerate = INSTANCE(EnumerateInstanceLayerProperties);
+    OK(enumerate(&n, nullptr));
+    VkLayerProperties prop{};
+    assert(n == 1);
+    n = 0;
+    assert(enumerate(&n, &prop) == VK_INCOMPLETE);
+    n = 1;
+    OK(enumerate(&n, &prop));
+    assert(!std::strcmp(prop.layerName, "VK_LAYER_UMESHU_display"));
+    assert(prop.specVersion == VK_API_VERSION_1_1 && prop.implementationVersion == 1);
+    OK(INSTANCE(EnumerateInstanceExtensionProperties)(prop.layerName, &n, nullptr));
+    assert(n == 0);
+
+    VkLayerInstanceLink il{};
+    il.pfnNextGetInstanceProcAddr = gipa;
+    auto li = info<VkLayerInstanceCreateInfo>(VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO);
+    li.function = VK_LAYER_LINK_INFO;
+    li.u.pLayerInfo = &il;
+    auto ic = info<VkInstanceCreateInfo>(VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO);
+    ic.pNext = &li;
+    auto create = reinterpret_cast<PFN_vkCreateInstance>(api.pfnGetInstanceProcAddr({}, "vkCreateInstance"));
+    OK(create(&ic, nullptr, &instance));
+    VkLayerDeviceLink dl{};
+    dl.pfnNextGetInstanceProcAddr = gipa;
+    dl.pfnNextGetDeviceProcAddr = gdpa;
+    auto ld = info<VkLayerDeviceCreateInfo>(VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO);
+    ld.u.pLayerInfo = &dl;
+    ld.function = VK_LAYER_LINK_INFO;
+    auto cb = info<VkLayerDeviceCreateInfo>(VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO);
+    cb.function = VK_LOADER_DATA_CALLBACK;
+    cb.u.pfnSetDeviceLoaderData = set_loader;
+    ld.pNext = &cb;
+    auto qc = info<VkDeviceQueueCreateInfo>(VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO);
+    qc.queueFamilyIndex = 1;
+    qc.queueCount = 1;
+    auto dc = info<VkDeviceCreateInfo>(VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO);
+    dc.pNext = &ld;
+    dc.queueCreateInfoCount = 1;
+    dc.pQueueCreateInfos = &qc;
+    OK(INSTANCE(CreateDevice)(gpu, &dc, nullptr, &device));
+    VkQueue q{};
+    DEVICE(GetDeviceQueue)(device, 1, 0, &q);
+    assert(q == queue);
+    auto qi = info<VkDeviceQueueInfo2>(VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2);
+    qi.queueFamilyIndex = 1;
+    DEVICE(GetDeviceQueue2)(device, &qi, &q);
+    assert(q == queue && DEVICE(CreateImage) == CreateImage && INSTANCE(QueuePresentKHR) == DEVICE(QueuePresentKHR));
+    std::puts("PASS loader v2, enumeration and dispatch");
+}
+
+struct Swap {
+    VkSwapchainKHR h{};
+    VkImage guest[3]{};
+    uint64_t frame_id = 0;
+    VkSemaphore available = make<VkSemaphore>(), done = make<VkSemaphore>();
+    VkFence fence = make<VkFence>();
+    explicit Swap(uint32_t scale, VkFormat format = VK_FORMAT_R8G8B8A8_UNORM) {
+        acquired = presented = empty_submits = 0;
+        auto ci = info<VkSwapchainCreateInfoKHR>(VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR);
+        ci.imageFormat = format;
+        ci.imageArrayLayers = 1;
+        ci.imageExtent = {64, 48};
+        ci.minImageCount = 2;
+        ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        OK(DEVICE(CreateSwapchainKHR)(device, &ci, nullptr, &h));
+        uint32_t n = 0;
+        OK(DEVICE(GetSwapchainImagesKHR)(device, h, &n, nullptr));
+        assert(n == 3);
+        n = 1;
+        assert(DEVICE(GetSwapchainImagesKHR)(device, h, &n, guest) == VK_INCOMPLETE && n == 1);
+        n = 3;
+        OK(DEVICE(GetSwapchainImagesKHR)(device, h, &n, guest));
+        if (!scale) {
+            assert(last.imageUsage == ci.imageUsage && last.imageExtent.width == 64);
+            assert(guest[0] == swaps[h][0] && mapped.empty());
+            return;
+        }
+        assert(last.imageExtent.width == 64 * scale && last.imageExtent.height == 48 * scale);
+        assert((last.imageUsage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) && callbacks >= 2);
+        for (auto g : guest) {
+            auto &im = images.at(g);
+            assert(im.extent.width == 64 && im.extent.height == 48 && im.format == format);
+            assert(im.usage == (ci.imageUsage | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT));
+            assert(std::find(swaps[h].begin(), swaps[h].end(), g) == swaps[h].end());
+        }
+    }
+    ~Swap() {
+        DEVICE(DestroySwapchainKHR)(device, h, nullptr);
+        drop(available);
+        drop(done);
+        drop(fence);
+        if (swaps.empty()) assert(live.empty() && signals.empty() && mapped.empty());
+    }
+    VkResult frame(int color, bool use2 = false) {
+        uint32_t i = 0;
+        auto ai = info<VkAcquireNextImageInfoKHR>(VK_STRUCTURE_TYPE_ACQUIRE_NEXT_IMAGE_INFO_KHR);
+        ai.swapchain = h;
+        ai.timeout = UINT64_MAX;
+        ai.semaphore = available;
+        ai.fence = fence;
+        ai.deviceMask = 1;
+        if (use2) OK(DEVICE(AcquireNextImage2KHR)(device, &ai, &i));
+        else OK(DEVICE(AcquireNextImageKHR)(device, h, UINT64_MAX, available, fence, &i));
+        assert(i < 3);
+        consume(available);
+        consume(fence);
+        pixels[guest[i]] = color;
+        layouts[guest[i]] = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        signal(done);
+        dispatches.clear();
+        copies.clear();
+        auto p = info<VkPresentInfoKHR>(VK_STRUCTURE_TYPE_PRESENT_INFO_KHR);
+        p.swapchainCount = p.waitSemaphoreCount = 1;
+        p.pSwapchains = &h;
+        p.pImageIndices = &i;
+        p.pWaitSemaphores = &done;
+        VkResult result = VK_NOT_READY;
+        p.pResults = &result;
+        ++frame_id;
+#ifdef VK_KHR_present_id
+        auto id = info<VkPresentIdKHR>(VK_STRUCTURE_TYPE_PRESENT_ID_KHR);
+        id.swapchainCount = 1;
+        id.pPresentIds = &frame_id;
+        p.pNext = &id;
+#endif
+#ifdef VK_EXT_swapchain_maintenance1
+        auto fences = info<VkSwapchainPresentFenceInfoEXT>(VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT);
+        fences.swapchainCount = 1;
+        fences.pFences = &fence;
+        fences.pNext = const_cast<void *>(p.pNext);
+        p.pNext = &fences;
+#endif
+        auto r = DEVICE(QueuePresentKHR)(queue, &p);
+#ifdef VK_EXT_swapchain_maintenance1
+        consume(fence);
+#endif
+        assert(result == r && !signals.count(done) && layouts[guest[i]] == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+        return r;
+    }
+};
+void expect(std::initializer_list<std::string> calls) {
+    assert(dispatches == std::vector<std::string>(calls));
+}
+} // namespace
+
+int main() {
+    start();
+    unsetenv("UMESHU_DISPLAY_CONFIG_FILE");
+    unsetenv("UMESHU_DISPLAY_DEDUP");
+    unsetenv("UMESHU_DISPLAY_DAMAGE_OVERLAY");
+    setenv("UMESHU_DISPLAY_UPSCALER", "fsr1", 1);
+    {
+        Swap s(2);
+        assert(!acquired && !presented);
+        OK(s.frame(10));
+        expect({"fsr1_easu", "fsr1_rcas"});
+        assert(acquired == 1 && presented == 1 && copies.back().width == 128);
+        OK(s.frame(10, true));
+        expect({"tile_diff"});
+        assert(acquired == 1 && presented == 1 && copies.empty());
+        OK(s.frame(20));
+        expect({"tile_diff", "tile_expand", "tile_finalize_indirect", "fsr1_easu*", "fsr1_rcas*"});
+        assert(acquired == 2 && presented == 2 && empty_submits >= 3 && copies.front().width == 8);
+#if defined(VK_KHR_present_wait) && defined(VK_KHR_present_id)
+        OK(DEVICE(WaitForPresentKHR)(device, s.h, 2, UINT64_MAX));
+        assert(waited_id == 1);
+        OK(DEVICE(WaitForPresentKHR)(device, s.h, 3, UINT64_MAX));
+        assert(waited_id == 3);
+#endif
+        for (int color = 21; color < 26; ++color) OK(s.frame(color));
+        assert(copies.back().width == 24 && copies.back().height == 24);
+    }
+    std::puts("PASS virtual 1x images, 2x FSR1, full -> skip -> incremental, out-of-order WSI");
+    setenv("UMESHU_DISPLAY_UPSCALER", "anime4k_fast", 1);
+    setenv("UMESHU_DISPLAY_DAMAGE_OVERLAY", "on", 1);
+    {
+        Swap s(2);
+        assert(!(last.imageUsage & VK_IMAGE_USAGE_STORAGE_BIT));
+        OK(s.frame(1));
+        assert(copies.back().width == 128);
+        OK(s.frame(2));
+        expect({"tile_diff", "tile_expand", "tile_finalize_indirect", "anime4k_fast_luma*",
+                "anime4k_fast_upscale*", "damage_overlay*"});
+        OK(s.frame(2));
+        assert(acquired == 2);
+    }
+    storage = true;
+    max_extent = 100;
+    {
+        Swap s(1);
+        assert(last.imageUsage & VK_IMAGE_USAGE_STORAGE_BIT);
+        OK(s.frame(1));
+        expect({"tile_expand", "tile_finalize_indirect", "damage_overlay"});
+    }
+    max_extent = 4096;
+    for (auto fmt : {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_R8G8B8A8_SRGB}) {
+        Swap s(2, fmt);
+        OK(s.frame(1));
+        OK(s.frame(1));
+        assert(presented == 1);
+        OK(s.frame(2));
+    }
+    std::puts("PASS Anime4K Fast, staged and storage HUD, extent clamp, BGRA and sRGB");
+    unsetenv("UMESHU_DISPLAY_DAMAGE_OVERLAY");
+    fail_view = 5;
+    { Swap s(0); OK(s.frame(42, true)); }
+    fail_swap = true;
+    { Swap s(0); OK(s.frame(42)); }
+    unsetenv("UMESHU_DISPLAY_UPSCALER");
+    {
+        Swap s(1);
+        std::set<uint32_t> held;
+        uint32_t index = 0;
+        for (int i = 0; i < 3; ++i) {
+            OK(DEVICE(AcquireNextImageKHR)(device, s.h, 0, {}, s.fence, &index));
+            consume(s.fence);
+            assert(held.insert(index).second);
+        }
+        assert(DEVICE(AcquireNextImageKHR)(device, s.h, 0, {}, s.fence, &index) == VK_NOT_READY);
+        assert(DEVICE(AcquireNextImageKHR)(device, s.h, 1000, {}, s.fence, &index) == VK_TIMEOUT);
+        assert(!acquired && !signals.count(s.fence));
+    }
+    {
+        Swap s(1);
+        acquire_result = VK_ERROR_OUT_OF_DATE_KHR;
+        assert(s.frame(1) == VK_ERROR_OUT_OF_DATE_KHR);
+        acquire_result = VK_SUCCESS;
+    }
+    {
+        Swap s(1);
+        OK(s.frame(3));
+        OK(s.frame(3));
+        assert(acquired == 1);
+        acquire_result = VK_ERROR_OUT_OF_DATE_KHR;
+        assert(s.frame(4) == VK_ERROR_OUT_OF_DATE_KHR);
+        acquire_result = VK_SUCCESS;
+    }
+    {
+        Swap a(1), b(1);
+        VkSwapchainKHR handles[] = {a.h, b.h};
+        uint32_t indices[2]{};
+        VkResult results[2]{};
+        auto batch = info<VkPresentInfoKHR>(VK_STRUCTURE_TYPE_PRESENT_INFO_KHR);
+        batch.swapchainCount = 2;
+        batch.pSwapchains = handles;
+        batch.pImageIndices = indices;
+        batch.pResults = results;
+        batch.waitSemaphoreCount = 1;
+        batch.pWaitSemaphores = &a.done;
+        for (int pass = 0; pass < 2; ++pass) {
+            for (uint32_t i = 0; i < 2; ++i) {
+                OK(DEVICE(AcquireNextImageKHR)(device, handles[i], UINT64_MAX, a.available, {}, &indices[i]));
+                consume(a.available);
+                auto im = (i ? b : a).guest[indices[i]];
+                layouts[im] = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+                pixels[im] = i ? pass : 0;
+                results[i] = VK_NOT_READY;
+            }
+            signal(a.done);
+            OK(DEVICE(QueuePresentKHR)(queue, &batch));
+            assert(!signals.count(a.done) && results[0] == VK_SUCCESS && results[1] == VK_SUCCESS);
+        }
+        assert(acquired == 3 && presented == 3);
+        std::puts("PASS two swapchains, shared semaphore wait and independent skip");
+    }
+    setenv("UMESHU_DISPLAY_UPSCALER", "off", 1);
+    setenv("UMESHU_DISPLAY_DEDUP", "0", 1);
+    {
+        Swap s(0);
+        OK(s.frame(1));
+        OK(s.frame(1, true));
+        assert(presented == 2 && acquired == 2 && !empty_submits && dispatches.empty());
+    }
+    std::puts("PASS rollback, dedup-only, WSI errors and transparent passthrough");
+    {
+        char path[] = "layer-config-XXXXXX";
+        int fd = mkstemp(path);
+        assert(fd >= 0);
+        auto stream = fdopen(fd, "w");
+        assert(stream);
+        std::fputs("UMESHU_DISPLAY_UPSCALER=fsr1\ndedup=true\n", stream);
+        std::fclose(stream);
+        setenv("UMESHU_DISPLAY_CONFIG_FILE", path, 1);
+        Swap s(2);
+        OK(s.frame(1));
+        stream = std::fopen(path, "w");
+        assert(stream);
+        std::fputs("upscaler=anime4k_fast\ndamage_overlay=true\n", stream);
+        std::fclose(stream);
+        sleep(1);
+        OK(s.frame(1));
+        expect({"tile_expand", "tile_finalize_indirect", "anime4k_fast_luma", "anime4k_fast_upscale", "damage_overlay"});
+        assert(!std::remove(path));
+        unsetenv("UMESHU_DISPLAY_CONFIG_FILE");
+        std::puts("PASS config file reload at acquisition");
+    }
+    DEVICE(DestroyDevice)(device, nullptr);
+    INSTANCE(DestroyInstance)(instance, nullptr);
+    assert(live.empty() && children.empty() && !api.pfnGetDeviceProcAddr(device, "vkCreateImage"));
+    std::puts("PASS teardown, zero live ICD resources");
+}
+
+#if 0
+// BEGIN MOCK HEADER
+// Minimal test-only API for hosts without the SDK. Omitted fields, enum
+// values and opaque handles are private to the mock, never a Vulkan ABI.
+#pragma once
+#include <cstddef>
+#include <cstdint>
+#define VKAPI_ATTR
+#define VKAPI_CALL
+#define VK_NULL_HANDLE nullptr
+#define VK_QUEUE_FAMILY_IGNORED UINT32_MAX
+#define VK_WHOLE_SIZE UINT64_MAX
+using VkDeviceSize = uint64_t;
+using VkResult = int;
+using VkFlags = uint32_t;
+using VkStructureType = uint32_t;
+using VkFormat = uint32_t;
+using VkLayerFunction = uint32_t;
+using VkImageLayout = uint32_t;
+using VkDescriptorType = uint32_t;
+using VkFilter = uint32_t;
+using VkPipelineBindPoint = uint32_t;
+using VkBool32 = uint32_t;
+using VkAccessFlags = uint32_t;
+using VkBufferUsageFlags = uint32_t;
+using VkCommandPoolResetFlags = uint32_t;
+using VkDependencyFlags = uint32_t;
+using VkImageUsageFlags = uint32_t;
+using VkMemoryMapFlags = uint32_t;
+using VkMemoryPropertyFlags = uint32_t;
+using VkPipelineStageFlags = uint32_t;
+using VkShaderStageFlags = uint32_t;
+constexpr VkResult VK_ERROR_SURFACE_LOST_KHR = -6, VK_ERROR_OUT_OF_DATE_KHR = -5, VK_ERROR_LAYER_NOT_PRESENT = -4,
+    VK_ERROR_INITIALIZATION_FAILED = -3, VK_ERROR_OUT_OF_DEVICE_MEMORY = -2, VK_ERROR_OUT_OF_HOST_MEMORY = -1,
+    VK_SUCCESS = 0, VK_NOT_READY = 1, VK_TIMEOUT = 2, VK_INCOMPLETE = 3, VK_SUBOPTIMAL_KHR = 4;
+enum : uint32_t {
+    VK_FALSE = 0, VK_TRUE = 1, VK_LAYER_LINK_INFO = 0, VK_LOADER_DATA_CALLBACK,
+    VK_IMAGE_LAYOUT_UNDEFINED = 0, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+    VK_IMAGE_USAGE_TRANSFER_DST_BIT = 1, VK_IMAGE_USAGE_TRANSFER_SRC_BIT = 2,
+    VK_IMAGE_USAGE_STORAGE_BIT = 4, VK_IMAGE_USAGE_SAMPLED_BIT = 8, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT = 16,
+    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT = 1, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT = 2,
+    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT = 4, VK_QUEUE_GRAPHICS_BIT = 1, VK_QUEUE_COMPUTE_BIT = 2,
+    VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR = 1, VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR = 2,
+    LAYER_NEGOTIATE_INTERFACE_STRUCT, VK_API_VERSION_1_1 = 0x401000,
+    VK_ACCESS_HOST_READ_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT, VK_ACCESS_MEMORY_READ_BIT,
+    VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+    VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_COMMAND_BUFFER_LEVEL_PRIMARY, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+    VK_FILTER_NEAREST, VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT,
+    VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+    VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, VK_PIPELINE_BIND_POINT_COMPUTE,
+    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+    VK_PIPELINE_STAGE_HOST_BIT, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLE_COUNT_1_BIT,
+    VK_SHADER_STAGE_COMPUTE_BIT, VK_SHARING_MODE_CONCURRENT,
+    VK_STRUCTURE_TYPE_ACQUIRE_NEXT_IMAGE_INFO_KHR, VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+    VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+    VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+    VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+    VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+    VK_STRUCTURE_TYPE_DEVICE_GROUP_PRESENT_INFO_KHR, VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+    VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2, VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+    VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+    VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO, VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO,
+    VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, VK_STRUCTURE_TYPE_MEMORY_BARRIER, VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+    VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+    VK_STRUCTURE_TYPE_PRESENT_REGIONS_KHR, VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+    VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, VK_STRUCTURE_TYPE_SUBMIT_INFO, VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+    VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
+};
+#define HANDLE(T) using Vk##T = struct T##_T *
+HANDLE(Instance); HANDLE(PhysicalDevice); HANDLE(Device); HANDLE(Queue); HANDLE(Fence); HANDLE(Semaphore);
+HANDLE(SurfaceKHR); HANDLE(SwapchainKHR); HANDLE(Image); HANDLE(ImageView); HANDLE(Buffer); HANDLE(DeviceMemory);
+HANDLE(CommandPool); HANDLE(CommandBuffer); HANDLE(Pipeline); HANDLE(PipelineLayout); HANDLE(PipelineCache);
+HANDLE(DescriptorPool); HANDLE(DescriptorSet); HANDLE(DescriptorSetLayout); HANDLE(ShaderModule); HANDLE(Sampler);
+#undef HANDLE
+struct VkAllocationCallbacks;
+struct VkBindSparseInfo;
+struct VkBufferMemoryBarrier;
+struct VkCopyDescriptorSet;
+struct VkExtensionProperties { char extensionName[256]; uint32_t specVersion; };
+struct VkLayerProperties { char layerName[256]; uint32_t specVersion, implementationVersion; char description[256]; };
+struct VkPhysicalDeviceLimits { uint32_t maxImageDimension2D, maxStorageBufferRange; };
+struct VkPhysicalDeviceProperties { VkPhysicalDeviceLimits limits; };
+struct VkPhysicalDeviceMemoryProperties { uint32_t memoryTypeCount; struct { VkFlags propertyFlags; } memoryTypes[32]; };
+struct VkQueueFamilyProperties { VkFlags queueFlags; };
+struct VkExtent2D { uint32_t width, height; };
+struct VkExtent3D { uint32_t width, height, depth; };
+struct VkOffset3D { int32_t x, y, z; };
+struct VkSurfaceCapabilitiesKHR { VkExtent2D maxImageExtent; VkFlags supportedUsageFlags; };
+struct VkMemoryRequirements { VkDeviceSize size, alignment; uint32_t memoryTypeBits; };
+struct VkDispatchIndirectCommand { uint32_t x, y, z; };
+struct VkPushConstantRange { uint32_t stageFlags, offset, size; };
+struct VkDescriptorPoolSize { uint32_t type, descriptorCount; };
+struct VkDescriptorImageInfo { VkSampler sampler; VkImageView imageView; VkImageLayout imageLayout; };
+struct VkDescriptorBufferInfo { VkBuffer buffer; VkDeviceSize offset, range; };
+struct VkDescriptorSetLayoutBinding { uint32_t binding, descriptorType, descriptorCount, stageFlags; const VkSampler *samplers; };
+struct VkImageSubresourceLayers { uint32_t aspectMask, mipLevel, baseArrayLayer, layerCount; };
+struct VkImageSubresourceRange { uint32_t aspectMask, baseMipLevel, levelCount, baseArrayLayer, layerCount; };
+struct VkImageCopy { VkImageSubresourceLayers srcSubresource, dstSubresource; VkOffset3D srcOffset, dstOffset; VkExtent3D extent; };
+struct VkImageBlit { VkImageSubresourceLayers srcSubresource, dstSubresource; VkOffset3D srcOffsets[2], dstOffsets[2]; };
+struct VkBaseInStructure { uint32_t sType; const VkBaseInStructure *pNext; };
+#define MOCK(T, ...) struct Vk##T { uint32_t sType; const void *pNext; __VA_ARGS__ }
+MOCK(InstanceCreateInfo, VkFlags flags;);
+MOCK(DeviceQueueCreateInfo, uint32_t flags, queueFamilyIndex, queueCount;);
+MOCK(DeviceQueueInfo2, uint32_t queueFamilyIndex, queueIndex;);
+MOCK(DeviceCreateInfo, uint32_t queueCreateInfoCount; const VkDeviceQueueCreateInfo *pQueueCreateInfos;);
+MOCK(SwapchainCreateInfoKHR, VkSurfaceKHR surface; uint32_t flags, minImageCount, imageFormat, imageArrayLayers, imageUsage,
+     imageSharingMode, queueFamilyIndexCount, clipped; const uint32_t *pQueueFamilyIndices; VkExtent2D imageExtent; VkSwapchainKHR oldSwapchain;);
+MOCK(AcquireNextImageInfoKHR, VkSwapchainKHR swapchain; uint64_t timeout; VkSemaphore semaphore; VkFence fence; uint32_t deviceMask;);
+MOCK(PresentInfoKHR, uint32_t waitSemaphoreCount, swapchainCount; const VkSemaphore *pWaitSemaphores;
+     const VkSwapchainKHR *pSwapchains; const uint32_t *pImageIndices; VkResult *pResults;);
+struct VkPresentRegionKHR { uint32_t rectangleCount; };
+MOCK(PresentRegionsKHR, uint32_t swapchainCount; const VkPresentRegionKHR *pRegions;);
+MOCK(DeviceGroupPresentInfoKHR, uint32_t swapchainCount; const uint32_t *pDeviceMasks;);
+MOCK(SubmitInfo, uint32_t waitSemaphoreCount, signalSemaphoreCount, commandBufferCount;
+     const VkSemaphore *pWaitSemaphores, *pSignalSemaphores; const VkFlags *pWaitDstStageMask; const VkCommandBuffer *pCommandBuffers;);
+MOCK(FenceCreateInfo, VkFlags flags;);
+MOCK(SemaphoreCreateInfo, VkFlags flags;);
+MOCK(CommandPoolCreateInfo, uint32_t queueFamilyIndex;);
+MOCK(CommandBufferAllocateInfo, VkCommandPool commandPool; uint32_t level, commandBufferCount;);
+MOCK(CommandBufferBeginInfo, VkFlags flags;);
+MOCK(ImageCreateInfo, uint32_t flags, imageType, format, mipLevels, arrayLayers, samples, tiling, usage, sharingMode,
+     queueFamilyIndexCount; const uint32_t *pQueueFamilyIndices; VkExtent3D extent;);
+MOCK(ImageViewCreateInfo, VkImage image; uint32_t viewType, format; VkImageSubresourceRange subresourceRange;);
+MOCK(ImageMemoryBarrier, uint32_t oldLayout, newLayout, srcAccessMask, dstAccessMask, srcQueueFamilyIndex, dstQueueFamilyIndex;
+     VkImage image; VkImageSubresourceRange subresourceRange;);
+MOCK(MemoryBarrier, uint32_t srcAccessMask, dstAccessMask;);
+MOCK(MemoryAllocateInfo, VkDeviceSize allocationSize; uint32_t memoryTypeIndex;);
+MOCK(BufferCreateInfo, VkDeviceSize size; VkFlags usage;);
+MOCK(SamplerCreateInfo, uint32_t minFilter, magFilter, addressModeU, addressModeV, addressModeW;);
+MOCK(DescriptorPoolCreateInfo, uint32_t poolSizeCount, maxSets; const VkDescriptorPoolSize *pPoolSizes;);
+MOCK(DescriptorSetLayoutCreateInfo, uint32_t bindingCount; const VkDescriptorSetLayoutBinding *pBindings;);
+MOCK(DescriptorSetAllocateInfo, VkDescriptorPool descriptorPool; uint32_t descriptorSetCount; const VkDescriptorSetLayout *pSetLayouts;);
+MOCK(PipelineLayoutCreateInfo, uint32_t setLayoutCount, pushConstantRangeCount;
+     const VkDescriptorSetLayout *pSetLayouts; const VkPushConstantRange *pPushConstantRanges;);
+MOCK(WriteDescriptorSet, VkDescriptorSet dstSet; uint32_t dstBinding, descriptorType, descriptorCount;
+     const VkDescriptorBufferInfo *pBufferInfo; const VkDescriptorImageInfo *pImageInfo;);
+MOCK(ShaderModuleCreateInfo, size_t codeSize; const uint32_t *pCode;);
+MOCK(ComputePipelineCreateInfo, VkPipelineLayout layout; struct { uint32_t sType, stage; VkShaderModule module; const char *pName; } stage;);
+using PFN_vkVoidFunction = void (*)();
+using PFN_vkGetInstanceProcAddr = PFN_vkVoidFunction (*)(VkInstance, const char *);
+using PFN_vkGetDeviceProcAddr = PFN_vkVoidFunction (*)(VkDevice, const char *);
+using PFN_GetPhysicalDeviceProcAddr = PFN_vkGetInstanceProcAddr;
+using PFN_vkSetDeviceLoaderData = VkResult (*)(VkDevice, void *);
+struct VkLayerInstanceLink { VkLayerInstanceLink *pNext; PFN_vkGetInstanceProcAddr pfnNextGetInstanceProcAddr;
+                             PFN_GetPhysicalDeviceProcAddr pfnNextGetPhysicalDeviceProcAddr; };
+struct VkLayerDeviceLink { VkLayerDeviceLink *pNext; PFN_vkGetInstanceProcAddr pfnNextGetInstanceProcAddr;
+                           PFN_vkGetDeviceProcAddr pfnNextGetDeviceProcAddr; };
+MOCK(LayerInstanceCreateInfo, VkLayerFunction function; union { VkLayerInstanceLink *pLayerInfo; } u;);
+MOCK(LayerDeviceCreateInfo, VkLayerFunction function; union { VkLayerDeviceLink *pLayerInfo; PFN_vkSetDeviceLoaderData pfnSetDeviceLoaderData; } u;);
+MOCK(NegotiateLayerInterface, uint32_t loaderLayerInterfaceVersion; PFN_vkGetInstanceProcAddr pfnGetInstanceProcAddr;
+     PFN_vkGetDeviceProcAddr pfnGetDeviceProcAddr; PFN_GetPhysicalDeviceProcAddr pfnGetPhysicalDeviceProcAddr;);
+#undef MOCK
+extern "C" VkResult vkNegotiateLoaderLayerInterfaceVersion(VkNegotiateLayerInterface *);
+#define FN(type, name, ...) using PFN_vk##name = type (*)(__VA_ARGS__)
+FN(VkResult, AcquireNextImage2KHR, VkDevice, const VkAcquireNextImageInfoKHR*, uint32_t*);
+FN(VkResult, AcquireNextImageKHR, VkDevice, VkSwapchainKHR, uint64_t, VkSemaphore, VkFence, uint32_t*);
+FN(VkResult, AllocateCommandBuffers, VkDevice, const VkCommandBufferAllocateInfo*, VkCommandBuffer*);
+FN(VkResult, AllocateDescriptorSets, VkDevice, const VkDescriptorSetAllocateInfo*, VkDescriptorSet*);
+FN(VkResult, AllocateMemory, VkDevice, const VkMemoryAllocateInfo*, const VkAllocationCallbacks*, VkDeviceMemory*);
+FN(VkResult, BeginCommandBuffer, VkCommandBuffer, const VkCommandBufferBeginInfo*);
+FN(VkResult, BindBufferMemory, VkDevice, VkBuffer, VkDeviceMemory, VkDeviceSize);
+FN(VkResult, BindImageMemory, VkDevice, VkImage, VkDeviceMemory, VkDeviceSize);
+FN(void, CmdBindDescriptorSets, VkCommandBuffer, VkPipelineBindPoint, VkPipelineLayout, uint32_t, uint32_t, const VkDescriptorSet*, uint32_t, const uint32_t*);
+FN(void, CmdBindPipeline, VkCommandBuffer, VkPipelineBindPoint, VkPipeline);
+FN(void, CmdBlitImage, VkCommandBuffer, VkImage, VkImageLayout, VkImage, VkImageLayout, uint32_t, const VkImageBlit*, VkFilter);
+FN(void, CmdCopyImage, VkCommandBuffer, VkImage, VkImageLayout, VkImage, VkImageLayout, uint32_t, const VkImageCopy*);
+FN(void, CmdDispatch, VkCommandBuffer, uint32_t, uint32_t, uint32_t);
+FN(void, CmdDispatchIndirect, VkCommandBuffer, VkBuffer, VkDeviceSize);
+FN(void, CmdPipelineBarrier, VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags, VkDependencyFlags, uint32_t, const VkMemoryBarrier*, uint32_t, const VkBufferMemoryBarrier*, uint32_t, const VkImageMemoryBarrier*);
+FN(void, CmdPushConstants, VkCommandBuffer, VkPipelineLayout, VkShaderStageFlags, uint32_t, uint32_t, const void*);
+FN(VkResult, CreateBuffer, VkDevice, const VkBufferCreateInfo*, const VkAllocationCallbacks*, VkBuffer*);
+FN(VkResult, CreateCommandPool, VkDevice, const VkCommandPoolCreateInfo*, const VkAllocationCallbacks*, VkCommandPool*);
+FN(VkResult, CreateComputePipelines, VkDevice, VkPipelineCache, uint32_t, const VkComputePipelineCreateInfo*, const VkAllocationCallbacks*, VkPipeline*);
+FN(VkResult, CreateDescriptorPool, VkDevice, const VkDescriptorPoolCreateInfo*, const VkAllocationCallbacks*, VkDescriptorPool*);
+FN(VkResult, CreateDescriptorSetLayout, VkDevice, const VkDescriptorSetLayoutCreateInfo*, const VkAllocationCallbacks*, VkDescriptorSetLayout*);
+FN(VkResult, CreateDevice, VkPhysicalDevice, const VkDeviceCreateInfo*, const VkAllocationCallbacks*, VkDevice*);
+FN(VkResult, CreateFence, VkDevice, const VkFenceCreateInfo*, const VkAllocationCallbacks*, VkFence*);
+FN(VkResult, CreateImage, VkDevice, const VkImageCreateInfo*, const VkAllocationCallbacks*, VkImage*);
+FN(VkResult, CreateImageView, VkDevice, const VkImageViewCreateInfo*, const VkAllocationCallbacks*, VkImageView*);
+FN(VkResult, CreateInstance, const VkInstanceCreateInfo*, const VkAllocationCallbacks*, VkInstance*);
+FN(VkResult, CreatePipelineLayout, VkDevice, const VkPipelineLayoutCreateInfo*, const VkAllocationCallbacks*, VkPipelineLayout*);
+FN(VkResult, CreateSampler, VkDevice, const VkSamplerCreateInfo*, const VkAllocationCallbacks*, VkSampler*);
+FN(VkResult, CreateSemaphore, VkDevice, const VkSemaphoreCreateInfo*, const VkAllocationCallbacks*, VkSemaphore*);
+FN(VkResult, CreateShaderModule, VkDevice, const VkShaderModuleCreateInfo*, const VkAllocationCallbacks*, VkShaderModule*);
+FN(VkResult, CreateSwapchainKHR, VkDevice, const VkSwapchainCreateInfoKHR*, const VkAllocationCallbacks*, VkSwapchainKHR*);
+FN(void, DestroyBuffer, VkDevice, VkBuffer, const VkAllocationCallbacks*);
+FN(void, DestroyCommandPool, VkDevice, VkCommandPool, const VkAllocationCallbacks*);
+FN(void, DestroyDescriptorPool, VkDevice, VkDescriptorPool, const VkAllocationCallbacks*);
+FN(void, DestroyDescriptorSetLayout, VkDevice, VkDescriptorSetLayout, const VkAllocationCallbacks*);
+FN(void, DestroyDevice, VkDevice, const VkAllocationCallbacks*);
+FN(void, DestroyFence, VkDevice, VkFence, const VkAllocationCallbacks*);
+FN(void, DestroyImage, VkDevice, VkImage, const VkAllocationCallbacks*);
+FN(void, DestroyImageView, VkDevice, VkImageView, const VkAllocationCallbacks*);
+FN(void, DestroyInstance, VkInstance, const VkAllocationCallbacks*);
+FN(void, DestroyPipeline, VkDevice, VkPipeline, const VkAllocationCallbacks*);
+FN(void, DestroyPipelineLayout, VkDevice, VkPipelineLayout, const VkAllocationCallbacks*);
+FN(void, DestroySampler, VkDevice, VkSampler, const VkAllocationCallbacks*);
+FN(void, DestroySemaphore, VkDevice, VkSemaphore, const VkAllocationCallbacks*);
+FN(void, DestroyShaderModule, VkDevice, VkShaderModule, const VkAllocationCallbacks*);
+FN(void, DestroySwapchainKHR, VkDevice, VkSwapchainKHR, const VkAllocationCallbacks*);
+FN(VkResult, DeviceWaitIdle, VkDevice);
+FN(VkResult, EndCommandBuffer, VkCommandBuffer);
+FN(VkResult, EnumerateDeviceExtensionProperties, VkPhysicalDevice, const char*, uint32_t*, VkExtensionProperties*);
+FN(VkResult, EnumerateInstanceExtensionProperties, const char*, uint32_t*, VkExtensionProperties*);
+FN(VkResult, EnumerateInstanceLayerProperties, uint32_t*, VkLayerProperties*);
+FN(void, FreeMemory, VkDevice, VkDeviceMemory, const VkAllocationCallbacks*);
+FN(void, GetBufferMemoryRequirements, VkDevice, VkBuffer, VkMemoryRequirements*);
+FN(void, GetDeviceQueue, VkDevice, uint32_t, uint32_t, VkQueue*);
+FN(void, GetDeviceQueue2, VkDevice, const VkDeviceQueueInfo2*, VkQueue*);
+FN(void, GetImageMemoryRequirements, VkDevice, VkImage, VkMemoryRequirements*);
+FN(void, GetPhysicalDeviceMemoryProperties, VkPhysicalDevice, VkPhysicalDeviceMemoryProperties*);
+FN(void, GetPhysicalDeviceProperties, VkPhysicalDevice, VkPhysicalDeviceProperties*);
+FN(void, GetPhysicalDeviceQueueFamilyProperties, VkPhysicalDevice, uint32_t*, VkQueueFamilyProperties*);
+FN(VkResult, GetPhysicalDeviceSurfaceCapabilitiesKHR, VkPhysicalDevice, VkSurfaceKHR, VkSurfaceCapabilitiesKHR*);
+FN(VkResult, GetSwapchainImagesKHR, VkDevice, VkSwapchainKHR, uint32_t*, VkImage*);
+FN(VkResult, MapMemory, VkDevice, VkDeviceMemory, VkDeviceSize, VkDeviceSize, VkMemoryMapFlags, void**);
+FN(VkResult, QueueBindSparse, VkQueue, uint32_t, const VkBindSparseInfo*, VkFence);
+FN(VkResult, QueuePresentKHR, VkQueue, const VkPresentInfoKHR*);
+FN(VkResult, QueueSubmit, VkQueue, uint32_t, const VkSubmitInfo*, VkFence);
+FN(VkResult, QueueWaitIdle, VkQueue);
+FN(VkResult, ResetCommandPool, VkDevice, VkCommandPool, VkCommandPoolResetFlags);
+FN(VkResult, ResetFences, VkDevice, uint32_t, const VkFence*);
+FN(void, UnmapMemory, VkDevice, VkDeviceMemory);
+FN(void, UpdateDescriptorSets, VkDevice, uint32_t, const VkWriteDescriptorSet*, uint32_t, const VkCopyDescriptorSet*);
+FN(VkResult, WaitForFences, VkDevice, uint32_t, const VkFence*, VkBool32, uint64_t);
+#undef FN
+// END MOCK HEADER
+#endif
