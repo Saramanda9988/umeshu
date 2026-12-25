@@ -4,7 +4,7 @@
 
 ## 项目概况
 
-Umeshu 是主要面向ARM64平台的视觉小说与轻量 2D/3D Windows 游戏的跨平台 Wine 运行时，作为嵌入式库或独立插件供游戏管理器（如 LunaBox）调用。
+Umeshu 是主要面向 ARM64 平台的 Proton-like Windows 兼容层（基于 Wine 与 FEX），针对视觉小说及同类游戏优化，作为嵌入式库或独立插件供游戏管理器（如 LunaBox）调用。
 
 - **Android**：面向 Android 13+、高通骁龙与 Adreno GPU 的 ARM64 设备，按系统与驱动能力选择后端（核心支持为骁龙 8 Gen 2 和 8 Gen 3），采用 Bionic Wine + FEX + 单一全量 AAR / 独立插件 APK。
 - **macOS**：面向 Apple Silicon ARM64 设备，采用 Umeshu 自打包的原生 ARM64 Wine + FEX + MoltenVK + `umeshu-display`（不依赖本机预装 Wine 或 Rosetta）。

@@ -1,14 +1,17 @@
 <h1 align="center">
-  <img src="public/hero.webp" width="100%" alt="Umeshu — Run x86 and x64 Windows games on ARM64 platforms, optimized for visual novels and similar games.">
+  <img src="public/hero.webp" width="100%" alt="Umeshu — Run x86/x64 Windows games directly on ARM64 platforms, optimized for visual novels and similar games.">
 </h1>
 
 <p align="center"><em>Plum wine — a flavor of Wine.</em></p>
 
 > The character appearing in the picture is Takahara Umi from the game "Summer Pockets"
 
-Umeshu is a Wine-based runtime for x86 and x64 Windows games on Android and macOS. It focuses on visual novels and lightweight 2D and 3D games.
+Umeshu is a ready-to-play, Proton-like compatibility layer built on Wine and FEX for game managers and launchers (currently supporting Android and Apple Silicon macOS). Point your launcher at a game folder and play straight away—no Wine desktop, container setup, or manual environment wiring.
 
-Point your launcher at a game folder. Umeshu finds the executable, prepares a separate Wine environment and opens the game. Per-game settings let you adjust text encoding, fonts and launch options for fan translations.
+Umeshu focuses on two core goals:
+
+1. **Faithful Windows behavior for fan translations**: faithfully reproduce the native Windows behaviors that fan translation patches depend on, adapting to patches broadly rather than hardcoding fixes for individual games.
+2. **Low power for long mobile sessions**: keep power draw and heat as low as possible on mobile devices so visual novels and similar games remain comfortable for extended play.
 
 > [!NOTE]
 > Umeshu is under active development. APIs, settings and game compatibility may change.
@@ -16,10 +19,9 @@ Point your launcher at a game folder. Umeshu finds the executable, prepares a se
 ## Features
 
 - **Ready to play**: no Wine desktop, file manager or container setup; launching a game takes you straight into it
-- **Low power**: dirty-region presentation, frame-rate throttling, user-space sync (`umeshu-sync`) to cut multi-process overhead, and native ARM64 audio/MIDI/video/graphics acceleration
-- **Built for game managers**: loaded as a runtime plugin by game managers and launchers, driven by a structured launch plan and declarative overrides, with stable C ABI headers
-- **Launch lifecycle hooks**: modify the environment before and after launch; Umeshu adapts to all kinds of fan translation patches rather than individual games
-- **Locale, fonts and disc images**: per-game code page and region, font mapping, and disc image detection
+- **Patch-friendly Windows compatibility**: per-game code page and region, font mapping, disc image detection, and launch lifecycle hooks for all kinds of fan translation patches
+- **Low power**: dirty-region presentation, idle-frame skipping, frame-rate throttling, user-space sync (`umeshu-sync`) to cut multi-process overhead, and native ARM64 audio/MIDI/video/graphics acceleration
+- **Built for game managers**: loaded as an embedded runtime or standalone plugin by game managers and launchers, driven by a structured launch plan and declarative overrides, with stable C ABI headers
 
 ## Platforms
 
