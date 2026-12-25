@@ -564,8 +564,17 @@ jobs:
         run: |
           cargo build --release --locked -p umeshu-cli --bin umeshu-backend
           python3 tools/build_macos.py display-layer
-          python3 tools/build_macos.py bundle --version "${{ needs.prepare.outputs.version }}"
+          python3 tools/build_macos.py framework
+          python3 tools/build_macos.py player-app
+          python3 tools/build_macos.py bundle --version "${{ needs.prepare.outputs.version }}" \
+            --framework target/macos-runtime/UmeshuRuntime.framework \
+            --player-app target/macos-runtime/UmeshuPlayer.app
           BUNDLE="umeshu-desktop-${{ matrix.target }}"
+          test -L "target/macos-build/${BUNDLE}/frameworks/UmeshuRuntime.framework/Versions/Current"
+          test -s "target/macos-build/${BUNDLE}/frameworks/UmeshuRuntime.framework/UmeshuRuntime"
+          test -s "target/macos-build/${BUNDLE}/frameworks/libumeshu_host.dylib"
+          test -s "target/macos-build/${BUNDLE}/frameworks/libumeshu_display.dylib"
+          test -x "target/macos-build/${BUNDLE}/UmeshuPlayer.app/Contents/MacOS/umeshu-player"
           for file in libumeshu_display.dylib libumeshu_display_vk_layer.dylib umeshu_display_layer.json; do
             test -s "target/macos-build/${BUNDLE}/runtime/display/${file}"
           done

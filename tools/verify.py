@@ -78,6 +78,8 @@ def host(run):
         run.command("wine-prune-macos", [sys.executable, "tools/wine_prune.py", "--platform", "macos", "verify"])
     if (ROOT / "crates/umeshu-display/cpp/Makefile").is_file():
         run.command("umeshu-display-vk-layer", ["make", "-C", "crates/umeshu-display/cpp", "host-test"])
+    if sys.platform == "darwin" and (ROOT / "platforms/macos/umeshu/Makefile").is_file():
+        run.command("macos-host-compositor", ["make", "-C", "platforms/macos/umeshu", "host-test"])
     if (ROOT / "dxvk-native/Makefile").is_file():
         run.command("dxvk-native-host", ["make", "-C", "dxvk-native", "host-test"])
         run.command(

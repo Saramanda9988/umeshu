@@ -16,6 +16,9 @@ ROOT = Path(__file__).resolve().parents[1]
 TARGET = ROOT / "target"
 BUILD = TARGET / "macos-build"
 RUNTIME = TARGET / "macos-runtime"
+PLATFORM = TARGET / "macos-platform"
+FRAMEWORK = "UmeshuRuntime.framework"
+PLAYER_APP = "UmeshuPlayer.app"
 MACOS_TARGET = "arm64-apple-darwin"
 BUNDLE = "umeshu-desktop-macos-arm64"
 CPP = ROOT / "crates/umeshu-display/cpp"
@@ -185,6 +188,36 @@ def wine_plan(args):
     return 0
 
 
+def copy_product(source, destination):
+    shutil.copytree(source, destination, symlinks=True)
+    if destination.name == FRAMEWORK:
+        # The framework resolves its Rust libraries via @loader_path/../../..
+        for name in ("libumeshu_host.dylib", DISPLAY_LIB):
+            library = source.parent / name
+            if library.is_file():
+                shutil.copy2(library, destination.parent / name)
+
+
+def platform_product(args):
+    out = output_dir(args.out_dir)
+    subprocess.run(["make", "-C", "platforms/macos/umeshu", "RELEASE=1", args.target], cwd=ROOT, check=True)
+    source = PLATFORM / args.product
+    destination = out / args.product
+    if not source.is_dir():
+        raise RuntimeError(f"Missing build output: {source}")
+    if source != destination:
+        # Replace the entire product so stale files and framework links cannot survive a rebuild.
+        with tempfile.TemporaryDirectory(dir=out) as scratch:
+            stage = Path(scratch) / "stage"
+            copy_product(source, stage / args.product)
+            if destination.exists():
+                destination.rename(Path(scratch) / "previous")
+            for item in stage.iterdir():
+                item.replace(out / item.name)
+    print(destination)
+    return 0
+
+
 def bundle(args):
     out = output_dir(args.out_dir)
     destination = out / BUNDLE
@@ -211,6 +244,17 @@ def bundle(args):
                 components.append(name)
         manifest = dict(version=args.version, target=MACOS_TARGET, backend="bin/umeshu-backend",
                         runtime="runtime", components=components)
+        for key, override, relative in (
+            ("framework", args.framework, Path("frameworks") / FRAMEWORK),
+            ("player_app", args.player_app, Path(PLAYER_APP)),
+        ):
+            source = override or PLATFORM / relative.name
+            if override is None and not source.exists():
+                continue
+            if not source.is_dir():
+                raise RuntimeError(f"Missing bundle directory: {source}")
+            copy_product(source, stage / relative)
+            manifest[key] = str(relative)
         (stage / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         if destination.exists():
             destination.rename(Path(scratch) / "previous")
@@ -228,6 +272,11 @@ def main():
     display = commands.add_parser("display-layer", help="build and stage the Rust display library and Vulkan layer")
     display.add_argument("--out-dir", type=Path, default=RUNTIME / "display")
     display.set_defaults(run=display_layer)
+    for target, product in (("framework", FRAMEWORK), ("player-app", PLAYER_APP)):
+        build = commands.add_parser(target, help=f"build and stage {product}")
+        build.add_argument("--out-dir", type=Path, default=RUNTIME,
+                           help="staging directory (default: target/macos-runtime)")
+        build.set_defaults(run=platform_product, target=target, product=product)
     plan = commands.add_parser("wine-plan", help="generate a pinned out-of-tree Wine build and JIT entitlements")
     plan.add_argument("--out-dir", type=Path, default=BUILD / "scripts")
     plan.set_defaults(run=wine_plan)
@@ -237,6 +286,8 @@ def main():
     package.add_argument("--runtime-dir", type=Path, default=RUNTIME,
                          help="staging root with display and optional " + ", ".join(COMPONENTS))
     package.add_argument("--display-dir", type=Path, help="override the staged display directory")
+    package.add_argument("--framework", type=Path, help=f"include {FRAMEWORK} (auto-detect in target/macos-platform)")
+    package.add_argument("--player-app", type=Path, help=f"include {PLAYER_APP} (auto-detect in target/macos-platform)")
     package.add_argument("--out-dir", type=Path, default=BUILD, help="parent directory of the desktop bundle")
     package.set_defaults(run=bundle)
     args = parser.parse_args()
