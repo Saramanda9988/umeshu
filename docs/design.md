@@ -13,6 +13,13 @@ Umeshu 面向 Android ARM64 和 macOS Apple Silicon ARM64，目标是从游戏�
 
 DXVK 将 Direct3D 调用转换为 Vulkan 调用。`crates/umeshu-display` 的 Vulkan Present Layer `VK_LAYER_UMESHU_display` 由 `libumeshu_display_vk_layer.dylib` 提供，在交换链呈现前检测变化区域，跳过静止帧并按需执行 2 倍增量超分辨率处理。随包提供的 [MoltenVK](https://github.com/KhronosGroup/MoltenVK) 将 Vulkan 调用映射到 Metal。运行时目录和当前后端的探测范围见[插件接入指南](plugin-integration.md)。
 
+**宿主与分发方式。** 游戏管理器可以在自己的窗口中嵌入游戏视图，也可以启动独立插件，由插件管理游戏窗口。
+
+| 平台模块 | 嵌入模式 | 独立插件模式 |
+| --- | --- | --- |
+| `platforms/android/umeshu/` | 运行时 AAR 提供 Kotlin 接口和 `UmeshuSurfaceView` | 独立插件 APK 通过 AIDL 接收请求，由 Activity 显示游戏 |
+| `platforms/macos/umeshu/` | `UmeshuRuntime.framework` 提供 C ABI 和 `UmeshuMetalView` | `UmeshuPlayer.app` 中的原生播放器 `umeshu-player` 支持独立运行和管理器启动，提供菜单栏和悬浮 HUD |
+
 **共享模块与配置分层。** Android 和 macOS 共用 Rust 实现的游戏识别、启动规划和 prefix 文件管理。
 
 - `umeshu-profile` 扫描游戏目录，输出带 `schema_version` 的只读 `GameFacts`（主程序与候选列表、PE 位数、引擎家族、编码、推荐图形通路、代理 DLL、随包字体、既有图形配置与光盘镜像候选），并定义可序列化的用户设置 `GameSettings`（含旧版配置迁移）。
@@ -20,6 +27,12 @@ DXVK 将 Direct3D 调用转换为 Vulkan 调用。`crates/umeshu-display` 的 Vu
 - `umeshu-host` 承接与平台无关的宿主存储与文件操作：`PrefixStore`（前缀清点、文件锁、重置/删除与存档发现）、离线 Wine v2 注册表修补与后台服务裁剪（`wine_registry`）、模板克隆/运行时链接/文件暂存与实时帧率控制（`prefix_ops`）、共享模块符号链接（`prefix_links`）以及视口/触控几何计算，并通过稳定的 C ABI（`umeshu_host.h`）供 Android JNI 与桌面端 `umeshu-cli` 共用。
 - `umeshu-display` 通过 C ABI 提供分块变化跟踪和帧处理计划，Android 使用 `libumeshu_display.so`，macOS 使用 `libumeshu_display.dylib`。Android 的 `HostVulkanPresenter` 与 macOS 的 Vulkan Present Layer 共用 `VkDisplayCore` 和计算着色器，详见[增量呈现与超分辨率方案](../incremental-present-upscaling-plan.md)。
 - 各平台执行器（Android 侧 `platforms/android/umeshu` 的 Kotlin 壳，桌面侧 `umeshu-cli`）仅负责平台资产解压、进程拉起、UI/输入与钩子编排，不再分散硬编码图形或引擎分支，也绝不向游戏目录 `gameDir` 写回生成配置。FEX 内存序、Turnip 参数等仅在对应平台和架构生效；每个平台独立管理 Wine prefix 和本机依赖。
+
+## macOS 宿主合成与实时显示设置
+
+macOS 原生合成器复用 `umeshu-host` 的视口计算和 `umeshu-display` 的帧处理计划。在 `UmeshuMetalView` 中，`IOSurface` 共享图像缓冲区，Metal 处理图像，`CALayer` 将画面合成到窗口中。Android 宿主则在 `SurfaceView` 中通过 `ASurfaceControl` 提交 `AHardwareBuffer` 图像。
+
+在 MoltenVK 上启用 `VK_LAYER_UMESHU_display` 时，宿主可在启动前将 `UMESHU_DISPLAY_CONFIG_FILE` 设为会话配置文件名。显示层在获取交换链图像时重新读取文件，每秒最多一次。静止帧跳过、超分辨率滤镜和变化区域标记均支持运行时调整。启用或关闭超分辨率时，显示层通过 `VK_ERROR_OUT_OF_DATE_KHR` 通知调用方重建交换链。
 
 ## Android 原生构建、打包与设备范围
 

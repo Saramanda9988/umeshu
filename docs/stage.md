@@ -19,6 +19,7 @@ Umeshu 首版在 Android ARM64 和 macOS Apple Silicon ARM64 上使用相同样�
 | `crates/umeshu-display` | Rust 分块变化跟踪与帧规划、Vulkan 计算核心和共享着色器 | 为 Android 的 `HostVulkanPresenter` 和 macOS 的 Vulkan Present Layer 提供静止帧跳过与 2 倍增量超分辨率处理 |
 | `dxvk-native/` | 32 位 x86 COM 代理（`d3d8`–`d3d11` / `dxgi`）与 ARM64 原生 DXVK Unix 后端 | 降低 32 位 Direct3D 游戏转译开销并提供宿主模拟验证测试 |
 | `platforms/android/umeshu/` | 单一全量运行时 AAR（`io.umeshu:umeshu-runtime`）：瘦身 Kotlin API 壳、钩子、AIDL、分进程 C++（`cpp/{host,vk_loader,probe}`）与内置运行时包 | 提供 `UmeshuRuntime`、`UmeshuSurfaceView` 与 `UmeshuGameActivity` |
+| `platforms/macos/umeshu/` | 嵌入式 `UmeshuRuntime.framework` 与独立播放器 `UmeshuPlayer.app` | 提供 C ABI 和 `UmeshuMetalView`，支持独立运行或由管理器启动 `umeshu-player` |
 | `apps/plugin-android/`、`apps/mobile/`、`bindings/flutter/umeshu/` | 独立 AIDL 插件 APK、Android 示例应用、Flutter 插件 | 分别服务第三方 Android 管理器、开发真机验收与 LunaBox 手机端 |
 | `upstream/`、`tests/`、`tools/` | `upstream/wine` 子模块、其余上游版本清单与补丁、x86/x64 PE/GDI/DXVK/MIDI 探针与 Python 单测、验证与打包脚本 | 维护上游版本固定、Wine 裁剪、`verify.py` 宿主校验与 Release CI 打包 |
 
@@ -29,6 +30,7 @@ Cargo 工作区包含 11 个生产 crate。当前已完成原阶段 0（Bionic W
 | 要验证的行为 | 输入与通过依据 | 执行方式 |
 | --- | --- | --- |
 | 识别、规划、协议、显示、原生多媒体与同步 | 已知 PE 头、目录特征、设置项、C/Rust 结构体与边界用例；核对 `GameFacts`、`LaunchPlan`、线协议编解码、分块变化与帧规划、混音/MIDI/色彩转换/用户态同步语义 | `python3 tools/verify.py host`（CI 在 Ubuntu Linux 和 macOS 上运行宿主测试） |
+| macOS 宿主合成器 | 确认报告中 `macos-host-compositor` 的退出码为 0 | 在 macOS 上且存在 `platforms/macos/umeshu/Makefile` 时，`python3 tools/verify.py host` 执行 `make -C platforms/macos/umeshu host-test` |
 | Wine 的 x86 与 x64 探针 | 在临时 prefix 中检查 x86 和 x64 版 `cmd.exe` 的 PE 架构、退出码与进程架构输出 | 将包内的 `wine/bin` 置于 `PATH` 首位后执行 `python3 tools/verify.py wine` |
 | Android 探针与显示/输入闭环 | `pe_probe`、`gdi_probe`（x86/x64）；核对色块点击、右键/滚轮、旋转重建、后台恢复与旧代丢弃 | 真机运行 `:mobile` 探针，并用 `python3 tools/build_android.py collect-device` 导出报告 |
 | 真实游戏与能耗 | 固定游戏与补丁版本、存档与操作脚本；核对启动、标题可交互、语音/视频、存读档、前后台切换与功耗/帧时序 | 真机样本实测 + 阶段 2 对照记录（真实游戏素材留在仓库外） |
@@ -92,8 +94,13 @@ Cargo 工作区包含 11 个生产 crate。当前已完成原阶段 0（Bionic W
 
 **macOS Apple Silicon ARM64。** 在没有预装 Wine 和 Rosetta 的设备上，将 `UMESHU_RUNTIME_DIR` 指向[随包运行时](plugin-integration.md)，通过 `umeshu-backend` 检查组件并启动样本。核对 Wine 与 `wineserver` 均来自包内的原生 ARM64 构建，窗口与音频分别由 `winemac.drv` 和 `winecoreaudio.drv` 提供。
 
+**两种分发方式的验收。** 对照 Android 的嵌入式 AAR 与独立插件 APK，解压 macOS 发布归档，按 `manifest.json` 中的 `framework` 和 `player_app` 检查两个目录。确认框架符号链接有效，播放器保留执行权限。两种模式均使用 `umeshu-host` 与 `umeshu-display`，在相同样本上核对视口和画面更新。Android 使用 `SurfaceView`、`ASurfaceControl` 与 `AHardwareBuffer`，macOS 使用 `CALayer`、`IOSurface` 与 Metal。
+
 | 验收场景 | 通过依据 |
 | --- | --- |
+| 嵌入框架 | 管理器通过 C ABI 创建 `UmeshuMetalView`，调整窗口大小后画面比例与指针映射正确 |
+| 独立播放器 | 分别从 Finder 和管理器启动 `UmeshuPlayer.app`，检查菜单栏与悬浮 HUD，退出后能再次启动 |
+| 实时显示设置 | 在 MoltenVK 上启用 `VK_LAYER_UMESHU_display`，游戏运行期间修改 `UMESHU_DISPLAY_CONFIG_FILE` 指定文件中的 `damage_overlay`，观察变化区域标记随设置显示或隐藏 |
 | 32 位汉化视觉小说 | WoW64 通过 FEX 的 `libwow64fex.dll` 执行 x86 代码，GDI 与 `cnc-ddraw` 样本正确显示文字及菜单。另用 32 位 Direct3D 样本核对 x32 DXVK |
 | 64 位 Unity D3D11 游戏 | ARM64EC 通过 FEX 的 `libarm64ecfex.dll` 执行 x64 代码，ARM64EC DXVK 经内置 MoltenVK 正确显示画面 |
 | Vulkan 增量呈现 | 确认 `VK_LAYER_UMESHU_display` 加载包内的 `libumeshu_display_vk_layer.dylib`。静止时跳过重复帧，局部变化时 2 倍增量超分辨率输出与整帧结果一致，调整窗口大小后首帧完整刷新 |
@@ -131,8 +138,8 @@ Cargo 工作区包含 11 个生产 crate。当前已完成原阶段 0（Bionic W
 
 ## Android 与 macOS 回归及管理器接入
 
-面向 LunaBox（Android AAR / Flutter 插件与桌面 `umeshu-backend`）及第三方 Android 管理器（独立插件 APK），每次发布或升级上游组件版本前须执行：
+每次发布或升级上游组件版本前，分别验证 LunaBox 和第三方管理器的嵌入模式与独立插件模式。
 
 1. `python3 tools/verify.py host` 全部通过（含 `wine_prune.py verify`、全工作区 clippy 与 C ABI / 协议单测）；
-2. 在 macOS Apple Silicon ARM64 上按第 4 节验证自包含运行时，使用 `umeshu-backend` 完成 x86 和 x64 游戏回归与 Vulkan 呈现检查。
+2. 在 macOS Apple Silicon ARM64 上按第 4 节验证框架嵌入与独立播放器启动，使用 `umeshu-backend` 完成 x86 和 x64 游戏回归与 Vulkan 呈现检查。
 3. Android 在登记设备清单上完成单包 AAR / 插件 APK 的冷启动解压、导入、启动、实时调参（缩放/帧率/触控/方向）、前后台切换与异常退出恢复回归。

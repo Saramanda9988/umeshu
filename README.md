@@ -38,11 +38,15 @@ On Android, Umeshu skips unchanged GDI frames while you read. It also supports D
 
 Embed the [runtime AAR](platforms/android/umeshu/) as the [sample app](apps/mobile/) does, or connect to the [standalone plugin](apps/plugin-android/) over AIDL.
 
+The Android host presents game frames in a `SurfaceView`, using `ASurfaceControl` to submit `AHardwareBuffer` images.
+
 ### macOS (Apple Silicon)
 
-Umeshu bundles native ARM64 Wine and FEX, so games run without system Wine or Rosetta. Direct3D games use x32 DXVK for x86 and ARM64EC DXVK for x64. The `umeshu-display` Vulkan Present Layer skips unchanged frames and supports incremental 2× upscaling. Bundled MoltenVK maps Vulkan calls to Metal.
+The [macOS host](platforms/macos/umeshu/) offers the same two integration modes as Android. Embed `frameworks/UmeshuRuntime.framework` and its two companion libraries, then use the C ABI to place `UmeshuMetalView` in your window. Launchers can also start `UmeshuPlayer.app` as a plugin. The native player (`umeshu-player`) runs standalone with a menu bar and floating HUD.
 
-Check the [macOS bundle](docs/plugin-integration.md#3-桌面端后端插件接入lunabox-桌面端--macos-apple-silicon) before launching a game. Release CI builds the backend and display layer. The packager includes the other components when staged, so check `manifest.json` for `wine`, `fex`, `dxvk`, `cnc-ddraw`, `moltenvk` and `display`.
+The native compositor uses `CALayer`, `IOSurface` and Metal with the shared `umeshu-host` and `umeshu-display` libraries. Direct3D games use x32 DXVK for x86 and ARM64EC DXVK for x64. Over MoltenVK, `VK_LAYER_UMESHU_display` skips unchanged frames, supports incremental 2× upscaling and reloads settings from `UMESHU_DISPLAY_CONFIG_FILE` while the game runs.
+
+Release CI packages both products alongside `bin/umeshu-backend` and `runtime/display/`. Bundled ARM64 Wine and FEX let games run without system Wine or Rosetta. The packager includes `wine`, `fex`, `dxvk`, `cnc-ddraw` and `moltenvk` when staged, so check the [macOS bundle](docs/plugin-integration.md#3-桌面端后端插件接入lunabox-桌面端--macos-apple-silicon) manifest before launching a game.
 
 Set `UMESHU_RUNTIME_DIR` to the bundle’s `runtime/` directory. The backend finds Wine and `wineserver` under `wine/bin/`. These commands build the backend from the repository root, check the bundle and inspect a game folder.
 
@@ -64,7 +68,7 @@ Guides in Chinese · [Launcher integration](docs/plugin-integration.md) · [Andr
 
 ## Development
 
-Run the host checks on macOS with Python 3.11+, Rust with Clippy, Make, and C and C++ compilers. CI runs the same checks on macOS and Ubuntu Linux.
+Run the host checks with Python 3.11+, Rust with Clippy, Make, and C and C++ compilers. CI tests macOS and Ubuntu Linux. On macOS, the harness also runs the native compositor tests when the platform Makefile is present. Install Vulkan headers with `brew install vulkan-headers` for the player build.
 
 ```sh
 python3 tools/verify.py host

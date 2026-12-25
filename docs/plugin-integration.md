@@ -6,6 +6,8 @@
 | --- | --- | --- |
 | LunaBox 手机端嵌入 AAR | 在应用进程中调用 Kotlin 接口，通过 `UmeshuSessions` 控制全屏会话，或通过 `GameHandle` 控制嵌入视图 | AAR 提供游戏 Activity 和 `UmeshuSurfaceView`，LunaBox 管理自己的 prefix 与组件目录 |
 | 第三方 Android 管理器安装插件 APK | 通过包管理器发现服务，以 AIDL 查询和控制，通过 Activity 启动游戏 | 插件导出 AAR 的游戏 Activity，持有自己的 prefix 和日志 |
+| macOS 管理器嵌入 `UmeshuRuntime.framework` | 通过 C ABI 调用宿主接口 | 管理器在自己的窗口中嵌入 `UmeshuMetalView` |
+| macOS 管理器启动 `UmeshuPlayer.app` | 启动包内的 `umeshu-player` 进程 | 原生播放器管理独立窗口、菜单栏和悬浮 HUD |
 | LunaBox 在 macOS Apple Silicon 上调用 `umeshu-backend` | 执行本机程序，使用 JSON 查询，使用逐行 JSON（NDJSON）控制进程 | Wine 提供桌面窗口，管理器指定游戏目录和 prefix 根目录 |
 
 Android CI 将单一全量运行时模块归入 `umeshu-aar-arm64-v8a`（对应唯一 Maven 产物 `io.umeshu:umeshu-runtime`），将自包含独立插件和移动示例分别归入 `umeshu-plugin-apk-arm64-v8a` 和 `umeshu-mobile-arm64-v8a`。GitHub Release 提供 `umeshu-maven-repo-<tag>.tar.gz`、`umeshu-runtime-<tag>.aar`、独立插件与示例 APK、macOS 归档 `umeshu-desktop-macos-arm64-<tag>.tar.gz` 和 `SHA256SUMS.txt`。
@@ -225,9 +227,35 @@ Activity 完成时，结果 Intent 同时带有 `io.umeshu.extra.SESSION_ID` 与
 
 ## 3. 桌面端后端插件接入（LunaBox 桌面端 · macOS Apple Silicon）
 
-解压 `umeshu-desktop-macos-arm64-<tag>.tar.gz` 后，归档根目录包含 `bin/umeshu-backend`、`runtime/` 和 `manifest.json`。发布 CI 构建后端与显示层，打包程序按暂存目录的内容加入其余组件。分发前应核对清单中的 `components` 是否包含表中六项。
+### 嵌入框架与独立播放器
 
-从源码构建时，在 Apple Silicon ARM64 设备上执行 `cargo build --release -p umeshu-cli` 和 `python3 tools/build_macos.py display-layer`。将其余组件按下表放入 `target/macos-runtime/`，再执行 `python3 tools/build_macos.py bundle`。默认输出目录为 `target/macos-build/umeshu-desktop-macos-arm64/`。
+`platforms/macos/umeshu/` 提供两种接入方式，分别对应 `platforms/android/umeshu/` 的嵌入式 AAR 和基于该模块构建的独立插件 APK。解压 `umeshu-desktop-macos-arm64-<tag>.tar.gz` 后，从 `manifest.json` 读取相对于归档根目录的 `framework`、`player_app`、`backend` 和 `runtime`。
+
+**嵌入模式。** 将 `frameworks/UmeshuRuntime.framework` 连同同目录的 `libumeshu_host.dylib` 和 `libumeshu_display.dylib` 嵌入管理器的 `Contents/Frameworks/`，保留框架内部的符号链接。通过 `umeshu_macos.h` 的 C ABI 调用 `umeshu_macos_host_new` 创建宿主，在主线程调用 `umeshu_macos_host_create_view` 创建 `UmeshuMetalView` 并加入窗口。结束会话时先停止外部调用，再在主线程调用 `umeshu_macos_host_free`。
+
+**独立插件模式。** 用户可从 Finder 打开 `UmeshuPlayer.app`。管理器也可启动 `UmeshuPlayer.app/Contents/MacOS/umeshu-player`，通过 `--help` 查看当前版本的启动参数。播放器提供原生菜单栏与悬浮 HUD。管理器可另行调用 `bin/umeshu-backend` 查询游戏特征和组件状态。
+
+两种模式共用 `umeshu-host` 与 `umeshu-display`。macOS 原生合成器通过 `IOSurface` 共享图像，使用 Metal 处理图像并在 `CALayer` 中呈现。Android 在 `SurfaceView` 中通过 `ASurfaceControl` 提交 `AHardwareBuffer`。
+
+### 从源码构建发布包
+
+在 Apple Silicon Mac 上使用 `brew install vulkan-headers` 安装 Vulkan 头文件，然后从仓库根目录执行以下命令。打包前将表中的其余运行时组件放入 `target/macos-runtime/`。
+
+```sh
+cargo build --release --locked -p umeshu-cli --bin umeshu-backend
+python3 tools/build_macos.py display-layer
+python3 tools/build_macos.py framework
+python3 tools/build_macos.py player-app
+python3 tools/build_macos.py bundle \
+  --framework target/macos-runtime/UmeshuRuntime.framework \
+  --player-app target/macos-runtime/UmeshuPlayer.app
+```
+
+`framework` 和 `player-app` 默认将构建结果复制到 `target/macos-runtime/`，可通过 `--out-dir` 指定其他目录。`bundle` 默认输出到 `target/macos-build/umeshu-desktop-macos-arm64/`。省略任一产品参数时，打包程序在 `target/macos-platform/` 中查找相应产品，找到后才添加对应的清单字段。发布 CI 显式指定两项，并将后端与 `runtime/display/` 一同打包。
+
+### 运行时与后端检查
+
+清单中的 `components` 仅列出 `runtime/` 下的组件。分发完整运行时前，核对清单是否包含表中六项。
 
 管理器通过环境变量 `UMESHU_RUNTIME_DIR` 指定自包含运行时的根目录，命令行参数 `--runtime-dir` 优先。省略两项时，后端相对于可执行文件所在目录依次查找 `../runtime/` 和 `runtime/`。`serve`、`prepare` 和 `launch` 进程应使用同一份运行时。游戏的可写 prefix 由 `--prefix-root` 单独指定。
 
@@ -243,6 +271,18 @@ Activity 完成时，结果 Intent 同时带有 `io.umeshu.extra.SESSION_ID` 与
 **启动前检查。** 后端默认从 `wine/bin/` 查找 `wine` 或 `wine64` 以及 `wineserver`。管理器也可通过 `--wine` 和 `--wineserver` 指定包内的可执行文件。自包含运行时无需系统预装 Wine 或 Rosetta。先调用 `info` 核对 `backend_id`、`protocol_version`、`wine_binary` 和 `wineserver_binary`。`ready` 和 `missing_components` 仅反映 Wine 与 wineserver 的可用性。再查看 `caps` 的 `available_components` 字段，核对游戏位数对应的 FEX 和 DXVK 组件。使用 Vulkan 时，还应确认 `moltenvk` 和 `display_vk_layer` 均为 `true`。
 
 检查 DXVK 启动计划的 `prepare --dry-run` 报告，确认 `VK_ICD_FILENAMES` 和 `VK_DRIVER_FILES` 指向包内的 `moltenvk/MoltenVK_icd.json`。启用静止帧跳过或 2 倍增量超分辨率处理时，`VK_LAYER_PATH` 应指向 `display/`，`VK_INSTANCE_LAYERS` 应包含 `VK_LAYER_UMESHU_display`。
+
+**运行时调整显示设置。** 在启动游戏前，将游戏进程的 `UMESHU_DISPLAY_CONFIG_FILE` 设为当前会话配置文件的绝对文件名。MoltenVK 上的 `VK_LAYER_UMESHU_display` 在获取交换链图像时检查该文件，每秒最多一次。文件每行包含一个设置，例如以下配置启用静止帧跳过和 FSR1。
+
+```ini
+dedup=true
+upscaler=fsr1
+damage_overlay=false
+```
+
+游戏运行期间，将 `upscaler` 修改为 `anime4k_fast` 即可切换滤镜。将 `damage_overlay` 设为 `true` 可标记画面变化区域。框架宿主也可通过 `umeshu_macos_write_display_config` 更新该文件。
+
+### 后端命令与会话控制
 
 CLI 调用出错时在 stderr 输出 JSON 错误（`{"error":{"code":"usage_error"|"runtime_error","message":"..."}}`），退出码 `2` 表示参数错误、`1` 表示运行时错误。
 
