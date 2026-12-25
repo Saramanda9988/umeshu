@@ -1,0 +1,37 @@
+# 图形、显示与增量超分规范
+
+> 覆盖范围：`crates/umeshu-display`、`crates/umeshu-gl`、`dxvk-native/`、`platforms/android/umeshu/src/main/cpp/vk_loader/`。
+> 本文件只约束架构边界、同步不变量与校验规则，文件落点见 [anchors.md](anchors.md)。
+
+## 职责边界与共享核心
+
+- MUST 与平台无关的 8×8 分块变化跟踪、多槽位输出池调度（`OutputPoolDamageTracker`）、GLSL 计算着色器与 Vulkan 1.1 Compute 核心（`VkDisplayCore`）统一收敛在 `crates/umeshu-display/`。
+- MUST 平台 WSI 层保持轻量适配定位：Android 侧 `HostVulkanPresenter` 仅处理 `AHardwareBuffer` 导入、`SYNC_FD` 同步与 `ASurfaceControl` 提交；macOS 侧 `VK_LAYER_UMESHU_display` 仅拦截交换链呈现、读取 `UMESHU_DISPLAY_CONFIG_FILE` 与衔接 MoltenVK。不得在任一平台复制差分/超分规划逻辑。
+- MUST 呈现层或超分初始化/导入失败时具备安全回退语义（保留原始画面提交或完整刷新），不得阻断游戏正常渲染。
+
+## `crates/umeshu-display`（增量呈现与计算着色器）
+
+- MUST `crates/umeshu-display/shaders/*_spv.h` 与 `crates/umeshu-display/src/shaders_spv.rs` 为生成产物，严禁手改；修改任意 `*.comp` 后必须通过 `python3 tools/compile_display_shaders.py` 重新编译并校验 SPIR-V（目标环境 `vulkan1.1`），再运行 `python3 tools/verify.py host`。
+- MUST 首帧、输入尺寸变化、表面/交换链重建、视口变化或呈现失败导致缓存失效时，强制执行整帧刷新（`FullFrame`），不得复用过期参考帧或脏区。
+- MUST 增量超分遵循滤镜感受野膨胀与槽位历史脏区累积不变量：局部更新结果与整帧计算在受影响区域内必须一致；多槽位输出池在复用槽位前必须等待前次合成器释放栅栏。
+- MUST macOS `VK_LAYER_UMESHU_display` 在运行时切换超分开关时通过 `VK_ERROR_OUT_OF_DATE_KHR` 通知调用方重建交换链；配置文件重读保持频率上限（每秒最多一次），不得在热路径频繁做阻塞 IO。
+- MUST 修改 `crates/umeshu-display/include/umeshu_display.h` 或 C++ 核心后，确保 `crates/umeshu-display/cpp` 的 `host-test` 与 Rust `c_abi` 测试同步通过。
+
+## `crates/umeshu-gl`（Android OpenGL / Mesa Zink 桥接）
+
+- MUST 遵循游戏进程内组件铁律（见 [protocol-and-inproc.md](protocol-and-inproc.md)）：不安装信号处理器、不引入带运行时的依赖（仅允许 `libc`）。
+- MUST `umeshu_gl.h`、WGL 上下文状态机、像素格式转换与帧率控制逻辑保持桌面可测，且与 C ABI 测试同步。
+- MUST 通过 `UMESHU_TARGET_FPS_FILE` 支持运行期动态帧率控制（`0` 不限帧或有效帧率区间），采用原生单调时钟节流，不依赖宿主回调阻塞渲染线程。
+
+## `dxvk-native/`（32 位 COM 代理与 ARM64 原生 DXVK）
+
+- MUST `include/umeshu_dxvk_abi.h` 与 `include/umeshu_dxvk_d3d*_defs.h` 保持跨 32/64 位零隐式填充的固定宽度布局，并以 `_Static_assert` 与 `tests/test_abi_layout.c` 强制校验。
+- MUST 严禁向 32 位 x86 侧暴露 64 位 C++ 原始指针；所有对象引用必须经过线程安全、带 generation 标记的句柄表（`unix/handle_table.hpp`）。
+- MUST 超过 4 GiB 地址空间的映射数据通过 x86 bounce-buffer 桥接，不得截断高 32 位指针。
+- MUST Wine builtin PE 桥接 DLL（`dxvk_native.dll` 等）必须带有 Wine builtin DOS stub 签名（`pe/stamp_wine_builtin.py`），不得跳过校验。
+- MUST 新增或修改 COM 接口/操作码时，同步维护 `backend_mock.cpp` 与 `tests/` 下的端到端宿主测试，确保 `make -C dxvk-native host-test`（`verify.py host` 自动执行）全通过。
+
+## `vk_loader`（Android 进程内 Vulkan 加载器）
+
+- MUST `platforms/android/umeshu/src/main/cpp/vk_loader/umeshu_vk_loader.cpp` 严格遵守进程内铁律：不安装信号处理器、不依赖 ART/JavaVM、不引入重型运行时。
+- MUST 负责按能力加载 Mesa Turnip（`libvulkan_freedreno.so`）或系统 Vulkan 驱动，维护线性 `AHardwareBuffer` 交换链与 `UMESHU_TARGET_FPS_FILE` 原生 `clock_nanosleep` 帧率控制，不得破坏同步栅栏（`SYNC_FD`）传递语义。

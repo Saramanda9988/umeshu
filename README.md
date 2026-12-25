@@ -42,29 +42,15 @@ The Android host presents game frames in a `SurfaceView`, using `ASurfaceControl
 
 ### macOS (Apple Silicon)
 
-The [macOS host](platforms/macos/umeshu/) offers the same two integration modes as Android. Embed `frameworks/UmeshuRuntime.framework` and its two companion libraries, then use the C ABI to place `UmeshuMetalView` in your window. Launchers can also start `UmeshuPlayer.app` as a plugin. The native player (`umeshu-player`) runs standalone with a menu bar and floating HUD.
+Embed [UmeshuRuntime.framework](platforms/macos/umeshu/) (`UmeshuMetalView` via C ABI), launch `UmeshuPlayer.app` as a standalone plugin, or drive the bundled runtime through `umeshu-backend` (CLI / NDJSON).
 
-The native compositor uses `CALayer`, `IOSurface` and Metal with the shared `umeshu-host` and `umeshu-display` libraries. Direct3D games use x32 DXVK for x86 and ARM64EC DXVK for x64. Over MoltenVK, `VK_LAYER_UMESHU_display` skips unchanged frames, supports incremental 2× upscaling and reloads settings from `UMESHU_DISPLAY_CONFIG_FILE` while the game runs.
-
-Release CI packages both products alongside `bin/umeshu-backend` and `runtime/display/`. Bundled ARM64 Wine and FEX let games run without system Wine or Rosetta. The packager includes `wine`, `fex`, `dxvk`, `cnc-ddraw` and `moltenvk` when staged, so check the [macOS bundle](docs/plugin-integration.md#3-桌面端后端插件接入lunabox-桌面端--macos-apple-silicon) manifest before launching a game.
-
-Set `UMESHU_RUNTIME_DIR` to the bundle’s `runtime/` directory. The backend finds Wine and `wineserver` under `wine/bin/`. These commands build the backend from the repository root, check the bundle and inspect a game folder.
-
-```sh
-export UMESHU_RUNTIME_DIR="/path/to/umeshu-desktop-macos-arm64/runtime"
-cargo build -p umeshu-cli
-./target/debug/umeshu-backend info
-./target/debug/umeshu-backend caps
-./target/debug/umeshu-backend detect "/path/to/game"
-```
-
-For a persistent connection, run `umeshu-backend serve` with the same environment and exchange newline-delimited JSON with the backend.
+No system Wine or Rosetta is required. See [macOS builds](platforms/macos/README.md) and the [launcher integration guide](docs/outter/plugin-integration.md#3-桌面端后端插件接入lunabox-桌面端--macos-apple-silicon) for bundle layout, runtime options and CLI usage.
 
 ### Bindings and guides
 
 [Flutter](bindings/flutter/umeshu/) · [React Native](bindings/react-native/umeshu/) · [Go and MyGo](bindings/mygo/umeshu/)
 
-Guides in Chinese · [Launcher integration](docs/plugin-integration.md) · [Android builds](platforms/android/README.md) · [Runtime design](docs/design.md) · [Roadmap](docs/stage.md)
+Guides · [Launcher integration (ZH)](docs/outter/plugin-integration.md) · [Runtime design (ZH)](docs/outter/design.md) · [Android builds (ZH)](platforms/android/README.md) · [macOS builds](platforms/macos/README.md)
 
 ## Development
 

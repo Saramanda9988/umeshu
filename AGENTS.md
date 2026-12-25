@@ -1,19 +1,83 @@
 # Umeshu Agent 地图
 
-先读 [README.md](README.md) 了解仓库结构，再读 [docs/design.md](docs/design.md) 中与任务相关的章节。
+> 这是一份**地图**，不是手册。先读这里，按任务所属领域按需跳转 [docs/dev/](docs/dev/) 下的专题约束文档。
 
-## 约束
+## 项目概况
 
-- MUST 上游源码管理规则：Wine 在独立 fork（`https://github.com/Saramanda9988/wine`，分支 `umeshu-11.0`）中维护并通过 git submodule 固定在 `upstream/wine`（裁剪模块通过 `configure` 开关进行，不直接删除上游源码目录）；FEX、DXVK、cnc-ddraw、Mesa、FreeType、FFmpeg 不修改上游源码本身，改动以补丁形式放在 `upstream/<名称>/patches/`，并在 `upstream/versions.toml` 中固定版本。
-- MUST 运行在游戏进程内的代码（`umeshu-sync`、`umeshu_vk_loader`、Wine 驱动）不安装信号处理器、不引入带运行时的依赖；`umeshu-sync` 不分配内存。
-- MUST 跨进程消息只在 `umeshu-protocol` 中定义，不兼容的改动递增 `PROTOCOL_VERSION`。
-- MUST 提交信息格式：使用 `<操作>(<模块>): 具体信息` 模板（操作如 `feat` / `fix` / `perf` / `refactor` / `ci` / `docs` / `chore` / `test`；多模块用逗号分隔，例如 `fix(launch): ...`、`chore(wine): ...`、`docs(agents): ...`），不要省略操作类型直接写 `模块: ...`。
-- SHOULD 新增依赖前说明理由；与 Android 无关的逻辑（如 `umeshu-profile`）保持可在桌面上测试。
+Umeshu 是主要面向ARM64平台的视觉小说与轻量 2D/3D Windows 游戏的跨平台 Wine 运行时，作为嵌入式库或独立插件供游戏管理器（如 LunaBox）调用。
 
-平台目标为 Android 和 macOS。Android 面向高通骁龙与 Adreno GPU 的 ARM64 设备，按系统与驱动能力选择后端，首批跨品牌验证骁龙 8 Gen 2 和 8 Gen 3；macOS 面向 Apple Silicon ARM64 设备，采用 Umeshu 自打包的原生 ARM64 Wine + FEX + MoltenVK + `umeshu-display`（不依赖本机预装 Wine 或 Rosetta）。
+- **Android**：面向 Android 13+、高通骁龙与 Adreno GPU 的 ARM64 设备，按系统与驱动能力选择后端（核心支持为骁龙 8 Gen 2 和 8 Gen 3），采用 Bionic Wine + FEX + 单一全量 AAR / 独立插件 APK。
+- **macOS**：面向 Apple Silicon ARM64 设备，采用 Umeshu 自打包的原生 ARM64 Wine + FEX + MoltenVK + `umeshu-display`（不依赖本机预装 Wine 或 Rosetta）。
 
-## 开发验证
+## 仓库结构
 
-修改 Rust 组件或协议头文件后运行 `python3 tools/verify.py host`。检查 Wine 执行环境时另行运行 `python3 tools/verify.py wine`。两者均在 `target/harness/` 生成独立报告。
+| 目录 | 内容 |
+| --- | --- |
+| `crates/` | 11 个 Rust workspace crate：规划与宿主（`umeshu-profile`、`umeshu-launch`、`umeshu-host`、`umeshu-cli`）、协议与进程内组件（`umeshu-protocol`、`umeshu-sync`、`umeshu-audio`、`umeshu-midi`、`umeshu-media`）、图形与显示（`umeshu-display`、`umeshu-gl`） |
+| `dxvk-native/` | 32 位 x86 COM 代理与 ARM64 原生 DXVK Unix 后端及宿主校验测试 |
+| `platforms/android/` | Android 运行时 AAR（`platforms/android/umeshu/`：Kotlin 壳、AIDL、分进程 C++ `host/` / `vk_loader/` / `probe/`、内置运行时包） |
+| `platforms/macos/` | macOS 嵌入式 `UmeshuRuntime.framework`（C ABI + `UmeshuMetalView`）与独立播放器 `UmeshuPlayer.app` |
+| `apps/` | `apps/mobile/`（Android 验证应用）与 `apps/plugin-android/`（独立 AIDL 插件 APK） |
+| `bindings/` | 面向外部框架的绑定包（`flutter/`、`mygo/`、`react-native/`） |
+| `upstream/` | `upstream/wine`（git submodule，fork 分支 `umeshu-11.0`）、`upstream/versions.toml` 与其余上游补丁目录 `upstream/<名称>/patches/` |
+| `tools/` | 验证（`verify.py`）、构建打包（`build_android.py`、`build_macos.py`、`build_prefix_template.py`）、上游同步（`upstream.py`）、Wine 裁剪（`wine_prune.py`）与着色器生成（`compile_display_shaders.py`） |
+| `tests/` | Python 单测、x86/x64 PE/GDI/DXVK 探针、MIDI 与运行时包测试 |
+| `docs/dev/` | 面向 Agent 与贡献者的开发规范（只写约束、规则与边界，不写实现教程） |
+| `docs/outter/` | 面向外部用户与游戏管理器接入方的说明文档（架构概览、接入指南） |
+| `docs/iterate/` | 文档架构元说明，用于定期审计与演进仓库文档体系 |
 
-修复行为差异时，先记录最小输入与预期的可观察结果，再用相同输入比较修改前后的构建。报告应注明通过的场景、测试环境、证据文件，以及仍待设备或人工确认的项目。平台验收方法见[阶段计划](docs/stage.md)。
+## 关键词优先级
+
+- **MUST**：必须遵守（违反即视为实现不合格）
+- **SHOULD**：强烈建议（有明确原因可偏离，需说明）
+- **MAY**：可选
+
+当本文件或专题文档与用户需求冲突时：**以用户需求为准**。
+
+---
+
+## 核心约束（每次任务都适用）
+
+1. **以合理性为先的收敛改动**：不做无意义的无关改写或格式化，但在发现重复逻辑、职责错位或抽象不足时，应主动抽离通用实现、提出并实施必要重构，不要为了凑“最小 diff”而堆叠临时补丁；涉及较大重构、跨模块调整或破坏性契约变更时，先与用户讨论确认。
+2. **先搜再设计**：新增类型、函数、C ABI 符号或模块前，先通过 [docs/dev/anchors.md](docs/dev/anchors.md) 与源码确认现有实现，优先复用或扩展，确有必要时合理抽象。
+3. **上游源码管理（MUST）**：Wine 在独立 fork（`https://github.com/Saramanda9988/wine`，分支 `umeshu-11.0`）中维护并通过 git submodule 固定在 `upstream/wine`（裁剪模块通过 `configure` 开关进行，不直接删除上游源码目录）；FEX、DXVK、cnc-ddraw、Mesa、FreeType、FFmpeg 不修改上游源码本身，改动以补丁形式放在 `upstream/<名称>/patches/`，并在 `upstream/versions.toml` 中固定版本。
+4. **游戏进程内铁律（MUST）**：运行在游戏进程内的代码（`umeshu-sync`、`umeshu_vk_loader`、Wine 驱动等）不安装信号处理器、不引入带运行时的依赖；`umeshu-sync` 不分配内存。
+5. **跨进程协议唯一真源（MUST）**：跨进程消息只在 `umeshu-protocol` 中定义，Rust 与 C 头文件保持严格同步；不兼容的改动递增 `PROTOCOL_VERSION`。
+6. **不写回游戏目录（MUST）**：任何规划器、宿主或执行器都不得向用户的 `gameDir` 写回生成配置、补丁或临时文件。
+7. **提交信息格式（MUST）**：使用 `<操作>(<模块>): 具体信息` 模板（如 `feat` / `fix` / `perf` / `refactor` / `ci` / `docs` / `chore` / `test`；多模块用逗号分隔，例如 `fix(launch): ...`、`chore(wine): ...`、`docs(agents): ...`），不要省略操作类型直接写 `模块: ...`。
+8. **依赖与桌面可测性（SHOULD）**：新增依赖前说明理由；与 Android 无关的逻辑（如 `umeshu-profile`、`umeshu-launch`）保持可在桌面上直接测试。
+
+---
+
+## 渐进式披露阅读顺序
+
+按任务范围逐层展开，不要一上来通读全部文档：
+
+1. 先读本文件，确认全局铁律与任务所属领域
+2. 仅打开下方索引中与当前任务对应的 1–2 篇 `docs/dev/` 规范文档
+3. 不确定代码或头文件落点时，查 [docs/dev/anchors.md](docs/dev/anchors.md)
+4. 提交和验证前，按 [docs/dev/workflow.md](docs/dev/workflow.md) 执行校验与自检
+5. 仅在需要了解整体背景或外部接入契约时，再读 [docs/outter/design.md](docs/outter/design.md) 或 [docs/outter/plugin-integration.md](docs/outter/plugin-integration.md)
+
+---
+
+## 专题规范索引（`docs/dev/`）
+
+| 任务领域 | 覆盖范围 | 读取文档 |
+| --- | --- | --- |
+| 定位代码、头文件、脚本与测试落点 | 全仓库 | [anchors.md](docs/dev/anchors.md) |
+| 变更流程、提交规范、验证矩阵与交付自检 | 全仓库 | [workflow.md](docs/dev/workflow.md) |
+| 游戏识别、启动规划、宿主存储与桌面后端 | `umeshu-profile`、`umeshu-launch`、`umeshu-host`、`umeshu-cli` | [core-and-host.md](docs/dev/core-and-host.md) |
+| 跨进程协议与游戏进程内同步/多媒体组件 | `umeshu-protocol`、`umeshu-sync`、`umeshu-audio`、`umeshu-midi`、`umeshu-media` | [protocol-and-inproc.md](docs/dev/protocol-and-inproc.md) |
+| 增量呈现、着色器、OpenGL 与原生 DXVK | `umeshu-display`、`umeshu-gl`、`dxvk-native/`、`vk_loader` | [graphics-and-display.md](docs/dev/graphics-and-display.md) |
+| Android / macOS 平台宿主、示例应用与框架绑定 | `platforms/{android,macos}/`、`apps/`、`bindings/` | [platforms-and-bindings.md](docs/dev/platforms-and-bindings.md) |
+| 上游源码、Wine 裁剪、构建与发布打包 | `upstream/`、`tools/`、`.github/workflows/` | [upstream-and-build.md](docs/dev/upstream-and-build.md) |
+
+---
+
+## 开发验证与交付要求
+
+- **宿主全量验证**：修改 Rust 组件、协议头文件、着色器、裁剪规则或构建脚本后，运行 `python3 tools/verify.py host`（报告写入 `target/harness/`）。
+- **Wine 基线探针**：检查 Wine 执行环境时，另行运行 `python3 tools/verify.py wine`（同样在 `target/harness/` 生成独立报告）。
+- **行为差异验证**：修复行为差异时，先记录最小输入与预期的可观察结果，再用相同输入比较修改前后的构建；报告应注明通过的场景、测试环境、证据文件，以及仍待设备或人工确认的项目。
+- 详细验证矩阵与交付前清单见 [docs/dev/workflow.md](docs/dev/workflow.md)。

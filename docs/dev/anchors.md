@@ -1,0 +1,57 @@
+# 关键文件落点（Anchors）
+
+> 路径均相对仓库根目录。先查本表定位职责，再读对应领域规范与源码。
+
+## Rust Workspace（`crates/`）
+
+| 职责 | 路径 | 所属领域规范 |
+| --- | --- | --- |
+| Workspace 依赖、lints 与 release profile | `Cargo.toml` | [workflow.md](workflow.md) |
+| 游戏目录扫描、PE/引擎/编码/光盘镜像识别、配置迁移 | `crates/umeshu-profile/src/`（`detect.rs`、`types.rs`、`migrate.rs`） | [core-and-host.md](core-and-host.md) |
+| 跨平台启动规划、图形通路、字体/区域、覆盖合并、校验与 Schema | `crates/umeshu-launch/src/`（`lib.rs`、`graphics/`、`fonts.rs`、`locale.rs`、`overrides.rs`、`validate.rs`、`schema.rs`） | [core-and-host.md](core-and-host.md) |
+| 宿主会话、视口/触控几何、`PrefixStore`、离线注册表、模板/暂存与共享模块链接 | `crates/umeshu-host/src/`（`session.rs`、`geometry.rs`、`prefix_store.rs`、`wine_registry.rs`、`prefix_ops.rs`、`prefix_links.rs`、`transport.rs`、`paths.rs`） | [core-and-host.md](core-and-host.md) |
+| 宿主 C ABI 头文件 | `crates/umeshu-host/include/umeshu_host.h` | [core-and-host.md](core-and-host.md) |
+| macOS 桌面后端 CLI 与 NDJSON 常驻服务（`umeshu-backend`） | `crates/umeshu-cli/src/`（`main.rs`、`rpc.rs`、`runner.rs`、`probe.rs`、`store.rs`、`overrides.rs`、`registry.rs`） | [core-and-host.md](core-and-host.md) |
+| 跨进程 v2 线协议（Rust + C 头文件 + 握手测试） | `crates/umeshu-protocol/src/lib.rs`、`crates/umeshu-protocol/include/umeshu_protocol.h` | [protocol-and-inproc.md](protocol-and-inproc.md) |
+| 零堆分配跨进程用户态 `ntsync`（`memfd` + futex） | `crates/umeshu-sync/src/`、`crates/umeshu-sync/include/umeshu_sync.h` | [protocol-and-inproc.md](protocol-and-inproc.md) |
+| 原生 DirectSound 混音、NEON 重采样与归一化 | `crates/umeshu-audio/src/`、`crates/umeshu-audio/include/umeshu_audio.h` | [protocol-and-inproc.md](protocol-and-inproc.md) |
+| 原生 SoundFont MIDI 合成（OxiSynth + 有界队列） | `crates/umeshu-midi/src/`、`crates/umeshu-midi/include/umeshu_midi.h` | [protocol-and-inproc.md](protocol-and-inproc.md) |
+| 原生 ARM64 视频解码（`AMediaCodec`/AHB）与色彩转换 | `crates/umeshu-media/src/`、`crates/umeshu-media/include/umeshu_media.h` | [protocol-and-inproc.md](protocol-and-inproc.md) |
+| 分块变化跟踪、帧规划、SPIR-V 着色器、Vulkan 显示核心与 Present Layer | `crates/umeshu-display/src/`、`crates/umeshu-display/shaders/`、`crates/umeshu-display/cpp/`、`crates/umeshu-display/include/umeshu_display.h` | [graphics-and-display.md](graphics-and-display.md) |
+| 原生 ARM64 OpenGL（EGL/Zink）桥接、WGL 状态机与帧率控制 | `crates/umeshu-gl/src/`、`crates/umeshu-gl/include/umeshu_gl.h` | [graphics-and-display.md](graphics-and-display.md) |
+
+## 原生图形代理与平台宿主
+
+| 职责 | 路径 | 所属领域规范 |
+| --- | --- | --- |
+| 32 位 x86 COM 代理、Wine builtin PE 桥接与 ARM64 原生 DXVK Unix 后端 | `dxvk-native/`（`include/`、`pe/`、`unix/`、`tests/`） | [graphics-and-display.md](graphics-and-display.md) |
+| Android 运行时 AAR Kotlin API 壳、会话、钩子、视图与输入控制 | `platforms/android/umeshu/src/main/kotlin/io/umeshu/runtime/` | [platforms-and-bindings.md](platforms-and-bindings.md) |
+| Android AIDL 契约（Surface 交付与插件服务） | `platforms/android/umeshu/src/main/aidl/io/umeshu/runtime/` | [platforms-and-bindings.md](platforms-and-bindings.md) |
+| Android 宿主 JNI、Vulkan 呈现适配器与 zstd 包流解码 | `platforms/android/umeshu/src/main/cpp/host/`、`.../java/io/umeshu/runtime/BundleInputStream.java` | [platforms-and-bindings.md](platforms-and-bindings.md) |
+| Android 游戏进程内 Vulkan ICD 加载器与 WSI 垫片 | `platforms/android/umeshu/src/main/cpp/vk_loader/umeshu_vk_loader.cpp` | [graphics-and-display.md](graphics-and-display.md) |
+| Android 原生执行探针 | `platforms/android/umeshu/src/main/cpp/probe/exec_probe_main.c` | [platforms-and-bindings.md](platforms-and-bindings.md) |
+| macOS 嵌入式 Framework（C ABI + `UmeshuMetalView`）、合成器与独立播放器 | `platforms/macos/umeshu/`（`include/umeshu_macos.h`、`src/`、`tests/`、`Makefile`） | [platforms-and-bindings.md](platforms-and-bindings.md) |
+| Android 验证示例应用与独立 AIDL 插件 APK | `apps/mobile/`、`apps/plugin-android/` | [platforms-and-bindings.md](platforms-and-bindings.md) |
+| 外部框架语言绑定（Flutter / MyGo / React Native） | `bindings/flutter/umeshu/`、`bindings/mygo/umeshu/`、`bindings/react-native/umeshu/` | [platforms-and-bindings.md](platforms-and-bindings.md) |
+
+## 上游、工具链与测试
+
+| 职责 | 路径 | 所属领域规范 |
+| --- | --- | --- |
+| Wine fork 子模块（分支 `umeshu-11.0`） | `upstream/wine` | [upstream-and-build.md](upstream-and-build.md) |
+| 上游组件版本、提交号、校验和与许可清单 | `upstream/versions.toml` | [upstream-and-build.md](upstream-and-build.md) |
+| 上游补丁目录（DXVK / Mesa 等） | `upstream/<名称>/patches/` | [upstream-and-build.md](upstream-and-build.md) |
+| 宿主与 Wine 统一验证入口 | `tools/verify.py` | [workflow.md](workflow.md) |
+| Android / macOS 构建、打包与设备报告采集脚本 | `tools/build_android.py`、`tools/build_macos.py`、`tools/build_prefix_template.py` | [upstream-and-build.md](upstream-and-build.md) |
+| 上游拉取与 pin 校验、Wine 裁剪与 NLS 同步、着色器编译生成 | `tools/upstream.py`、`tools/wine_prune.py`、`tools/compile_display_shaders.py` | [upstream-and-build.md](upstream-and-build.md) |
+| Python 单元校验、PE/GDI/DXVK/MIDI/运行时包探针 | `tests/` | [workflow.md](workflow.md) |
+| CI 验证与 Release 打包工作流 | `.github/workflows/`（`host.yml`、`flutter.yml`、`release.yml`） | [upstream-and-build.md](upstream-and-build.md) |
+
+## 文档分层目录
+
+| 目录 | 面向读者 | 规则 |
+| --- | --- | --- |
+| `AGENTS.md`、`CLAUDE.md` | 参与开发的 Agent | 精简路由地图与全局铁律；`CLAUDE.md` 仅做重定向 |
+| `docs/dev/` | 参与开发的 Agent / 贡献者 | 按领域拆分的约束、边界、落点与自检规范，不写具体做法 |
+| `docs/outter/` | 外部用户、游戏管理器接入方 | 架构总览（`design.md`）与接入指南（`plugin-integration.md`） |
+| `docs/iterate/` | 维护文档架构的 Agent / 维护者 | 仅保留单篇架构与演进审计说明（`doc-architecture.md`） |

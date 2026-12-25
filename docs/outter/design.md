@@ -25,7 +25,7 @@ DXVK 将 Direct3D 调用转换为 Vulkan 调用。`crates/umeshu-display` 的 Vu
 - `umeshu-profile` 扫描游戏目录，输出带 `schema_version` 的只读 `GameFacts`（主程序与候选列表、PE 位数、引擎家族、编码、推荐图形通路、代理 DLL、随包字体、既有图形配置与光盘镜像候选），并定义可序列化的用户设置 `GameSettings`（含旧版配置迁移）。
 - `umeshu-launch` 将 `GameFacts`、`GameSettings` 与宿主探测的 `DeviceCaps` 合并为确定性的 `LaunchPlan`（含命令参数、环境变量、`prefix_env_paths`、暂存文件、写入配置、注册表项、显示与呈现参数、运行期控制通道与告警），同时提供声明式覆盖合并（`LaunchOverrides` / `apply_overrides`）、`validate_plan` 与供管理器渲染界面的 `SettingsSchema`。
 - `umeshu-host` 承接与平台无关的宿主存储与文件操作：`PrefixStore`（前缀清点、文件锁、重置/删除与存档发现）、离线 Wine v2 注册表修补与后台服务裁剪（`wine_registry`）、模板克隆/运行时链接/文件暂存与实时帧率控制（`prefix_ops`）、共享模块符号链接（`prefix_links`）以及视口/触控几何计算，并通过稳定的 C ABI（`umeshu_host.h`）供 Android JNI 与桌面端 `umeshu-cli` 共用。
-- `umeshu-display` 通过 C ABI 提供分块变化跟踪和帧处理计划，Android 使用 `libumeshu_display.so`，macOS 使用 `libumeshu_display.dylib`。Android 的 `HostVulkanPresenter` 与 macOS 的 Vulkan Present Layer 共用 `VkDisplayCore` 和计算着色器，详见[增量呈现与超分辨率方案](../incremental-present-upscaling-plan.md)。
+- `umeshu-display` 通过 C ABI 提供分块变化跟踪和帧处理计划，Android 使用 `libumeshu_display.so`，macOS 使用 `libumeshu_display.dylib`。Android 的 `HostVulkanPresenter` 与 macOS 的 Vulkan Present Layer 共用 `VkDisplayCore` 和计算着色器，完成 8×8 分块差分、静止帧跳过与 2 倍增量超分辨率处理。
 - 各平台执行器（Android 侧 `platforms/android/umeshu` 的 Kotlin 壳，桌面侧 `umeshu-cli`）仅负责平台资产解压、进程拉起、UI/输入与钩子编排，不再分散硬编码图形或引擎分支，也绝不向游戏目录 `gameDir` 写回生成配置。FEX 内存序、Turnip 参数等仅在对应平台和架构生效；每个平台独立管理 Wine prefix 和本机依赖。
 
 ## macOS 宿主合成与实时显示设置
@@ -36,7 +36,7 @@ macOS 原生合成器复用 `umeshu-host` 的视口计算和 `umeshu-display` �
 
 ## Android 原生构建、打包与设备范围
 
-Bionic 提供 Android 的 C 库和动态链接器。Wine 在独立 fork（`upstream/wine` 子模块，分支 `umeshu-11.0`）中面向 NDK/Bionic 构建，FEX 与 DXVK 的 PE DLL 分别采用 Windows 目标交叉工具链构建，其余组件（FreeType、裁剪版 FFmpeg 7.1.6、`cnc-ddraw`、Mesa Turnip）按 [versions.toml](../upstream/versions.toml) 固定版本并仅以 `upstream/<名称>/patches/` 维护补丁。
+Bionic 提供 Android 的 C 库和动态链接器。Wine 在独立 fork（`upstream/wine` 子模块，分支 `umeshu-11.0`）中面向 NDK/Bionic 构建，FEX 与 DXVK 的 PE DLL 分别采用 Windows 目标交叉工具链构建，其余组件（FreeType、裁剪版 FFmpeg 7.1.6、`cnc-ddraw`、Mesa Turnip）按 [versions.toml](../../upstream/versions.toml) 固定版本并仅以 `upstream/<名称>/patches/` 维护补丁。
 
 **单一全量包结构。** 受 Android 可写目录执行限制，单一运行时 AAR（`io.umeshu:umeshu-runtime`）及独立插件 APK 将全部本机可执行与共享库打入 `jni/arm64-v8a/`（由宿主开启 `extractNativeLibs="true"` 释放到 `nativeLibraryDir`），包括：
 - 宿主与游戏进程内 Rust 库：`libumeshu_host.so`、`libumeshu_display.so`、`libumeshu_audio.so`、`libumeshu_midi.so`、`libumeshu_media.so`、`libumeshu_sync.so`、`libumeshu_gl.so`；
@@ -84,7 +84,7 @@ flowchart LR
 
 **三维游戏（DXVK / Vulkan / OpenGL）。** `wineandroid.drv` 导出 Vulkan 表面创建与更新接口，结合运行在游戏进程内的轻量 ICD 加载器与 WSI 垫片 `libumeshu_vk_loader.so`（不安装信号处理器、无额外运行时依赖）加载 Mesa Turnip（`libvulkan_freedreno.so`）或系统 Vulkan 驱动。32 位 x86 Direct3D 8–11 游戏优先通过 `dxvk-native/` 的进程内 COM 代理与 WoW64 Unix 桥接直连 ARM64 原生 DXVK，减少转译开销；桌面 OpenGL 游戏则经 `libumeshu_gl.so` 与 Mesa Zink 转译到 Vulkan。交换链通过线性 `AHardwareBuffer` 将图像交给宿主。`HostVulkanPresenter` 调用共享显示核心比较相邻帧，宿主按结果跳过静止帧或通过 `ASurfaceControl` 提交原始图像或超分辨率图像；在 Turnip 路径上默认注入 `TU_DEBUG=sysmem,noubwc` 规避 Adreno 7xx 场景切换黑格，并在 `libumeshu_vk_loader.so` 与 `libumeshu_gl.so` 中通过原生 ARM64 `clock_nanosleep` 周期读取 `UMESHU_TARGET_FPS_FILE`，支持运行期实时切换目标帧率（`0` 不限帧或 `15..=120`）。
 
-**窗口、输入与生命周期。** 单 View 约束 Android 侧游戏画面数量；Windows 侧保留 HWND、焦点和窗口所有权。`umeshu_bridge.c` 跟踪顶层前台窗口并在焦点切换时更新主窗口几何与 `input_epoch`，丢弃旧代输入。宿主为每次窗口附着分配递增代号（generation），Surface 销毁、旋转或退后台时协调释放并在重建后触发整幅重绘。输入侧已实现直点/相对触控板双模式、双指轻点右键与双指滑动滚轮、外接鼠标悬停/滚轮/右键、软键盘与 IME Unicode 字符输入（`UMESHU_INPUT_UNICODE_CHAR` → `KEYEVENTF_UNICODE`）、完整修饰键/功能键映射以及 `hold` / `toggle` 快进键（退后台或切模式自动释放）；切后台暂停音频与音频焦点管理、多弹窗边界等仍列为首版待补齐项（见[阶段计划](stage.md)）。
+**窗口、输入与生命周期。** 单 View 约束 Android 侧游戏画面数量；Windows 侧保留 HWND、焦点和窗口所有权。`umeshu_bridge.c` 跟踪顶层前台窗口并在焦点切换时更新主窗口几何与 `input_epoch`，丢弃旧代输入。宿主为每次窗口附着分配递增代号（generation），Surface 销毁、旋转或退后台时协调释放并在重建后触发整幅重绘。输入侧已实现直点/相对触控板双模式、双指轻点右键与双指滑动滚轮、外接鼠标悬停/滚轮/右键、软键盘与 IME Unicode 字符输入（`UMESHU_INPUT_UNICODE_CHAR` → `KEYEVENTF_UNICODE`）、完整修饰键/功能键映射以及 `hold` / `toggle` 快进键（退后台或切模式自动释放）；切后台暂停音频与音频焦点管理、多弹窗边界等仍在持续完善。
 
 ## 宿主、钩子与协议
 
@@ -108,4 +108,4 @@ flowchart LR
 
 ## 许可与上游管理
 
-Umeshu 采用 AGPL-3.0。上游组件按各自许可分发：Wine 在独立 fork 中维护并以 git submodule 固定在 `upstream/wine`，其余上游组件的修改以补丁存放于 `upstream/<名称>/patches/`，版本与校验信息统一记录在 [versions.toml](../upstream/versions.toml)。实施优先级、剩余功能清单与验收方法见[阶段计划](stage.md)。
+Umeshu 采用 AGPL-3.0。上游组件按各自许可分发：Wine 在独立 fork 中维护并以 git submodule 固定在 `upstream/wine`，其余上游组件的修改以补丁存放于 `upstream/<名称>/patches/`，版本与校验信息统一记录在 [versions.toml](../../upstream/versions.toml)。

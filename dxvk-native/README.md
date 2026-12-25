@@ -2,7 +2,7 @@
 
 On Android ARM64, 32-bit Windows games use an in-process x86 PE proxy to call
 the native ARM64 DXVK Unix backend through Wine’s WoW64 bridge. See the
-[runtime design](../docs/design.md) for the Android graphics architecture.
+[runtime design](../docs/outter/design.md) for the Android graphics architecture.
 
 ## Architecture
 
