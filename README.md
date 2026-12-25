@@ -6,7 +6,7 @@
 
 > The character appearing in the picture is Takahara Umi from the game "Summer Pockets"
 
-Umeshu is a Wine-based runtime for x86 and x64 Windows games on Android, Linux and macOS. It focuses on visual novels and lightweight 2D and 3D games.
+Umeshu is a Wine-based runtime for x86 and x64 Windows games on Android and macOS. It focuses on visual novels and lightweight 2D and 3D games.
 
 Point your launcher at a game folder. Umeshu finds the executable, prepares a separate Wine environment and opens the game. Per-game settings let you adjust text encoding, fonts and launch options for fan translations.
 
@@ -25,9 +25,8 @@ Point your launcher at a game folder. Umeshu finds the executable, prepares a se
 
 | Platform | Target | Runtime |
 | --- | --- | --- |
-| Android 13+ | ARM64, primarily Snapdragon devices with Adreno GPUs | Bundled Wine and FEX |
-| Linux | x86-64 | System Wine |
-| macOS | Apple silicon, under testing | Locally installed Wine |
+| Android 13+ | ARM64 Snapdragon devices with Adreno GPUs | Bundled Wine and FEX |
+| macOS | Apple Silicon ARM64 | Bundled Wine, FEX, MoltenVK & `umeshu-display` |
 
 On Android, Umeshu skips unchanged GDI frames while you read. It also supports DirectDraw through cnc-ddraw, Direct3D through DXVK and OpenGL through Mesa Zink.
 
@@ -39,17 +38,23 @@ On Android, Umeshu skips unchanged GDI frames while you read. It also supports D
 
 Embed the [runtime AAR](platforms/android/umeshu/) as the [sample app](apps/mobile/) does, or connect to the [standalone plugin](apps/plugin-android/) over AIDL.
 
-### Linux and macOS
+### macOS (Apple Silicon)
 
-Install Wine and `wineserver` for the game architectures you need. From the repository root, build the backend, check its configuration and inspect a game folder.
+Umeshu bundles native ARM64 Wine and FEX, so games run without system Wine or Rosetta. Direct3D games use x32 DXVK for x86 and ARM64EC DXVK for x64. The `umeshu-display` Vulkan Present Layer skips unchanged frames and supports incremental 2× upscaling. Bundled MoltenVK maps Vulkan calls to Metal.
+
+Check the [macOS bundle](docs/plugin-integration.md#3-桌面端后端插件接入lunabox-桌面端--macos-apple-silicon) before launching a game. Release CI builds the backend and display layer. The packager includes the other components when staged, so check `manifest.json` for `wine`, `fex`, `dxvk`, `cnc-ddraw`, `moltenvk` and `display`.
+
+Set `UMESHU_RUNTIME_DIR` to the bundle’s `runtime/` directory. The backend finds Wine and `wineserver` under `wine/bin/`. These commands build the backend from the repository root, check the bundle and inspect a game folder.
 
 ```sh
+export UMESHU_RUNTIME_DIR="/path/to/umeshu-desktop-macos-arm64/runtime"
 cargo build -p umeshu-cli
 ./target/debug/umeshu-backend info
+./target/debug/umeshu-backend caps
 ./target/debug/umeshu-backend detect "/path/to/game"
 ```
 
-For a persistent connection, run `umeshu-backend serve` and exchange newline-delimited JSON with the backend.
+For a persistent connection, run `umeshu-backend serve` with the same environment and exchange newline-delimited JSON with the backend.
 
 ### Bindings and guides
 
@@ -59,13 +64,13 @@ Guides in Chinese · [Launcher integration](docs/plugin-integration.md) · [Andr
 
 ## Development
 
-Run the host checks on Linux or macOS with Python 3.11+, Rust with Clippy, Make, and compilers for C and C++.
+Run the host checks on macOS with Python 3.11+, Rust with Clippy, Make, and C and C++ compilers. CI runs the same checks on macOS and Ubuntu Linux.
 
 ```sh
 python3 tools/verify.py host
 ```
 
-Run `python3 tools/verify.py wine` to test x86 and x64 in a temporary Wine environment. Both suites save reports and logs under `target/harness/`.
+The separate `python3 tools/verify.py wine` probe checks x86 and x64 builds of `cmd.exe` in a temporary prefix. It looks up `wine` and `wineserver` on `PATH`, so put the bundle’s `wine/bin/` first when testing it. Both suites save reports and logs under `target/harness/`.
 
 ## License
 

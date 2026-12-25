@@ -6,11 +6,11 @@
 | --- | --- | --- |
 | LunaBox 手机端嵌入 AAR | 在应用进程中调用 Kotlin 接口，通过 `UmeshuSessions` 控制全屏会话，或通过 `GameHandle` 控制嵌入视图 | AAR 提供游戏 Activity 和 `UmeshuSurfaceView`，LunaBox 管理自己的 prefix 与组件目录 |
 | 第三方 Android 管理器安装插件 APK | 通过包管理器发现服务，以 AIDL 查询和控制，通过 Activity 启动游戏 | 插件导出 AAR 的游戏 Activity，持有自己的 prefix 和日志 |
-| LunaBox 桌面端调用 `umeshu-backend` | 执行本机程序，使用 JSON 查询，使用逐行 JSON（NDJSON）控制进程 | Wine 提供桌面窗口，管理器指定游戏目录和 prefix 根目录 |
+| LunaBox 在 macOS Apple Silicon 上调用 `umeshu-backend` | 执行本机程序，使用 JSON 查询，使用逐行 JSON（NDJSON）控制进程 | Wine 提供桌面窗口，管理器指定游戏目录和 prefix 根目录 |
 
-Android CI 将单一全量运行时模块归入 `umeshu-aar-arm64-v8a`（对应唯一 Maven 产物 `io.umeshu:umeshu-runtime`），将自包含独立插件和移动示例分别归入 `umeshu-plugin-apk-arm64-v8a` 和 `umeshu-mobile-arm64-v8a`。GitHub Release 同时发布 `umeshu-maven-repo-<tag>.tar.gz`、`umeshu-runtime-<tag>.aar`、独立插件与示例 APK、桌面端 `umeshu-desktop-linux-x86_64-*.tar.gz` / `umeshu-desktop-macos-arm64-*.tar.gz` 以及 `SHA256SUMS.txt`；两个 APK 归档各带一份包内容清单，供管理器核对组件。
+Android CI 将单一全量运行时模块归入 `umeshu-aar-arm64-v8a`（对应唯一 Maven 产物 `io.umeshu:umeshu-runtime`），将自包含独立插件和移动示例分别归入 `umeshu-plugin-apk-arm64-v8a` 和 `umeshu-mobile-arm64-v8a`。GitHub Release 提供 `umeshu-maven-repo-<tag>.tar.gz`、`umeshu-runtime-<tag>.aar`、独立插件与示例 APK、macOS 归档 `umeshu-desktop-macos-arm64-<tag>.tar.gz` 和 `SHA256SUMS.txt`。
 
-**Android 开箱即用的单包结构。** 系统对可写目录中的本机可执行文件施加执行限制。单一 AAR（`io.umeshu:umeshu-runtime`）在 `jni/arm64-v8a/` 中内置 6 个 Rust 原生库（`libumeshu_host.so`、`libumeshu_audio.so`、`libumeshu_midi.so`、`libumeshu_media.so`、`libumeshu_sync.so`、`libumeshu_gl.so`）、JNI（`libumeshu_android_jni.so`）、`libumeshu_vk_loader.so`、Turnip（`libvulkan_freedreno.so`）、ARM64 原生 DXVK（`libdxvk_*.so`、`libwine_dxvk_native.so`）以及 Wine 的 `libwine_unix.so`、`libwineserver.so`、`libwine_*.so`、FreeType 与裁剪版 FFmpeg，随 APK 安装到 `applicationInfo.nativeLibraryDir`。同时在 `assets/runtime/` 中内置 `umeshu-runtime-bundle.zip.zst` 与 `umeshu-runtime-bundle.json`（含 Wine PE、FEX x86/x64、DXVK x32/x32-native/x64、cnc-ddraw 和 `TimGM6mb.sf2` MIDI 音色库）。首次调用 `backendInfo()`、`deviceCaps()` 或启动游戏时，运行时自动按版本戳将内嵌归档原子解压到 `wineDir`、`fexDir` 和 `runtimeDir`，宿主管理器无需自行下载或拼装组件；如需替换单个组件（例如自定义 Turnip 驱动或音色库），仍可通过 `rt.components` 覆盖安装。
+**Android 开箱即用的单包结构。** 系统对可写目录中的本机可执行文件施加执行限制。单一 AAR（`io.umeshu:umeshu-runtime`）在 `jni/arm64-v8a/` 中内置 7 个 Rust 原生库（`libumeshu_host.so`、`libumeshu_display.so`、`libumeshu_audio.so`、`libumeshu_midi.so`、`libumeshu_media.so`、`libumeshu_sync.so`、`libumeshu_gl.so`）、JNI（`libumeshu_android_jni.so`）、`libumeshu_vk_loader.so`、Turnip（`libvulkan_freedreno.so`）、ARM64 原生 DXVK（`libdxvk_*.so`、`libwine_dxvk_native.so`）以及 Wine 的 `libwine_unix.so`、`libwineserver.so`、`libwine_*.so`、FreeType 与裁剪版 FFmpeg，随 APK 安装到 `applicationInfo.nativeLibraryDir`。同时在 `assets/runtime/` 中内置 `umeshu-runtime-bundle.zip.zst` 与 `umeshu-runtime-bundle.json`（含 Wine PE、FEX x86/x64、DXVK x32/x32-native/x64、cnc-ddraw 和 `TimGM6mb.sf2` MIDI 音色库）。首次调用 `backendInfo()`、`deviceCaps()` 或启动游戏时，运行时自动按版本戳将内嵌归档原子解压到 `wineDir`、`fexDir` 和 `runtimeDir`，宿主管理器无需自行下载或拼装组件；如需替换单个组件（例如自定义 Turnip 驱动或音色库），仍可通过 `rt.components` 覆盖安装。
 
 ## 1. Android AAR 嵌入接入（LunaBox 手机端）
 
@@ -118,7 +118,7 @@ fun updateDisplay(handle: GameHandle) =
 
 **React Native 应用（Nitro Modules）。** `bindings/react-native/umeshu` 提供基于 `react-native-nitro-modules` 与 `nitrogen` 的包 `react-native-umeshu`，API 与错误码同 Flutter 绑定保持一致。Android 端通过 `HybridUmeshuHost` 调用单一全量 AAR 并打开 `UmeshuGameActivity`，运行时根目录默认 `filesDir/umeshu`（可通过 `io.umeshu.rn.RUNTIME_ROOT` 元数据覆盖），通过 `addEventListener` 订阅会话事件；iOS 端保留相同 TypeScript 接口并报告 `unsupported`。依赖与生成步骤见 `bindings/react-native/umeshu/README.md`（使用 `pnpm` 管理）。
 
-**Go / MyGo 应用。** `bindings/mygo/umeshu` 提供零 CGO、零外部 Go 依赖的 Go 模块（同时适配 [`egoist/mygo`](https://github.com/egoist/mygo) 桌面与移动端）：桌面端（Linux / macOS）通过常驻 `umeshu-backend serve` NDJSON RPC 与 `prepare` / `launch` 子进程监管会话；Android 端随包携带 `mygo-plugin.json` 与 `android/UmeshuPlugin.kt`（通过 `mygo.Native(umeshu.PluginID)` 接入 `io.umeshu:umeshu-runtime` AAR）；MyGo Web 前端可通过 `mygo.Bind(umeshu.NewService(client))` 或 `mygo.Use(mygo.Plugin{Name: umeshu.PluginID, Service: ...})` 配合 `bindings/mygo/umeshu/js`（`@umeshu/mygo`）调用。详情见 `bindings/mygo/umeshu/README.md`。
+**Go / MyGo 应用。** `bindings/mygo/umeshu` 提供零 CGO、零外部 Go 依赖的 Go 模块（同时适配 [`egoist/mygo`](https://github.com/egoist/mygo) 桌面与移动端）：macOS Apple Silicon 端通过常驻 `umeshu-backend serve` NDJSON RPC 与 `prepare` / `launch` 子进程监管会话；Android 端随包携带 `mygo-plugin.json` 与 `android/UmeshuPlugin.kt`（通过 `mygo.Native(umeshu.PluginID)` 接入 `io.umeshu:umeshu-runtime` AAR）；MyGo Web 前端可通过 `mygo.Bind(umeshu.NewService(client))` 或 `mygo.Use(mygo.Plugin{Name: umeshu.PluginID, Service: ...})` 配合 `bindings/mygo/umeshu/js`（`@umeshu/mygo`）调用。详情见 `bindings/mygo/umeshu/README.md`。
 
 ## 2. Android 独立插件 APK 接入（第三方多后端游戏管理器）
 
@@ -223,11 +223,28 @@ Activity 完成时，结果 Intent 同时带有 `io.umeshu.extra.SESSION_ID` 与
 
 **存储边界。** `GAME_DIR`、组件文件与 ZIP 参数均为插件进程能读取的文件系统名称。管理器应使用双方均获准访问的游戏目录，或经导入将游戏放入插件可访问的位置。管理器自己的私有目录以及仅向管理器授权的 SAF URI 均只在管理器的访问范围内。prefix 保留在插件私有 `filesDir` 下，以支持 Wine 使用的 POSIX 符号链接。管理器通过服务操作 prefix。读取结果中标识的日志仍需相应的文件访问权限。
 
-## 3. 桌面端后端插件接入（LunaBox 桌面端 · Linux 与 macOS）
+## 3. 桌面端后端插件接入（LunaBox 桌面端 · macOS Apple Silicon）
 
-在目标宿主上执行 `cargo build --release -p umeshu-cli`，生成 `target/release/umeshu-backend`（也可直接下载 GitHub Release 中的 `umeshu-desktop-linux-x86_64-*.tar.gz` 或 `umeshu-desktop-macos-arm64-*.tar.gz`）。管理器启动适合本机架构的程序，通过 `info` 检查 `backend_id`、`protocol_version`、`ready` 和 `missing_components`。`ready` 表示找到可执行的 Wine 与 wineserver。游戏位数与图形能力还取决于所用 Wine 构建和宿主。工具可通过 `--wine`、`--wineserver`、`--runtime-dir` 指定，也可使用 `UMESHU_WINE`、`WINESERVER`、`UMESHU_RUNTIME_DIR`。Wine 探测还支持 `WINELOADER` 和 `PATH`，macOS 另检查常见 Wine 应用目录。CLI 调用出错时在 stderr 输出 JSON 错误（`{"error":{"code":"usage_error"|"runtime_error","message":"..."}}`），退出码 `2` 表示参数错误、`1` 表示运行时错误。
+解压 `umeshu-desktop-macos-arm64-<tag>.tar.gz` 后，归档根目录包含 `bin/umeshu-backend`、`runtime/` 和 `manifest.json`。发布 CI 构建后端与显示层，打包程序按暂存目录的内容加入其余组件。分发前应核对清单中的 `components` 是否包含表中六项。
 
-Apple Silicon macOS 的 x64 游戏优先使用运行时目录中的 `dxvk/arm64ec/{d3d9,d3d10core,d3d11,dxgi}.dll`。该组件可由 Proton 11.0 的 DXVK ARM64EC 提交构建，构建命令为 `python3 tools/upstream.py fetch --component dxvk-arm64ec` 后执行 `python3 tools/build_android.py dxvk --arch arm64ec --out-dir target/dxvk`。缺少该目录时，启动规划器回退到 `dxvk/x64`，以兼容现有 Rosetta Wine。x86 游戏仍使用 `dxvk/x32`。
+从源码构建时，在 Apple Silicon ARM64 设备上执行 `cargo build --release -p umeshu-cli` 和 `python3 tools/build_macos.py display-layer`。将其余组件按下表放入 `target/macos-runtime/`，再执行 `python3 tools/build_macos.py bundle`。默认输出目录为 `target/macos-build/umeshu-desktop-macos-arm64/`。
+
+管理器通过环境变量 `UMESHU_RUNTIME_DIR` 指定自包含运行时的根目录，命令行参数 `--runtime-dir` 优先。省略两项时，后端相对于可执行文件所在目录依次查找 `../runtime/` 和 `runtime/`。`serve`、`prepare` 和 `launch` 进程应使用同一份运行时。游戏的可写 prefix 由 `--prefix-root` 单独指定。
+
+| 根目录下的子目录 | 随包组件与用途 |
+| --- | --- |
+| `wine/` | 原生 ARM64 Wine 的 `bin/wine`、`bin/wineserver` 和配套库，使用 `winemac.drv` 管理窗口，使用 `winecoreaudio.drv` 输出音频 |
+| `fex/` | WoW64 使用 `libwow64fex.dll` 执行 x86 代码，ARM64EC 使用 `libarm64ecfex.dll` 执行 x64 代码 |
+| `dxvk/` | `x32/` 供 x86 游戏使用，`arm64ec/` 供 x64 游戏使用。两者均包含 `d3d9.dll`、`d3d11.dll` 和 `dxgi.dll` |
+| `cnc-ddraw/` | `ddraw.dll` 为旧版 DirectDraw 游戏提供兼容支持 |
+| `moltenvk/` | `MoltenVK_icd.json` 与 `libMoltenVK.dylib` 将 Vulkan 调用映射到 Metal |
+| `display/` | `libumeshu_display.dylib` 提供帧规划。清单 `umeshu_display_layer.json` 指向 Vulkan Present Layer `libumeshu_display_vk_layer.dylib` |
+
+**启动前检查。** 后端默认从 `wine/bin/` 查找 `wine` 或 `wine64` 以及 `wineserver`。管理器也可通过 `--wine` 和 `--wineserver` 指定包内的可执行文件。自包含运行时无需系统预装 Wine 或 Rosetta。先调用 `info` 核对 `backend_id`、`protocol_version`、`wine_binary` 和 `wineserver_binary`。`ready` 和 `missing_components` 仅反映 Wine 与 wineserver 的可用性。再查看 `caps` 的 `available_components` 字段，核对游戏位数对应的 FEX 和 DXVK 组件。使用 Vulkan 时，还应确认 `moltenvk` 和 `display_vk_layer` 均为 `true`。
+
+检查 DXVK 启动计划的 `prepare --dry-run` 报告，确认 `VK_ICD_FILENAMES` 和 `VK_DRIVER_FILES` 指向包内的 `moltenvk/MoltenVK_icd.json`。启用静止帧跳过或 2 倍增量超分辨率处理时，`VK_LAYER_PATH` 应指向 `display/`，`VK_INSTANCE_LAYERS` 应包含 `VK_LAYER_UMESHU_display`。
+
+CLI 调用出错时在 stderr 输出 JSON 错误（`{"error":{"code":"usage_error"|"runtime_error","message":"..."}}`），退出码 `2` 表示参数错误、`1` 表示运行时错误。
 
 | CLI 命令与必需参数 | 输出与用途 |
 | --- | --- |
@@ -329,4 +346,4 @@ func QueryCaps(ctx context.Context, bin string) (json.RawMessage, error) {
 }
 ```
 
-`serve` 接受 `info`、`caps`、`schema`、`detect`、`plan`、`validate`、`prefix.list`、`prefix.info`、`prefix.saves`、`prefix.reset`、`prefix.delete` 和 `live.set_fps`。`detect` 使用 `params.game_dir`。`plan` 可接收 `game_dir`、`facts`、`settings`、`caps`、`overrides` 对象（或对应 `*_file` 路径）。`prefix.*` 单项操作接受 `id` 或 `prefix_id`。`validate` 和 `live.set_fps` 接受 `plan` 或 `plan_file`。后者还需要 `fps` 以及请求中或服务启动时指定的 `prefix_root`；仅当计划中的 `live_controls.supports_live_fps` 为 `true` 时生效（当前桌面默认非 Turnip 计划会返回 `control_error` / `request_error`）。准备和启动游戏分别创建 `prepare` 和 `launch` 子进程。停止指令发给所属 `launch` 进程的 stdin。
+`serve` 接受 `info`、`caps`、`schema`、`detect`、`plan`、`validate`、`prefix.list`、`prefix.info`、`prefix.saves`、`prefix.reset`、`prefix.delete` 和 `live.set_fps`。`detect` 使用 `params.game_dir`。`plan` 可接收 `game_dir`、`facts`、`settings`、`caps`、`overrides` 对象（或对应 `*_file` 路径）。`prefix.*` 单项操作接受 `id` 或 `prefix_id`。`validate` 和 `live.set_fps` 接受 `plan` 或 `plan_file`。后者还需要 `fps` 以及请求中或服务启动时指定的 `prefix_root`；仅当计划中的 `live_controls.supports_live_fps` 为 `true` 时生效（macOS 默认通过 `dxvk.conf` 在启动时设置帧率上限，运行期间的调节请求会返回 `control_error` 或 `request_error`）。准备和启动游戏分别创建 `prepare` 和 `launch` 子进程。停止指令发给所属 `launch` 进程的 stdin。

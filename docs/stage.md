@@ -1,6 +1,6 @@
 # Umeshu 实施与验收
 
-Umeshu 首版目标是在 Android（骁龙与 Adreno）的单个 `SurfaceView` 中流畅游玩带汉化补丁的 32 位视觉小说和使用 D3D11 的 64 位轻量 Unity 游戏，并在 Linux 与 macOS 上以相同样本完成桌面验收。组件版本以 [versions.toml](../upstream/versions.toml) 为准，架构与技术取舍见[运行时设计](design.md)，管理器接入见[插件接入指南](plugin-integration.md)。
+Umeshu 首版在 Android ARM64 和 macOS Apple Silicon ARM64 上使用相同样本验收，覆盖带汉化补丁的 32 位视觉小说和使用 D3D11 的 64 位轻量 Unity 游戏。Android 面向骁龙与 Adreno 设备，在单个 `SurfaceView` 中显示游戏。macOS 使用自包含运行时和原生窗口。组件版本以 [versions.toml](../upstream/versions.toml) 为准，架构与技术取舍见[运行时设计](design.md)，管理器接入见[插件接入指南](plugin-integration.md)。
 
 ## 仓库职责与当前基线
 
@@ -10,25 +10,26 @@ Umeshu 首版目标是在 Android（骁龙与 Adreno）的单个 `SurfaceView` �
 | `crates/umeshu-launch` | 跨平台启动规划器、声明式覆盖（`LaunchOverrides`）、校验器与 `SettingsSchema` | 合并 `GameFacts`、`GameSettings`、`DeviceCaps`，产出无分支可落地的 `LaunchPlan` |
 | `crates/umeshu-protocol` | v2 跨进程控制协议与同步维护的 C 头文件 | 定义握手、窗口几何、输入、生命周期、Surface 交付与确认消息 |
 | `crates/umeshu-host` | 宿主会话、视口与触控映射、`PrefixStore`、离线 Wine 注册表修补、prefix 模板/暂存操作与共享模块符号链接 | 通过 Rust 接口与 C ABI 同时供桌面端 `umeshu-cli` 与 Android JNI 复用 |
-| `crates/umeshu-cli` | 桌面后端可执行程序 `umeshu-backend`（CLI + NDJSON `serve`） | 供 Linux / macOS 游戏管理器探测环境、准备 prefix 与监管游戏进程 |
+| `crates/umeshu-cli` | 桌面后端可执行程序 `umeshu-backend`（CLI + NDJSON `serve`） | 供 macOS 游戏管理器探测环境、准备 prefix 与监管游戏进程 |
 | `crates/umeshu-audio` | 原生 DirectSound 混音、NEON 重采样与浮点归一化 | 通过 Wine Unix 侧提升 2D/视觉小说音频混音效率并消除爆音 |
 | `crates/umeshu-midi` | 基于 OxiSynth + `TimGM6mb.sf2` 的原生 MIDI 合成库 | 供 `wineaaudio`（winmm）与 `dmsynth`（DirectMusic）离线/低延迟合成 |
 | `crates/umeshu-media` | 原生 ARM64 视频解码（`AMediaCodec` / 零拷贝 AHB）与色彩空间转换 | 配合裁剪版 FFmpeg 供 `winedmo` / `winegstreamer` 播放游戏影片 |
 | `crates/umeshu-sync` | 零堆分配跨进程 `memfd` + futex 用户态 `ntsync` | 供 `wineserver` 与 `ntdll.so` 在缺少 `/dev/ntsync` 时降低同步开销 |
 | `crates/umeshu-gl` | 原生 ARM64 OpenGL（EGL / Mesa Zink）桥接、WGL 上下文状态机与帧率控制 | 供桌面 OpenGL 游戏在 Android 上直译至 Vulkan 呈现 |
+| `crates/umeshu-display` | Rust 分块变化跟踪与帧规划、Vulkan 计算核心和共享着色器 | 为 Android 的 `HostVulkanPresenter` 和 macOS 的 Vulkan Present Layer 提供静止帧跳过与 2 倍增量超分辨率处理 |
 | `dxvk-native/` | 32 位 x86 COM 代理（`d3d8`–`d3d11` / `dxgi`）与 ARM64 原生 DXVK Unix 后端 | 降低 32 位 Direct3D 游戏转译开销并提供宿主模拟验证测试 |
 | `platforms/android/umeshu/` | 单一全量运行时 AAR（`io.umeshu:umeshu-runtime`）：瘦身 Kotlin API 壳、钩子、AIDL、分进程 C++（`cpp/{host,vk_loader,probe}`）与内置运行时包 | 提供 `UmeshuRuntime`、`UmeshuSurfaceView` 与 `UmeshuGameActivity` |
 | `apps/plugin-android/`、`apps/mobile/`、`bindings/flutter/umeshu/` | 独立 AIDL 插件 APK、Android 示例应用、Flutter 插件 | 分别服务第三方 Android 管理器、开发真机验收与 LunaBox 手机端 |
 | `upstream/`、`tests/`、`tools/` | `upstream/wine` 子模块、其余上游版本清单与补丁、x86/x64 PE/GDI/DXVK/MIDI 探针与 Python 单测、验证与打包脚本 | 维护上游版本固定、Wine 裁剪、`verify.py` 宿主校验与 Release CI 打包 |
 
-Cargo 工作区包含全部 10 个生产 crate。当前已完成原阶段 0（Bionic Wine + FEX 执行与跨进程 Surface 交付）、阶段 1A–1C 主干（`wineandroid.drv` 桥接、GDI 脏区、`cnc-ddraw`、DXVK / ARM64 原生 DXVK + Turnip 线性 AHB 呈现、`umeshu-gl` + Mesa Zink、原生 `clock_nanosleep` 帧率控制、AAudio/MIDI/FFmpeg/`umeshu-media`/`umeshu-sync` 接入）、Rust 核心下沉与 `platforms/android/` 目录整理以及全量单包分发骨架；以下 5 个部分为首版剩余待补齐的基础功能与验收项。
+Cargo 工作区包含 11 个生产 crate。当前已完成原阶段 0（Bionic Wine + FEX 执行与跨进程 Surface 交付）、阶段 1A–1C 主干（`wineandroid.drv` 桥接、GDI 脏区、`cnc-ddraw`、DXVK / ARM64 原生 DXVK + Turnip 线性 AHB 呈现、`umeshu-gl` + Mesa Zink、原生 `clock_nanosleep` 帧率控制、AAudio/MIDI/FFmpeg/`umeshu-media`/`umeshu-sync` 接入）、Rust 核心下沉与 `platforms/android/` 目录整理以及全量单包分发骨架；以下 5 个部分为首版剩余待补齐的基础功能与验收项。
 
 ## 如何判断一次修改是否正确
 
 | 要验证的行为 | 输入与通过依据 | 执行方式 |
 | --- | --- | --- |
-| 识别、规划、协议、原生多媒体与同步 | 已知 PE 头、目录特征、设置项、C/Rust 结构体与边界用例；核对 `GameFacts`、`LaunchPlan`、线协议编解码、混音/MIDI/色彩转换/用户态同步语义 | `python3 tools/verify.py host`（同时在 Linux 与 macOS CI 运行） |
-| 桌面 Wine 两种位数对照 | 独立临时 prefix，校验 32/64 位 `cmd.exe` PE 架构、退出码与进程架构输出 | `python3 tools/verify.py wine` |
+| 识别、规划、协议、显示、原生多媒体与同步 | 已知 PE 头、目录特征、设置项、C/Rust 结构体与边界用例；核对 `GameFacts`、`LaunchPlan`、线协议编解码、分块变化与帧规划、混音/MIDI/色彩转换/用户态同步语义 | `python3 tools/verify.py host`（CI 在 Ubuntu Linux 和 macOS 上运行宿主测试） |
+| Wine 的 x86 与 x64 探针 | 在临时 prefix 中检查 x86 和 x64 版 `cmd.exe` 的 PE 架构、退出码与进程架构输出 | 将包内的 `wine/bin` 置于 `PATH` 首位后执行 `python3 tools/verify.py wine` |
 | Android 探针与显示/输入闭环 | `pe_probe`、`gdi_probe`（x86/x64）；核对色块点击、右键/滚轮、旋转重建、后台恢复与旧代丢弃 | 真机运行 `:mobile` 探针，并用 `python3 tools/build_android.py collect-device` 导出报告 |
 | 真实游戏与能耗 | 固定游戏与补丁版本、存档与操作脚本；核对启动、标题可交互、语音/视频、存读档、前后台切换与功耗/帧时序 | 真机样本实测 + 阶段 2 对照记录（真实游戏素材留在仓库外） |
 
@@ -75,10 +76,8 @@ Cargo 工作区包含全部 10 个生产 crate。当前已完成原阶段 0（Bi
 **待实现项：**
 - **光盘镜像挂载（`disc_images`）**：在 `umeshu-launch`、`PrefixManager`（Android）与 `umeshu-cli`（桌面）中实现 `disc_images` 消费方案，为需要检测光盘的视觉小说在 prefix 内建立可访问的虚拟光驱目录/盘符映射与注册表驱动器类型声明（绝不修改 `gameDir`）。
 - **屏幕方向控制（`orientation`）**：在 `UmeshuGameActivity` 与 `LiveSettingsPatch` 中消费 `LaunchPlan.presentation.orientation`（`auto` / `landscape` / `portrait`），启动时设置并支持运行期热切换 `requestedOrientation`。
-- **非 Turnip 路径的帧率限制与屏幕刷新率请求**：
-  - 修复 `umeshu-launch` 中 [dxvk.rs](../crates/umeshu-launch/src/graphics/dxvk.rs) 仅在 `use_turnip == true` 时应用 `frame_rate_cap` 的限制：在 Android 系统 Vulkan（`turnip=off`）及 Linux / macOS 桌面端，根据 `frame_rate_cap` 正确写入 `dxvk.conf`（`d3d9.maxFrameRate` / `dxgi.maxFrameRate`）；评估为纯 GDI 通路补齐帧率上限。
-  - 在 Android 呈现层按 `frame_rate_cap` 与面板能力接入 `ANativeWindow_setFrameRate`，验证面板刷新率随目标帧率降低的实际效果。
-- **超分辨率滤镜（`upscaler`）**：保持接口预留，待阶段 2 实测画质与功耗收益后再决定具体引入的滤镜类型（如轻量空间锐化/双边上采样）。
+- **帧率限制与屏幕刷新率请求**：macOS 通过 `dxvk.conf` 中的 `d3d9.maxFrameRate` 和 `dxgi.maxFrameRate` 应用 `frame_rate_cap`。Android 使用系统 Vulkan 时（`turnip=off`）仍需补充相应设置。在 Android 呈现层按目标帧率与面板能力接入 `ANativeWindow_setFrameRate`，实测面板刷新率。
+- **超分辨率滤镜（`upscaler`）**：在相同场景对比 `off`、`fsr1` 和 `anime4k_fast`，按[增量呈现与超分辨率方案](../incremental-present-upscaling-plan.md) 核对局部更新画质和功耗。
 
 **通过依据：**
 - `umeshu-launch` 单元测试覆盖 `disc_images` 规划与非 Turnip / 桌面端 `dxvk.conf` 帧率写入；
@@ -87,20 +86,19 @@ Cargo 工作区包含全部 10 个生产 crate。当前已完成原阶段 0（Bi
 
 ---
 
-### 4. 多窗口边界与桌面端适配
+### 4. 多窗口与 macOS 自包含运行时验收
 
-**现状。** `wineandroid.drv` 当前采用单主窗口切换模型（`primary` 随焦点切换）；桌面端 `umeshu-backend` 已打通探测、规划、准备、启动与 NDJSON 控制，但部分显示配置与平台后端尚未完全落地和验证。
+**窗口与输入。** Android 的 `wineandroid.drv` 随焦点切换主窗口。使用启动器移交主窗口、独立工具栏、保存确认弹窗和双窗口渲染样本，验证 `umeshu_bridge.c` 对焦点和尺寸变化的处理。关闭弹窗后，主窗口应恢复显示并接收触控和键盘事件。macOS 端还需验证 `virtual_desktop` 配置能转换为 Wine 虚拟桌面参数或注册表项。
 
-**待实现项：**
-- **多窗口与复杂弹窗兼容**：收集使用启动器移交主窗口、独立工具栏、保存确认弹窗或双窗口渲染的样本，完善 `umeshu_bridge.c` 对模态弹窗焦点归属、尺寸变化与关闭回退的处理，按需评估小弹窗叠层呈现。
-- **桌面端虚拟桌面配置落地**：在 `umeshu-launch` / `umeshu-cli` 中，当桌面平台显式设置了 `virtual_desktop` 时将其转换为 Wine 虚拟桌面参数或注册表项，避免该配置在桌面端静默失效。
-- **macOS 与 Linux AArch64 平台适配**：
-  - **macOS（Apple Silicon）**：完成基于 Rosetta + x86-64 WoW64 Wine 构建的启动器验证，梳理 32 位视觉小说（GDI / `cnc-ddraw`）与 64 位 Unity（DXVK + MoltenVK 特性匹配）的可用组合与限制。
-  - **Linux AArch64**：在原生 ARM64 发行版上验证 Wine + FEX（WoW64 / ARM64EC）链路并补齐 `umeshu-cli` 对应探测与暂存逻辑。
+**macOS Apple Silicon ARM64。** 在没有预装 Wine 和 Rosetta 的设备上，将 `UMESHU_RUNTIME_DIR` 指向[随包运行时](plugin-integration.md)，通过 `umeshu-backend` 检查组件并启动样本。核对 Wine 与 `wineserver` 均来自包内的原生 ARM64 构建，窗口与音频分别由 `winemac.drv` 和 `winecoreaudio.drv` 提供。
 
-**通过依据：**
-- 启动器拉起子进程、弹窗确认及关闭后，主游戏窗口恢复显示且触控/键盘焦点不丢失；
-- Linux x86-64 与 macOS Apple Silicon 分别用 `umeshu-backend` 跑通 32 位汉化视觉小说与 64 位 Unity D3D11 样本，完成显示、音频、输入、存读档与二次启动，并将宿主系统、Wine/驱动版本和样本结果归档记录。
+| 验收场景 | 通过依据 |
+| --- | --- |
+| 32 位汉化视觉小说 | WoW64 通过 FEX 的 `libwow64fex.dll` 执行 x86 代码，GDI 与 `cnc-ddraw` 样本正确显示文字及菜单。另用 32 位 Direct3D 样本核对 x32 DXVK |
+| 64 位 Unity D3D11 游戏 | ARM64EC 通过 FEX 的 `libarm64ecfex.dll` 执行 x64 代码，ARM64EC DXVK 经内置 MoltenVK 正确显示画面 |
+| Vulkan 增量呈现 | 确认 `VK_LAYER_UMESHU_display` 加载包内的 `libumeshu_display_vk_layer.dylib`。静止时跳过重复帧，局部变化时 2 倍增量超分辨率输出与整帧结果一致，调整窗口大小后首帧完整刷新 |
+
+两款游戏均须完成音频播放、键鼠操作、存读档与再次启动。记录 macOS 版本、芯片型号、运行时组件版本、会话日志与样本结果。
 
 ---
 
@@ -129,12 +127,12 @@ Cargo 工作区包含全部 10 个生产 crate。当前已完成原阶段 0（Bi
 | 少做了哪些工作 | 用 Perfetto 与帧计数比较绘制次数、队列提交次数、CPU 唤醒、GPU 活跃时间以及面板实际刷新率 |
 | 游戏体验是否受影响 | 比较帧间隔中位数与 P95、触摸到首个画面变化的延迟，人工核验语音连续性、动画节奏与热降频 |
 
-优先验证 GDI 脏区、DXVK 帧率限制、屏幕刷新率请求（`ANativeWindow_setFrameRate`）与用户态同步（`umeshu-sync`）。仅在耗能改善超过测量波动、且帧时序与交互满足样本要求时设为默认策略；超分辨率、帧摘要和 ADPF 等进阶项均以实测数据决定是否引入。
+优先验证 GDI 脏区、DXVK 帧率限制、屏幕刷新率请求（`ANativeWindow_setFrameRate`）与用户态同步（`umeshu-sync`）。仅在耗能改善超过测量波动、且帧时序与交互满足样本要求时设为默认策略；分块差分与增量超分辨率处理按同一标准评估，ADPF 另行验证。
 
-## 三端回归与管理器接入
+## Android 与 macOS 回归及管理器接入
 
 面向 LunaBox（Android AAR / Flutter 插件与桌面 `umeshu-backend`）及第三方 Android 管理器（独立插件 APK），每次发布或升级上游组件版本前须执行：
 
 1. `python3 tools/verify.py host` 全部通过（含 `wine_prune.py verify`、全工作区 clippy 与 C ABI / 协议单测）；
-2. Linux x86-64 与 macOS Apple Silicon 使用 `verify.py wine` 及 `umeshu-backend` 回归 32 位视觉小说与 64 位 Unity 样本；
+2. 在 macOS Apple Silicon ARM64 上按第 4 节验证自包含运行时，使用 `umeshu-backend` 完成 x86 和 x64 游戏回归与 Vulkan 呈现检查。
 3. Android 在登记设备清单上完成单包 AAR / 插件 APK 的冷启动解压、导入、启动、实时调参（缩放/帧率/触控/方向）、前后台切换与异常退出恢复回归。

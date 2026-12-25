@@ -10,7 +10,7 @@
 - MUST 提交信息格式：使用 `<操作>(<模块>): 具体信息` 模板（操作如 `feat` / `fix` / `perf` / `refactor` / `ci` / `docs` / `chore` / `test`；多模块用逗号分隔，例如 `fix(launch): ...`、`chore(wine): ...`、`docs(agents): ...`），不要省略操作类型直接写 `模块: ...`。
 - SHOULD 新增依赖前说明理由；与 Android 无关的逻辑（如 `umeshu-profile`）保持可在桌面上测试。
 
-平台目标为 Android、Linux 和 macOS。Android 面向高通骁龙与 Adreno GPU 的 ARM64 设备，按系统与驱动能力选择后端，首批跨品牌验证骁龙 8 Gen 2 和 8 Gen 3。桌面适配按宿主架构分别验证。
+平台目标为 Android 和 macOS。Android 面向高通骁龙与 Adreno GPU 的 ARM64 设备，按系统与驱动能力选择后端，首批跨品牌验证骁龙 8 Gen 2 和 8 Gen 3；macOS 面向 Apple Silicon ARM64 设备，采用 Umeshu 自打包的原生 ARM64 Wine + FEX + MoltenVK + `umeshu-display`（不依赖本机预装 Wine 或 Rosetta）。
 
 ## 开发验证
 

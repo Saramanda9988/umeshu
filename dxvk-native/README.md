@@ -1,7 +1,8 @@
 # Umeshu ARM64 Native DXVK Backend
 
-Implements the in-process x86 PE proxy + ARM64 native DXVK Unix backend design
-described in [dxvk-arm64-native-backend.md](../dxvk-arm64-native-backend.md).
+On Android ARM64, 32-bit Windows games use an in-process x86 PE proxy to call
+the native ARM64 DXVK Unix backend through Wine’s WoW64 bridge. See the
+[runtime design](../docs/design.md) for the Android graphics architecture.
 
 ## Architecture
 
@@ -39,7 +40,7 @@ ARM64 Vulkan (libumeshu_vk_loader.so / Turnip / system Vulkan)
 make -C dxvk-native host-test
 ```
 
-## Cross-Compilation (Android ARM64 / Linux AArch64 + x86 PE)
+## Cross-Compilation (Android ARM64 + x86 PE)
 
 ```sh
 python3 tools/build_android.py dxvk-native --out-dir target/dxvk-native-dist
