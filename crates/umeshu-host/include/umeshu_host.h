@@ -43,6 +43,67 @@ int32_t umeshu_host_session_handle_ack(UmeshuHostSession *session, const struct 
 /* 返回最近交付的代号，空句柄或未交付时返回 0。 */
 uint32_t umeshu_host_session_current_generation(const UmeshuHostSession *session);
 
+#define UMESHU_DAMAGE_TILE_SIZE 8u
+#define UMESHU_UPSCALER_OFF 0u
+#define UMESHU_UPSCALER_FSR1 1u
+#define UMESHU_UPSCALER_ANIME4K_FAST 2u
+#define UMESHU_DAMAGE_ACTION_SKIP 0u
+#define UMESHU_DAMAGE_ACTION_INCREMENTAL 1u
+#define UMESHU_DAMAGE_ACTION_FULL_FRAME 2u
+
+typedef struct UmeshuDamageTracker UmeshuDamageTracker;
+
+struct umeshu_pixel_rect {
+    uint32_t x;
+    uint32_t y;
+    uint32_t width;
+    uint32_t height;
+};
+
+struct umeshu_damage_decision {
+    uint32_t action;
+    uint32_t output_slot; /* 跳帧时保留下一次提交的编号。 */
+    uint32_t scale_factor;
+    uint32_t expand_radius_tiles;
+    uint32_t dirty_tiles;
+    uint32_t total_tiles;
+    struct umeshu_pixel_rect input_damage;
+    struct umeshu_pixel_rect expanded_input_damage;
+    struct umeshu_pixel_rect output_copy_rect;   /* 包含当前槽位需补拷的历史变化。 */
+    struct umeshu_pixel_rect output_damage_rect; /* 提交给合成器的变化区域。 */
+};
+
+struct umeshu_damage_stats {
+    uint64_t deduplicated_frames;
+    uint64_t incremental_frames;
+    uint64_t full_frames;
+    uint32_t last_dirty_tiles;
+    uint32_t last_total_tiles;
+};
+
+/* 调用方负责同步访问，输出缓冲须独立且对齐。槽位数限制在 2 到 8 之间。
+ * 本组 int32_t 函数成功返回 1，参数无效时返回 0。dedup_enabled 非零表示跳过静止帧。 */
+UmeshuDamageTracker *umeshu_host_damage_tracker_new(uint32_t slot_count);
+/* 允许传入空指针。 */
+void umeshu_host_damage_tracker_free(UmeshuDamageTracker *tracker);
+/* 首次规划前须配置非零内容尺寸。尺寸或滤镜变化时，下一帧完整重算。 */
+int32_t umeshu_host_damage_tracker_reconfigure(UmeshuDamageTracker *tracker, uint32_t content_w,
+                                               uint32_t content_h, uint32_t upscaler_mode,
+                                               int32_t dedup_enabled);
+int32_t umeshu_host_damage_tracker_set_upscaler(UmeshuDamageTracker *tracker, uint32_t upscaler_mode);
+int32_t umeshu_host_damage_tracker_set_dedup(UmeshuDamageTracker *tracker, int32_t dedup_enabled);
+/* 表面重建、视口变化或提交失败后调用。 */
+int32_t umeshu_host_damage_tracker_invalidate(UmeshuDamageTracker *tracker);
+/* 配置前返回 0。 */
+int32_t umeshu_host_damage_tracker_output_size(const UmeshuDamageTracker *tracker, uint32_t *out_w,
+                                               uint32_t *out_h);
+/* 分块坐标含首尾，零脏块时忽略坐标。配置前返回 0。跳帧时返回 1，action 为 SKIP。 */
+int32_t umeshu_host_damage_tracker_plan_frame(UmeshuDamageTracker *tracker, uint32_t dirty_tiles,
+                                              uint32_t min_tx, uint32_t min_ty, uint32_t max_tx,
+                                              uint32_t max_ty, struct umeshu_damage_decision *out_decision);
+int32_t umeshu_host_damage_tracker_get_stats(const UmeshuDamageTracker *tracker,
+                                             struct umeshu_damage_stats *out_stats);
+
 /* 扫描以 NUL 结尾的 UTF-8 路径。成功返回 0 并写出 GameFacts v1 UTF-8 JSON，
  * 由 umeshu_host_free_string 释放。失败时输出置空。
  * -1 表示参数无效，-2 表示未找到主程序，-3 表示 I/O 或其他错误。 */
