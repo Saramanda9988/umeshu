@@ -22,7 +22,8 @@ int32_t umeshu_host_session_set_content_size(UmeshuHostSession *session, uint32_
 /* 成功写出 [x, y, 宽, 高] 时返回 1，否则返回 0。 */
 int32_t umeshu_host_session_set_view_size(UmeshuHostSession *session, uint32_t view_w,
                                           uint32_t view_h, int32_t *out_rect4);
-/* 更新缩放模式（0=Fit, 1=Integer, 2=Stretch）。
+/* 更新缩放模式（0=Fit, 1=Integer, 2=Stretch, 3=Fill）。
+ * Fill 等比居中铺满视图。目标矩形的 x 或 y 可为负数，由视图裁剪超出部分。
  * 返回值：1 表示已更新模式并向非空 out_rect4 写出有效视口 [x, y, 宽, 高]；
  * 0 表示模式已更新但未写出矩形（out_rect4 为 NULL 或视图/内容尺寸尚未就绪）；
  * -1 表示 session 为空或 mode 无效。 */

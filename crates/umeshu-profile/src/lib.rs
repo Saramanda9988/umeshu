@@ -526,6 +526,26 @@ mod tests {
     }
 
     #[test]
+    fn scaling_modes_roundtrip_in_settings() {
+        assert_eq!(GameSettings::default().scaling, ScalingMode::Fit);
+        for (wire, mode) in [
+            ("fit", ScalingMode::Fit),
+            ("integer", ScalingMode::Integer),
+            ("stretch", ScalingMode::Stretch),
+            ("fill", ScalingMode::Fill),
+        ] {
+            let settings: GameSettings = serde_json::from_value(serde_json::json!({
+                "scaling": wire, "windows_version": "win7"
+            }))
+            .unwrap();
+            assert_eq!(settings.scaling, mode);
+            let encoded = serde_json::to_value(settings).unwrap();
+            assert_eq!(encoded["scaling"], wire);
+            assert_eq!(encoded["windows_version"], "win7");
+        }
+    }
+
+    #[test]
     fn settings_default_and_empty_json_roundtrip() {
         let empty: GameSettings = serde_json::from_str("{}").unwrap();
         assert_eq!(empty, GameSettings::default());

@@ -142,6 +142,9 @@ pub enum ScalingMode {
     Integer,
     /// 拉伸铺满整个视图。
     Stretch,
+    /// 保持纵横比并居中铺满视图，裁剪超出视图的部分。
+    #[serde(rename = "fill")]
+    Fill,
 }
 
 /// 后处理超分辨率滤镜模式。

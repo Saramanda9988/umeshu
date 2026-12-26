@@ -13,6 +13,8 @@ pub enum ScalingMode {
     Integer = 1,
     /// 拉伸铺满整个视图，不保持纵横比。
     Stretch = 2,
+    /// 保持纵横比并居中铺满视图，裁剪超出视图的部分。
+    Fill = 3,
 }
 
 impl ScalingMode {
@@ -23,7 +25,26 @@ impl ScalingMode {
             0 => Some(Self::Fit),
             1 => Some(Self::Integer),
             2 => Some(Self::Stretch),
+            3 => Some(Self::Fill),
             _ => None,
+        }
+    }
+
+    /// 返回 C ABI 使用的缩放模式值。
+    #[must_use]
+    pub const fn to_raw(self) -> u32 {
+        self as u32
+    }
+}
+
+impl From<umeshu_profile::ScalingMode> for ScalingMode {
+    fn from(mode: umeshu_profile::ScalingMode) -> Self {
+        use umeshu_profile::ScalingMode as ProfileMode;
+        match mode {
+            ProfileMode::Fit => Self::Fit,
+            ProfileMode::Integer => Self::Integer,
+            ProfileMode::Stretch => Self::Stretch,
+            ProfileMode::Fill => Self::Fill,
         }
     }
 }
@@ -68,6 +89,7 @@ pub struct Rect {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Letterbox {
     content: Size,
+    view: Size,
     dst: Rect,
     scale_x: f64,
     scale_y: f64,
@@ -77,27 +99,7 @@ impl Letterbox {
     /// 计算内容在视图中的等比适配；任一尺寸为空时返回 `None`。
     #[must_use]
     pub fn fit(content: Size, view: Size) -> Option<Self> {
-        if content.is_empty() || view.is_empty() {
-            return None;
-        }
-        let scale = f64::min(
-            f64::from(view.width) / f64::from(content.width),
-            f64::from(view.height) / f64::from(content.height),
-        );
-        let width = ((f64::from(content.width) * scale).round() as u32).clamp(1, view.width);
-        let height = ((f64::from(content.height) * scale).round() as u32).clamp(1, view.height);
-        let dst = Rect {
-            x: ((view.width - width) / 2) as i32,
-            y: ((view.height - height) / 2) as i32,
-            width,
-            height,
-        };
-        Some(Self {
-            content,
-            dst,
-            scale_x: scale,
-            scale_y: scale,
-        })
+        Self::layout(content, view, ScalingMode::Fit)
     }
 
     /// 按指定缩放模式计算内容在视图中的布局；任一尺寸为空时返回 `None`。
@@ -106,41 +108,37 @@ impl Letterbox {
         if content.is_empty() || view.is_empty() {
             return None;
         }
-        match mode {
-            ScalingMode::Fit => Self::fit(content, view),
+        let sx = f64::from(view.width) / f64::from(content.width);
+        let sy = f64::from(view.height) / f64::from(content.height);
+        let fit = sx.min(sy);
+        let (scale_x, scale_y) = match mode {
+            ScalingMode::Fit => (fit, fit),
             ScalingMode::Integer => {
-                let factor = (view.width / content.width).min(view.height / content.height);
-                if factor == 0 {
-                    return Self::fit(content, view);
-                }
-                let width = content.width * factor;
-                let height = content.height * factor;
-                let dst = Rect {
-                    x: ((view.width - width) / 2) as i32,
-                    y: ((view.height - height) / 2) as i32,
-                    width,
-                    height,
-                };
-                let scale = f64::from(factor);
-                Some(Self {
-                    content,
-                    dst,
-                    scale_x: scale,
-                    scale_y: scale,
-                })
+                let scale = if fit < 1.0 { fit } else { fit.floor() };
+                (scale, scale)
             }
-            ScalingMode::Stretch => Some(Self {
-                content,
-                dst: Rect {
-                    x: 0,
-                    y: 0,
-                    width: view.width,
-                    height: view.height,
-                },
-                scale_x: f64::from(view.width) / f64::from(content.width),
-                scale_y: f64::from(view.height) / f64::from(content.height),
-            }),
-        }
+            ScalingMode::Stretch => (sx, sy),
+            ScalingMode::Fill => (sx.max(sy), sx.max(sy)),
+        };
+
+        // 使用有符号差值，奇数像素的裁剪量在左侧或上侧多分配一个像素。
+        let centered =
+            |extent: u32, scaled: u32| (i64::from(extent) - i64::from(scaled)).div_euclid(2) as i32;
+        let width = ((f64::from(content.width) * scale_x).round() as u32).max(1);
+        let height = ((f64::from(content.height) * scale_y).round() as u32).max(1);
+        let dst = Rect {
+            x: centered(view.width, width),
+            y: centered(view.height, height),
+            width,
+            height,
+        };
+        Some(Self {
+            content,
+            view,
+            dst,
+            scale_x,
+            scale_y,
+        })
     }
 
     /// 内容在视图中的目标矩形。
@@ -177,11 +175,36 @@ impl Letterbox {
         self.scale_y
     }
 
-    /// 视图坐标逆映射到内容坐标；落在黑边上的点钳制到最近的内容边缘。
+    /// 视图坐标逆映射到内容坐标，黑边和视图外的触点钳制到可见内容边缘。
     #[must_use]
     pub fn view_to_content(&self, x: f32, y: f32) -> (i32, i32) {
-        let cx = (f64::from(x) - f64::from(self.dst.x)) / self.scale_x;
-        let cy = (f64::from(y) - f64::from(self.dst.y)) / self.scale_y;
+        // 裁剪轴按渲染矩形的实际像素尺寸逆映射，避免缩小时舍入误差被放大。
+        let map_axis =
+            |point: f32, extent: u32, origin: i32, rendered: u32, content: u32, scale: f64| {
+                if rendered > extent {
+                    let visible = point.clamp(0.0, (extent as f32).next_down());
+                    (f64::from(visible) - f64::from(origin)) * f64::from(content)
+                        / f64::from(rendered)
+                } else {
+                    (f64::from(point) - f64::from(origin)) / scale
+                }
+            };
+        let cx = map_axis(
+            x,
+            self.view.width,
+            self.dst.x,
+            self.dst.width,
+            self.content.width,
+            self.scale_x,
+        );
+        let cy = map_axis(
+            y,
+            self.view.height,
+            self.dst.y,
+            self.dst.height,
+            self.content.height,
+            self.scale_y,
+        );
         let max_x = f64::from(self.content.width - 1);
         let max_y = f64::from(self.content.height - 1);
         (
@@ -198,10 +221,18 @@ mod tests {
     #[test]
     fn scaling_mode_roundtrips_raw_values() {
         assert_eq!(ScalingMode::default(), ScalingMode::Fit);
-        assert_eq!(ScalingMode::from_raw(0), Some(ScalingMode::Fit));
-        assert_eq!(ScalingMode::from_raw(1), Some(ScalingMode::Integer));
-        assert_eq!(ScalingMode::from_raw(2), Some(ScalingMode::Stretch));
-        assert_eq!(ScalingMode::from_raw(3), None);
+        use umeshu_profile::ScalingMode as ProfileMode;
+        for (raw, mode, profile) in [
+            (0, ScalingMode::Fit, ProfileMode::Fit),
+            (1, ScalingMode::Integer, ProfileMode::Integer),
+            (2, ScalingMode::Stretch, ProfileMode::Stretch),
+            (3, ScalingMode::Fill, ProfileMode::Fill),
+        ] {
+            assert_eq!(ScalingMode::from_raw(raw), Some(mode));
+            assert_eq!(mode.to_raw(), raw);
+            assert_eq!(ScalingMode::from(profile), mode);
+        }
+        assert_eq!(ScalingMode::from_raw(4), None);
         assert_eq!(ScalingMode::from_raw(u32::MAX), None);
     }
 
@@ -234,7 +265,12 @@ mod tests {
         assert_eq!((dst.width, dst.height), (1080, 608));
         assert_eq!(dst.y, (2400 - 608) / 2);
         assert!(Letterbox::fit(Size::new(0, 720), Size::new(1080, 2400)).is_none());
-        for mode in [ScalingMode::Fit, ScalingMode::Integer, ScalingMode::Stretch] {
+        for mode in [
+            ScalingMode::Fit,
+            ScalingMode::Integer,
+            ScalingMode::Stretch,
+            ScalingMode::Fill,
+        ] {
             assert!(Letterbox::layout(Size::new(0, 720), Size::new(1080, 2400), mode).is_none());
             assert!(Letterbox::layout(Size::new(1280, 720), Size::new(1080, 0), mode).is_none());
         }
@@ -288,6 +324,86 @@ mod tests {
                 Letterbox::fit(content, view)
             );
         }
+    }
+
+    #[test]
+    fn fill_crops_4_3_to_20_9() {
+        let lb = Letterbox::layout(
+            Size::new(800, 600),
+            Size::new(2400, 1080),
+            ScalingMode::Fill,
+        )
+        .unwrap();
+        assert_eq!(lb.scale_x(), 3.0);
+        assert_eq!(lb.scale_y(), 3.0);
+        assert_eq!(
+            lb.dst_rect(),
+            Rect {
+                x: 0,
+                y: -360,
+                width: 2400,
+                height: 1800,
+            }
+        );
+        for (vx, cx) in [(0.0, 0), (1200.0, 400), (2399.0, 799)] {
+            for (vy, cy) in [(0.0, 120), (540.0, 300), (1079.0, 479)] {
+                assert_eq!(lb.view_to_content(vx, vy), (cx, cy));
+            }
+        }
+        assert_eq!(lb.view_to_content(-1.0, -300.0), (0, 120));
+        assert_eq!(lb.view_to_content(2400.0, 1080.0), (799, 479));
+    }
+
+    #[test]
+    fn fill_crops_widescreen_to_portrait_with_odd_excess_width() {
+        let lb = Letterbox::layout(
+            Size::new(1280, 720),
+            Size::new(1080, 2400),
+            ScalingMode::Fill,
+        )
+        .unwrap();
+        assert_eq!(lb.scale_x(), 2400.0 / 720.0);
+        assert_eq!(lb.scale_y(), lb.scale_x());
+        assert_eq!(
+            lb.dst_rect(),
+            Rect {
+                x: -1594,
+                y: 0,
+                width: 4267,
+                height: 2400,
+            }
+        );
+        for (vx, cx) in [(0.0, 478), (540.0, 640), (1079.0, 801)] {
+            for (vy, cy) in [(0.0, 0), (1200.0, 360), (2399.0, 719)] {
+                assert_eq!(lb.view_to_content(vx, vy), (cx, cy));
+            }
+        }
+        assert_eq!(lb.view_to_content(-100.0, 0.0), (478, 0));
+        assert_eq!(lb.view_to_content(1180.0, 2400.0), (802, 719));
+    }
+
+    #[test]
+    fn fill_downscales_and_preserves_fractional_touches() {
+        let content = Size::new(1600, 900);
+        let view = Size::new(400, 225);
+        assert_eq!(
+            Letterbox::layout(content, view, ScalingMode::Fill),
+            Letterbox::fit(content, view)
+        );
+        let lb = Letterbox::layout(content, Size::new(200, 225), ScalingMode::Fill).unwrap();
+        assert_eq!(lb.scale(), 0.25);
+        assert_eq!(lb.view_to_content(0.0, 0.0), (400, 0));
+        assert_eq!(lb.view_to_content(199.75, 224.75), (1199, 899));
+        assert_eq!(lb.view_to_content(200.0, 225.0), (1199, 899));
+
+        let lb = Letterbox::layout(
+            Size::new(1920, 1080),
+            Size::new(100, 100),
+            ScalingMode::Fill,
+        )
+        .unwrap();
+        assert_eq!(lb.dst_rect().width, 178);
+        assert_eq!(lb.view_to_content(50.0, 50.0), (960, 540));
     }
 
     #[test]

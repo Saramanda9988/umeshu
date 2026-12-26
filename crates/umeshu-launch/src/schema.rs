@@ -239,10 +239,11 @@ pub fn settings_schema() -> SettingsSchema {
                     opt("fit", "Fit (Aspect Ratio)"),
                     opt("integer", "Integer Scale"),
                     opt("stretch", "Stretch"),
+                    opt("fill", "Fill (Center Crop)"),
                 ],
                 default_value: json!("fit"),
                 requires_restart: false,
-                description: "Host viewport scaling policy.".to_string(),
+                description: "Fill preserves the aspect ratio and crops the centered image to cover the viewport.".to_string(),
             },
             SettingFieldSchema {
                 key: "upscaler".to_string(),

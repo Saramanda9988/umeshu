@@ -1961,6 +1961,37 @@ mod tests {
     }
 
     #[test]
+    fn schema_scaling_options_work_in_settings_and_overrides() {
+        let schema = settings_schema();
+        let field = schema.fields.iter().find(|f| f.key == "scaling").unwrap();
+        assert!(!field.requires_restart);
+        assert_eq!(field.default_value, "fit");
+        let modes: Vec<_> = field.options.iter().map(|o| o.value.as_str()).collect();
+        assert_eq!(modes, ["fit", "integer", "stretch", "fill"]);
+
+        let facts = base_facts(
+            EngineKind::GenericWindows,
+            ExecutableArch::X86,
+            GraphicsPath::DxvkVulkan,
+        );
+        let caps = android_caps();
+        let base = plan(&facts, &GameSettings::default(), &caps).unwrap();
+        for mode in modes {
+            let json = serde_json::json!({ "scaling": mode });
+            let settings: GameSettings = serde_json::from_value(json.clone()).unwrap();
+            let overrides: LaunchOverrides = serde_json::from_value(json).unwrap();
+            let planned = plan(&facts, &settings, &caps).unwrap();
+            let merged = apply_overrides(base.clone(), &overrides).unwrap();
+            assert_eq!(planned.presentation.scaling, settings.scaling);
+            assert_eq!(merged.presentation.scaling, settings.scaling);
+            assert_eq!(
+                serde_json::to_value(merged.presentation).unwrap()["scaling"],
+                mode
+            );
+        }
+    }
+
+    #[test]
     fn schema_lists_live_upscaler_options() {
         let schema = settings_schema();
         let field = schema.fields.iter().find(|f| f.key == "upscaler").unwrap();

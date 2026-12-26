@@ -662,6 +662,35 @@ mod tests {
     }
 
     #[test]
+    fn fill_maps_every_visible_pixel_across_resize_and_mode_changes() {
+        let mut session = HostSession::new(Size::new(80, 60));
+        assert_eq!(session.set_scaling_mode(ScalingMode::Fill), None);
+        assert_eq!(session.map_touch(0.0, 0.0), None);
+        for (view, offset) in [
+            (Size::new(240, 108), (0, 36)),
+            (Size::new(108, 180), (66, 0)),
+        ] {
+            let rect = session.set_view_size(view).unwrap();
+            assert_eq!((rect.x, rect.y), (-offset.0, -offset.1));
+            for y in 0..view.height {
+                for x in 0..view.width {
+                    let (cx, cy, _) = session.map_touch(x as f32, y as f32).unwrap();
+                    assert_eq!(
+                        (cx, cy),
+                        ((x as i32 + offset.0) / 3, (y as i32 + offset.1) / 3)
+                    );
+                }
+            }
+        }
+        assert_eq!(session.scaling_mode(), ScalingMode::Fill);
+        assert_eq!(session.map_touch(f32::NAN, 0.0), None);
+        session.set_content_size(Size::new(320, 180));
+        assert_eq!(session.map_touch(0.0, 0.0), Some((106, 0, 1)));
+        session.set_scaling_mode(ScalingMode::Fit);
+        assert_eq!(session.map_touch(0.0, 0.0), Some((0, 0, 0)));
+    }
+
+    #[test]
     fn live_scaling_mode_switching_updates_rect_and_touch_mapping() {
         let mut session = HostSession::new(Size::new(640, 480));
         assert_eq!(session.scaling_mode(), ScalingMode::Fit);

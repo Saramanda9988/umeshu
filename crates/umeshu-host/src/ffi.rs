@@ -98,7 +98,8 @@ pub unsafe extern "C" fn umeshu_host_session_set_view_size(
     1
 }
 
-/// 更新视口缩放模式（`0 = Fit`、`1 = Integer`、`2 = Stretch`）。
+/// 更新视口缩放模式（`0 = Fit`、`1 = Integer`、`2 = Stretch`、`3 = Fill`）。
+/// Fill 模式的目标矩形可包含负坐标。
 ///
 /// 返回值：
 /// - `1`：模式已更新且向非空 `out_rect4` 写出有效目标矩形 `[x, y, 宽, 高]`；
@@ -1663,7 +1664,7 @@ mod tests {
                 -1
             );
             assert_eq!(
-                umeshu_host_session_set_scaling_mode(session, 3, rect.as_mut_ptr()),
+                umeshu_host_session_set_scaling_mode(session, 4, rect.as_mut_ptr()),
                 -1
             );
             assert_eq!(
@@ -1693,6 +1694,18 @@ mod tests {
                 1
             );
             assert_eq!((x, y, tile), (160, 120, 5));
+
+            // Fill
+            assert_eq!(
+                umeshu_host_session_set_scaling_mode(session, 3, rect.as_mut_ptr()),
+                1
+            );
+            assert_eq!(rect, [0, -360, 2400, 1800]);
+            assert_eq!(
+                umeshu_host_session_map_touch(session, 0.0, 0.0, &mut x, &mut y, &mut tile),
+                1
+            );
+            assert_eq!((x, y, tile), (0, 96, 0));
 
             // Fit
             assert_eq!(
