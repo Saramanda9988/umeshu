@@ -119,6 +119,16 @@ struct HostVulkanPresenter::Impl {
     bool ubwc_supported_ = false, dedup = true, video_hint = false, single_pass = false;
     bool staging_active = false, inputs_pinned = false;
     uint32_t gpu_slot = 0;
+    static constexpr uint32_t kChangedThreshold = 8;
+    static constexpr uint32_t kReprobeInterval = 30;
+    uint32_t consecutive_changed_frames = 0;
+    uint32_t passthrough_frames = 0;
+    void reset_adaptive_dedup() {
+        consecutive_changed_frames = 0;
+        passthrough_frames = 0;
+    }
+    bool should_passthrough(uint32_t width, uint32_t height);
+    void record_frame_outcome(PresentAction action);
     VkResult allocation_result = VK_SUCCESS;
     VkImage planned_dst{};
     // VkDisplayCore accepts a device dispatch resolver. Scope these two Android
@@ -341,6 +351,7 @@ VkResult HostVulkanPresenter::Impl::reclaim() {
         // Only fully imported inputs are cache entries. Never destroy an image
         // partway through its own import or a pending compositor output slot.
         for (auto &input : inputs) if (input.ahb) destroy(input);
+        reset_adaptive_dedup();
         core.invalidate();
     }
     return VK_SUCCESS;
@@ -569,6 +580,7 @@ void HostVulkanPresenter::Impl::configure(uint32_t w, uint32_t h) {
         check(vk.QueueWaitIdle(queue), "wait before reconfiguration");
     bool resized = false, rebuilt = false;
     check_allocation(core.configure(w, h, &resized, &rebuilt), "configure Vulkan display core");
+    if (resized || rebuilt) reset_adaptive_dedup();
     if (rebuilt && video_hint) core.set_video_hint(true);
     if (resized) free_inputs();
     if (rebuilt) {
@@ -706,6 +718,39 @@ PresentOutcome HostVulkanPresenter::Impl::publish(VkCommandBuffer cmd, Output &o
     result.output_w = core.out_width();
     result.output_h = core.out_height();
     return result;
+}
+
+bool HostVulkanPresenter::Impl::should_passthrough(uint32_t width, uint32_t height) {
+    if (core.upscaler_mode() != UMESHU_DISPLAY_UPSCALER_OFF || core.damage_overlay()) {
+        return false;
+    }
+    if (!dedup || video_hint) {
+        if (core.has_retained_input()) core.invalidate(true);
+        return true;
+    }
+    if (consecutive_changed_frames < kChangedThreshold ||
+        core.width() != width || core.height() != height) {
+        return false;
+    }
+    // Discard stale retained input so mid-passthrough upscaler toggles cannot
+    // reprocess an outdated frame, then periodically re-probe for static scenes.
+    if (core.has_retained_input()) core.invalidate(true);
+    if (++passthrough_frames >= kReprobeInterval) {
+        reset_adaptive_dedup();
+        core.invalidate(false);
+    }
+    return true;
+}
+
+void HostVulkanPresenter::Impl::record_frame_outcome(PresentAction action) {
+    if (core.upscaler_mode() != UMESHU_DISPLAY_UPSCALER_OFF || core.damage_overlay()) {
+        return;
+    }
+    if (action == PresentAction::Skip) {
+        reset_adaptive_dedup();
+    } else if (action == PresentAction::PresentOriginal || action == PresentAction::PresentOutputAhb) {
+        ++consecutive_changed_frames;
+    }
 }
 
 PresentOutcome HostVulkanPresenter::Impl::frame(Image *current, int fd) {
@@ -860,20 +905,32 @@ umeshu_display_stats HostVulkanPresenter::stats() const {
 }
 
 void HostVulkanPresenter::invalidate(bool discard_input) {
-    if (impl_) impl_->core.invalidate(discard_input);
+    if (impl_) {
+        impl_->reset_adaptive_dedup();
+        impl_->core.invalidate(discard_input);
+    }
 }
 
 void HostVulkanPresenter::set_upscaler_mode(uint32_t mode) {
-    if (impl_) impl_->core.set_upscaler_mode(mode);
+    if (impl_) {
+        const auto before = impl_->core.upscaler_mode();
+        impl_->core.set_upscaler_mode(mode);
+        if (impl_->core.upscaler_mode() != before) impl_->reset_adaptive_dedup();
+    }
 }
 
 void HostVulkanPresenter::set_damage_overlay(bool enabled) {
-    if (impl_) impl_->core.set_damage_overlay(enabled);
+    if (impl_) {
+        const auto before = impl_->core.damage_overlay();
+        impl_->core.set_damage_overlay(enabled);
+        if (impl_->core.damage_overlay() != before) impl_->reset_adaptive_dedup();
+    }
 }
 
 void HostVulkanPresenter::set_dedup_enabled(bool enabled) {
     if (impl_ && impl_->dedup != enabled) {
         impl_->dedup = enabled;
+        impl_->reset_adaptive_dedup();
         impl_->core.set_dedup_enabled(enabled);
         impl_->core.invalidate();
     }
@@ -896,6 +953,7 @@ AHardwareBuffer *HostVulkanPresenter::allocate_popup(const AHardwareBuffer_Desc 
 void HostVulkanPresenter::set_video_hint(bool active) {
     if (impl_ && impl_->video_hint != active) {
         impl_->video_hint = active;
+        impl_->reset_adaptive_dedup();
         impl_->core.set_video_hint(active);
     }
 }
@@ -903,12 +961,14 @@ void HostVulkanPresenter::set_video_hint(bool active) {
 PresentOutcome HostVulkanPresenter::process_frame(uint32_t slot_index, uint32_t generation,
         AHardwareBuffer *ahb, uint32_t width, uint32_t height, int acquire_fence_fd) {
     if (!available_) return {};
+    if (impl_->should_passthrough(width, height)) return {};
     try {
         Impl::Scope scope(impl_.get());
         impl_->configure(width, height);
         auto &input = impl_->import_input(slot_index, generation, ahb);
         auto result = impl_->frame(&input, acquire_fence_fd);
         if (acquire_fence_fd >= 0) close(acquire_fence_fd);
+        impl_->record_frame_outcome(result.action);
         return result;
     } catch (const std::exception &error) {
         fail(error);
