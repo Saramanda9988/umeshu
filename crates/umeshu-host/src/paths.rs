@@ -130,6 +130,64 @@ pub fn resolve_target_in_prefix(prefix: &Path, value: &str) -> io::Result<PathBu
     Ok(path)
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn rename_noreplace(temp: &Path, target: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    const RENAME_NOREPLACE: libc::c_uint = 1;
+    let src = CString::new(temp.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in temp path"))?;
+    let dst = CString::new(target.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in target path"))?;
+    // SAFETY: `src` and `dst` are valid NUL-terminated C strings alive for the duration of the syscall.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            src.as_ptr(),
+            libc::AT_FDCWD,
+            dst.as_ptr(),
+            RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+fn publish_if_absent(temp: &Path, target: &Path) -> io::Result<()> {
+    // Android SELinux untrusted_app policy forbids link(2) on app_data_file
+    // with EACCES; use renameat2(RENAME_NOREPLACE) on Linux/Android instead.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    match rename_noreplace(temp, target) {
+        Ok(()) => return Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            if fs::symlink_metadata(target)?.is_file() {
+                return fs::remove_file(temp);
+            }
+            return Err(err);
+        }
+        Err(err)
+            if matches!(
+                err.raw_os_error(),
+                Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
+            ) => {}
+        Err(err) => return Err(err),
+    }
+
+    match fs::hard_link(temp, target) {
+        Ok(()) => {}
+        Err(err)
+            if err.kind() == io::ErrorKind::AlreadyExists
+                && fs::symlink_metadata(target)?.is_file() => {}
+        Err(err) => return Err(err),
+    }
+    fs::remove_file(temp)
+}
+
 fn replace_atomic(
     target: &Path,
     source_link: Option<&Path>,
@@ -164,16 +222,10 @@ fn replace_atomic(
         };
         let result = file.as_mut().map_or(Ok(()), write).and_then(|()| {
             if replace {
-                return fs::rename(&temp, target);
+                fs::rename(&temp, target)
+            } else {
+                publish_if_absent(&temp, target)
             }
-            match fs::hard_link(&temp, target) {
-                Ok(()) => {}
-                Err(err)
-                    if err.kind() == io::ErrorKind::AlreadyExists
-                        && fs::symlink_metadata(target)?.is_file() => {}
-                Err(err) => return Err(err),
-            }
-            fs::remove_file(&temp)
         });
         if result.is_err() {
             let _ = fs::remove_file(&temp);
@@ -581,5 +633,28 @@ mod tests {
 
         // Deleting a nonexistent path is a no-op.
         delete_tree(&tmp.path().join("nonexistent")).unwrap();
+    }
+
+    #[test]
+    fn write_atomic_if_absent_preserves_file_and_rejects_symlink_or_dir() {
+        let tmp = TempDir::new("if-absent");
+        let file = tmp.path().join("gm.dls");
+        write_atomic_if_absent(&file, b"first").unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"first");
+
+        let inode = file.metadata().unwrap().ino();
+        write_atomic_if_absent(&file, b"second").unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"first");
+        assert_eq!(file.metadata().unwrap().ino(), inode);
+
+        let dir = tmp.path().join("dir");
+        fs::create_dir(&dir).unwrap();
+        let err = write_atomic_if_absent(&dir, b"nope").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+
+        let link = tmp.path().join("link");
+        symlink(tmp.path().join("missing"), &link).unwrap();
+        let err = write_atomic_if_absent(&link, b"nope").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
     }
 }
