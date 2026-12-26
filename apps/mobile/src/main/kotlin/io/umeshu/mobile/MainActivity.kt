@@ -772,6 +772,7 @@ class MainActivity : Activity() {
                     "Fit" to ScalingMode.FIT,
                     "Integer" to ScalingMode.INTEGER,
                     "Stretch" to ScalingMode.STRETCH,
+                    "Fill" to ScalingMode.FILL,
                 )
                 pickOption("Scaling", options, s.scaling) { value ->
                     saveGameSettings(entry, s.copy(scaling = value)) { showGameSettings(it) }
@@ -1122,6 +1123,7 @@ class MainActivity : Activity() {
         ScalingMode.FIT -> "Fit"
         ScalingMode.INTEGER -> "Integer"
         ScalingMode.STRETCH -> "Stretch"
+        ScalingMode.FILL -> "Fill"
     }
 
     private fun formatTouchMode(mode: TouchMode): String = when (mode) {
