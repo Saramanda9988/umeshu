@@ -33,8 +33,8 @@ struct DxvkUmeshuWsiCallbacks {
 };
 
 /*
- * Native dxvk-native ABI structs where WCHAR == wchar_t (4 bytes on Unix) and
- * SIZE_T / HWND / HMONITOR are 64-bit native widths.
+ * In crates/umeshu-dxvk/unix, the native DXVK ABI uses 4-byte wchar_t
+ * for WCHAR and 64-bit values for SIZE_T, HWND and HMONITOR.
  */
 struct DxvkNativeAdapterDesc {
     wchar_t Description[128];
@@ -69,7 +69,7 @@ struct DxvkNativeOutputDesc {
     HMONITOR Monitor;
 };
 
-/* C-compatible vtable wrappers for native dxvk-native objects that use wchar_t */
+/* C-compatible vtable wrappers for native DXVK objects that use wchar_t */
 struct NativeAdapterVtbl {
     HRESULT (*QueryInterface)(void*, const GUID*, void**);
     ULONG   (*AddRef)(void*);

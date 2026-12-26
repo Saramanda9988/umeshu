@@ -1,9 +1,9 @@
 /*
  * dxvk_probe_d3d11.c — Standalone x86/x64 Windows PE probe for comparing
- * standard x86 DXVK vs Umeshu's ARM64 native DXVK backend.
+ * standard x86 DXVK with the native ARM64 Direct3D 11 backend in
+ * crates/umeshu-dxvk/unix/.
  *
- * Implements the Stage 1 + Stage 2 verification scenario from
- * dxvk-arm64-native-backend.md and outputs deterministic JSON covering:
+ * Outputs deterministic JSON covering:
  *   1. DLL load results (dxgi.dll, d3d11.dll, optional dxvk_native.dll)
  *   2. API HRESULTs
  *   3. Adapter, device, feature level, and swapchain creation results
@@ -20,7 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../../dxvk-native/include/umeshu_dxvk_d3d11_defs.h"
+#include "../../crates/umeshu-dxvk/include/umeshu_dxvk_d3d11_defs.h"
 
 typedef struct ProbeVertex {
     float x, y, z, w;

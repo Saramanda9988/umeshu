@@ -1,6 +1,7 @@
 /*
  * dxvk_probe_d3d10.c — Standalone x86/x64 Windows PE probe for comparing
- * standard x86 DXVK vs Umeshu's ARM64 native DXVK backend (Stage 4: D3D10).
+ * standard x86 DXVK with the native ARM64 Direct3D 10 backend in
+ * crates/umeshu-dxvk/unix/.
  *
  * Outputs deterministic JSON covering:
  *   1. DLL load results (dxgi.dll, d3d10core.dll, d3d10.dll, optional dxvk_native.dll)
@@ -19,7 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../../dxvk-native/include/umeshu_dxvk_d3d10_defs.h"
+#include "../../crates/umeshu-dxvk/include/umeshu_dxvk_d3d10_defs.h"
 
 typedef struct ProbeVertex10 {
     float x, y, z, w;

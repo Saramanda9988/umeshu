@@ -1,9 +1,9 @@
 /*
  * dxvk_probe_d3d8.c — Standalone x86/x64 Windows PE probe for comparing
- * standard x86 DXVK vs Umeshu's ARM64 native DXVK backend for Direct3D 8.
+ * standard x86 DXVK with the native ARM64 Direct3D 8 backend in
+ * crates/umeshu-dxvk/unix/.
  *
- * Implements Stage 4 (D3D8) verification from dxvk-arm64-native-backend.md and
- * outputs deterministic JSON matching dxvk_probe_d3d11.c structure:
+ * Outputs deterministic JSON matching the structure of dxvk_probe_d3d11.c:
  *   1. DLL load results (d3d8.dll, optional dxvk_native.dll)
  *   2. Adapter identifier & device caps
  *   3. API HRESULTs
@@ -20,7 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../../dxvk-native/include/umeshu_dxvk_d3d8_defs.h"
+#include "../../crates/umeshu-dxvk/include/umeshu_dxvk_d3d8_defs.h"
 
 typedef struct ProbeD3D8Vertex {
     float x, y, z, rhw;

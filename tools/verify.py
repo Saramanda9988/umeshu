@@ -66,7 +66,7 @@ def host(run):
             "tools/wine_prune.py", "tools/verify.py",
             "tests/test_wine_prune.py", "tests/test_ffmpeg_codecs.py", "tests/test_display_shaders.py",
             "tests/test_zink_android.py",
-            "dxvk-native/pe/stamp_wine_builtin.py",
+            "crates/umeshu-dxvk/pe/stamp_wine_builtin.py",
         ],
     )
     run.command(
@@ -80,14 +80,14 @@ def host(run):
         run.command("umeshu-display-vk-layer", ["make", "-C", "crates/umeshu-display/cpp", "host-test"])
     if sys.platform == "darwin" and (ROOT / "platforms/macos/umeshu/Makefile").is_file():
         run.command("macos-host-compositor", ["make", "-C", "platforms/macos/umeshu", "host-test"])
-    if (ROOT / "dxvk-native/Makefile").is_file():
-        run.command("dxvk-native-host", ["make", "-C", "dxvk-native", "host-test"])
+    if (ROOT / "crates/umeshu-dxvk/Makefile").is_file():
+        run.command("dxvk-native-host", ["make", "-C", "crates/umeshu-dxvk", "host-test"])
         run.command(
             "dxvk-native-stamp",
             [
                 sys.executable, "-c",
                 "import struct, tempfile; from pathlib import Path; "
-                "import sys; sys.path.insert(0, 'dxvk-native/pe'); "
+                "import sys; sys.path.insert(0, 'crates/umeshu-dxvk/pe'); "
                 "import stamp_wine_builtin as s; "
                 "img = bytearray(0x80); img[0:2] = b'MZ'; struct.pack_into('<I', img, 0x3c, 0x60); "
                 "img[0x60:0x66] = b'PE\\x00\\x00' + struct.pack('<H', 0x014c); "

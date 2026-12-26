@@ -1,6 +1,7 @@
 /*
  * dxvk_probe_d3d9.c — Standalone x86/x64 Windows PE probe for comparing
- * standard x86 DXVK vs Umeshu's ARM64 native DXVK backend for Direct3D 9.
+ * standard x86 DXVK with the native ARM64 Direct3D 9 backend in
+ * crates/umeshu-dxvk/unix/.
  *
  * Uses fixed-function D3DFVF_XYZRHW | D3DFVF_DIFFUSE triangle rendering so
  * there is zero d3dx9 / shader compiler dependency, and outputs deterministic
@@ -14,7 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../../dxvk-native/include/umeshu_dxvk_d3d9_defs.h"
+#include "../../crates/umeshu-dxvk/include/umeshu_dxvk_d3d9_defs.h"
 
 typedef struct ProbeD3D9Vertex {
     float x, y, z, rhw;

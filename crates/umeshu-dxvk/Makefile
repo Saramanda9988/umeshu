@@ -1,7 +1,7 @@
 CC       ?= cc
 CXX      ?= c++
 CC_X86   ?= $(or $(shell command -v i686-w64-mingw32-clang),i686-w64-mingw32-gcc)
-OUT_DIR  ?= ../target/dxvk-native
+OUT_DIR  ?= ../../target/dxvk-native
 
 COMMON_CFLAGS   := -std=c11 -O2 -Wall -Wextra -Werror -Wno-cast-function-type -Iinclude -Ipe
 COMMON_CXXFLAGS := -std=c++17 -O2 -Wall -Wextra -Werror -Iinclude -Iunix

@@ -1,7 +1,7 @@
 # DXVK D3D11 Probe
 
 Standalone Windows PE test program for comparing x86 DXVK against Umeshu's ARM64
-native DXVK backend (`dxvk-native/`).
+native DXVK backend in [`crates/umeshu-dxvk/`](../../crates/umeshu-dxvk/).
 
 ## Build
 

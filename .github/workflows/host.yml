@@ -9,7 +9,6 @@ on:
       - '.cargo/**'
       - 'rust-toolchain*'
       - 'crates/**'
-      - 'dxvk-native/**'
       - 'platforms/macos/**'
       # The macOS host and its tests include this shared header.
       - 'platforms/android/umeshu/src/main/cpp/host/umeshu_socket.h'

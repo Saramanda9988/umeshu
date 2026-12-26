@@ -2,16 +2,16 @@
 
 On Android ARM64, 32-bit Windows games use an in-process x86 PE proxy to call
 the native ARM64 DXVK Unix backend through Wine’s WoW64 bridge. See the
-[runtime design](../docs/outter/design.md) for the Android graphics architecture.
+[runtime design](../../docs/outter/design.md) for the Android graphics architecture.
 
 ## Architecture
 
 ```text
 x86 Game / dxvk_probe_d3d11.exe
     ↓  32-bit stdcall exports & COM vtables
-x86 PE Proxies: dxgi.dll + d3d11.dll  (dxvk-native/pe/)
+x86 PE Proxies: dxgi.dll + d3d11.dll  (crates/umeshu-dxvk/pe/)
     ↓  dxvk_native.dll (Wine builtin PE) -> WINE_UNIX_CALL (WoW64)
-ARM64 Unix Backend: libwine_dxvk_native.so  (dxvk-native/unix/)
+ARM64 Unix Backend: libwine_dxvk_native.so  (crates/umeshu-dxvk/unix/)
     ├─ Generation-tagged, thread-safe opaque handle table (handle_table.hpp)
     ├─ Low-4GiB zero-copy / >4GiB x86 bounce-buffer Map/Unmap bridge
     └─ Native ARM64 DXVK (libdxvk_dxgi.so + libdxvk_d3d11.so + Umeshu WSI)
@@ -23,6 +23,7 @@ ARM64 Vulkan (libumeshu_vk_loader.so / Turnip / system Vulkan)
 
 | Path | Role |
 | --- | --- |
+| `src/lib.rs` | Rust ABI constants and tests for the C header and native build inputs |
 | `include/umeshu_dxvk_abi.h` | Fixed-width cross-arch ABI structs, opcodes, handle encoding, `_Static_assert`s (0 implicit padding across 32-bit/64-bit) |
 | `include/umeshu_dxvk_d3d11_defs.h` | Windows-ABI-exact COM vtables, IIDs, DXGI/D3D11 descriptors |
 | `unix/handle_table.hpp` | Thread-safe generation-tagged handle table; never exposes 64-bit C++ pointers to x86 |
@@ -37,7 +38,8 @@ ARM64 Vulkan (libumeshu_vk_loader.so / Turnip / system Vulkan)
 ## Host Verification
 
 ```sh
-make -C dxvk-native host-test
+cargo test -p umeshu-dxvk --locked
+make -C crates/umeshu-dxvk host-test
 ```
 
 ## Cross-Compilation (Android ARM64 + x86 PE)

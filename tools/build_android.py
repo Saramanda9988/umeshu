@@ -545,7 +545,7 @@ def dxvk_native(args):
         bridge_out = scratch_dir / "bridge-out"
         subprocess.run(
             [
-                "make", "-C", str(ROOT / "dxvk-native"),
+                "make", "-C", str(ROOT / "crates/umeshu-dxvk"),
                 f"CXX={cxx}", f"OUT_DIR={bridge_out}",
                 "UNIX_LDFLAGS=-static-libstdc++ -ldl",
                 "unix-so",
@@ -560,7 +560,7 @@ def dxvk_native(args):
         # Build x86 PE proxy DLLs + Wine builtin dxvk_native.dll
         subprocess.run(
             [
-                "make", "-C", str(ROOT / "dxvk-native"),
+                "make", "-C", str(ROOT / "crates/umeshu-dxvk"),
                 f"CC_X86={x86_compiler}", f"OUT_DIR={bridge_out}", "pe-x86",
             ],
             check=True,

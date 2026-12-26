@@ -292,7 +292,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: target/dxvk-native-dist
-          key: dxvk-native-v2-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.dxvk_rev }}-${{ hashFiles('upstream/dxvk/patches/**', 'dxvk-native/**') }}
+          key: dxvk-native-v2-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.dxvk_rev }}-${{ hashFiles('upstream/dxvk/patches/**', 'crates/umeshu-dxvk/**') }}
 
       - name: Install Meson, glslang and i686 MinGW cross compiler
         if: steps.dxvk-native-cache.outputs.cache-hit != 'true'
