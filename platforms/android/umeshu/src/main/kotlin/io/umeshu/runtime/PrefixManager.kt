@@ -142,7 +142,7 @@ internal class PrefixManager(
         val syswow64Kernel32 = File(prefix, "drive_c/windows/syswow64/kernel32.dll")
         val initialize = !stamp.isFile ||
             !systemReg.isFile ||
-            (plan.arch == "x86" && !syswow64Kernel32.isFile)
+            !syswow64Kernel32.isFile
 
         if (initialize) {
             Files.deleteIfExists(stamp.toPath())

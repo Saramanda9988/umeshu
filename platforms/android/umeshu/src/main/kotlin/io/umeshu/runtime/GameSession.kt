@@ -206,6 +206,10 @@ internal class GameSession(
         var hostHandle = 0L
         var attached = false
         var child: Process? = null
+        val waiterLock = Any()
+        var cleaningUp = false
+        var sessionWaiter: Process? = null
+        var handedOffToSession = false
         var exitCode: Int? = null
         var failure: Throwable? = null
         val frameCallback: (SurfaceSnapshot) -> Unit = { snap -> hooks.onFrame(snap) }
@@ -275,7 +279,7 @@ internal class GameSession(
             request.checkActive()
 
             prefixes.runCommand(
-                listOf(env.getValue("WINESERVER"), "-p30"),
+                listOf(env.getValue("WINESERVER"), "-p2"),
                 env,
                 prefix,
                 File(logDir, "wineserver.log"),
@@ -303,9 +307,46 @@ internal class GameSession(
                 hooks.afterLaunch(activeHandle, planAfterHook)
             }
 
+            val waitPrefix = requireNotNull(prefix)
+            val waitEnv = requireNotNull(env)
+            val waitLogDir = requireNotNull(logDir)
+            val waitHostHandle = hostHandle
             thread(name = "umeshu-wine-wait") {
-                process.waitFor()
-                request.finished()
+                try {
+                    val code = process.waitFor()
+                    if (!request.stopRequested) {
+                        val activePeers = if (waitHostHandle != 0L) {
+                            val stats = LongArray(8)
+                            if (UmeshuHostBridge.nativeGetHostSnapshot(waitHostHandle, stats)) stats[4] else 0L
+                        } else {
+                            0L
+                        }
+                        if (code == 0 || activePeers > 0L) {
+                            val waiter = synchronized(waiterLock) {
+                                if (code != 0 && activePeers > 0L) {
+                                    handedOffToSession = true
+                                }
+                                if (cleaningUp || request.stopRequested) {
+                                    null
+                                } else {
+                                    ProcessBuilder(listOf(waitEnv.getValue("WINESERVER"), "-w"))
+                                        .directory(waitPrefix)
+                                        .redirectInput(File("/dev/null"))
+                                        .redirectErrorStream(true)
+                                        .redirectOutput(File(waitLogDir, "wineserver-session-wait.log"))
+                                        .apply { environment().putAll(waitEnv) }
+                                        .start()
+                                        .also { sessionWaiter = it }
+                                }
+                            }
+                            waiter?.waitFor()
+                        }
+                    }
+                } catch (_: Exception) {
+                    // Cleanup in finally reaps remaining Wine processes if wait fails.
+                } finally {
+                    request.finished()
+                }
             }
             request.finishedOrStopping.await()
         } catch (_: CancellationException) {
@@ -321,6 +362,18 @@ internal class GameSession(
                 }
             }
             request.finished()
+            val waiter = synchronized(waiterLock) {
+                cleaningUp = true
+                sessionWaiter.also { sessionWaiter = null }
+            }
+            waiter?.let { proc ->
+                cleanup {
+                    if (proc.isAlive) {
+                        proc.destroyForcibly()
+                        proc.waitFor(2, TimeUnit.SECONDS)
+                    }
+                }
+            }
             if (request.stopRequested && hostHandle != 0L) {
                 cleanup {
                     UmeshuHostBridge.nativeSendLifecycleCmd(
@@ -360,7 +413,8 @@ internal class GameSession(
         }
 
         val stopped = request.stopRequested
-        val abnormal = failure != null || (!stopped && exitCode != 0)
+        val handedOff = synchronized(waiterLock) { handedOffToSession }
+        val abnormal = failure != null || (!stopped && !handedOff && exitCode != 0)
         val summary = when {
             failure != null -> failure?.message ?: failure.toString()
             stopped -> "Stopped $title"

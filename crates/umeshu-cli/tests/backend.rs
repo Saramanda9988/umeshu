@@ -874,3 +874,118 @@ fn process_failures_and_usage_errors_have_distinct_exit_status() {
         );
     }
 }
+
+#[test]
+fn launch_waits_for_wineserver_session_after_entry_launcher_exits_cleanly() {
+    let g = Game::new(0x8664);
+    g.script(
+        "wine",
+        r#"#!/bin/sh
+set -eu
+case "$1" in
+--version) echo wine-test; exit;;
+esac
+echo "$1" >> "$WINEPREFIX/calls"
+# Simulate a launcher that spawns the real game inside the prefix and exits 0 immediately.
+touch "$WINEPREFIX/launcher-exited"
+exit 0
+"#,
+    );
+    g.script(
+        "wineserver",
+        r#"#!/bin/sh
+set -eu
+echo "$1" >> "$WINEPREFIX/server-calls"
+if test "$1" = -k; then
+    touch "$WINEPREFIX/session-done"
+fi
+if test "$1" = -w && test -f "$WINEPREFIX/launcher-exited" && test ! -f "$WINEPREFIX/session-done"; then
+    while test ! -f "$WINEPREFIX/session-done"; do
+        sleep 0.05
+    done
+fi
+"#,
+    );
+    let p = fps_plan(&g);
+    fs::create_dir_all(g.prefix()).unwrap();
+    g.save_plan(&p);
+
+    // 1. Launcher exits 0; session stays alive, accepts live set_fps, and exits cleanly once child finishes.
+    let mut args = g.run_args("launch");
+    args.extend(["--skip-prepare", "--log-dir", "logs-handoff"]);
+    let mut child = g
+        .cmd()
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut next = || serde_json::from_str::<Value>(&lines.next().unwrap().unwrap()).unwrap();
+    assert_eq!(next()["event"], "preparing");
+    assert_eq!(next()["event"], "launched");
+
+    // Wait for entry launcher to finish and enter wineserver -w phase.
+    for _ in 0..100 {
+        if g.prefix().join("launcher-exited").is_file() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(g.prefix().join("launcher-exited").is_file());
+    // wineserver -k must NOT have been called while the child game session is still running.
+    let server_calls_during = fs::read_to_string(g.prefix().join("server-calls")).unwrap();
+    assert!(!server_calls_during.contains("-k\n"), "{server_calls_during}");
+    assert!(server_calls_during.contains("-p2\n"), "{server_calls_during}");
+
+    // Live FPS control still works after the entry launcher has exited.
+    writeln!(input, "{}", json!({"cmd":"set_fps","fps":30})).unwrap();
+    assert_eq!(next(), json!({"event":"fps_updated","fps":30}));
+    assert_eq!(
+        fs::read_to_string(g.prefix().join("controls/fps")).unwrap(),
+        "30\n"
+    );
+
+    // Signal that the spawned game process has finished.
+    fs::write(g.prefix().join("session-done"), b"done").unwrap();
+    let exit = next();
+    assert_eq!(exit["event"], "exited");
+    assert_eq!(exit["stopped"], false);
+    assert_eq!(exit["abnormal"], false);
+    assert_eq!(exit["exit_code"], 0);
+    assert!(child.wait().unwrap().success());
+
+    // 2. Sending stop while waiting on wineserver -w terminates the session and runs wineserver -k.
+    fs::remove_file(g.prefix().join("session-done")).unwrap();
+    fs::remove_file(g.prefix().join("launcher-exited")).unwrap();
+    fs::remove_file(g.prefix().join("server-calls")).unwrap();
+    let mut args = g.run_args("launch");
+    args.extend(["--skip-prepare", "--log-dir", "logs-stop-phase2"]);
+    let mut child = g
+        .cmd()
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut next = || serde_json::from_str::<Value>(&lines.next().unwrap().unwrap()).unwrap();
+    assert_eq!(next()["event"], "preparing");
+    assert_eq!(next()["event"], "launched");
+    for _ in 0..100 {
+        if g.prefix().join("launcher-exited").is_file() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    writeln!(input, "{}", json!({"cmd":"stop"})).unwrap();
+    let exit = next();
+    assert_eq!(exit["event"], "exited");
+    assert_eq!(exit["stopped"], true);
+    assert_eq!(exit["abnormal"], false);
+    assert!(child.wait().unwrap().success());
+    let server_calls_after = fs::read_to_string(g.prefix().join("server-calls")).unwrap();
+    assert!(server_calls_after.contains("-k\n"), "{server_calls_after}");
+}

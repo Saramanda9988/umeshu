@@ -24,7 +24,6 @@ use std::{
 };
 use umeshu_host::prefix_ops;
 use umeshu_launch::{LaunchPlan, StageMode, validate_plan};
-use umeshu_profile::ExecutableArch;
 
 /// Filesystem locations and runtime used by one launch or preparation.
 pub struct Executor<'a> {
@@ -421,9 +420,7 @@ fn prepare_locked(plan: &LaunchPlan, report: &DryRunReport, log: &Path) -> Resul
     let sysreg = prefix.join("system.reg");
     reject_link(&sysreg)?;
     let kernel = resolve_target_in_prefix(prefix, "drive_c/windows/syswow64/kernel32.dll")?;
-    let init = !stamp.is_file()
-        || !sysreg.is_file()
-        || (plan.arch == ExecutableArch::X86 && !kernel.is_file());
+    let init = !stamp.is_file() || !sysreg.is_file() || !kernel.is_file();
     let expected = format!("{}\n", plan.font_stamp_key);
     let needs_registry = !plan.registry.is_empty()
         && (init || fs::read_to_string(&fonts).ok().as_deref() != Some(&expected));
@@ -550,16 +547,15 @@ pub enum Control {
     Stop,
 }
 
-fn wait_game(
+fn wait_child_with_controls(
     child: &mut Child,
-    controls: Option<&Receiver<String>>,
+    controls: &mut Option<&Receiver<String>>,
     plan: &LaunchPlan,
     prefix: &Path,
     emit: &mut impl FnMut(Value) -> Result<()>,
 ) -> Result<(ExitStatus, bool)> {
-    let mut controls = controls;
     loop {
-        let Some(rx) = controls else {
+        let Some(rx) = *controls else {
             return Ok((child.wait()?, false));
         };
         if let Some(status) = child.try_wait()? {
@@ -568,7 +564,7 @@ fn wait_game(
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(line) => match serde_json::from_str::<Control>(&line) {
                 Ok(Control::Stop) => {
-                    child.kill()?;
+                    let _ = child.kill();
                     return Ok((child.wait()?, true));
                 }
                 Ok(Control::SetFps { fps }) => match update_live_fps(prefix, plan, fps) {
@@ -577,10 +573,43 @@ fn wait_game(
                 },
                 Err(e) => emit(json!({"event":"control_error","message":e.to_string()}))?,
             },
-            Err(RecvTimeoutError::Disconnected) => controls = None,
+            Err(RecvTimeoutError::Disconnected) => *controls = None,
             Err(RecvTimeoutError::Timeout) => {}
         }
     }
+}
+
+fn wait_game(
+    child: &mut Child,
+    report: &DryRunReport,
+    log: &Path,
+    mut controls: Option<&Receiver<String>>,
+    plan: &LaunchPlan,
+    emit: &mut impl FnMut(Value) -> Result<()>,
+) -> Result<(ExitStatus, bool)> {
+    let (status, stopped) =
+        wait_child_with_controls(child, &mut controls, plan, &report.prefix_dir, emit)?;
+    if stopped || !status.success() {
+        return Ok((status, stopped));
+    }
+    // Entry process exited cleanly (for example, a launcher that spawned the
+    // real game process). Keep supervising the private Wine session until all
+    // user processes in this prefix exit or the manager requests a stop.
+    let wait_log = log_file(log, "wineserver-session-wait.log")?;
+    let mut waiter = Process(
+        command(
+            &report.env["WINESERVER"],
+            ["-w"],
+            &report.prefix_dir,
+            &report.env,
+        )
+        .stdout(wait_log.try_clone()?)
+        .stderr(wait_log)
+        .spawn()?,
+    );
+    let (_, stopped_during_session) =
+        wait_child_with_controls(&mut waiter.0, &mut controls, plan, &report.prefix_dir, emit)?;
+    Ok((status, stopped_during_session))
 }
 
 /// Emit a dry-run report or supervise a game to exit, with optional NDJSON controls.
@@ -606,7 +635,7 @@ pub fn launch(
         run_setup(
             &report,
             &report.env["WINESERVER"],
-            &["-p30"],
+            &["-p2"],
             &log,
             "wineserver.log",
             10,
@@ -623,7 +652,7 @@ pub fn launch(
             .spawn()?,
         );
         emit(json!({"event":"launched","pid":child.0.id()}))?;
-        wait_game(&mut child.0, controls, plan, &report.prefix_dir, &mut emit)
+        wait_game(&mut child.0, &report, &log, controls, plan, &mut emit)
     })();
     let cleanup = stop_server(&report, &log);
     let (code, stopped, signal) = run
