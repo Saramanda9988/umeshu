@@ -450,9 +450,9 @@ int main(void) {
         assert(vid_dev->lpVtbl->Release(vid_dev) == 0);
     }
 
-    /* 9d. WRITE_DISCARD + WRITE_NO_OVERWRITE bounce preservation, 1bpp formats, MipLevels == 0 */
+    /* 9d. WRITE_DISCARD + consecutive WRITE_NO_OVERWRITE bounce preservation (same slot + across draw), 1bpp formats, MipLevels == 0 */
     {
-        /* Dynamic buffer: WRITE_DISCARD [0..128) then WRITE_NO_OVERWRITE [128..256) */
+        /* Dynamic buffer: WRITE_DISCARD [0..64) then consecutive WRITE_NO_OVERWRITE slices across a Draw */
         UMESHU_D3D11_BUFFER_DESC dyn_bd;
         memset(&dyn_bd, 0, sizeof(dyn_bd));
         dyn_bd.ByteWidth = 256u;
@@ -466,13 +466,32 @@ int main(void) {
         memset(&dm, 0, sizeof(dm));
         assert(ctx->lpVtbl->Map(ctx, (UmeshuID3D11Resource*)dyn_vb, 0, UMESHU_D3D11_MAP_WRITE_DISCARD, 0, &dm) == S_OK);
         assert(dm.pData != NULL);
-        memset(dm.pData, 0xA5, 128u);
+        void* first_bounce_ptr = dm.pData;
+        memset(dm.pData, 0xA5, 64u);
         ctx->lpVtbl->Unmap(ctx, (UmeshuID3D11Resource*)dyn_vb, 0);
 
         memset(&dm, 0, sizeof(dm));
         assert(ctx->lpVtbl->Map(ctx, (UmeshuID3D11Resource*)dyn_vb, 0, UMESHU_D3D11_MAP_WRITE_NO_OVERWRITE, 0, &dm) == S_OK);
-        assert(dm.pData != NULL);
-        memset((uint8_t*)dm.pData + 128u, 0x5A, 128u);
+        assert(dm.pData == first_bounce_ptr);
+        for (size_t i = 0; i < 64u; i++) assert(((const uint8_t*)dm.pData)[i] == 0xA5u);
+        memset((uint8_t*)dm.pData + 64u, 0x5A, 64u);
+        ctx->lpVtbl->Unmap(ctx, (UmeshuID3D11Resource*)dyn_vb, 0);
+
+        /* Interleaved draw between consecutive WRITE_NO_OVERWRITE maps on the same bounce slot */
+        ctx->lpVtbl->Draw(ctx, 3, 0);
+
+        memset(&dm, 0, sizeof(dm));
+        assert(ctx->lpVtbl->Map(ctx, (UmeshuID3D11Resource*)dyn_vb, 0, UMESHU_D3D11_MAP_WRITE_NO_OVERWRITE, 0, &dm) == S_OK);
+        assert(dm.pData == first_bounce_ptr);
+        for (size_t i = 0; i < 64u; i++) assert(((const uint8_t*)dm.pData)[i] == 0xA5u);
+        for (size_t i = 64u; i < 128u; i++) assert(((const uint8_t*)dm.pData)[i] == 0x5Au);
+        memset((uint8_t*)dm.pData + 128u, 0x3C, 64u);
+        ctx->lpVtbl->Unmap(ctx, (UmeshuID3D11Resource*)dyn_vb, 0);
+
+        memset(&dm, 0, sizeof(dm));
+        assert(ctx->lpVtbl->Map(ctx, (UmeshuID3D11Resource*)dyn_vb, 0, UMESHU_D3D11_MAP_WRITE_NO_OVERWRITE, 0, &dm) == S_OK);
+        assert(dm.pData == first_bounce_ptr);
+        memset((uint8_t*)dm.pData + 192u, 0xC3, 64u);
         ctx->lpVtbl->Unmap(ctx, (UmeshuID3D11Resource*)dyn_vb, 0);
 
         UMESHU_D3D11_BUFFER_DESC rb_bd = dyn_bd;
@@ -486,8 +505,10 @@ int main(void) {
         memset(&dm, 0, sizeof(dm));
         assert(ctx->lpVtbl->Map(ctx, (UmeshuID3D11Resource*)rb_vb, 0, UMESHU_D3D11_MAP_READ, 0, &dm) == S_OK);
         const uint8_t* check = (const uint8_t*)dm.pData;
-        for (size_t i = 0; i < 128u; i++) assert(check[i] == 0xA5u);
-        for (size_t i = 128u; i < 256u; i++) assert(check[i] == 0x5Au);
+        for (size_t i = 0; i < 64u; i++) assert(check[i] == 0xA5u);
+        for (size_t i = 64u; i < 128u; i++) assert(check[i] == 0x5Au);
+        for (size_t i = 128u; i < 192u; i++) assert(check[i] == 0x3Cu);
+        for (size_t i = 192u; i < 256u; i++) assert(check[i] == 0xC3u);
         ctx->lpVtbl->Unmap(ctx, (UmeshuID3D11Resource*)rb_vb, 0);
 
         assert(rb_vb->lpVtbl->Release(rb_vb) == 0);
@@ -568,7 +589,7 @@ int main(void) {
     assert(stats.created_total == stats.destroyed_total);
     assert(stats.map_bounce_count >= 2);
     assert(stats.present_count == 3);
-    assert(stats.draw_count == 3);
+    assert(stats.draw_count == 4);
 
     /* Guard critical COM vtable slot indices against silent drift */
     assert(offsetof(UmeshuIDXGIResourceVtbl, GetDevice) == 7u * sizeof(void*));
