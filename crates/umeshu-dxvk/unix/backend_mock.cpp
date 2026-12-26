@@ -870,6 +870,60 @@ public:
                 return p->out_srv ? S_OK : E_OUTOFMEMORY;
             }
 
+            case UMESHU_DXVK_OP_D3D11_RESOURCE_GET_SHARED_HANDLE: {
+                auto* p = static_cast<umeshu_d3d11_resource_shared_handle_params_t*>(raw_params);
+                auto res = handles.lookup(p->resource);
+                if (!res) return E_INVALIDARG;
+                if (res->kind != UMESHU_DXVK_KIND_D3D11_TEXTURE2D &&
+                    res->kind != UMESHU_DXVK_KIND_D3D11_BUFFER &&
+                    res->kind != UMESHU_DXVK_KIND_D3D11_TEXTURE1D &&
+                    res->kind != UMESHU_DXVK_KIND_D3D11_TEXTURE3D) {
+                    return E_INVALIDARG;
+                }
+                std::lock_guard<std::mutex> lock(m_shared_mutex);
+                auto it = m_shared_by_ptr.find(res->ptr);
+                if (it != m_shared_by_ptr.end()) {
+                    p->out_shared_handle = it->second;
+                    return S_OK;
+                }
+                uint32_t tok = m_next_shared_token++;
+                if (tok == 0) tok = m_next_shared_token++;
+                m_shared_by_ptr[res->ptr] = tok;
+                m_shared_by_token[tok] = std::weak_ptr<BackendObject>(res);
+                p->out_shared_handle = tok;
+                return S_OK;
+            }
+
+            case UMESHU_DXVK_OP_D3D11_DEVICE_OPEN_SHARED_RESOURCE: {
+                auto* p = static_cast<umeshu_d3d11_device_open_shared_params_t*>(raw_params);
+                if (!handles.lookup(p->device, UMESHU_DXVK_KIND_D3D11_DEVICE) || p->shared_handle == 0) {
+                    return E_INVALIDARG;
+                }
+                std::shared_ptr<BackendObject> src;
+                {
+                    std::lock_guard<std::mutex> lock(m_shared_mutex);
+                    auto it = m_shared_by_token.find(p->shared_handle);
+                    if (it != m_shared_by_token.end()) {
+                        src = it->second.lock();
+                        if (!src) {
+                            m_shared_by_token.erase(it);
+                        }
+                    }
+                }
+                if (!src) return E_INVALIDARG;
+                /* Keep src alive via a handle whose deleter drops the shared_ptr ref. */
+                auto* holder = new std::shared_ptr<BackendObject>(src);
+                p->out_resource = handles.insert(
+                    src->kind, src->ptr,
+                    [holder](void*) { delete holder; });
+                if (!p->out_resource) {
+                    delete holder;
+                    return E_OUTOFMEMORY;
+                }
+                p->out_resource_kind = src->kind;
+                return S_OK;
+            }
+
             case UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_VS:
             case UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_PS: {
                 auto* p = static_cast<umeshu_d3d11_create_shader_params_t*>(raw_params);
@@ -1415,6 +1469,12 @@ public:
                 return E_NOTIMPL;
         }
     }
+
+private:
+    std::mutex m_shared_mutex;
+    uint32_t m_next_shared_token = 0x40000001u;
+    std::unordered_map<void*, uint64_t> m_shared_by_ptr;
+    std::unordered_map<uint64_t, std::weak_ptr<BackendObject>> m_shared_by_token;
 };
 
 } // namespace

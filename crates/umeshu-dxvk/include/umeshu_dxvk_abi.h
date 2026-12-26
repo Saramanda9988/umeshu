@@ -186,6 +186,8 @@ enum umeshu_dxvk_opcode {
     UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_HS            = 0x021Au,
     UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_DS            = 0x021Bu,
     UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_CS            = 0x021Cu,
+    UMESHU_DXVK_OP_D3D11_RESOURCE_GET_SHARED_HANDLE  = 0x021Du,
+    UMESHU_DXVK_OP_D3D11_DEVICE_OPEN_SHARED_RESOURCE = 0x021Eu,
 
     /* D3D11 DeviceContext */
     UMESHU_DXVK_OP_D3D11_CTX_CLEAR_RTV               = 0x0300u,
@@ -1150,6 +1152,21 @@ typedef struct umeshu_d3d11_ctx_min_lod_params {
     uint32_t reserved;
 } umeshu_d3d11_ctx_min_lod_params_t;
 
+typedef struct umeshu_d3d11_resource_shared_handle_params {
+    umeshu_dxvk_call_header_t hdr;
+    umeshu_dxvk_handle_t resource;
+    uint64_t out_shared_handle;
+} umeshu_d3d11_resource_shared_handle_params_t;
+
+typedef struct umeshu_d3d11_device_open_shared_params {
+    umeshu_dxvk_call_header_t hdr;
+    umeshu_dxvk_handle_t device;
+    uint64_t shared_handle;
+    umeshu_dxvk_handle_t out_resource;
+    uint32_t out_resource_kind;
+    uint32_t reserved;
+} umeshu_d3d11_device_open_shared_params_t;
+
 /* Direct C entry point exported by libdxvk_native.so (used by host tests and Wine unixlib). */
 #if defined(_WIN32)
 #define UMESHU_DXVK_EXPORT __declspec(dllexport)
@@ -1196,6 +1213,8 @@ UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_d3d11_ctx_resolve_params_t) == 56, "reso
 UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_d3d11_ctx_om_set_rtvs_uavs_params_t) == 208, "om rtvs uavs size");
 UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_d3d11_ctx_clear_uav_uint_params_t) == 48, "clear uav uint size");
 UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_d3d11_ctx_min_lod_params_t) == 40, "min lod size");
+UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_d3d11_resource_shared_handle_params_t) == 32, "shared handle size");
+UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_d3d11_device_open_shared_params_t) == 48, "open shared size");
 
 #ifdef __cplusplus
 }

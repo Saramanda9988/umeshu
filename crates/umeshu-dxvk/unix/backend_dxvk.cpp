@@ -4,6 +4,7 @@
 #include <dlfcn.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -288,6 +289,192 @@ struct ActiveDxvkMap {
     bool     used_bounce = false;
 };
 
+constexpr uint32_t kSharedMiscMask =
+    UMESHU_D3D11_RESOURCE_MISC_SHARED |
+    UMESHU_D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX |
+    UMESHU_D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+
+bool isPlanar420Format(uint32_t fmt) {
+    return fmt == 103u || fmt == 104u || fmt == 105u; /* NV12, P010, P016 */
+}
+
+uint32_t texture2dTotalRows(uint32_t fmt, uint32_t height) {
+    return isPlanar420Format(fmt) ? (height + (height + 1u) / 2u) : height;
+}
+
+struct SharedTexState {
+    uint64_t token = 0;
+    uint32_t kind = UMESHU_DXVK_KIND_NONE;
+    uint32_t owner_handles = 1;
+    void*    owner_device = nullptr;
+    void*    owner_resource = nullptr;
+    UMESHU_D3D11_TEXTURE2D_DESC tex2d_desc{};
+    UMESHU_D3D11_BUFFER_DESC    buf_desc{};
+    UmeshuID3D11Texture2D* readback_staging = nullptr;
+
+    std::atomic<uint64_t> seq{0};
+    std::mutex data_mutex;
+    uint32_t row_pitch = 0;
+    std::vector<uint8_t> cpu_data;
+
+    ~SharedTexState() {
+        if (readback_staging) {
+            releaseComObject(readback_staging);
+            readback_staging = nullptr;
+        }
+    }
+};
+
+struct SharedMirrorState {
+    std::shared_ptr<SharedTexState> source;
+    void* mirror_device = nullptr;
+    void* mirror_resource = nullptr;
+    UmeshuID3D11Texture2D* upload_staging = nullptr;
+    std::atomic<uint64_t> synced_seq{0};
+    std::mutex sync_mutex;
+
+    ~SharedMirrorState() {
+        if (upload_staging) {
+            releaseComObject(upload_staging);
+            upload_staging = nullptr;
+        }
+    }
+};
+
+struct SharedRegistry {
+    std::mutex mutex;
+    uint32_t next_token = 0x40000001u;
+    std::atomic<uint32_t> source_count{0};
+    std::atomic<uint32_t> mirror_count{0};
+    std::unordered_map<void*, std::shared_ptr<SharedTexState>> by_source;
+    std::unordered_map<uint64_t, std::shared_ptr<SharedTexState>> by_token;
+    std::unordered_map<void*, std::shared_ptr<SharedMirrorState>> mirror_by_res;
+    std::unordered_map<void*, std::shared_ptr<SharedMirrorState>> mirror_by_srv;
+
+    std::shared_ptr<SharedTexState> registerSource(
+        void* owner_device,
+        void* owner_resource,
+        uint32_t kind,
+        const UMESHU_D3D11_TEXTURE2D_DESC* td,
+        const UMESHU_D3D11_BUFFER_DESC* bd)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto it = by_source.find(owner_resource);
+        if (it != by_source.end()) {
+            return it->second;
+        }
+        auto st = std::make_shared<SharedTexState>();
+        uint32_t tok = next_token++;
+        if (tok == 0) tok = next_token++;
+        st->token = static_cast<uint64_t>(tok);
+        st->kind = kind;
+        st->owner_handles = 1;
+        st->owner_device = owner_device;
+        st->owner_resource = owner_resource;
+        if (td) st->tex2d_desc = *td;
+        if (bd) st->buf_desc = *bd;
+        by_source[owner_resource] = st;
+        by_token[st->token] = st;
+        source_count.store(static_cast<uint32_t>(by_source.size()), std::memory_order_release);
+        return st;
+    }
+
+    std::shared_ptr<SharedTexState> findSource(void* res_ptr) {
+        if (source_count.load(std::memory_order_acquire) == 0) return nullptr;
+        std::lock_guard<std::mutex> lock(mutex);
+        auto it = by_source.find(res_ptr);
+        return it != by_source.end() ? it->second : nullptr;
+    }
+
+    std::shared_ptr<SharedTexState> findByToken(uint64_t token) {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto it = by_token.find(token);
+        return it != by_token.end() ? it->second : nullptr;
+    }
+
+    void addSourceHandleRef(const std::shared_ptr<SharedTexState>& st) {
+        std::lock_guard<std::mutex> lock(mutex);
+        st->owner_handles++;
+    }
+
+    void registerMirror(void* mirror_res, std::shared_ptr<SharedMirrorState> mirror) {
+        std::lock_guard<std::mutex> lock(mutex);
+        mirror_by_res[mirror_res] = std::move(mirror);
+        mirror_count.store(static_cast<uint32_t>(mirror_by_res.size()), std::memory_order_release);
+    }
+
+    void registerSrvForResource(void* res_ptr, void* srv_ptr) {
+        if (mirror_count.load(std::memory_order_acquire) == 0) return;
+        std::lock_guard<std::mutex> lock(mutex);
+        auto it = mirror_by_res.find(res_ptr);
+        if (it != mirror_by_res.end()) {
+            mirror_by_srv[srv_ptr] = it->second;
+        }
+    }
+
+    std::shared_ptr<SharedMirrorState> findMirrorByRes(void* res_ptr) {
+        if (mirror_count.load(std::memory_order_acquire) == 0) return nullptr;
+        std::lock_guard<std::mutex> lock(mutex);
+        auto it = mirror_by_res.find(res_ptr);
+        return it != mirror_by_res.end() ? it->second : nullptr;
+    }
+
+    std::shared_ptr<SharedMirrorState> findMirrorBySrv(void* srv_ptr) {
+        if (mirror_count.load(std::memory_order_acquire) == 0) return nullptr;
+        std::lock_guard<std::mutex> lock(mutex);
+        auto it = mirror_by_srv.find(srv_ptr);
+        return it != mirror_by_srv.end() ? it->second : nullptr;
+    }
+
+    void unregisterResource(void* ptr) {
+        if (source_count.load(std::memory_order_acquire) == 0 &&
+            mirror_count.load(std::memory_order_acquire) == 0) {
+            return;
+        }
+        std::shared_ptr<SharedTexState> doomed_src;
+        std::shared_ptr<SharedMirrorState> doomed_mirror;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            auto sit = by_source.find(ptr);
+            if (sit != by_source.end()) {
+                auto& st = sit->second;
+                if (st->owner_handles > 1) {
+                    st->owner_handles--;
+                } else {
+                    st->owner_handles = 0;
+                    st->owner_resource = nullptr;
+                    by_token.erase(st->token);
+                    doomed_src = std::move(st);
+                    by_source.erase(sit);
+                    source_count.store(static_cast<uint32_t>(by_source.size()), std::memory_order_release);
+                }
+            }
+            auto mit = mirror_by_res.find(ptr);
+            if (mit != mirror_by_res.end()) {
+                doomed_mirror = std::move(mit->second);
+                mirror_by_res.erase(mit);
+                mirror_count.store(static_cast<uint32_t>(mirror_by_res.size()), std::memory_order_release);
+            }
+        }
+        doomed_mirror.reset();
+        doomed_src.reset();
+    }
+
+    void unregisterSrv(void* srv_ptr) {
+        if (mirror_count.load(std::memory_order_acquire) == 0) return;
+        std::shared_ptr<SharedMirrorState> doomed;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            auto it = mirror_by_srv.find(srv_ptr);
+            if (it != mirror_by_srv.end()) {
+                doomed = std::move(it->second);
+                mirror_by_srv.erase(it);
+            }
+        }
+        doomed.reset();
+    }
+};
+
 using PfnCreateDXGIFactory  = HRESULT (*)(const GUID*, void**);
 using PfnCreateDXGIFactory1 = HRESULT (*)(const GUID*, void**);
 using PfnCreateDXGIFactory2 = HRESULT (*)(UINT, const GUID*, void**);
@@ -313,6 +500,7 @@ public:
     }
 
     ~DxvkNativeBackend() override {
+        m_shared.reset();
         if (m_d3d11_so) dlclose(m_d3d11_so);
         if (m_dxgi_so) dlclose(m_dxgi_so);
     }
@@ -837,7 +1025,10 @@ public:
                 UmeshuID3D11Buffer* buf = nullptr;
                 HRESULT hr = dev->lpVtbl->CreateBuffer(dev, &bd, init_ptr, &buf);
                 if (FAILED(hr) || !buf) return hr;
-                p->out_buffer = handles.insert(UMESHU_DXVK_KIND_D3D11_BUFFER, buf, releaseComObject);
+                if ((bd.MiscFlags & kSharedMiscMask) != 0) {
+                    m_shared->registerSource(d->ptr, buf, UMESHU_DXVK_KIND_D3D11_BUFFER, nullptr, &bd);
+                }
+                p->out_buffer = handles.insert(UMESHU_DXVK_KIND_D3D11_BUFFER, buf, makeResourceDeleter());
                 return p->out_buffer ? S_OK : E_OUTOFMEMORY;
             }
 
@@ -862,11 +1053,28 @@ public:
                         init_vec[i].SysMemSlicePitch = in[i].sys_mem_slice_pitch;
                     }
                 }
+                const bool wants_shared = (td.MiscFlags & kSharedMiscMask) != 0;
+                UMESHU_D3D11_TEXTURE2D_DESC orig_td = td;
                 UmeshuID3D11Texture2D* tex = nullptr;
                 HRESULT hr = dev->lpVtbl->CreateTexture2D(
                     dev, &td, init_vec.empty() ? nullptr : init_vec.data(), &tex);
+                if (FAILED(hr) && wants_shared) {
+                    td.MiscFlags &= ~kSharedMiscMask;
+                    hr = dev->lpVtbl->CreateTexture2D(
+                        dev, &td, init_vec.empty() ? nullptr : init_vec.data(), &tex);
+                }
                 if (FAILED(hr) || !tex) return hr;
-                p->out_texture = handles.insert(UMESHU_DXVK_KIND_D3D11_TEXTURE2D, tex, releaseComObject);
+                if (wants_shared) {
+                    UMESHU_D3D11_TEXTURE2D_DESC actual_td = orig_td;
+                    tex->lpVtbl->GetDesc(tex, &actual_td);
+                    actual_td.MiscFlags = orig_td.MiscFlags;
+                    auto st = m_shared->registerSource(
+                        d->ptr, tex, UMESHU_DXVK_KIND_D3D11_TEXTURE2D, &actual_td, nullptr);
+                    if (!init_vec.empty() && init_vec[0].pSysMem) {
+                        captureFromCpuBuffer(st, init_vec[0].pSysMem, init_vec[0].SysMemPitch);
+                    }
+                }
+                p->out_texture = handles.insert(UMESHU_DXVK_KIND_D3D11_TEXTURE2D, tex, makeResourceDeleter());
                 return p->out_texture ? S_OK : E_OUTOFMEMORY;
             }
 
@@ -917,8 +1125,94 @@ public:
                 HRESULT hr = dev->lpVtbl->CreateShaderResourceView(
                     dev, static_cast<UmeshuID3D11Resource*>(r->ptr), p->has_desc ? &desc : nullptr, &srv);
                 if (FAILED(hr) || !srv) return hr;
-                p->out_srv = handles.insert(UMESHU_DXVK_KIND_D3D11_SRV, srv, releaseComObject);
+                m_shared->registerSrvForResource(r->ptr, srv);
+                p->out_srv = handles.insert(UMESHU_DXVK_KIND_D3D11_SRV, srv, makeSrvDeleter());
                 return p->out_srv ? S_OK : E_OUTOFMEMORY;
+            }
+
+            case UMESHU_DXVK_OP_D3D11_RESOURCE_GET_SHARED_HANDLE: {
+                auto* p = static_cast<umeshu_d3d11_resource_shared_handle_params_t*>(raw_params);
+                auto r = handles.lookup(p->resource);
+                if (!r) return E_INVALIDARG;
+                if (r->kind != UMESHU_DXVK_KIND_D3D11_TEXTURE2D &&
+                    r->kind != UMESHU_DXVK_KIND_D3D11_BUFFER &&
+                    r->kind != UMESHU_DXVK_KIND_D3D11_TEXTURE1D &&
+                    r->kind != UMESHU_DXVK_KIND_D3D11_TEXTURE3D) {
+                    return E_INVALIDARG;
+                }
+                auto st = m_shared->findSource(r->ptr);
+                if (!st) {
+                    auto* res = static_cast<UmeshuID3D11Resource*>(r->ptr);
+                    UmeshuID3D11Device* owner_dev = nullptr;
+                    res->lpVtbl->GetDevice(res, &owner_dev);
+                    void* dev_ptr = owner_dev;
+                    if (owner_dev) owner_dev->lpVtbl->Release(owner_dev);
+                    if (r->kind == UMESHU_DXVK_KIND_D3D11_TEXTURE2D) {
+                        auto* t = static_cast<UmeshuID3D11Texture2D*>(r->ptr);
+                        UMESHU_D3D11_TEXTURE2D_DESC td{};
+                        t->lpVtbl->GetDesc(t, &td);
+                        st = m_shared->registerSource(dev_ptr, r->ptr, r->kind, &td, nullptr);
+                    } else if (r->kind == UMESHU_DXVK_KIND_D3D11_BUFFER) {
+                        auto* b = static_cast<UmeshuID3D11Buffer*>(r->ptr);
+                        UMESHU_D3D11_BUFFER_DESC bd{};
+                        b->lpVtbl->GetDesc(b, &bd);
+                        st = m_shared->registerSource(dev_ptr, r->ptr, r->kind, nullptr, &bd);
+                    } else {
+                        st = m_shared->registerSource(dev_ptr, r->ptr, r->kind, nullptr, nullptr);
+                    }
+                }
+                p->out_shared_handle = st ? st->token : 0;
+                return st ? S_OK : E_OUTOFMEMORY;
+            }
+
+            case UMESHU_DXVK_OP_D3D11_DEVICE_OPEN_SHARED_RESOURCE: {
+                auto* p = static_cast<umeshu_d3d11_device_open_shared_params_t*>(raw_params);
+                auto d = handles.lookup(p->device, UMESHU_DXVK_KIND_D3D11_DEVICE);
+                if (!d || p->shared_handle == 0) return E_INVALIDARG;
+                auto st = m_shared->findByToken(p->shared_handle);
+                if (!st || !st->owner_resource) return E_INVALIDARG;
+
+                /* Fast path: same ID3D11Device -> zero-copy AddRef to the exact native resource. */
+                if (d->ptr == st->owner_device) {
+                    auto* unk = static_cast<UmeshuIUnknown*>(st->owner_resource);
+                    unk->lpVtbl->AddRef(unk);
+                    m_shared->addSourceHandleRef(st);
+                    p->out_resource = handles.insert(st->kind, st->owner_resource, makeResourceDeleter());
+                    if (!p->out_resource) {
+                        m_shared->unregisterResource(st->owner_resource);
+                        unk->lpVtbl->Release(unk);
+                        return E_OUTOFMEMORY;
+                    }
+                    p->out_resource_kind = st->kind;
+                    return S_OK;
+                }
+
+                /* Cross-device path (e.g. Unity dedicated MF video device -> render device):
+                 * create a native Texture2D mirror on the target device and lazily sync frames
+                 * on the target device's immediate context to avoid cross-VkDevice crashes. */
+                if (st->kind == UMESHU_DXVK_KIND_D3D11_TEXTURE2D) {
+                    auto* dst_dev = static_cast<UmeshuID3D11Device*>(d->ptr);
+                    UMESHU_D3D11_TEXTURE2D_DESC td = st->tex2d_desc;
+                    td.MiscFlags &= ~kSharedMiscMask;
+                    UmeshuID3D11Texture2D* mirror_tex = nullptr;
+                    HRESULT hr = dst_dev->lpVtbl->CreateTexture2D(dst_dev, &td, nullptr, &mirror_tex);
+                    if (FAILED(hr) || !mirror_tex) return hr;
+                    auto mirror = std::make_shared<SharedMirrorState>();
+                    mirror->source = st;
+                    mirror->mirror_device = d->ptr;
+                    mirror->mirror_resource = mirror_tex;
+                    m_shared->registerMirror(mirror_tex, mirror);
+                    p->out_resource = handles.insert(
+                        UMESHU_DXVK_KIND_D3D11_TEXTURE2D, mirror_tex, makeResourceDeleter());
+                    if (!p->out_resource) {
+                        m_shared->unregisterResource(mirror_tex);
+                        releaseComObject(mirror_tex);
+                        return E_OUTOFMEMORY;
+                    }
+                    p->out_resource_kind = UMESHU_DXVK_KIND_D3D11_TEXTURE2D;
+                    return S_OK;
+                }
+                return E_NOTIMPL;
             }
 
             case UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_VS: {
@@ -1213,8 +1507,10 @@ public:
                     ctx->lpVtbl->VSSetConstantBuffers(ctx, p->start_slot, n, reinterpret_cast<UmeshuID3D11Buffer* const*>(ptrs));
                 else if (opcode == UMESHU_DXVK_OP_D3D11_CTX_PS_SET_CBUFFERS)
                     ctx->lpVtbl->PSSetConstantBuffers(ctx, p->start_slot, n, reinterpret_cast<UmeshuID3D11Buffer* const*>(ptrs));
-                else if (opcode == UMESHU_DXVK_OP_D3D11_CTX_PS_SET_SRVS)
+                else if (opcode == UMESHU_DXVK_OP_D3D11_CTX_PS_SET_SRVS) {
+                    syncMirrorsForSrvs(ctx, ptrs, n);
                     ctx->lpVtbl->PSSetShaderResources(ctx, p->start_slot, n, reinterpret_cast<UmeshuID3D11ShaderResourceView* const*>(ptrs));
+                }
                 else
                     ctx->lpVtbl->PSSetSamplers(ctx, p->start_slot, n, reinterpret_cast<UmeshuID3D11SamplerState* const*>(ptrs));
                 return S_OK;
@@ -1401,11 +1697,15 @@ public:
                 auto* ctx = static_cast<UmeshuID3D11DeviceContext*>(c->ptr);
                 UMESHU_D3D11_BOX box{p->dst_box.left, p->dst_box.top, p->dst_box.front,
                                      p->dst_box.right, p->dst_box.bottom, p->dst_box.back};
+                const void* src_ptr = reinterpret_cast<const void*>(static_cast<uintptr_t>(p->src_data_ptr));
                 ctx->lpVtbl->UpdateSubresource(
                     ctx, static_cast<UmeshuID3D11Resource*>(r->ptr), p->dst_subresource,
-                    p->has_dst_box ? &box : nullptr,
-                    reinterpret_cast<const void*>(static_cast<uintptr_t>(p->src_data_ptr)),
-                    p->src_row_pitch, p->src_depth_pitch);
+                    p->has_dst_box ? &box : nullptr, src_ptr, p->src_row_pitch, p->src_depth_pitch);
+                if (p->dst_subresource == 0 && !p->has_dst_box) {
+                    if (auto st = m_shared->findSource(r->ptr)) {
+                        captureFromCpuBuffer(st, src_ptr, p->src_row_pitch);
+                    }
+                }
                 return S_OK;
             }
 
@@ -1416,8 +1716,19 @@ public:
                 auto src = handles.lookup(p->src_resource);
                 if (!c || !dst || !src) return E_INVALIDARG;
                 auto* ctx = static_cast<UmeshuID3D11DeviceContext*>(c->ptr);
+                if (auto mirror = m_shared->findMirrorByRes(src->ptr)) {
+                    syncMirrorIfNeeded(ctx, mirror);
+                }
+                auto dst_shared = m_shared->findSource(dst->ptr);
+                bool captured_before = false;
+                if (dst_shared && src->kind == UMESHU_DXVK_KIND_D3D11_TEXTURE2D) {
+                    captured_before = tryCaptureFromStaging(ctx, src.get(), 0, dst_shared);
+                }
                 ctx->lpVtbl->CopyResource(ctx, static_cast<UmeshuID3D11Resource*>(dst->ptr),
                                           static_cast<UmeshuID3D11Resource*>(src->ptr));
+                if (dst_shared && !captured_before) {
+                    captureFromSourceGpuReadback(ctx, dst_shared);
+                }
                 return S_OK;
             }
 
@@ -1428,6 +1739,15 @@ public:
                 auto src = handles.lookup(p->src_resource);
                 if (!c || !dst || !src) return E_INVALIDARG;
                 auto* ctx = static_cast<UmeshuID3D11DeviceContext*>(c->ptr);
+                if (auto mirror = m_shared->findMirrorByRes(src->ptr)) {
+                    syncMirrorIfNeeded(ctx, mirror);
+                }
+                auto dst_shared = (p->dst_subresource == 0) ? m_shared->findSource(dst->ptr) : nullptr;
+                bool captured_before = false;
+                if (dst_shared && !p->has_src_box && p->dst_x == 0 && p->dst_y == 0 &&
+                    src->kind == UMESHU_DXVK_KIND_D3D11_TEXTURE2D) {
+                    captured_before = tryCaptureFromStaging(ctx, src.get(), p->src_subresource, dst_shared);
+                }
                 UMESHU_D3D11_BOX box{p->src_box.left, p->src_box.top, p->src_box.front,
                                      p->src_box.right, p->src_box.bottom, p->src_box.back};
                 ctx->lpVtbl->CopySubresourceRegion(
@@ -1435,6 +1755,9 @@ public:
                     p->dst_x, p->dst_y, p->dst_z,
                     static_cast<UmeshuID3D11Resource*>(src->ptr), p->src_subresource,
                     p->has_src_box ? &box : nullptr);
+                if (dst_shared && !captured_before) {
+                    captureFromSourceGpuReadback(ctx, dst_shared);
+                }
                 return S_OK;
             }
 
@@ -1584,30 +1907,35 @@ public:
                 }
                 switch (opcode) {
                     case UMESHU_DXVK_OP_D3D11_CTX_VS_SET_SRVS:
+                        syncMirrorsForSrvs(ctx, ptrs, n);
                         ctx->lpVtbl->VSSetShaderResources(ctx, p->start_slot, n, ptrs); break;
                     case UMESHU_DXVK_OP_D3D11_CTX_VS_SET_SAMPLERS:
                         ctx->lpVtbl->VSSetSamplers(ctx, p->start_slot, n, ptrs); break;
                     case UMESHU_DXVK_OP_D3D11_CTX_GS_SET_CBUFFERS:
                         ctx->lpVtbl->GSSetConstantBuffers(ctx, p->start_slot, n, reinterpret_cast<UmeshuID3D11Buffer* const*>(ptrs)); break;
                     case UMESHU_DXVK_OP_D3D11_CTX_GS_SET_SRVS:
+                        syncMirrorsForSrvs(ctx, ptrs, n);
                         ctx->lpVtbl->GSSetShaderResources(ctx, p->start_slot, n, ptrs); break;
                     case UMESHU_DXVK_OP_D3D11_CTX_GS_SET_SAMPLERS:
                         ctx->lpVtbl->GSSetSamplers(ctx, p->start_slot, n, ptrs); break;
                     case UMESHU_DXVK_OP_D3D11_CTX_HS_SET_CBUFFERS:
                         ctx->lpVtbl->HSSetConstantBuffers(ctx, p->start_slot, n, reinterpret_cast<UmeshuID3D11Buffer* const*>(ptrs)); break;
                     case UMESHU_DXVK_OP_D3D11_CTX_HS_SET_SRVS:
+                        syncMirrorsForSrvs(ctx, ptrs, n);
                         ctx->lpVtbl->HSSetShaderResources(ctx, p->start_slot, n, ptrs); break;
                     case UMESHU_DXVK_OP_D3D11_CTX_HS_SET_SAMPLERS:
                         ctx->lpVtbl->HSSetSamplers(ctx, p->start_slot, n, ptrs); break;
                     case UMESHU_DXVK_OP_D3D11_CTX_DS_SET_CBUFFERS:
                         ctx->lpVtbl->DSSetConstantBuffers(ctx, p->start_slot, n, reinterpret_cast<UmeshuID3D11Buffer* const*>(ptrs)); break;
                     case UMESHU_DXVK_OP_D3D11_CTX_DS_SET_SRVS:
+                        syncMirrorsForSrvs(ctx, ptrs, n);
                         ctx->lpVtbl->DSSetShaderResources(ctx, p->start_slot, n, ptrs); break;
                     case UMESHU_DXVK_OP_D3D11_CTX_DS_SET_SAMPLERS:
                         ctx->lpVtbl->DSSetSamplers(ctx, p->start_slot, n, ptrs); break;
                     case UMESHU_DXVK_OP_D3D11_CTX_CS_SET_CBUFFERS:
                         ctx->lpVtbl->CSSetConstantBuffers(ctx, p->start_slot, n, reinterpret_cast<UmeshuID3D11Buffer* const*>(ptrs)); break;
                     case UMESHU_DXVK_OP_D3D11_CTX_CS_SET_SRVS:
+                        syncMirrorsForSrvs(ctx, ptrs, n);
                         ctx->lpVtbl->CSSetShaderResources(ctx, p->start_slot, n, ptrs); break;
                     case UMESHU_DXVK_OP_D3D11_CTX_CS_SET_SAMPLERS:
                         ctx->lpVtbl->CSSetSamplers(ctx, p->start_slot, n, ptrs); break;
@@ -1830,6 +2158,204 @@ private:
         return depth_pitch > 0 ? depth_pitch : row_pitch;
     }
 
+    std::function<void(void*)> makeResourceDeleter() {
+        std::weak_ptr<SharedRegistry> weak = m_shared;
+        return [weak](void* ptr) {
+            if (auto reg = weak.lock()) {
+                reg->unregisterResource(ptr);
+            }
+            releaseComObject(ptr);
+        };
+    }
+
+    std::function<void(void*)> makeSrvDeleter() {
+        std::weak_ptr<SharedRegistry> weak = m_shared;
+        return [weak](void* ptr) {
+            if (auto reg = weak.lock()) {
+                reg->unregisterSrv(ptr);
+            }
+            releaseComObject(ptr);
+        };
+    }
+
+    static void captureFromCpuBuffer(
+        const std::shared_ptr<SharedTexState>& st,
+        const void* src_ptr,
+        uint32_t src_row_pitch)
+    {
+        if (!st || !src_ptr || st->kind != UMESHU_DXVK_KIND_D3D11_TEXTURE2D) return;
+        const uint32_t rows = texture2dTotalRows(st->tex2d_desc.Format, st->tex2d_desc.Height);
+        const uint32_t rp = src_row_pitch > 0
+            ? src_row_pitch
+            : (st->tex2d_desc.Width * (isPlanar420Format(st->tex2d_desc.Format)
+                ? (st->tex2d_desc.Format == 103u ? 1u : 2u)
+                : formatBytesPerPixel(st->tex2d_desc.Format)));
+        const size_t total = static_cast<size_t>(rp) * rows;
+        if (total == 0) return;
+        {
+            std::lock_guard<std::mutex> lock(st->data_mutex);
+            st->row_pitch = rp;
+            st->cpu_data.resize(total);
+            std::memcpy(st->cpu_data.data(), src_ptr, total);
+        }
+        st->seq.fetch_add(1, std::memory_order_release);
+    }
+
+    static bool tryCaptureFromStaging(
+        UmeshuID3D11DeviceContext* ctx,
+        BackendObject* src_obj,
+        uint32_t src_sub,
+        const std::shared_ptr<SharedTexState>& st)
+    {
+        if (!ctx || !src_obj || !st || ctx->lpVtbl->GetType(ctx) != 0) return false;
+        auto* src_tex = static_cast<UmeshuID3D11Texture2D*>(src_obj->ptr);
+        UMESHU_D3D11_TEXTURE2D_DESC sd{};
+        src_tex->lpVtbl->GetDesc(src_tex, &sd);
+        if (sd.Usage != UMESHU_D3D11_USAGE_STAGING || (sd.CPUAccessFlags & UMESHU_D3D11_CPU_ACCESS_READ) == 0) {
+            return false;
+        }
+        UMESHU_D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(ctx->lpVtbl->Map(ctx, static_cast<UmeshuID3D11Resource*>(src_obj->ptr),
+                                    src_sub, UMESHU_D3D11_MAP_READ, 0, &mapped))) {
+            return false;
+        }
+        if (mapped.pData) {
+            const uint64_t bytes = computeSubresourceBytes(src_obj, mapped.RowPitch, mapped.DepthPitch);
+            if (bytes > 0) {
+                std::lock_guard<std::mutex> lock(st->data_mutex);
+                st->row_pitch = mapped.RowPitch;
+                st->cpu_data.resize(static_cast<size_t>(bytes));
+                std::memcpy(st->cpu_data.data(), mapped.pData, static_cast<size_t>(bytes));
+            }
+            st->seq.fetch_add(1, std::memory_order_release);
+        }
+        ctx->lpVtbl->Unmap(ctx, static_cast<UmeshuID3D11Resource*>(src_obj->ptr), src_sub);
+        return true;
+    }
+
+    static void captureFromSourceGpuReadback(
+        UmeshuID3D11DeviceContext* ctx,
+        const std::shared_ptr<SharedTexState>& st)
+    {
+        if (!ctx || !st || !st->owner_device || !st->owner_resource ||
+            st->kind != UMESHU_DXVK_KIND_D3D11_TEXTURE2D || ctx->lpVtbl->GetType(ctx) != 0) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(st->data_mutex);
+        if (!st->readback_staging) {
+            auto* dev = static_cast<UmeshuID3D11Device*>(st->owner_device);
+            UMESHU_D3D11_TEXTURE2D_DESC sd = st->tex2d_desc;
+            sd.Usage = UMESHU_D3D11_USAGE_STAGING;
+            sd.BindFlags = 0;
+            sd.CPUAccessFlags = UMESHU_D3D11_CPU_ACCESS_READ;
+            sd.MiscFlags = 0;
+            sd.MipLevels = 1;
+            sd.ArraySize = 1;
+            if (FAILED(dev->lpVtbl->CreateTexture2D(dev, &sd, nullptr, &st->readback_staging)) || !st->readback_staging) {
+                st->readback_staging = nullptr;
+                return;
+            }
+        }
+        ctx->lpVtbl->CopySubresourceRegion(
+            ctx,
+            reinterpret_cast<UmeshuID3D11Resource*>(st->readback_staging), 0, 0, 0, 0,
+            static_cast<UmeshuID3D11Resource*>(st->owner_resource), 0, nullptr);
+        UMESHU_D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(ctx->lpVtbl->Map(ctx, reinterpret_cast<UmeshuID3D11Resource*>(st->readback_staging),
+                                    0, UMESHU_D3D11_MAP_READ, 0, &mapped))) {
+            return;
+        }
+        if (mapped.pData) {
+            const uint32_t rows = texture2dTotalRows(st->tex2d_desc.Format, st->tex2d_desc.Height);
+            const size_t bytes = static_cast<size_t>(mapped.RowPitch) * rows;
+            if (bytes > 0) {
+                st->row_pitch = mapped.RowPitch;
+                st->cpu_data.resize(bytes);
+                std::memcpy(st->cpu_data.data(), mapped.pData, bytes);
+                st->seq.fetch_add(1, std::memory_order_release);
+            }
+        }
+        ctx->lpVtbl->Unmap(ctx, reinterpret_cast<UmeshuID3D11Resource*>(st->readback_staging), 0);
+    }
+
+    static void syncMirrorIfNeeded(
+        UmeshuID3D11DeviceContext* ctx,
+        const std::shared_ptr<SharedMirrorState>& mirror)
+    {
+        if (!ctx || !mirror || !mirror->source) return;
+        const uint64_t target_seq = mirror->source->seq.load(std::memory_order_acquire);
+        if (target_seq == 0 || mirror->synced_seq.load(std::memory_order_acquire) == target_seq) {
+            return;
+        }
+        if (ctx->lpVtbl->GetType(ctx) != 0) return;
+
+        std::lock_guard<std::mutex> sync_lock(mirror->sync_mutex);
+        const uint64_t cur_target = mirror->source->seq.load(std::memory_order_acquire);
+        if (cur_target == 0 || mirror->synced_seq.load(std::memory_order_acquire) == cur_target) {
+            return;
+        }
+
+        if (!mirror->upload_staging) {
+            auto* dev = static_cast<UmeshuID3D11Device*>(mirror->mirror_device);
+            UMESHU_D3D11_TEXTURE2D_DESC sd = mirror->source->tex2d_desc;
+            sd.Usage = UMESHU_D3D11_USAGE_STAGING;
+            sd.BindFlags = 0;
+            sd.CPUAccessFlags = UMESHU_D3D11_CPU_ACCESS_WRITE;
+            sd.MiscFlags = 0;
+            sd.MipLevels = 1;
+            sd.ArraySize = 1;
+            if (FAILED(dev->lpVtbl->CreateTexture2D(dev, &sd, nullptr, &mirror->upload_staging)) ||
+                !mirror->upload_staging) {
+                mirror->upload_staging = nullptr;
+                return;
+            }
+        }
+
+        UMESHU_D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(ctx->lpVtbl->Map(ctx, reinterpret_cast<UmeshuID3D11Resource*>(mirror->upload_staging),
+                                    0, UMESHU_D3D11_MAP_WRITE, 0, &mapped))) {
+            return;
+        }
+        if (mapped.pData) {
+            std::lock_guard<std::mutex> data_lock(mirror->source->data_mutex);
+            const auto& src_bytes = mirror->source->cpu_data;
+            const uint32_t src_pitch = mirror->source->row_pitch;
+            const uint32_t rows = texture2dTotalRows(
+                mirror->source->tex2d_desc.Format, mirror->source->tex2d_desc.Height);
+            if (!src_bytes.empty() && src_pitch > 0 && mapped.RowPitch > 0 && rows > 0) {
+                if (src_pitch == mapped.RowPitch) {
+                    const size_t copy_len = std::min(src_bytes.size(), static_cast<size_t>(mapped.RowPitch) * rows);
+                    std::memcpy(mapped.pData, src_bytes.data(), copy_len);
+                } else {
+                    const uint32_t copy_row = std::min(src_pitch, mapped.RowPitch);
+                    auto* dst_base = static_cast<uint8_t*>(mapped.pData);
+                    for (uint32_t y = 0; y < rows; y++) {
+                        const size_t src_off = static_cast<size_t>(y) * src_pitch;
+                        if (src_off + copy_row > src_bytes.size()) break;
+                        std::memcpy(dst_base + static_cast<size_t>(y) * mapped.RowPitch,
+                                    src_bytes.data() + src_off, copy_row);
+                    }
+                }
+            }
+        }
+        ctx->lpVtbl->Unmap(ctx, reinterpret_cast<UmeshuID3D11Resource*>(mirror->upload_staging), 0);
+        ctx->lpVtbl->CopySubresourceRegion(
+            ctx,
+            static_cast<UmeshuID3D11Resource*>(mirror->mirror_resource), 0, 0, 0, 0,
+            reinterpret_cast<UmeshuID3D11Resource*>(mirror->upload_staging), 0, nullptr);
+        mirror->synced_seq.store(cur_target, std::memory_order_release);
+    }
+
+    void syncMirrorsForSrvs(UmeshuID3D11DeviceContext* ctx, void* const* srvs, uint32_t count) {
+        if (m_shared->mirror_count.load(std::memory_order_acquire) == 0) return;
+        for (uint32_t i = 0; i < count; i++) {
+            if (!srvs[i]) continue;
+            if (auto mirror = m_shared->findMirrorBySrv(srvs[i])) {
+                syncMirrorIfNeeded(ctx, mirror);
+            }
+        }
+    }
+
     void* m_dxgi_so = nullptr;
     void* m_d3d11_so = nullptr;
     PfnCreateDXGIFactory m_create_factory = nullptr;
@@ -1839,6 +2365,7 @@ private:
     PfnD3D11CreateDeviceAndSwapChain m_create_dev_sc = nullptr;
     std::mutex m_map_mutex;
     std::unordered_map<uint64_t, ActiveDxvkMap> m_active_maps;
+    std::shared_ptr<SharedRegistry> m_shared = std::make_shared<SharedRegistry>();
 };
 
 void* tryOpenLib(const char* env_var, const char* const* candidates, size_t count) {

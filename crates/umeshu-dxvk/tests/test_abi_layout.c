@@ -44,6 +44,8 @@ int main(void) {
     assert(sizeof(umeshu_d3d11_ctx_draw_instanced_params_t) == 48);
     assert(sizeof(umeshu_d3d11_ctx_set_uavs_params_t) == 128);
     assert(sizeof(umeshu_d3d11_ctx_om_set_rtvs_uavs_params_t) == 208);
+    assert(sizeof(umeshu_d3d11_resource_shared_handle_params_t) == 32);
+    assert(sizeof(umeshu_d3d11_device_open_shared_params_t) == 48);
 
     /* Ensure alignment is deterministic across 32-bit x86 and 64-bit ARM64 */
     assert(offsetof(umeshu_dxvk_ref_params_t, handle) == 16);

@@ -92,6 +92,7 @@ typedef const GUID* UmeshuRefIID;
 static const GUID UMESHU_IID_IUnknown               = {0x00000000,0x0000,0x0000,{0xc0,0x00,0x00,0x00,0x00,0x00,0x00,0x46}};
 static const GUID UMESHU_IID_IDXGIObject            = {0xaec22fb8,0x76f3,0x4639,{0x9b,0xe0,0x28,0xeb,0x43,0xa6,0x7a,0x2e}};
 static const GUID UMESHU_IID_IDXGIDeviceSubObject   = {0x3d3e0379,0xf9de,0x4d58,{0xbb,0x6c,0x18,0xd6,0x29,0x92,0xf1,0xa6}};
+static const GUID UMESHU_IID_IDXGIResource          = {0x035f3ab4,0x482e,0x4e50,{0xb4,0x1f,0x8a,0x7f,0x8b,0xd8,0x96,0x0b}};
 static const GUID UMESHU_IID_IDXGIOutput            = {0xae02eedb,0xc735,0x4690,{0x8d,0x52,0x5a,0x8d,0xc2,0x02,0x13,0xaa}};
 static const GUID UMESHU_IID_IDXGIAdapter           = {0x2411e7e1,0x12ac,0x4ccf,{0xbd,0x14,0x97,0x98,0xe8,0x53,0x4d,0xc0}};
 static const GUID UMESHU_IID_IDXGIAdapter1          = {0x29038f61,0x3839,0x4626,{0x91,0xfd,0x08,0x68,0x79,0x01,0x1a,0x05}};
@@ -152,7 +153,11 @@ static inline int umeshu_guid_eq(const GUID* a, const GUID* b) {
 #define UMESHU_DXGI_FORMAT_R32_UINT           42u
 #define UMESHU_DXGI_FORMAT_B8G8R8A8_UNORM     87u
 
+#define UMESHU_DXGI_USAGE_SHADER_INPUT         0x00000010u
 #define UMESHU_DXGI_USAGE_RENDER_TARGET_OUTPUT 0x00000020u
+#define UMESHU_DXGI_USAGE_UNORDERED_ACCESS     0x00000100u
+#define UMESHU_DXGI_CPU_ACCESS_DYNAMIC         0x00000001u
+#define UMESHU_DXGI_CPU_ACCESS_READ_WRITE      0x00000002u
 #define UMESHU_DXGI_SWAP_EFFECT_DISCARD        0u
 
 #define UMESHU_D3D_DRIVER_TYPE_UNKNOWN         0u
@@ -177,6 +182,11 @@ static inline int umeshu_guid_eq(const GUID* a, const GUID* b) {
 #define UMESHU_D3D11_BIND_SHADER_RESOURCE      0x8u
 #define UMESHU_D3D11_BIND_RENDER_TARGET        0x20u
 #define UMESHU_D3D11_BIND_DEPTH_STENCIL        0x40u
+#define UMESHU_D3D11_BIND_UNORDERED_ACCESS     0x80u
+
+#define UMESHU_D3D11_RESOURCE_MISC_SHARED            0x0002u
+#define UMESHU_D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX 0x0100u
+#define UMESHU_D3D11_RESOURCE_MISC_SHARED_NTHANDLE   0x0800u
 
 #define UMESHU_D3D11_CPU_ACCESS_WRITE          0x10000u
 #define UMESHU_D3D11_CPU_ACCESS_READ           0x20000u
@@ -481,6 +491,7 @@ typedef struct UmeshuIDXGIOutput        UmeshuIDXGIOutput;
 typedef struct UmeshuIDXGISwapChain     UmeshuIDXGISwapChain;
 typedef struct UmeshuIDXGISwapChain1    UmeshuIDXGISwapChain1;
 typedef struct UmeshuIDXGIDevice1       UmeshuIDXGIDevice1;
+typedef struct UmeshuIDXGIResource      UmeshuIDXGIResource;
 typedef struct UmeshuID3D11Device       UmeshuID3D11Device;
 typedef struct UmeshuID3D11DeviceContext UmeshuID3D11DeviceContext;
 typedef struct UmeshuID3D11Multithread  UmeshuID3D11Multithread;
@@ -581,6 +592,18 @@ typedef struct UmeshuIDXGIDevice1Vtbl {
     HRESULT (UMESHU_STDCALL *GetMaximumFrameLatency)(UmeshuIDXGIDevice1* self, UINT* pMaxLatency);
 } UmeshuIDXGIDevice1Vtbl;
 struct UmeshuIDXGIDevice1 { const UmeshuIDXGIDevice1Vtbl* lpVtbl; };
+
+typedef struct UmeshuIDXGIResourceVtbl {
+    UMESHU_IDXGIOBJECT_METHODS(UmeshuIDXGIResource)
+    /* IDXGIDeviceSubObject */
+    HRESULT (UMESHU_STDCALL *GetDevice)(UmeshuIDXGIResource* self, UmeshuRefIID riid, void** ppDevice);
+    /* IDXGIResource */
+    HRESULT (UMESHU_STDCALL *GetSharedHandle)(UmeshuIDXGIResource* self, HANDLE* pSharedHandle);
+    HRESULT (UMESHU_STDCALL *GetUsage)(UmeshuIDXGIResource* self, UINT* pUsage);
+    HRESULT (UMESHU_STDCALL *SetEvictionPriority)(UmeshuIDXGIResource* self, UINT evictionPriority);
+    HRESULT (UMESHU_STDCALL *GetEvictionPriority)(UmeshuIDXGIResource* self, UINT* pEvictionPriority);
+} UmeshuIDXGIResourceVtbl;
+struct UmeshuIDXGIResource { const UmeshuIDXGIResourceVtbl* lpVtbl; };
 
 typedef struct UmeshuID3D11MultithreadVtbl {
     UMESHU_IUNKNOWN_METHODS(UmeshuID3D11Multithread)

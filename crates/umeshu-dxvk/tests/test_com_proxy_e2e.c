@@ -374,6 +374,82 @@ int main(void) {
         assert(dxgi_dev->lpVtbl->Release(dxgi_dev) >= 1);
     }
 
+    /* 9c. IDXGIResource + cross-device OpenSharedResource roundtrip (Unity video path) */
+    {
+        UmeshuID3D11Device* vid_dev = NULL;
+        UmeshuID3D11DeviceContext* vid_ctx = NULL;
+        UINT vid_fl = 0;
+        assert(D3D11CreateDevice(
+            NULL, UMESHU_D3D_DRIVER_TYPE_HARDWARE, NULL, 0x820u,
+            NULL, 0, UMESHU_D3D11_SDK_VERSION,
+            &vid_dev, &vid_fl, &vid_ctx) == S_OK);
+        assert(vid_dev != NULL && vid_ctx != NULL);
+
+        UMESHU_D3D11_TEXTURE2D_DESC shared_td;
+        memset(&shared_td, 0, sizeof(shared_td));
+        shared_td.Width = 4; shared_td.Height = 4; shared_td.MipLevels = 1; shared_td.ArraySize = 1;
+        shared_td.Format = UMESHU_DXGI_FORMAT_R8G8B8A8_UNORM;
+        shared_td.SampleDesc.Count = 1;
+        shared_td.Usage = UMESHU_D3D11_USAGE_DEFAULT;
+        shared_td.BindFlags = UMESHU_D3D11_BIND_SHADER_RESOURCE;
+        shared_td.MiscFlags = UMESHU_D3D11_RESOURCE_MISC_SHARED;
+
+        uint32_t init_pixels[16];
+        for (int i = 0; i < 16; i++) init_pixels[i] = 0xFF112233u + (uint32_t)i;
+        UMESHU_D3D11_SUBRESOURCE_DATA init_data = { init_pixels, 16u, 64u };
+        UmeshuID3D11Texture2D* shared_tex = NULL;
+        assert(vid_dev->lpVtbl->CreateTexture2D(vid_dev, &shared_td, &init_data, &shared_tex) == S_OK && shared_tex != NULL);
+
+        /* QI(IDXGIResource) -> GetSharedHandle / GetUsage / GetDevice / EvictionPriority */
+        UmeshuIDXGIResource* dxgi_res = NULL;
+        assert(shared_tex->lpVtbl->QueryInterface(shared_tex, &UMESHU_IID_IDXGIResource, (void**)&dxgi_res) == S_OK && dxgi_res != NULL);
+        HANDLE h_shared = NULL;
+        assert(dxgi_res->lpVtbl->GetSharedHandle(dxgi_res, &h_shared) == S_OK && h_shared != NULL);
+        UINT usage = 0;
+        assert(dxgi_res->lpVtbl->GetUsage(dxgi_res, &usage) == S_OK && (usage & UMESHU_DXGI_USAGE_SHADER_INPUT) != 0);
+        assert(dxgi_res->lpVtbl->SetEvictionPriority(dxgi_res, 0x78000000u) == S_OK);
+        UINT prio = 0;
+        assert(dxgi_res->lpVtbl->GetEvictionPriority(dxgi_res, &prio) == S_OK && prio == 0x78000000u);
+        UmeshuID3D11Device* owner_dev_check = NULL;
+        assert(dxgi_res->lpVtbl->GetDevice(dxgi_res, &UMESHU_IID_ID3D11Device, (void**)&owner_dev_check) == S_OK);
+        assert(owner_dev_check == vid_dev);
+        owner_dev_check->lpVtbl->Release(owner_dev_check);
+
+        /* Render device opens shared resource as IDXGIResource, then QIs to ID3D11Texture2D */
+        UmeshuIDXGIResource* opened_dxgi = NULL;
+        assert(device->lpVtbl->OpenSharedResource(device, h_shared, &UMESHU_IID_IDXGIResource, (void**)&opened_dxgi) == S_OK && opened_dxgi != NULL);
+        UmeshuID3D11Texture2D* opened_tex = NULL;
+        assert(opened_dxgi->lpVtbl->QueryInterface(opened_dxgi, &UMESHU_IID_ID3D11Texture2D, (void**)&opened_tex) == S_OK && opened_tex != NULL);
+        UMESHU_D3D11_TEXTURE2D_DESC opened_desc;
+        memset(&opened_desc, 0, sizeof(opened_desc));
+        opened_tex->lpVtbl->GetDesc(opened_tex, &opened_desc);
+        assert(opened_desc.Width == 4 && opened_desc.Height == 4 && opened_desc.Format == UMESHU_DXGI_FORMAT_R8G8B8A8_UNORM);
+
+        /* Verify shared texture pixels are visible on render device via CopyResource -> staging Map */
+        UMESHU_D3D11_TEXTURE2D_DESC rb_td = shared_td;
+        rb_td.Usage = UMESHU_D3D11_USAGE_STAGING;
+        rb_td.BindFlags = 0;
+        rb_td.CPUAccessFlags = UMESHU_D3D11_CPU_ACCESS_READ;
+        rb_td.MiscFlags = 0;
+        UmeshuID3D11Texture2D* rb_tex = NULL;
+        assert(device->lpVtbl->CreateTexture2D(device, &rb_td, NULL, &rb_tex) == S_OK && rb_tex != NULL);
+        ctx->lpVtbl->CopyResource(ctx, (UmeshuID3D11Resource*)rb_tex, (UmeshuID3D11Resource*)opened_tex);
+        UMESHU_D3D11_MAPPED_SUBRESOURCE mapped;
+        memset(&mapped, 0, sizeof(mapped));
+        assert(ctx->lpVtbl->Map(ctx, (UmeshuID3D11Resource*)rb_tex, 0, UMESHU_D3D11_MAP_READ, 0, &mapped) == S_OK);
+        assert(((const uint32_t*)mapped.pData)[0] == 0xFF112233u);
+        assert(((const uint32_t*)mapped.pData)[15] == 0xFF112233u + 15u);
+        ctx->lpVtbl->Unmap(ctx, (UmeshuID3D11Resource*)rb_tex, 0);
+
+        assert(rb_tex->lpVtbl->Release(rb_tex) == 0);
+        assert(opened_tex->lpVtbl->Release(opened_tex) >= 1);
+        assert(opened_dxgi->lpVtbl->Release(opened_dxgi) == 0);
+        assert(dxgi_res->lpVtbl->Release(dxgi_res) >= 1);
+        assert(shared_tex->lpVtbl->Release(shared_tex) == 0);
+        assert(vid_ctx->lpVtbl->Release(vid_ctx) == 0);
+        assert(vid_dev->lpVtbl->Release(vid_dev) == 0);
+    }
+
     /* 10. Reverse-order COM release and leak verification */
     assert(cmdlist->lpVtbl->Release(cmdlist) == 0);
     assert(def_ctx->lpVtbl->Release(def_ctx) == 0);
@@ -401,6 +477,11 @@ int main(void) {
     assert(stats.draw_count == 3);
 
     /* Guard critical COM vtable slot indices against silent drift */
+    assert(offsetof(UmeshuIDXGIResourceVtbl, GetDevice) == 7u * sizeof(void*));
+    assert(offsetof(UmeshuIDXGIResourceVtbl, GetSharedHandle) == 8u * sizeof(void*));
+    assert(offsetof(UmeshuIDXGIResourceVtbl, GetEvictionPriority) == 11u * sizeof(void*));
+    assert(sizeof(UmeshuIDXGIResourceVtbl) == 12u * sizeof(void*));
+    assert(offsetof(UmeshuID3D11DeviceVtbl, OpenSharedResource) == 28u * sizeof(void*));
     assert(offsetof(UmeshuID3D11DeviceVtbl, GetExceptionMode) == 42u * sizeof(void*));
     assert(sizeof(UmeshuID3D11DeviceVtbl) == 43u * sizeof(void*));
     assert(offsetof(UmeshuID3D11DeviceContextVtbl, SetResourceMinLOD) == 55u * sizeof(void*));
