@@ -808,9 +808,9 @@ void VkDisplayCore::Impl::tile_diff(VkCommandBuffer cmd, VkImageView current_vie
     const DiffPush pc{width, height, tiles_x, tiles_y};
     dispatch(cmd, diff, {current_view, prev_input_image_, diff_state_buf_}, &pc, tiles_x, tiles_y);
     barrier(cmd, kCompute, VK_ACCESS_SHADER_WRITE_BIT,
-            host_read ? kCompute | VK_PIPELINE_STAGE_HOST_BIT : kCompute,
+            host_read ? (kCompute | VK_PIPELINE_STAGE_HOST_BIT) : kCompute,
             VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
-                (host_read ? VK_ACCESS_HOST_READ_BIT : 0));
+                (host_read ? VkAccessFlags(VK_ACCESS_HOST_READ_BIT) : VkAccessFlags(0)));
 }
 
 bool VkDisplayCore::recordDiffAndUpscaleSinglePass(VkCommandBuffer cmd, VkImage current,

@@ -270,7 +270,10 @@ impl Extraction {
         if continued.is_some() {
             return Err(invalid("incomplete multi-extent ISO file"));
         }
-        fs::set_permissions(path, Permissions::from_mode(0o555))
+        if depth > 0 {
+            fs::set_permissions(path, Permissions::from_mode(0o555))?;
+        }
+        Ok(())
     }
 
     fn charge(&mut self, image: &Image, extent: Extent) -> io::Result<()> {
@@ -329,7 +332,9 @@ pub fn mount_iso(prefix: &Path, source: &Path) -> io::Result<()> {
             if after.len() != before.len() || after.modified()? != before.modified()? {
                 return Err(invalid("ISO image changed during preparation"));
             }
-            fs::rename(&staging, &cache)
+            fs::rename(&staging, &cache)?;
+            // Mark the root read-only only after rename: macOS 15 rejects renaming a 0o555 dir.
+            fs::set_permissions(&cache, Permissions::from_mode(0o555))
         })();
         if let Err(err) = result {
             delete_tree(&staging)?;
