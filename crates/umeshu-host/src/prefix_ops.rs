@@ -5,8 +5,8 @@
 //! filesystem operations so every behavior is unit-testable on desktop hosts.
 
 use crate::paths::{
-    copy_atomic, copy_directory_tree, ensure_symlink, identical_files, location, reject_link,
-    resolve_target_in_prefix, symlink_or_copy, write_atomic,
+    copy_atomic, copy_directory_tree_with, ensure_symlink, identical_files, location, reject_link,
+    resolve_target_in_prefix, symlink_or_copy, write_atomic, write_atomic_if_absent,
 };
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -39,6 +39,8 @@ const STANDARD_DRIVE_C_DIRS: &[&str] = &[
     "users/Public/AppData/Local",
     "users/Public/AppData/Roaming",
 ];
+
+const GM_DLS: &str = "drive_c/windows/system32/drivers/gm.dls";
 
 const BASE_REGISTRY_HIVES: &[&str] = &["system.reg", "user.reg", "userdef.reg"];
 
@@ -178,6 +180,58 @@ pub fn sync_runtime_links(prefix: &Path, wine_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn create_prefix_dir(prefix: &Path, rel: &str) -> io::Result<()> {
+    let path = resolve_target_in_prefix(prefix, rel)?;
+    reject_link(&path)?;
+    fs::create_dir_all(path)
+}
+
+fn prepare_user_dirs(prefix: &Path, user: &str) -> io::Result<()> {
+    if user.is_empty()
+        || user == "."
+        || user == ".."
+        || user.contains(['/', '\\', ':'])
+        || user.chars().any(char::is_control)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid prefix user name",
+        ));
+    }
+    for dir in [
+        "Temp",
+        "Documents",
+        "Desktop",
+        "AppData/Local",
+        "AppData/Roaming",
+    ] {
+        create_prefix_dir(prefix, &format!("drive_c/users/{user}/{dir}"))?;
+    }
+    Ok(())
+}
+
+/// Ensure the current Wine user has private shell folders and DirectMusic has a default collection.
+pub fn prepare_user_and_music(prefix: &Path) -> io::Result<()> {
+    let user = std::env::var("USER")
+        .ok()
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "user".into());
+    prepare_user_dirs(prefix, &user)?;
+    let target = resolve_target_in_prefix(prefix, GM_DLS)?;
+    reject_link(&target)?;
+    match fs::symlink_metadata(&target) {
+        Ok(meta) if meta.is_file() => Ok(()),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "gm.dls is not a regular file",
+        )),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            write_atomic_if_absent(&target, &crate::gm_dls::collection())
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// Clone a Wine prefix from a stripped template directory, populate standard
 /// `drive_c` directories and `dosdevices` symlinks, link shared Wine runtime
 /// modules, copy base registry hives atomically, and disable Wine auto-updates.
@@ -188,15 +242,27 @@ pub fn clone_from_template(template_dir: &Path, prefix: &Path, wine_dir: &Path) 
     let tpl_drive_c = template_dir.join("drive_c");
     let dst_drive_c = prefix.join("drive_c");
     if tpl_drive_c.is_dir() {
-        copy_directory_tree(&tpl_drive_c, &dst_drive_c)?;
+        copy_directory_tree_with(&tpl_drive_c, &dst_drive_c, |src, dst| {
+            if dst
+                .strip_prefix(prefix)
+                .is_ok_and(|rel| rel.as_os_str().eq_ignore_ascii_case(GM_DLS))
+            {
+                reject_link(dst)?;
+                if dst.is_file() {
+                    return Ok(());
+                }
+            }
+            copy_atomic(src, dst)
+        })?;
     }
 
     for rel in STANDARD_DRIVE_C_DIRS {
-        fs::create_dir_all(dst_drive_c.join(rel))?;
+        create_prefix_dir(prefix, &format!("drive_c/{rel}"))?;
     }
 
+    prepare_user_and_music(prefix)?;
     let dosdevices = prefix.join("dosdevices");
-    fs::create_dir_all(&dosdevices)?;
+    create_prefix_dir(prefix, "dosdevices")?;
     ensure_symlink(Path::new("../drive_c"), &dosdevices.join("c:"))?;
     ensure_symlink(Path::new("/"), &dosdevices.join("z:"))?;
 
@@ -295,6 +361,7 @@ pub fn write_planned_files(prefix: &Path, write_files: &[WriteFile]) -> io::Resu
 /// Run [`cleanup_stale_game_fonts`], [`prepare_prefix_env_dirs`], and
 /// [`write_planned_files`] for `plan`.
 pub fn prepare_planned_files(prefix: &Path, plan: &LaunchPlan) -> io::Result<()> {
+    prepare_user_and_music(prefix)?;
     cleanup_stale_game_fonts(prefix, &plan.stage_files)?;
     prepare_prefix_env_dirs(prefix, plan)?;
     write_planned_files(prefix, &plan.write_files)?;
@@ -423,6 +490,7 @@ mod tests {
             prefix_id: "default".to_string(),
             arch: ExecutableArch::X86,
             graphics: GraphicsPath::DxvkVulkan,
+            disc_image: None,
             executable: "game.exe".to_string(),
             working_dir: ".".to_string(),
             args: Vec::new(),
@@ -523,6 +591,98 @@ mod tests {
 
         // Missing directory is a no-op.
         strip_template_binaries(&tmp.path().join("missing")).unwrap();
+    }
+
+    #[test]
+    fn prepares_user_folders_without_following_links_or_replacing_files() {
+        let tmp = TempDir::new("user-dirs");
+        let prefix = tmp.path().join("prefix");
+        for user in ["..", ".", "../escape", "a/b", "a\\b", "x:y", ""] {
+            assert!(prepare_user_dirs(&prefix, user).is_err());
+        }
+        prepare_user_dirs(&prefix, "Guest").unwrap();
+        let home = prefix.join("drive_c/users/Guest");
+        for name in [
+            "Temp",
+            "Documents",
+            "Desktop",
+            "AppData/Local",
+            "AppData/Roaming",
+        ] {
+            assert!(home.join(name).is_dir());
+        }
+        fs::write(home.join("Documents/save"), b"save").unwrap();
+        prepare_user_dirs(&prefix, "Guest").unwrap();
+        assert_eq!(fs::read(home.join("Documents/save")).unwrap(), b"save");
+        symlink(tmp.path(), prefix.join("drive_c/users/Other")).unwrap();
+        assert!(prepare_user_dirs(&prefix, "Other").is_err());
+        assert!(!tmp.path().join("Documents").exists());
+        fs::remove_dir(home.join("Desktop")).unwrap();
+        fs::write(home.join("Desktop"), b"keep").unwrap();
+        assert!(prepare_user_dirs(&prefix, "Guest").is_err());
+        assert_eq!(fs::read(home.join("Desktop")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn fallback_dls_has_consistent_riff_sizes_and_preserves_existing_collection() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = TempDir::new("music");
+        let prefix = tmp.path();
+        prepare_user_and_music(prefix).unwrap();
+        let target = prefix.join("drive_c/windows/system32/drivers/gm.dls");
+        let inode = target.metadata().unwrap().ino();
+        let data = fs::read(&target).unwrap();
+        assert_eq!(&data[..4], b"RIFF");
+        assert_eq!(
+            u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize,
+            data.len() - 8
+        );
+        assert_eq!(&data[8..12], b"DLS ");
+        fn item<'a>(mut children: &'a [u8], id: &[u8; 4]) -> &'a [u8] {
+            while !children.is_empty() {
+                let size = u32::from_le_bytes(children[4..8].try_into().unwrap()) as usize;
+                let payload = &children[8..8 + size];
+                if &children[..4] == id {
+                    return payload;
+                }
+                if &children[..4] == b"LIST" && &payload[..4] == id {
+                    return &payload[4..];
+                }
+                children = &children[8 + size.next_multiple_of(2)..];
+            }
+            panic!("missing chunk {id:?}")
+        }
+        let chunks = &data[12..];
+        assert_eq!(
+            item(chunks, b"dlid"),
+            [
+                0x73, 0x86, 0x7e, 0xf1, 0xb4, 0xc3, 0xd1, 0x11, 0x87, 0x0b, 0x00, 0x60, 0x08, 0x93,
+                0xb1, 0xbd
+            ]
+        );
+        assert_eq!(item(chunks, b"colh"), 1u32.to_le_bytes());
+        assert_eq!(item(chunks, b"ptbl"), [8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
+        let ins = item(item(chunks, b"lins"), b"ins ");
+        assert_eq!(item(ins, b"insh").len(), 12);
+        let region = item(item(ins, b"lrgn"), b"rgn ");
+        assert_eq!(item(region, b"rgnh").len(), 12);
+        assert_eq!(item(region, b"wsmp").len(), 36);
+        assert_eq!(item(region, b"wlnk").len(), 12);
+        let wave = item(item(chunks, b"wvpl"), b"wave");
+        assert_eq!(item(wave, b"fmt ").len(), 16);
+        assert_eq!(item(wave, b"data").len(), 64);
+        prepare_user_and_music(prefix).unwrap();
+        assert_eq!(target.metadata().unwrap().ino(), inode);
+        assert_eq!(data, crate::gm_dls::collection());
+        fs::write(&target, b"user collection").unwrap();
+        prepare_user_and_music(prefix).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"user collection");
+        let template = tmp.path().join("template");
+        let preset = template.join(GM_DLS);
+        fs::create_dir_all(preset.parent().unwrap()).unwrap();
+        fs::write(preset, b"template collection").unwrap();
+        clone_from_template(&template, prefix, &tmp.path().join("wine")).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"user collection");
     }
 
     #[test]

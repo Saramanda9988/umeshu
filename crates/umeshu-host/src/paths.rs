@@ -6,7 +6,7 @@
 
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -133,6 +133,7 @@ pub fn resolve_target_in_prefix(prefix: &Path, value: &str) -> io::Result<PathBu
 fn replace_atomic(
     target: &Path,
     source_link: Option<&Path>,
+    replace: bool,
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<()> {
     let parent = target
@@ -161,10 +162,19 @@ fn replace_atomic(
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
             other => other?,
         };
-        let result = file
-            .as_mut()
-            .map_or(Ok(()), write)
-            .and_then(|()| fs::rename(&temp, target));
+        let result = file.as_mut().map_or(Ok(()), write).and_then(|()| {
+            if replace {
+                return fs::rename(&temp, target);
+            }
+            match fs::hard_link(&temp, target) {
+                Ok(()) => {}
+                Err(err)
+                    if err.kind() == io::ErrorKind::AlreadyExists
+                        && fs::symlink_metadata(target)?.is_file() => {}
+                Err(err) => return Err(err),
+            }
+            fs::remove_file(&temp)
+        });
         if result.is_err() {
             let _ = fs::remove_file(&temp);
         }
@@ -178,13 +188,18 @@ fn replace_atomic(
 /// Creates missing parent directories and replaces any existing file or leaf
 /// symlink without following it.
 pub fn write_atomic(target: &Path, contents: &[u8]) -> io::Result<()> {
-    replace_atomic(target, None, |file| file.write_all(contents))
+    replace_atomic(target, None, true, |file| file.write_all(contents))
+}
+
+/// Publish complete contents only if the destination does not already exist.
+pub(crate) fn write_atomic_if_absent(target: &Path, contents: &[u8]) -> io::Result<()> {
+    replace_atomic(target, None, false, |file| file.write_all(contents))
 }
 
 /// Atomically copy the contents of `src` to `target` via a temporary file in
 /// `target`'s parent directory followed by `rename`.
 pub fn copy_atomic(src: &Path, target: &Path) -> io::Result<()> {
-    replace_atomic(target, None, |file| {
+    replace_atomic(target, None, true, |file| {
         io::copy(&mut File::open(src)?, file).map(|_| ())
     })
 }
@@ -226,7 +241,7 @@ pub(crate) fn identical_files(source: &Path, target: &Path) -> io::Result<bool> 
 pub fn stage_atomic(src: &Path, target: &Path, link: bool) -> io::Result<()> {
     if link
         && (fs::read_link(target).ok().as_deref() == Some(src)
-            || replace_atomic(target, Some(src), |_| Ok(())).is_ok())
+            || replace_atomic(target, Some(src), true, |_| Ok(())).is_ok())
     {
         return Ok(());
     }
@@ -243,7 +258,7 @@ pub fn ensure_symlink(link_target: &Path, link_file: &Path) -> io::Result<()> {
     if fs::read_link(link_file).ok().as_deref() == Some(link_target) {
         return Ok(());
     }
-    replace_atomic(link_file, Some(link_target), |_| Ok(()))
+    replace_atomic(link_file, Some(link_target), true, |_| Ok(()))
 }
 
 /// Ensure `target` points to `source` via a symbolic link, falling back to an
@@ -252,7 +267,7 @@ pub fn symlink_or_copy(source: &Path, target: &Path) -> io::Result<()> {
     if fs::read_link(target).ok().as_deref() == Some(source) {
         return Ok(());
     }
-    if replace_atomic(target, Some(source), |_| Ok(())).is_ok() {
+    if replace_atomic(target, Some(source), true, |_| Ok(())).is_ok() {
         return Ok(());
     }
     copy_atomic(source, target)
@@ -264,6 +279,15 @@ pub fn symlink_or_copy(source: &Path, target: &Path) -> io::Result<()> {
 /// Symbolic links and special files under `src_root` are skipped; regular files
 /// are copied atomically.
 pub fn copy_directory_tree(src_root: &Path, dst_root: &Path) -> io::Result<()> {
+    copy_directory_tree_with(src_root, dst_root, copy_atomic)
+}
+
+/// Copy a tree with the caller's file replacement policy, skipping source symlinks.
+pub(crate) fn copy_directory_tree_with(
+    src_root: &Path,
+    dst_root: &Path,
+    copy: impl Fn(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
     if !fs::metadata(src_root)?.is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -272,6 +296,7 @@ pub fn copy_directory_tree(src_root: &Path, dst_root: &Path) -> io::Result<()> {
     }
     let mut pending = vec![(src_root.to_path_buf(), dst_root.to_path_buf())];
     while let Some((src_dir, dst_dir)) = pending.pop() {
+        reject_link(&dst_dir)?;
         fs::create_dir_all(&dst_dir)?;
         for entry in fs::read_dir(&src_dir)? {
             let entry = entry?;
@@ -280,7 +305,7 @@ pub fn copy_directory_tree(src_root: &Path, dst_root: &Path) -> io::Result<()> {
             if ty.is_dir() {
                 pending.push((entry.path(), dst_child));
             } else if ty.is_file() {
-                copy_atomic(&entry.path(), &dst_child)?;
+                copy(&entry.path(), &dst_child)?;
             }
         }
     }
@@ -306,6 +331,17 @@ pub fn delete_tree(path: &Path) -> io::Result<()> {
     };
     if meta.is_symlink() || !meta.is_dir() {
         return remove_file_if_exists(path);
+    }
+    // Extracted CD-ROM directories are read-only. Restore owner access to this
+    // directory descriptor before removing its children, never following a link.
+    if meta.permissions().mode() & 0o700 != 0o700 {
+        let dir = File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)?;
+        dir.set_permissions(fs::Permissions::from_mode(
+            meta.permissions().mode() | 0o700,
+        ))?;
     }
     for entry in fs::read_dir(path)? {
         let entry = entry?;

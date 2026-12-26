@@ -66,6 +66,8 @@ pub struct WriteAction {
 pub struct DryRunReport {
     /// Loader, absolute executable, and each individual argument.
     pub command: Vec<String>,
+    /// Resolved read-only CD-ROM image for the preparation phase.
+    pub disc_image: Option<PathBuf>,
     /// Game process working directory.
     pub working_dir: PathBuf,
     /// Managed Wine prefix.
@@ -223,6 +225,30 @@ fn separate(game: &Path, output: &Path) -> Result<()> {
     Ok(())
 }
 
+fn windows_path(path: &Path) -> String {
+    format!("Z:{}", path.to_string_lossy().replace('/', "\\"))
+}
+
+fn raise_nofile_limit() -> io::Result<()> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: limit is a writable rlimit and getrlimit retains no pointer.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let desired = 8192.min(limit.rlim_max);
+    if limit.rlim_cur < desired {
+        limit.rlim_cur = desired;
+        // SAFETY: limit has the kernel-reported hard limit and a valid soft limit.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 impl Executor<'_> {
     /// Validate and resolve a launch without creating a prefix or running any program.
     pub fn resolve(&self, plan: &LaunchPlan) -> Result<DryRunReport> {
@@ -250,7 +276,39 @@ impl Executor<'_> {
             return Err(format!("missing working directory: {}", cwd.display()).into());
         }
         let env = build_desktop_env(&prefix, plan, self.runtime)?;
-        let mut command = vec![env["WINELOADER"].clone(), exe.display().to_string()];
+        let disc_image = plan
+            .disc_image
+            .as_deref()
+            .map(|source| -> Result<PathBuf> {
+                let path = if Path::new(source).is_absolute() {
+                    Path::new(source).canonicalize()?
+                } else {
+                    resolve_inside_dir(&game, source)?
+                };
+                if !path.is_file() {
+                    return Err(format!("missing ISO image: {}", path.display()).into());
+                }
+                Ok(path)
+            })
+            .transpose()?;
+        let mut command = vec![env["WINELOADER"].clone()];
+        if plan.executable.to_ascii_lowercase().ends_with(".bat") {
+            command.extend(["cmd.exe".into(), "/c".into()]);
+            let batch = windows_path(&exe);
+            // cmd /c strips the outermost quotes when multiple arguments need
+            // quoting. Its echo-suppression prefix keeps the filename quoted.
+            if batch.contains([' ', '\t'])
+                && plan
+                    .args
+                    .iter()
+                    .any(|a| a.is_empty() || a.contains([' ', '\t', '"']))
+            {
+                command.push("@".into());
+            }
+            command.push(batch);
+        } else {
+            command.push(exe.display().to_string());
+        }
         command.extend_from_slice(&plan.args);
         let mut stages = Vec::new();
         for entry in &plan.stage_files {
@@ -282,6 +340,7 @@ impl Executor<'_> {
         }
         Ok(DryRunReport {
             command,
+            disc_image,
             env,
             working_dir: cwd,
             prefix_dir: prefix,
@@ -311,6 +370,9 @@ impl Executor<'_> {
         };
         reject_link(&log)?;
         fs::create_dir_all(&log)?;
+        if let Err(err) = raise_nofile_limit() {
+            eprintln!("could not raise RLIMIT_NOFILE for Wine: {err}");
+        }
         Ok((lock, log))
     }
 }
@@ -437,6 +499,7 @@ fn prepare_locked(plan: &LaunchPlan, report: &DryRunReport, log: &Path) -> Resul
     }
     let prepared = (|| -> Result<()> {
         if init {
+            prefix_ops::prepare_user_and_music(prefix)?;
             for file in [&stamp, &fonts, &prefix.join(".update-timestamp")] {
                 remove_file(file)?;
             }
@@ -456,7 +519,7 @@ fn prepare_locked(plan: &LaunchPlan, report: &DryRunReport, log: &Path) -> Resul
         if needs_registry {
             let reg = prefix.join("umeshu-setup.reg");
             write_atomic(&reg, &registry::encode(&report.registry_reg_preview))?;
-            let windows = format!("Z:{}", reg.display().to_string().replace('/', "\\"));
+            let windows = windows_path(&reg);
             run_setup(
                 report,
                 wine,
@@ -467,6 +530,11 @@ fn prepare_locked(plan: &LaunchPlan, report: &DryRunReport, log: &Path) -> Resul
             )?;
         }
         prefix_ops::prepare_planned_files(prefix, plan)?;
+        if let Some(disc) = &report.disc_image {
+            // wineboot and regedit can leave a persistent server with cached hives.
+            stop_server(report, log)?;
+            umeshu_host::disc_image::mount_iso(prefix, disc)?;
+        }
         for (i, args) in plan.pre_commands.iter().enumerate() {
             run_setup(
                 report,
@@ -479,7 +547,9 @@ fn prepare_locked(plan: &LaunchPlan, report: &DryRunReport, log: &Path) -> Resul
         }
         Ok(())
     })();
-    let stopped = if needs_wine {
+    let stopped = if needs_wine
+        && (report.disc_image.is_none() || !plan.pre_commands.is_empty() || prepared.is_err())
+    {
         stop_server(report, log)
     } else {
         Ok(())

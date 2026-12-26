@@ -1814,6 +1814,7 @@ mod tests {
             proxy_dlls: vec!["version".to_string()],
             bundled_fonts: vec![],
             bundled_configs: umeshu_profile::BundledConfigs::default(),
+            missing_runtime_dlls: Vec::new(),
             disc_images: vec![],
         };
         let facts_c = CString::new(serde_json::to_string(&facts).unwrap()).unwrap();
@@ -1908,6 +1909,7 @@ mod tests {
             proxy_dlls: vec![],
             bundled_fonts: vec![],
             bundled_configs: umeshu_profile::BundledConfigs::default(),
+            missing_runtime_dlls: Vec::new(),
             disc_images: vec![],
         };
         let valid_plan =
@@ -2160,6 +2162,7 @@ mod tests {
             proxy_dlls: vec![],
             bundled_fonts: vec![],
             bundled_configs: umeshu_profile::BundledConfigs::default(),
+            missing_runtime_dlls: Vec::new(),
             disc_images: vec![],
         };
         umeshu_launch::plan(&facts, &GameSettings::default(), &DeviceCaps::default()).unwrap()

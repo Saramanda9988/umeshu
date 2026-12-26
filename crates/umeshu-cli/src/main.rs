@@ -23,9 +23,9 @@ Usage:
   umeshu-backend detect <game_dir>
   umeshu-backend plan --game-dir DIR [planning options] [--runtime-dir DIR]
   umeshu-backend validate --plan-file FILE
-  umeshu-backend prepare --game-dir DIR --prefix-root DIR --plan-file FILE [tool options] [--dry-run]
+  umeshu-backend prepare --game-dir DIR --prefix-root DIR --plan-file FILE [--disc-image ISO] [tool options] [--dry-run]
   umeshu-backend launch --game-dir DIR --prefix-root DIR [--plan-file FILE | planning options]
-                        [--overrides-file FILE] [tool options] [--log-dir DIR] [--skip-prepare] [--dry-run]
+                        [--overrides-file FILE] [--disc-image ISO] [tool options] [--log-dir DIR] [--skip-prepare] [--dry-run]
   umeshu-backend prefix list --prefix-root DIR
   umeshu-backend prefix info|saves|reset|delete --prefix-root DIR --id ID
   umeshu-backend serve [--prefix-root DIR] [tool options]
@@ -86,13 +86,19 @@ impl Args {
             "validate" => &["plan-file"],
             "prepare" => {
                 allowed.extend(tools);
-                allowed.push("dry-run");
+                allowed.extend(["dry-run", "disc-image"]);
                 &["game-dir", "prefix-root", "plan-file"]
             }
             "launch" => {
                 allowed.extend(tools);
                 allowed.extend(planning);
-                allowed.extend(["plan-file", "log-dir", "dry-run", "skip-prepare"]);
+                allowed.extend([
+                    "plan-file",
+                    "log-dir",
+                    "disc-image",
+                    "dry-run",
+                    "skip-prepare",
+                ]);
                 &["game-dir", "prefix-root"]
             }
             "prefix.list" => &["prefix-root"],
@@ -172,6 +178,7 @@ impl Args {
             "serve" => rpc::serve(&server, io::stdin().lock(), io::stdout().lock()),
             "prepare" | "launch" => {
                 let log = self.path("log_dir");
+                let disc = self.params.remove("disc_image");
                 let dry = self.params.remove("dry_run").is_some();
                 let skip = self.params.remove("skip_prepare").is_some();
                 let params: PlanParams = serde_json::from_value(Value::Object(self.params))?;
@@ -185,7 +192,10 @@ impl Args {
                     runtime: &server.runtime,
                     log_dir: log.as_deref(),
                 };
-                let plan = params.resolve(&server.runtime)?;
+                let mut plan = params.resolve(&server.runtime)?;
+                if let Some(Value::String(path)) = disc {
+                    plan.disc_image = Some(path);
+                }
                 if self.method == "prepare" {
                     let report = prepare_prefix(&exec, &plan, dry)?;
                     return send_json(io::stdout().lock(), &report);

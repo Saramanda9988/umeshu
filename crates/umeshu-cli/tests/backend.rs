@@ -989,3 +989,98 @@ fi
     let server_calls_after = fs::read_to_string(g.prefix().join("server-calls")).unwrap();
     assert!(server_calls_after.contains("-k\n"), "{server_calls_after}");
 }
+
+#[test]
+fn prepares_detected_disc_and_launches_explicit_batch_with_raised_soft_limit() {
+    let g = Game::new(0x14c);
+    g.install_tools();
+    fs::write(g.game.join("Start Game.BAT"), b"@echo off").unwrap();
+    // One primary volume, terminator, and an empty root directory.
+    let mut iso = vec![0; 19 * 2048];
+    for (sector, kind) in [(16, 1), (17, 255)] {
+        let base = sector * 2048;
+        iso[base] = kind;
+        iso[base + 1..base + 6].copy_from_slice(b"CD001");
+        iso[base + 6] = 1;
+    }
+    let descriptor = &mut iso[16 * 2048..17 * 2048];
+    descriptor[128..132].copy_from_slice(&[0, 8, 8, 0]);
+    descriptor[156] = 34;
+    descriptor[158..162].copy_from_slice(&18u32.to_le_bytes());
+    descriptor[166..170].copy_from_slice(&2048u32.to_le_bytes());
+    descriptor[181] = 2;
+    descriptor[188] = 1;
+    fs::write(g.game.join("Disc.ISO"), &iso).unwrap();
+    let mut p = g.json(&[
+        "plan",
+        "--game-dir",
+        "game",
+        "--caps-file",
+        "caps.json",
+        "--settings-json",
+        r#"{"executable":"Start Game.BAT","extra_args":["two words","last"]}"#,
+    ]);
+    assert_eq!(p["disc_image"], "Disc.ISO");
+    p["stage_files"] = json!([]);
+    g.save_plan(&p);
+    let mut args = g.run_args("launch");
+    args.push("--dry-run");
+    let report = g.json(&args);
+    let batch = format!(
+        "Z:{}",
+        g.game
+            .join("Start Game.BAT")
+            .display()
+            .to_string()
+            .replace('/', "\\")
+    );
+    assert_eq!(
+        &report["command"].as_array().unwrap()[1..],
+        &["cmd.exe", "/c", "@", &batch, "two words", "last"]
+    );
+    assert!(!g.prefix().exists());
+    g.json(&g.run_args("prepare"));
+    assert!(g.prefix().join("dosdevices/d:").is_dir());
+    assert!(
+        fs::read_to_string(g.prefix().join("system.reg"))
+            .unwrap()
+            .contains("\"d:\"=\"cdrom\"")
+    );
+    assert_eq!(fs::read(g.game.join("Disc.ISO")).unwrap(), iso);
+    let external = g.root.join("external.iso");
+    fs::write(&external, iso).unwrap();
+    let mut explicit = g.run_args("prepare");
+    explicit.extend(["--disc-image", external.to_str().unwrap(), "--dry-run"]);
+    assert_eq!(g.json(&explicit)["disc_image"], external.to_str().unwrap());
+
+    g.script("wine", "#!/bin/sh\ncase \"$1\" in --version) echo wine-test;; cmd.exe) ulimit -Sn > \"$WINEPREFIX/soft\"; ulimit -Hn > \"$WINEPREFIX/hard\";; esac\n");
+    let mut args = g.run_args("launch");
+    args.push("--skip-prepare");
+    let out = Command::new("sh")
+        .current_dir(&g.root)
+        .args([
+            "-c",
+            "ulimit -Sn 256 && exec \"$@\"",
+            "launch",
+            env!("CARGO_BIN_EXE_umeshu-backend"),
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let soft = fs::read_to_string(g.prefix().join("soft")).unwrap();
+    let hard = fs::read_to_string(g.prefix().join("hard")).unwrap();
+    assert_eq!(
+        soft.trim().parse::<u64>().unwrap(),
+        hard.trim().parse::<u64>().unwrap_or(u64::MAX).min(8192)
+    );
+    // Removing a prefix containing read-only cached directories must still succeed.
+    PrefixStore::new(&g.root.join("prefixes"))
+        .unwrap()
+        .delete_prefix("default")
+        .unwrap();
+}
