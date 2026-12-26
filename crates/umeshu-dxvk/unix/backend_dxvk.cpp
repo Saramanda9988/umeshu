@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -13,6 +14,10 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
 
 namespace umeshu::dxvk_native {
 
@@ -243,25 +248,76 @@ void copyWideToUtf16(const wchar_t* src, uint16_t* dst, size_t count) {
     }
 }
 
-uint32_t formatBytesPerPixel(uint32_t fmt) {
-    switch (fmt) {
-        case UMESHU_DXGI_FORMAT_R8G8B8A8_UNORM:
-        case UMESHU_DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-        case UMESHU_DXGI_FORMAT_B8G8R8A8_UNORM:
-        case UMESHU_DXGI_FORMAT_D24_UNORM_S8_UINT:
-        case UMESHU_DXGI_FORMAT_R32_UINT:
-            return 4u;
-        case UMESHU_DXGI_FORMAT_R16_UINT:
-            return 2u;
-        case UMESHU_DXGI_FORMAT_R32G32_FLOAT:
-            return 8u;
-        case UMESHU_DXGI_FORMAT_R32G32B32_FLOAT:
-            return 12u;
-        case UMESHU_DXGI_FORMAT_R32G32B32A32_FLOAT:
-            return 16u;
-        default:
-            return 4u;
+#ifdef __ANDROID__
+std::atomic<uint32_t> g_dxvk_err_logs{0};
+std::atomic<uint32_t> g_dxvk_shared_open_logs{0};
+std::atomic<uint32_t> g_dxvk_mirror_upload_logs{0};
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 1, 2)))
+#endif
+void logDxvkError(const char* fmt, ...) {
+#ifdef __ANDROID__
+    if (g_dxvk_err_logs.fetch_add(1, std::memory_order_relaxed) >= 32u) return;
+    va_list ap;
+    va_start(ap, fmt);
+    __android_log_vprint(ANDROID_LOG_ERROR, "umeshu_dxvk", fmt, ap);
+    va_end(ap);
+#else
+    (void)fmt;
+#endif
+}
+
+void logDxvkSharedOpen(uint32_t format, uint32_t w, uint32_t h, uint32_t bind_flags) {
+#ifdef __ANDROID__
+    if (g_dxvk_shared_open_logs.fetch_add(1, std::memory_order_relaxed) < 4u) {
+        __android_log_print(
+            ANDROID_LOG_INFO, "umeshu_dxvk",
+            "OpenSharedResource(cross-device) ok: fmt=%u %ux%u bind=0x%x",
+            format, w, h, bind_flags);
     }
+#else
+    (void)format; (void)w; (void)h; (void)bind_flags;
+#endif
+}
+
+void logDxvkMirrorUpload(uint64_t seq, size_t bytes, uint32_t row_pitch) {
+#ifdef __ANDROID__
+    if (g_dxvk_mirror_upload_logs.fetch_add(1, std::memory_order_relaxed) < 4u) {
+        __android_log_print(
+            ANDROID_LOG_INFO, "umeshu_dxvk",
+            "syncMirrorIfNeeded upload: seq=%llu bytes=%zu row_pitch=%u",
+            static_cast<unsigned long long>(seq), bytes, row_pitch);
+    }
+#else
+    (void)seq; (void)bytes; (void)row_pitch;
+#endif
+}
+
+uint32_t formatBlockBytes(uint32_t fmt) {
+    /* BC1 (70..72), BC4 (79..81): 8 bytes per 4x4 block */
+    if ((fmt >= 70u && fmt <= 72u) || (fmt >= 79u && fmt <= 81u)) {
+        return 8u;
+    }
+    /* BC2 (73..75), BC3 (76..78), BC5 (82..84), BC6H (94..96), BC7 (97..99): 16 bytes per 4x4 block */
+    if ((fmt >= 73u && fmt <= 78u) ||
+        (fmt >= 82u && fmt <= 84u) ||
+        (fmt >= 94u && fmt <= 99u)) {
+        return 16u;
+    }
+    return 0u;
+}
+
+uint32_t formatBytesPerPixel(uint32_t fmt) {
+    if (fmt >= 1u && fmt <= 4u) return 16u;   /* R32G32B32A32_* */
+    if (fmt >= 5u && fmt <= 8u) return 12u;   /* R32G32B32_* */
+    if (fmt >= 9u && fmt <= 22u) return 8u;   /* R16G16B16A16_*, R32G32_*, R32G8X24_* */
+    if ((fmt >= 48u && fmt <= 59u) || fmt == 85u || fmt == 86u || fmt == 115u) {
+        return 2u; /* R8G8_*, R16_*, B5G6R5, B5G5R5A1, B4G4R4A4 */
+    }
+    if (fmt >= 60u && fmt <= 65u) return 1u;  /* R8_TYPELESS..R8_SINT, A8_UNORM */
+    return 4u;
 }
 
 bool isReadMap(uint32_t map_type) {
@@ -286,7 +342,59 @@ struct ActiveDxvkMap {
     uint64_t bounce_ptr = 0;
     uint64_t byte_size = 0;
     uint32_t map_type = 0;
+    uint32_t row_pitch = 0;
     bool     used_bounce = false;
+};
+
+constexpr uint64_t kMaxBounceShadowBytes = 16u * 1024u * 1024u;
+
+struct BounceShadowStore {
+    std::mutex mutex;
+    std::atomic<uint32_t> entry_count{0};
+    std::unordered_map<const void*, std::unordered_map<uint32_t, std::vector<uint8_t>>> by_resource;
+
+    void eraseResource(const void* res) {
+        if (entry_count.load(std::memory_order_acquire) == 0) return;
+        std::lock_guard<std::mutex> lock(mutex);
+        auto it = by_resource.find(res);
+        if (it != by_resource.end()) {
+            by_resource.erase(it);
+            entry_count.store(static_cast<uint32_t>(by_resource.size()), std::memory_order_release);
+        }
+    }
+
+    void clearSubresourceLocked(const void* res, uint32_t sub) {
+        auto rit = by_resource.find(res);
+        if (rit != by_resource.end()) {
+            rit->second.erase(sub);
+            if (rit->second.empty()) {
+                by_resource.erase(rit);
+                entry_count.store(static_cast<uint32_t>(by_resource.size()), std::memory_order_release);
+            }
+        }
+    }
+
+    std::vector<uint8_t>* findLocked(const void* res, uint32_t sub) {
+        auto rit = by_resource.find(res);
+        if (rit == by_resource.end()) return nullptr;
+        auto sit = rit->second.find(sub);
+        return sit != rit->second.end() ? &sit->second : nullptr;
+    }
+
+    void storeLocked(const void* res, uint32_t sub, const void* data, size_t size) {
+        auto& vec = by_resource[res][sub];
+        vec.resize(size);
+        if (size > 0 && data) {
+            std::memcpy(vec.data(), data, size);
+        }
+        entry_count.store(static_cast<uint32_t>(by_resource.size()), std::memory_order_release);
+    }
+
+    void clearAll() {
+        std::lock_guard<std::mutex> lock(mutex);
+        by_resource.clear();
+        entry_count.store(0, std::memory_order_release);
+    }
 };
 
 constexpr uint32_t kSharedMiscMask =
@@ -500,6 +608,8 @@ public:
     }
 
     ~DxvkNativeBackend() override {
+        if (m_bounce_shadows) m_bounce_shadows->clearAll();
+        m_bounce_shadows.reset();
         m_shared.reset();
         if (m_d3d11_so) dlclose(m_d3d11_so);
         if (m_dxgi_so) dlclose(m_dxgi_so);
@@ -765,6 +875,14 @@ public:
                 auto s = handles.lookup(p->swapchain, UMESHU_DXVK_KIND_DXGI_SWAPCHAIN);
                 if (!s) return E_INVALIDARG;
                 auto* sc = static_cast<UmeshuIDXGISwapChain*>(s->ptr);
+                if (p->width > 0 && p->height > 0) {
+                    UMESHU_DXGI_SWAP_CHAIN_DESC nd{};
+                    if (SUCCEEDED(sc->lpVtbl->GetDesc(sc, &nd))) {
+                        recordWindowSize(
+                            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(nd.OutputWindow)),
+                            p->width, p->height);
+                    }
+                }
                 return sc->lpVtbl->ResizeBuffers(sc, p->buffer_count, p->width, p->height, p->new_format, p->swapchain_flags);
             }
 
@@ -901,7 +1019,7 @@ public:
                 HRESULT hr = dev->lpVtbl->CreateTexture1D(
                     dev, &td, init_vec.empty() ? nullptr : init_vec.data(), &tex);
                 if (FAILED(hr) || !tex) return hr;
-                p->out_texture = handles.insert(UMESHU_DXVK_KIND_D3D11_TEXTURE1D, tex, releaseComObject);
+                p->out_texture = handles.insert(UMESHU_DXVK_KIND_D3D11_TEXTURE1D, tex, makeResourceDeleter());
                 return p->out_texture ? S_OK : E_OUTOFMEMORY;
             }
 
@@ -929,7 +1047,7 @@ public:
                 HRESULT hr = dev->lpVtbl->CreateTexture3D(
                     dev, &td, init_vec.empty() ? nullptr : init_vec.data(), &tex);
                 if (FAILED(hr) || !tex) return hr;
-                p->out_texture = handles.insert(UMESHU_DXVK_KIND_D3D11_TEXTURE3D, tex, releaseComObject);
+                p->out_texture = handles.insert(UMESHU_DXVK_KIND_D3D11_TEXTURE3D, tex, makeResourceDeleter());
                 return p->out_texture ? S_OK : E_OUTOFMEMORY;
             }
 
@@ -1055,15 +1173,23 @@ public:
                 }
                 const bool wants_shared = (td.MiscFlags & kSharedMiscMask) != 0;
                 UMESHU_D3D11_TEXTURE2D_DESC orig_td = td;
+                /* Unconditionally strip Win32 shared misc flags before calling DXVK Native
+                 * (Android Vulkan lacks VK_KHR_EXTERNAL_MEMORY_WIN32); cross-device sharing
+                 * is handled by Umeshu's SharedRegistry mirror path using orig_td. */
+                if (wants_shared) {
+                    td.MiscFlags &= ~kSharedMiscMask;
+                }
                 UmeshuID3D11Texture2D* tex = nullptr;
                 HRESULT hr = dev->lpVtbl->CreateTexture2D(
                     dev, &td, init_vec.empty() ? nullptr : init_vec.data(), &tex);
-                if (FAILED(hr) && wants_shared) {
-                    td.MiscFlags &= ~kSharedMiscMask;
-                    hr = dev->lpVtbl->CreateTexture2D(
-                        dev, &td, init_vec.empty() ? nullptr : init_vec.data(), &tex);
+                if (FAILED(hr) || !tex) {
+                    logDxvkError(
+                        "CreateTexture2D failed: op=0x%x fmt=%u %ux%u mips=%u arr=%u usage=%u bind=0x%x hr=0x%08x",
+                        opcode, orig_td.Format, orig_td.Width, orig_td.Height,
+                        orig_td.MipLevels, orig_td.ArraySize, orig_td.Usage, orig_td.BindFlags,
+                        static_cast<uint32_t>(hr));
+                    return hr;
                 }
-                if (FAILED(hr) || !tex) return hr;
                 if (wants_shared) {
                     UMESHU_D3D11_TEXTURE2D_DESC actual_td = orig_td;
                     tex->lpVtbl->GetDesc(tex, &actual_td);
@@ -1124,7 +1250,13 @@ public:
                 UmeshuID3D11ShaderResourceView* srv = nullptr;
                 HRESULT hr = dev->lpVtbl->CreateShaderResourceView(
                     dev, static_cast<UmeshuID3D11Resource*>(r->ptr), p->has_desc ? &desc : nullptr, &srv);
-                if (FAILED(hr) || !srv) return hr;
+                if (FAILED(hr) || !srv) {
+                    logDxvkError(
+                        "CreateShaderResourceView failed: op=0x%x has_desc=%u fmt=%u dim=%u hr=0x%08x",
+                        opcode, p->has_desc, p->desc.format, p->desc.view_dimension,
+                        static_cast<uint32_t>(hr));
+                    return hr;
+                }
                 m_shared->registerSrvForResource(r->ptr, srv);
                 p->out_srv = handles.insert(UMESHU_DXVK_KIND_D3D11_SRV, srv, makeSrvDeleter());
                 return p->out_srv ? S_OK : E_OUTOFMEMORY;
@@ -1170,7 +1302,13 @@ public:
                 auto d = handles.lookup(p->device, UMESHU_DXVK_KIND_D3D11_DEVICE);
                 if (!d || p->shared_handle == 0) return E_INVALIDARG;
                 auto st = m_shared->findByToken(p->shared_handle);
-                if (!st || !st->owner_resource) return E_INVALIDARG;
+                if (!st || !st->owner_resource) {
+                    logDxvkError(
+                        "OpenSharedResource failed: op=0x%x token=0x%llx hr=0x%08x",
+                        opcode, static_cast<unsigned long long>(p->shared_handle),
+                        static_cast<uint32_t>(E_INVALIDARG));
+                    return E_INVALIDARG;
+                }
 
                 /* Fast path: same ID3D11Device -> zero-copy AddRef to the exact native resource. */
                 if (d->ptr == st->owner_device) {
@@ -1194,9 +1332,19 @@ public:
                     auto* dst_dev = static_cast<UmeshuID3D11Device*>(d->ptr);
                     UMESHU_D3D11_TEXTURE2D_DESC td = st->tex2d_desc;
                     td.MiscFlags &= ~kSharedMiscMask;
+                    if (td.Usage == UMESHU_D3D11_USAGE_DEFAULT && td.SampleDesc.Count <= 1) {
+                        td.BindFlags |= UMESHU_D3D11_BIND_SHADER_RESOURCE;
+                    }
                     UmeshuID3D11Texture2D* mirror_tex = nullptr;
                     HRESULT hr = dst_dev->lpVtbl->CreateTexture2D(dst_dev, &td, nullptr, &mirror_tex);
-                    if (FAILED(hr) || !mirror_tex) return hr;
+                    if (FAILED(hr) || !mirror_tex) {
+                        logDxvkError(
+                            "OpenSharedResource mirror CreateTexture2D failed: op=0x%x fmt=%u %ux%u bind=0x%x hr=0x%08x",
+                            opcode, td.Format, td.Width, td.Height, td.BindFlags,
+                            static_cast<uint32_t>(hr));
+                        return hr;
+                    }
+                    logDxvkSharedOpen(td.Format, td.Width, td.Height, td.BindFlags);
                     auto mirror = std::make_shared<SharedMirrorState>();
                     mirror->source = st;
                     mirror->mirror_device = d->ptr;
@@ -1224,7 +1372,13 @@ public:
                 HRESULT hr = dev->lpVtbl->CreateVertexShader(
                     dev, reinterpret_cast<const void*>(static_cast<uintptr_t>(p->bytecode_ptr)),
                     static_cast<SIZE_T>(p->bytecode_length), nullptr, &vs);
-                if (FAILED(hr) || !vs) return hr;
+                if (FAILED(hr) || !vs) {
+                    logDxvkError(
+                        "CreateVertexShader failed: op=0x%x len=%llu hr=0x%08x",
+                        opcode, static_cast<unsigned long long>(p->bytecode_length),
+                        static_cast<uint32_t>(hr));
+                    return hr;
+                }
                 p->out_shader = handles.insert(UMESHU_DXVK_KIND_D3D11_VERTEX_SHADER, vs, releaseComObject);
                 return p->out_shader ? S_OK : E_OUTOFMEMORY;
             }
@@ -1238,7 +1392,13 @@ public:
                 HRESULT hr = dev->lpVtbl->CreatePixelShader(
                     dev, reinterpret_cast<const void*>(static_cast<uintptr_t>(p->bytecode_ptr)),
                     static_cast<SIZE_T>(p->bytecode_length), nullptr, &ps);
-                if (FAILED(hr) || !ps) return hr;
+                if (FAILED(hr) || !ps) {
+                    logDxvkError(
+                        "CreatePixelShader failed: op=0x%x len=%llu hr=0x%08x",
+                        opcode, static_cast<unsigned long long>(p->bytecode_length),
+                        static_cast<uint32_t>(hr));
+                    return hr;
+                }
                 p->out_shader = handles.insert(UMESHU_DXVK_KIND_D3D11_PIXEL_SHADER, ps, releaseComObject);
                 return p->out_shader ? S_OK : E_OUTOFMEMORY;
             }
@@ -1265,7 +1425,13 @@ public:
                     dev, elems.data(), p->num_elements,
                     reinterpret_cast<const void*>(static_cast<uintptr_t>(p->bytecode_ptr)),
                     static_cast<SIZE_T>(p->bytecode_length), &layout);
-                if (FAILED(hr) || !layout) return hr;
+                if (FAILED(hr) || !layout) {
+                    logDxvkError(
+                        "CreateInputLayout failed: op=0x%x elems=%u bc_len=%llu hr=0x%08x",
+                        opcode, p->num_elements, static_cast<unsigned long long>(p->bytecode_length),
+                        static_cast<uint32_t>(hr));
+                    return hr;
+                }
                 p->out_layout = handles.insert(UMESHU_DXVK_KIND_D3D11_INPUT_LAYOUT, layout, releaseComObject);
                 return p->out_layout ? S_OK : E_OUTOFMEMORY;
             }
@@ -1392,7 +1558,7 @@ public:
                     p->texture2d_desc = {td.Width, td.Height, td.MipLevels, td.ArraySize, td.Format,
                                          {td.SampleDesc.Count, td.SampleDesc.Quality},
                                          td.Usage, td.BindFlags, td.CPUAccessFlags, td.MiscFlags};
-                    p->mapped_byte_size = td.Width * td.Height * formatBytesPerPixel(td.Format);
+                    p->mapped_byte_size = static_cast<uint32_t>(computeSubresourceBytes(r.get(), 0, 0, 0));
                     return S_OK;
                 }
                 return E_INVALIDARG;
@@ -1627,7 +1793,7 @@ public:
                 HRESULT hr = ctx->lpVtbl->Map(ctx, res, p->subresource, p->map_type, p->map_flags, &mapped);
                 if (FAILED(hr)) return hr;
 
-                uint64_t byte_size = computeSubresourceBytes(r.get(), mapped.RowPitch, mapped.DepthPitch);
+                uint64_t byte_size = computeSubresourceBytes(r.get(), p->subresource, mapped.RowPitch, mapped.DepthPitch);
                 p->required_bytes = byte_size;
                 p->row_pitch = mapped.RowPitch;
                 p->depth_pitch = mapped.DepthPitch;
@@ -1639,7 +1805,7 @@ public:
                     p->used_bounce = 0;
                     std::lock_guard<std::mutex> lock(m_map_mutex);
                     m_active_maps[mapKey(ctx, res, p->subresource)] =
-                        ActiveDxvkMap{mapped.pData, 0, byte_size, p->map_type, false};
+                        ActiveDxvkMap{mapped.pData, 0, byte_size, p->map_type, mapped.RowPitch, false};
                     m_counters.map_direct.fetch_add(1, std::memory_order_relaxed);
                     return S_OK;
                 }
@@ -1652,15 +1818,35 @@ public:
                 }
 
                 void* guest_dst = reinterpret_cast<void*>(static_cast<uintptr_t>(p->bounce_ptr));
-                if (isReadMap(p->map_type) && byte_size > 0 && mapped.pData) {
-                    std::memcpy(guest_dst, mapped.pData, static_cast<size_t>(byte_size));
+                if (isReadMap(p->map_type)) {
+                    if (byte_size > 0 && mapped.pData) {
+                        std::memcpy(guest_dst, mapped.pData, static_cast<size_t>(byte_size));
+                    }
+                } else if (p->map_type == UMESHU_D3D11_MAP_WRITE_NO_OVERWRITE ||
+                           p->map_type == UMESHU_D3D11_MAP_WRITE) {
+                    if (byte_size > 0) {
+                        std::lock_guard<std::mutex> slock(m_bounce_shadows->mutex);
+                        auto* shadow = m_bounce_shadows->findLocked(res, p->subresource);
+                        if (shadow && shadow->size() == byte_size) {
+                            std::memcpy(guest_dst, shadow->data(), static_cast<size_t>(byte_size));
+                        } else if (mapped.pData) {
+                            std::memcpy(guest_dst, mapped.pData, static_cast<size_t>(byte_size));
+                            if (byte_size <= kMaxBounceShadowBytes) {
+                                m_bounce_shadows->storeLocked(res, p->subresource, guest_dst, static_cast<size_t>(byte_size));
+                            }
+                        }
+                    }
+                } else if (p->map_type == UMESHU_D3D11_MAP_WRITE_DISCARD) {
+                    std::lock_guard<std::mutex> slock(m_bounce_shadows->mutex);
+                    m_bounce_shadows->clearSubresourceLocked(res, p->subresource);
                 }
+
                 p->direct_ptr = 0;
                 p->used_bounce = 1;
                 {
                     std::lock_guard<std::mutex> lock(m_map_mutex);
                     m_active_maps[mapKey(ctx, res, p->subresource)] =
-                        ActiveDxvkMap{mapped.pData, p->bounce_ptr, byte_size, p->map_type, true};
+                        ActiveDxvkMap{mapped.pData, p->bounce_ptr, byte_size, p->map_type, mapped.RowPitch, true};
                 }
                 m_counters.map_bounce.fetch_add(1, std::memory_order_relaxed);
                 return S_OK;
@@ -1673,16 +1859,84 @@ public:
                 if (!c || !r) return E_INVALIDARG;
                 auto* ctx = static_cast<UmeshuID3D11DeviceContext*>(c->ptr);
                 auto* res = static_cast<UmeshuID3D11Resource*>(r->ptr);
+                ActiveDxvkMap am{};
+                bool found = false;
                 {
                     std::lock_guard<std::mutex> lock(m_map_mutex);
                     auto it = m_active_maps.find(mapKey(ctx, res, p->subresource));
                     if (it != m_active_maps.end()) {
-                        const ActiveDxvkMap am = it->second;
-                        if (am.used_bounce && isWriteMap(am.map_type) && am.bounce_ptr != 0 && am.mapped_va && am.byte_size > 0) {
-                            const void* guest_src = reinterpret_cast<const void*>(static_cast<uintptr_t>(am.bounce_ptr));
-                            std::memcpy(am.mapped_va, guest_src, static_cast<size_t>(am.byte_size));
-                        }
+                        am = it->second;
+                        found = true;
                         m_active_maps.erase(it);
+                    }
+                }
+                if (found && am.used_bounce && isWriteMap(am.map_type) &&
+                    am.bounce_ptr != 0 && am.mapped_va && am.byte_size > 0) {
+                    const auto* guest_src = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(am.bounce_ptr));
+                    auto* dst_va = static_cast<uint8_t*>(am.mapped_va);
+                    const size_t total = static_cast<size_t>(am.byte_size);
+                    std::lock_guard<std::mutex> slock(m_bounce_shadows->mutex);
+                    if (am.map_type == UMESHU_D3D11_MAP_WRITE_NO_OVERWRITE ||
+                        am.map_type == UMESHU_D3D11_MAP_WRITE) {
+                        auto* shadow = m_bounce_shadows->findLocked(res, p->subresource);
+                        if (shadow && shadow->size() == total) {
+                            uint8_t* shadow_data = shadow->data();
+                            constexpr size_t kChunk = 64u;
+                            size_t pos = 0;
+                            while (pos < total) {
+                                const size_t chunk = std::min(kChunk, total - pos);
+                                if (std::memcmp(guest_src + pos, shadow_data + pos, chunk) == 0) {
+                                    pos += chunk;
+                                    continue;
+                                }
+                                size_t span_start = pos;
+                                while (span_start < pos + chunk &&
+                                       guest_src[span_start] == shadow_data[span_start]) {
+                                    span_start++;
+                                }
+                                size_t scan = pos + chunk;
+                                while (scan < total) {
+                                    const size_t next_chunk = std::min(kChunk, total - scan);
+                                    if (std::memcmp(guest_src + scan, shadow_data + scan, next_chunk) == 0) {
+                                        break;
+                                    }
+                                    scan += next_chunk;
+                                }
+                                size_t span_end = scan;
+                                while (span_end > span_start &&
+                                       guest_src[span_end - 1] == shadow_data[span_end - 1]) {
+                                    span_end--;
+                                }
+                                if (span_end > span_start) {
+                                    const size_t len = span_end - span_start;
+                                    std::memcpy(dst_va + span_start, guest_src + span_start, len);
+                                    std::memcpy(shadow_data + span_start, guest_src + span_start, len);
+                                }
+                                pos = scan;
+                            }
+                        } else {
+                            std::memcpy(dst_va, guest_src, total);
+                            if (am.byte_size <= kMaxBounceShadowBytes) {
+                                m_bounce_shadows->storeLocked(res, p->subresource, guest_src, total);
+                            }
+                        }
+                    } else {
+                        std::memcpy(dst_va, guest_src, total);
+                        if (am.byte_size <= kMaxBounceShadowBytes) {
+                            m_bounce_shadows->storeLocked(res, p->subresource, guest_src, total);
+                        }
+                    }
+                }
+                if (found && isWriteMap(am.map_type) && p->subresource == 0) {
+                    if (auto st = m_shared->findSource(res)) {
+                        if (st->kind == UMESHU_DXVK_KIND_D3D11_TEXTURE2D) {
+                            const void* cap_src = (am.used_bounce && am.bounce_ptr != 0)
+                                ? reinterpret_cast<const void*>(static_cast<uintptr_t>(am.bounce_ptr))
+                                : am.mapped_va;
+                            if (cap_src) {
+                                captureFromCpuBuffer(st, cap_src, am.row_pitch);
+                            }
+                        }
                     }
                 }
                 ctx->lpVtbl->Unmap(ctx, res, p->subresource);
@@ -1698,6 +1952,7 @@ public:
                 UMESHU_D3D11_BOX box{p->dst_box.left, p->dst_box.top, p->dst_box.front,
                                      p->dst_box.right, p->dst_box.bottom, p->dst_box.back};
                 const void* src_ptr = reinterpret_cast<const void*>(static_cast<uintptr_t>(p->src_data_ptr));
+                m_bounce_shadows->eraseResource(r->ptr);
                 ctx->lpVtbl->UpdateSubresource(
                     ctx, static_cast<UmeshuID3D11Resource*>(r->ptr), p->dst_subresource,
                     p->has_dst_box ? &box : nullptr, src_ptr, p->src_row_pitch, p->src_depth_pitch);
@@ -1716,6 +1971,7 @@ public:
                 auto src = handles.lookup(p->src_resource);
                 if (!c || !dst || !src) return E_INVALIDARG;
                 auto* ctx = static_cast<UmeshuID3D11DeviceContext*>(c->ptr);
+                m_bounce_shadows->eraseResource(dst->ptr);
                 if (auto mirror = m_shared->findMirrorByRes(src->ptr)) {
                     syncMirrorIfNeeded(ctx, mirror);
                 }
@@ -1739,6 +1995,7 @@ public:
                 auto src = handles.lookup(p->src_resource);
                 if (!c || !dst || !src) return E_INVALIDARG;
                 auto* ctx = static_cast<UmeshuID3D11DeviceContext*>(c->ptr);
+                m_bounce_shadows->eraseResource(dst->ptr);
                 if (auto mirror = m_shared->findMirrorByRes(src->ptr)) {
                     syncMirrorIfNeeded(ctx, mirror);
                 }
@@ -2120,7 +2377,9 @@ private:
         out.flags = in.Flags;
     }
 
-    static uint64_t computeSubresourceBytes(BackendObject* r, uint32_t row_pitch, uint32_t depth_pitch) {
+    static uint64_t computeSubresourceBytes(
+        BackendObject* r, uint32_t subresource, uint32_t row_pitch, uint32_t depth_pitch)
+    {
         if (r->kind == UMESHU_DXVK_KIND_D3D11_BUFFER) {
             auto* b = static_cast<UmeshuID3D11Buffer*>(r->ptr);
             UMESHU_D3D11_BUFFER_DESC bd{};
@@ -2131,36 +2390,73 @@ private:
             auto* t = static_cast<UmeshuID3D11Texture1D*>(r->ptr);
             UMESHU_D3D11_TEXTURE1D_DESC td{};
             t->lpVtbl->GetDesc(t, &td);
-            return row_pitch > 0 ? row_pitch : (static_cast<uint64_t>(td.Width) * formatBytesPerPixel(td.Format));
+            const uint32_t mip_levels = td.MipLevels ? td.MipLevels : 1u;
+            const uint32_t mip = subresource % mip_levels;
+            const uint32_t w = (mip < 32u && (td.Width >> mip) > 0u) ? (td.Width >> mip) : 1u;
+            return row_pitch > 0 ? row_pitch : (static_cast<uint64_t>(w) * formatBytesPerPixel(td.Format));
         }
         if (r->kind == UMESHU_DXVK_KIND_D3D11_TEXTURE2D) {
             auto* t = static_cast<UmeshuID3D11Texture2D*>(r->ptr);
             UMESHU_D3D11_TEXTURE2D_DESC td{};
             t->lpVtbl->GetDesc(t, &td);
-            const uint32_t rp = row_pitch > 0 ? row_pitch : (td.Width * formatBytesPerPixel(td.Format));
+            const uint32_t mip_levels = td.MipLevels ? td.MipLevels : 1u;
+            const uint32_t mip = subresource % mip_levels;
+            const uint32_t w = (mip < 32u && (td.Width >> mip) > 0u) ? (td.Width >> mip) : 1u;
+            const uint32_t h = (mip < 32u && (td.Height >> mip) > 0u) ? (td.Height >> mip) : 1u;
             /* Planar 4:2:0 video formats (NV12=103, P010=104, P016=105) place UV immediately after Y. */
-            if (td.Format == 103u || td.Format == 104u || td.Format == 105u) {
-                const uint64_t uv_rows = (static_cast<uint64_t>(td.Height) + 1u) / 2u;
-                const uint64_t planar_bytes = static_cast<uint64_t>(rp) * (static_cast<uint64_t>(td.Height) + uv_rows);
+            if (isPlanar420Format(td.Format)) {
+                const uint32_t plane_bpp = (td.Format == 103u) ? 1u : 2u;
+                const uint64_t rp = row_pitch > 0 ? static_cast<uint64_t>(row_pitch) : (static_cast<uint64_t>(w) * plane_bpp);
+                const uint64_t uv_rows = (static_cast<uint64_t>(h) + 1u) / 2u;
+                const uint64_t planar_bytes = rp * (static_cast<uint64_t>(h) + uv_rows);
                 return std::max<uint64_t>(depth_pitch, planar_bytes);
             }
+            const uint32_t block_bytes = formatBlockBytes(td.Format);
+            if (block_bytes > 0) {
+                const uint64_t block_cols = (static_cast<uint64_t>(w) + 3u) / 4u;
+                const uint64_t block_rows = (static_cast<uint64_t>(h) + 3u) / 4u;
+                const uint64_t rp = row_pitch > 0 ? static_cast<uint64_t>(row_pitch) : (block_cols * block_bytes);
+                if (depth_pitch > 0) return depth_pitch;
+                return rp * block_rows;
+            }
+            const uint64_t rp = row_pitch > 0
+                ? static_cast<uint64_t>(row_pitch)
+                : (static_cast<uint64_t>(w) * formatBytesPerPixel(td.Format));
             if (depth_pitch > 0) return depth_pitch;
-            return static_cast<uint64_t>(rp) * td.Height;
+            return rp * h;
         }
         if (r->kind == UMESHU_DXVK_KIND_D3D11_TEXTURE3D) {
             auto* t = static_cast<UmeshuID3D11Texture3D*>(r->ptr);
             UMESHU_D3D11_TEXTURE3D_DESC td{};
             t->lpVtbl->GetDesc(t, &td);
-            if (depth_pitch > 0) return static_cast<uint64_t>(depth_pitch) * td.Depth;
-            const uint32_t rp = row_pitch > 0 ? row_pitch : (td.Width * formatBytesPerPixel(td.Format));
-            return static_cast<uint64_t>(rp) * td.Height * td.Depth;
+            const uint32_t mip_levels = td.MipLevels ? td.MipLevels : 1u;
+            const uint32_t mip = subresource % mip_levels;
+            const uint32_t w = (mip < 32u && (td.Width >> mip) > 0u) ? (td.Width >> mip) : 1u;
+            const uint32_t h = (mip < 32u && (td.Height >> mip) > 0u) ? (td.Height >> mip) : 1u;
+            const uint32_t d = (mip < 32u && (td.Depth >> mip) > 0u) ? (td.Depth >> mip) : 1u;
+            if (depth_pitch > 0) return static_cast<uint64_t>(depth_pitch) * d;
+            const uint32_t block_bytes = formatBlockBytes(td.Format);
+            if (block_bytes > 0) {
+                const uint64_t block_cols = (static_cast<uint64_t>(w) + 3u) / 4u;
+                const uint64_t block_rows = (static_cast<uint64_t>(h) + 3u) / 4u;
+                const uint64_t rp = row_pitch > 0 ? static_cast<uint64_t>(row_pitch) : (block_cols * block_bytes);
+                return rp * block_rows * d;
+            }
+            const uint64_t rp = row_pitch > 0
+                ? static_cast<uint64_t>(row_pitch)
+                : (static_cast<uint64_t>(w) * formatBytesPerPixel(td.Format));
+            return rp * h * d;
         }
         return depth_pitch > 0 ? depth_pitch : row_pitch;
     }
 
     std::function<void(void*)> makeResourceDeleter() {
         std::weak_ptr<SharedRegistry> weak = m_shared;
-        return [weak](void* ptr) {
+        std::weak_ptr<BounceShadowStore> weak_shadows = m_bounce_shadows;
+        return [weak, weak_shadows](void* ptr) {
+            if (auto shadows = weak_shadows.lock()) {
+                shadows->eraseResource(ptr);
+            }
             if (auto reg = weak.lock()) {
                 reg->unregisterResource(ptr);
             }
@@ -2220,7 +2516,7 @@ private:
             return false;
         }
         if (mapped.pData) {
-            const uint64_t bytes = computeSubresourceBytes(src_obj, mapped.RowPitch, mapped.DepthPitch);
+            const uint64_t bytes = computeSubresourceBytes(src_obj, src_sub, mapped.RowPitch, mapped.DepthPitch);
             if (bytes > 0) {
                 std::lock_guard<std::mutex> lock(st->data_mutex);
                 st->row_pitch = mapped.RowPitch;
@@ -2304,18 +2600,30 @@ private:
             sd.MiscFlags = 0;
             sd.MipLevels = 1;
             sd.ArraySize = 1;
-            if (FAILED(dev->lpVtbl->CreateTexture2D(dev, &sd, nullptr, &mirror->upload_staging)) ||
-                !mirror->upload_staging) {
+            HRESULT hr = dev->lpVtbl->CreateTexture2D(dev, &sd, nullptr, &mirror->upload_staging);
+            if (FAILED(hr) || !mirror->upload_staging) {
+                logDxvkError(
+                    "syncMirrorIfNeeded CreateTexture2D(staging) failed: fmt=%u %ux%u hr=0x%08x",
+                    sd.Format, sd.Width, sd.Height, static_cast<uint32_t>(hr));
                 mirror->upload_staging = nullptr;
                 return;
             }
         }
 
         UMESHU_D3D11_MAPPED_SUBRESOURCE mapped{};
-        if (FAILED(ctx->lpVtbl->Map(ctx, reinterpret_cast<UmeshuID3D11Resource*>(mirror->upload_staging),
-                                    0, UMESHU_D3D11_MAP_WRITE, 0, &mapped))) {
+        HRESULT map_hr = ctx->lpVtbl->Map(
+            ctx, reinterpret_cast<UmeshuID3D11Resource*>(mirror->upload_staging),
+            0, UMESHU_D3D11_MAP_WRITE, 0, &mapped);
+        if (FAILED(map_hr)) {
+            logDxvkError(
+                "syncMirrorIfNeeded Map(staging) failed: fmt=%u %ux%u hr=0x%08x",
+                mirror->source->tex2d_desc.Format,
+                mirror->source->tex2d_desc.Width,
+                mirror->source->tex2d_desc.Height,
+                static_cast<uint32_t>(map_hr));
             return;
         }
+        size_t uploaded_bytes = 0;
         if (mapped.pData) {
             std::lock_guard<std::mutex> data_lock(mirror->source->data_mutex);
             const auto& src_bytes = mirror->source->cpu_data;
@@ -2326,6 +2634,7 @@ private:
                 if (src_pitch == mapped.RowPitch) {
                     const size_t copy_len = std::min(src_bytes.size(), static_cast<size_t>(mapped.RowPitch) * rows);
                     std::memcpy(mapped.pData, src_bytes.data(), copy_len);
+                    uploaded_bytes = copy_len;
                 } else {
                     const uint32_t copy_row = std::min(src_pitch, mapped.RowPitch);
                     auto* dst_base = static_cast<uint8_t*>(mapped.pData);
@@ -2334,6 +2643,7 @@ private:
                         if (src_off + copy_row > src_bytes.size()) break;
                         std::memcpy(dst_base + static_cast<size_t>(y) * mapped.RowPitch,
                                     src_bytes.data() + src_off, copy_row);
+                        uploaded_bytes += copy_row;
                     }
                 }
             }
@@ -2344,6 +2654,7 @@ private:
             static_cast<UmeshuID3D11Resource*>(mirror->mirror_resource), 0, 0, 0, 0,
             reinterpret_cast<UmeshuID3D11Resource*>(mirror->upload_staging), 0, nullptr);
         mirror->synced_seq.store(cur_target, std::memory_order_release);
+        logDxvkMirrorUpload(cur_target, uploaded_bytes, mapped.RowPitch);
     }
 
     void syncMirrorsForSrvs(UmeshuID3D11DeviceContext* ctx, void* const* srvs, uint32_t count) {
@@ -2365,6 +2676,7 @@ private:
     PfnD3D11CreateDeviceAndSwapChain m_create_dev_sc = nullptr;
     std::mutex m_map_mutex;
     std::unordered_map<uint64_t, ActiveDxvkMap> m_active_maps;
+    std::shared_ptr<BounceShadowStore> m_bounce_shadows = std::make_shared<BounceShadowStore>();
     std::shared_ptr<SharedRegistry> m_shared = std::make_shared<SharedRegistry>();
 };
 

@@ -569,7 +569,7 @@ def dxvk_native(args):
             [
                 "make", "-C", str(ROOT / "crates/umeshu-dxvk"),
                 f"CXX={cxx}", f"OUT_DIR={bridge_out}",
-                "UNIX_LDFLAGS=-static-libstdc++ -ldl",
+                "UNIX_LDFLAGS=-static-libstdc++ -ldl -llog",
                 "unix-so",
             ],
             check=True,

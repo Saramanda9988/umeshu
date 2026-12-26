@@ -450,6 +450,100 @@ int main(void) {
         assert(vid_dev->lpVtbl->Release(vid_dev) == 0);
     }
 
+    /* 9d. WRITE_DISCARD + WRITE_NO_OVERWRITE bounce preservation, 1bpp formats, MipLevels == 0 */
+    {
+        /* Dynamic buffer: WRITE_DISCARD [0..128) then WRITE_NO_OVERWRITE [128..256) */
+        UMESHU_D3D11_BUFFER_DESC dyn_bd;
+        memset(&dyn_bd, 0, sizeof(dyn_bd));
+        dyn_bd.ByteWidth = 256u;
+        dyn_bd.Usage = UMESHU_D3D11_USAGE_DYNAMIC;
+        dyn_bd.BindFlags = UMESHU_D3D11_BIND_VERTEX_BUFFER;
+        dyn_bd.CPUAccessFlags = UMESHU_D3D11_CPU_ACCESS_WRITE;
+        UmeshuID3D11Buffer* dyn_vb = NULL;
+        assert(device->lpVtbl->CreateBuffer(device, &dyn_bd, NULL, &dyn_vb) == S_OK && dyn_vb != NULL);
+
+        UMESHU_D3D11_MAPPED_SUBRESOURCE dm;
+        memset(&dm, 0, sizeof(dm));
+        assert(ctx->lpVtbl->Map(ctx, (UmeshuID3D11Resource*)dyn_vb, 0, UMESHU_D3D11_MAP_WRITE_DISCARD, 0, &dm) == S_OK);
+        assert(dm.pData != NULL);
+        memset(dm.pData, 0xA5, 128u);
+        ctx->lpVtbl->Unmap(ctx, (UmeshuID3D11Resource*)dyn_vb, 0);
+
+        memset(&dm, 0, sizeof(dm));
+        assert(ctx->lpVtbl->Map(ctx, (UmeshuID3D11Resource*)dyn_vb, 0, UMESHU_D3D11_MAP_WRITE_NO_OVERWRITE, 0, &dm) == S_OK);
+        assert(dm.pData != NULL);
+        memset((uint8_t*)dm.pData + 128u, 0x5A, 128u);
+        ctx->lpVtbl->Unmap(ctx, (UmeshuID3D11Resource*)dyn_vb, 0);
+
+        UMESHU_D3D11_BUFFER_DESC rb_bd = dyn_bd;
+        rb_bd.Usage = UMESHU_D3D11_USAGE_STAGING;
+        rb_bd.BindFlags = 0;
+        rb_bd.CPUAccessFlags = UMESHU_D3D11_CPU_ACCESS_READ;
+        UmeshuID3D11Buffer* rb_vb = NULL;
+        assert(device->lpVtbl->CreateBuffer(device, &rb_bd, NULL, &rb_vb) == S_OK && rb_vb != NULL);
+        ctx->lpVtbl->CopyResource(ctx, (UmeshuID3D11Resource*)rb_vb, (UmeshuID3D11Resource*)dyn_vb);
+
+        memset(&dm, 0, sizeof(dm));
+        assert(ctx->lpVtbl->Map(ctx, (UmeshuID3D11Resource*)rb_vb, 0, UMESHU_D3D11_MAP_READ, 0, &dm) == S_OK);
+        const uint8_t* check = (const uint8_t*)dm.pData;
+        for (size_t i = 0; i < 128u; i++) assert(check[i] == 0xA5u);
+        for (size_t i = 128u; i < 256u; i++) assert(check[i] == 0x5Au);
+        ctx->lpVtbl->Unmap(ctx, (UmeshuID3D11Resource*)rb_vb, 0);
+
+        assert(rb_vb->lpVtbl->Release(rb_vb) == 0);
+        assert(dyn_vb->lpVtbl->Release(dyn_vb) == 0);
+
+        /* A8_UNORM (65) and R8_UNORM (61) font-atlas textures & RESOURCE_GET_INFO */
+        const UINT fmts_1bpp[2] = { 65u, 61u };
+        for (int fi = 0; fi < 2; fi++) {
+            UMESHU_D3D11_TEXTURE2D_DESC td1;
+            memset(&td1, 0, sizeof(td1));
+            td1.Width = 16u; td1.Height = 8u; td1.MipLevels = 1u; td1.ArraySize = 1u;
+            td1.Format = fmts_1bpp[fi];
+            td1.SampleDesc.Count = 1u;
+            td1.Usage = UMESHU_D3D11_USAGE_DEFAULT;
+            td1.BindFlags = UMESHU_D3D11_BIND_SHADER_RESOURCE;
+            UmeshuID3D11Texture2D* tex1 = NULL;
+            assert(device->lpVtbl->CreateTexture2D(device, &td1, NULL, &tex1) == S_OK && tex1 != NULL);
+
+            umeshu_d3d11_resource_info_params_t info;
+            memset(&info, 0, sizeof(info));
+            info.resource = umeshu_proxy_get_handle(tex1, UMESHU_DXVK_KIND_D3D11_TEXTURE2D);
+            assert(info.resource != UMESHU_DXVK_HANDLE_INVALID);
+            assert(umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_RESOURCE_GET_INFO, &info, (uint32_t)sizeof(info)) == S_OK);
+            assert(info.resource_kind == UMESHU_DXVK_KIND_D3D11_TEXTURE2D);
+            assert(info.texture2d_desc.format == fmts_1bpp[fi]);
+            assert(info.texture2d_desc.width == 16u && info.texture2d_desc.height == 8u);
+            if (ping.backend_type == UMESHU_DXVK_BACKEND_DXVK_NATIVE) {
+                assert(info.mapped_byte_size == 16u * 8u);
+            } else {
+                assert(info.mapped_byte_size >= 16u * 8u);
+            }
+            assert(tex1->lpVtbl->Release(tex1) == 0);
+        }
+
+        /* CreateTexture2D with MipLevels == 0 and full mip chain pInit != NULL */
+        uint32_t mip0[16], mip1[4], mip2[1];
+        for (int i = 0; i < 16; i++) mip0[i] = 0xFF00AA00u + (uint32_t)i;
+        for (int i = 0; i < 4; i++) mip1[i] = 0xFF00BB00u + (uint32_t)i;
+        mip2[0] = 0xFF00CC00u;
+        const UMESHU_D3D11_SUBRESOURCE_DATA mip_init[3] = {
+            { mip0, 16u, 64u },
+            { mip1,  8u, 16u },
+            { mip2,  4u,  4u },
+        };
+        UMESHU_D3D11_TEXTURE2D_DESC mip_td;
+        memset(&mip_td, 0, sizeof(mip_td));
+        mip_td.Width = 4u; mip_td.Height = 4u; mip_td.MipLevels = 0u; mip_td.ArraySize = 1u;
+        mip_td.Format = UMESHU_DXGI_FORMAT_R8G8B8A8_UNORM;
+        mip_td.SampleDesc.Count = 1u;
+        mip_td.Usage = UMESHU_D3D11_USAGE_DEFAULT;
+        mip_td.BindFlags = UMESHU_D3D11_BIND_SHADER_RESOURCE;
+        UmeshuID3D11Texture2D* mip_tex = NULL;
+        assert(device->lpVtbl->CreateTexture2D(device, &mip_td, mip_init, &mip_tex) == S_OK && mip_tex != NULL);
+        assert(mip_tex->lpVtbl->Release(mip_tex) == 0);
+    }
+
     /* 10. Reverse-order COM release and leak verification */
     assert(cmdlist->lpVtbl->Release(cmdlist) == 0);
     assert(def_ctx->lpVtbl->Release(def_ctx) == 0);

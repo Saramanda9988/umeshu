@@ -373,6 +373,8 @@ static HRESULT UMESHU_STDCALL sc_get_desc(UmeshuIDXGISwapChain1* self, UMESHU_DX
     return S_OK;
 }
 
+static HRESULT UMESHU_STDCALL sc_get_hwnd(UmeshuIDXGISwapChain1* self, HWND* pHwnd);
+
 static HRESULT UMESHU_STDCALL sc_resize_buffers(
     UmeshuIDXGISwapChain1* self, UINT bufferCount, UINT width, UINT height, UINT newFormat, UINT flags)
 {
@@ -384,6 +386,18 @@ static HRESULT UMESHU_STDCALL sc_resize_buffers(
     p.height = height;
     p.new_format = newFormat;
     p.swapchain_flags = flags;
+    if (p.width == 0 || p.height == 0) {
+        HWND hwnd = NULL;
+        if (SUCCEEDED(sc_get_hwnd(self, &hwnd)) && hwnd != NULL) {
+#if defined(_WIN32) && !defined(UMESHU_DXVK_HOST_TEST)
+            RECT rc;
+            if (GetClientRect(hwnd, &rc)) {
+                if (p.width == 0 && rc.right > rc.left) p.width = (UINT)(rc.right - rc.left);
+                if (p.height == 0 && rc.bottom > rc.top) p.height = (UINT)(rc.bottom - rc.top);
+            }
+#endif
+        }
+    }
     return umeshu_proxy_call(UMESHU_DXVK_OP_DXGI_SWAPCHAIN_RESIZE_BUFFERS, &p, (uint32_t)sizeof(p));
 }
 

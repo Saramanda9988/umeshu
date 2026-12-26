@@ -1483,6 +1483,17 @@ static HRESULT UMESHU_STDCALL dev_create_buffer(
     return S_OK;
 }
 
+static uint32_t calc_full_mip_count(uint32_t w, uint32_t h, uint32_t d) {
+    uint32_t m = w > h ? w : h;
+    if (d > m) m = d;
+    uint32_t c = 1u;
+    while (m > 1u) {
+        m >>= 1u;
+        c++;
+    }
+    return c;
+}
+
 static HRESULT UMESHU_STDCALL dev_create_tex1d(
     UmeshuID3D11Device* self, const void* pDescRaw,
     const UMESHU_D3D11_SUBRESOURCE_DATA* pInit, void** ppTex)
@@ -1505,7 +1516,7 @@ static HRESULT UMESHU_STDCALL dev_create_tex1d(
     umeshu_d3d11_subresource_data_t init_stack[16];
     umeshu_d3d11_subresource_data_t* init_buf = NULL;
     if (pInit) {
-        uint32_t mips = pDesc->MipLevels ? pDesc->MipLevels : 1u;
+        uint32_t mips = pDesc->MipLevels ? pDesc->MipLevels : calc_full_mip_count(pDesc->Width, 1u, 1u);
         uint32_t arr = pDesc->ArraySize ? pDesc->ArraySize : 1u;
         uint32_t total = mips * arr;
         init_buf = (total <= 16u) ? init_stack : (umeshu_d3d11_subresource_data_t*)calloc(total, sizeof(*init_buf));
@@ -1554,7 +1565,7 @@ static HRESULT UMESHU_STDCALL dev_create_tex2d(
     umeshu_d3d11_subresource_data_t init_stack[16];
     umeshu_d3d11_subresource_data_t* init_buf = NULL;
     if (pInit) {
-        uint32_t mips = pDesc->MipLevels ? pDesc->MipLevels : 1u;
+        uint32_t mips = pDesc->MipLevels ? pDesc->MipLevels : calc_full_mip_count(pDesc->Width, pDesc->Height, 1u);
         uint32_t arr = pDesc->ArraySize ? pDesc->ArraySize : 1u;
         uint32_t total = mips * arr;
         if (total <= 16u) {
@@ -1606,7 +1617,7 @@ static HRESULT UMESHU_STDCALL dev_create_tex3d(
     umeshu_d3d11_subresource_data_t init_stack[16];
     umeshu_d3d11_subresource_data_t* init_buf = NULL;
     if (pInit) {
-        uint32_t mips = pDesc->MipLevels ? pDesc->MipLevels : 1u;
+        uint32_t mips = pDesc->MipLevels ? pDesc->MipLevels : calc_full_mip_count(pDesc->Width, pDesc->Height, pDesc->Depth);
         init_buf = (mips <= 16u) ? init_stack : (umeshu_d3d11_subresource_data_t*)calloc(mips, sizeof(*init_buf));
         if (!init_buf) return E_OUTOFMEMORY;
         for (uint32_t i = 0; i < mips; i++) {
