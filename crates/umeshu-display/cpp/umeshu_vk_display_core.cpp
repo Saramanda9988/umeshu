@@ -195,20 +195,26 @@ struct Buffer {
     VkDeviceSize size = 0;
     void *mapped = nullptr;
 };
+struct Binding {
+    VkImageView view{};
+    VkBuffer buffer{};
+    Binding() = default;
+    Binding(VkImageView v) : view(v) {}
+    Binding(const Image &i) : view(i.view) {}
+    Binding(const Buffer &b) : buffer(b.buffer) {}
+    bool operator==(const Binding &o) const { return view == o.view && buffer == o.buffer; }
+};
+constexpr uint32_t kMaxCachedSets = 4;
 struct Pipeline {
     VkDescriptorSetLayout set_layout{};
-    VkDescriptorSet set{};
+    VkDescriptorSet sets[kMaxCachedSets]{};
+    std::array<Binding, 5> cached_bindings[kMaxCachedSets]{};
+    bool cached_valid[kMaxCachedSets]{};
+    uint32_t set_count = 1, next_slot = 0;
     VkPipelineLayout layout{};
     VkPipeline pipeline{};
     std::array<VkDescriptorType, 5> types{};
     uint32_t count = 0, push_size = 0;
-};
-struct Binding {
-    VkImageView view{};
-    VkBuffer buffer{};
-    Binding(VkImageView v) : view(v) {}
-    Binding(const Image &i) : view(i.view) {}
-    Binding(const Buffer &b) : buffer(b.buffer) {}
 };
 
 } // namespace
@@ -236,7 +242,9 @@ struct VkDisplayCore::Impl {
     ~Impl();
     void init(PFN_vkGetDeviceProcAddr gdpa);
     void create_pipelines();
-    void create_pipeline(Pipeline &, const uint32_t *, size_t, std::initializer_list<VkDescriptorType>, uint32_t);
+    void create_pipeline(Pipeline &, const uint32_t *, size_t, std::initializer_list<VkDescriptorType>,
+                         uint32_t, uint32_t set_count = 1);
+    void clear_descriptor_cache();
     void destroy(Image &);
     void destroy(Buffer &);
     void free_outputs();
@@ -249,7 +257,7 @@ struct VkDisplayCore::Impl {
     void barrier(VkCommandBuffer, VkPipelineStageFlags, VkAccessFlags, VkPipelineStageFlags, VkAccessFlags);
     void transition(VkCommandBuffer, Image &, VkImageLayout, VkAccessFlags, VkAccessFlags);
     void copy(VkCommandBuffer, VkImage, VkImageLayout, VkImage, VkImageLayout, Rect);
-    void dispatch(VkCommandBuffer, const Pipeline &, std::initializer_list<Binding>, const void *,
+    void dispatch(VkCommandBuffer, Pipeline &, std::initializer_list<Binding>, const void *,
                   uint32_t, uint32_t);
     template<class Copy>
     void update_input(VkCommandBuffer cmd, Copy copy_region) {
@@ -267,6 +275,7 @@ struct VkDisplayCore::Impl {
     void invalidate(bool discard) {
         tracker.invalidate();
         force_full = true;
+        clear_descriptor_cache();
         if (discard) prev_input_valid_ = false;
     }
 };
@@ -314,26 +323,35 @@ void VkDisplayCore::Impl::create_pipelines() {
     constexpr auto sample = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     constexpr auto store = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     constexpr auto ssbo = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    VkDescriptorPoolSize sizes[] = {{sample, 7}, {store, 5}, {ssbo, 15}};
+    VkDescriptorPoolSize sizes[] = {{sample, 13}, {store, 8}, {ssbo, 24}};
     auto pool = info<VkDescriptorPoolCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
     pool.poolSizeCount = 3;
     pool.pPoolSizes = sizes;
-    pool.maxSets = 8;
+    pool.maxSets = 14;
     check(vk.CreateDescriptorPool(device, &pool, nullptr, &descriptors), "descriptor pool");
 #define SHADER(name) umeshu_display_shaders::kShader_##name##_spv, umeshu_display_shaders::kShader_##name##_spv_bytes
-    create_pipeline(diff, SHADER(tile_diff), {sample, sample, ssbo}, sizeof(DiffPush));
+    create_pipeline(diff, SHADER(tile_diff), {sample, sample, ssbo}, sizeof(DiffPush), kMaxCachedSets);
     create_pipeline(expand_tiles, SHADER(tile_expand), {ssbo, ssbo}, sizeof(ExpandPush));
     create_pipeline(finalize, SHADER(tile_finalize_indirect), {ssbo, ssbo}, 0);
     create_pipeline(easu, SHADER(fsr1_easu), {sample, store, ssbo, ssbo}, sizeof(ScalePush));
     create_pipeline(rcas, SHADER(fsr1_rcas), {sample, store, ssbo, ssbo}, sizeof(RcasPush));
     create_pipeline(luma, SHADER(anime4k_fast_luma), {sample, store, ssbo, ssbo}, sizeof(LumaPush));
     create_pipeline(anime, SHADER(anime4k_fast_upscale), {sample, sample, store, ssbo, ssbo}, sizeof(ScalePush));
-    create_pipeline(overlay, SHADER(damage_overlay), {store, ssbo, ssbo}, sizeof(OverlayPush));
+    create_pipeline(overlay, SHADER(damage_overlay), {store, ssbo, ssbo}, sizeof(OverlayPush), kMaxCachedSets);
 #undef SHADER
 }
 
+void VkDisplayCore::Impl::clear_descriptor_cache() {
+    for (auto *p : {&diff, &expand_tiles, &finalize, &easu, &rcas, &luma, &anime, &overlay}) {
+        for (uint32_t i = 0; i < kMaxCachedSets; ++i) p->cached_valid[i] = false;
+        p->next_slot = 0;
+    }
+}
+
 void VkDisplayCore::Impl::create_pipeline(Pipeline &p, const uint32_t *code, size_t bytes,
-        std::initializer_list<VkDescriptorType> types, uint32_t push_size) {
+        std::initializer_list<VkDescriptorType> types, uint32_t push_size, uint32_t set_count) {
+    require(set_count >= 1 && set_count <= kMaxCachedSets, "descriptor set count");
+    p.set_count = set_count;
     VkDescriptorSetLayoutBinding bindings[5]{};
     for (auto type : types) {
         p.types[p.count] = type;
@@ -348,7 +366,8 @@ void VkDisplayCore::Impl::create_pipeline(Pipeline &p, const uint32_t *code, siz
     alloc.descriptorPool = descriptors;
     alloc.descriptorSetCount = 1;
     alloc.pSetLayouts = &p.set_layout;
-    check(vk.AllocateDescriptorSets(device, &alloc, &p.set), "descriptor allocation");
+    for (uint32_t i = 0; i < set_count; ++i)
+        check(vk.AllocateDescriptorSets(device, &alloc, &p.sets[i]), "descriptor allocation");
     p.push_size = push_size;
     VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, push_size};
     auto layout = info<VkPipelineLayoutCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
@@ -386,6 +405,7 @@ void VkDisplayCore::Impl::destroy(Buffer &b) {
 }
 
 void VkDisplayCore::Impl::free_inputs() {
+    clear_descriptor_cache();
     destroy(prev_input_image_);
     destroy(diff_state_buf_);
     destroy(active_tiles_buf_);
@@ -394,6 +414,7 @@ void VkDisplayCore::Impl::free_inputs() {
 }
 
 void VkDisplayCore::Impl::free_outputs() {
+    clear_descriptor_cache();
     destroy(intermediate_image_);
     destroy(retained_upscaled_image_);
     last_overlay = {};
@@ -605,35 +626,68 @@ void VkDisplayCore::Impl::copy(VkCommandBuffer cmd, VkImage src, VkImageLayout s
     vk.CmdCopyImage(cmd, src, src_layout, dst, dst_layout, 1, &region);
 }
 
-void VkDisplayCore::Impl::dispatch(VkCommandBuffer cmd, const Pipeline &p,
+void VkDisplayCore::Impl::dispatch(VkCommandBuffer cmd, Pipeline &p,
                                    std::initializer_list<Binding> resources, const void *push,
                                    uint32_t x, uint32_t y) {
     require(resources.size() == p.count, "descriptor count");
-    VkWriteDescriptorSet writes[5]{};
-    VkDescriptorImageInfo images[5]{};
-    VkDescriptorBufferInfo buffers[5]{};
+    std::array<Binding, 5> requested{};
     uint32_t n = 0;
-    for (const auto &r : resources) {
-        auto &write = writes[n];
-        write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        write.dstSet = p.set;
-        write.dstBinding = n;
-        write.descriptorType = p.types[n];
-        write.descriptorCount = 1;
-        if (r.buffer) {
-            buffers[n] = {r.buffer, 0, VK_WHOLE_SIZE};
-            write.pBufferInfo = &buffers[n];
-        } else {
-            images[n].imageView = r.view;
-            images[n].imageLayout = kGeneral;
-            if (p.types[n] == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) images[n].sampler = sampler;
-            write.pImageInfo = &images[n];
+    for (const auto &r : resources) requested[n++] = r;
+
+    uint32_t chosen = UINT32_MAX;
+    bool hit = false;
+    for (uint32_t slot = 0; slot < p.set_count; ++slot) {
+        if (!p.cached_valid[slot]) {
+            if (chosen == UINT32_MAX) chosen = slot;
+            continue;
         }
-        ++n;
+        bool match = true;
+        for (uint32_t i = 0; i < n; ++i) {
+            if (!(p.cached_bindings[slot][i] == requested[i])) {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
+            chosen = slot;
+            hit = true;
+            break;
+        }
     }
-    vk.UpdateDescriptorSets(device, n, writes, 0, nullptr);
+
+    if (!hit) {
+        if (chosen == UINT32_MAX) {
+            chosen = p.next_slot;
+            p.next_slot = (p.next_slot + 1) % p.set_count;
+        }
+        VkWriteDescriptorSet writes[5]{};
+        VkDescriptorImageInfo images[5]{};
+        VkDescriptorBufferInfo buffers[5]{};
+        for (uint32_t i = 0; i < n; ++i) {
+            const auto &r = requested[i];
+            auto &write = writes[i];
+            write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            write.dstSet = p.sets[chosen];
+            write.dstBinding = i;
+            write.descriptorType = p.types[i];
+            write.descriptorCount = 1;
+            if (r.buffer) {
+                buffers[i] = {r.buffer, 0, VK_WHOLE_SIZE};
+                write.pBufferInfo = &buffers[i];
+            } else {
+                images[i].imageView = r.view;
+                images[i].imageLayout = kGeneral;
+                if (p.types[i] == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) images[i].sampler = sampler;
+                write.pImageInfo = &images[i];
+            }
+        }
+        vk.UpdateDescriptorSets(device, n, writes, 0, nullptr);
+        p.cached_bindings[chosen] = requested;
+        p.cached_valid[chosen] = true;
+    }
+
     vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
-    vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout, 0, 1, &p.set, 0, nullptr);
+    vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout, 0, 1, &p.sets[chosen], 0, nullptr);
     if (p.push_size) vk.CmdPushConstants(cmd, p.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, p.push_size, push);
     if (x) vk.CmdDispatch(cmd, x, y, 1);
     else vk.CmdDispatchIndirect(cmd, indirect_cmd_buf_.buffer, 0);

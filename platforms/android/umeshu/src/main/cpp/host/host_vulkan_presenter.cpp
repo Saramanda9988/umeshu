@@ -56,8 +56,8 @@ T info(VkStructureType type) {
     X(BindImageMemory) X(FreeMemory) X(CreateImageView) X(DestroyImageView) \
     X(CreateBuffer) X(DestroyBuffer) X(GetBufferMemoryRequirements) X(BindBufferMemory) \
     X(MapMemory) X(UnmapMemory) \
-    X(CreateCommandPool) X(DestroyCommandPool) X(AllocateCommandBuffers) \
-    X(ResetCommandBuffer) X(BeginCommandBuffer) X(EndCommandBuffer) X(CmdPipelineBarrier) \
+    X(CreateCommandPool) X(DestroyCommandPool) X(ResetCommandPool) X(AllocateCommandBuffers) \
+    X(BeginCommandBuffer) X(EndCommandBuffer) X(CmdPipelineBarrier) \
     X(CreateFence) X(DestroyFence) X(WaitForFences) \
     X(ResetFences) X(CreateSemaphore) X(DestroySemaphore)
 
@@ -108,7 +108,7 @@ struct HostVulkanPresenter::Impl {
     VkQueue queue{};
     uint32_t family = 0;
     VkCommandPool commands{};
-    VkCommandBuffer cmd{};
+    VkCommandBuffer cmds[2]{};
     VkFence fence{};
     bool in_flight = false, sync_fd = false;
     VkSemaphore acquire[2]{}, release{};
@@ -136,9 +136,9 @@ struct HostVulkanPresenter::Impl {
     Image &import_input(uint32_t, uint32_t, AHardwareBuffer *);
 
     void wait();
-    void begin();
-    int submit(int input_fd, bool exporting, int reuse_fd = -1);
-    void transition(Image &, VkImageLayout, VkAccessFlags, VkAccessFlags,
+    void begin(VkCommandBuffer cb);
+    int submit(VkCommandBuffer cb, int input_fd, bool exporting, bool blocking, int reuse_fd = -1);
+    void transition(VkCommandBuffer cb, Image &, VkImageLayout, VkAccessFlags, VkAccessFlags,
                     uint32_t src, uint32_t dst);
     PresentOutcome frame(Image *, int);
     PresentOutcome render(umeshu_display_decision, Image *, int, bool upload);
@@ -255,13 +255,13 @@ void HostVulkanPresenter::Impl::init() {
     }
     auto pool = info<VkCommandPoolCreateInfo>(VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO);
     pool.queueFamilyIndex = family;
-    pool.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    pool.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
     check(vk.CreateCommandPool(device, &pool, nullptr, &commands), "command pool");
     auto cb = info<VkCommandBufferAllocateInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO);
     cb.commandPool = commands;
-    cb.commandBufferCount = 1;
+    cb.commandBufferCount = 2;
     cb.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    check(vk.AllocateCommandBuffers(device, &cb, &cmd), "command buffer");
+    check(vk.AllocateCommandBuffers(device, &cb, cmds), "command buffer");
     auto fc = info<VkFenceCreateInfo>(VK_STRUCTURE_TYPE_FENCE_CREATE_INFO);
     check(vk.CreateFence(device, &fc, nullptr, &fence), "fence");
     require(core.init(device, GetDeviceProcAddr, memory_properties, properties.limits, kPoolSize),
@@ -397,6 +397,9 @@ void HostVulkanPresenter::Impl::allocate_output(Image &image) {
 
 void HostVulkanPresenter::Impl::configure(uint32_t w, uint32_t h) {
     wait(); // Protect the command buffer, descriptor sets and persistent mapped header.
+    // Reset the transient pool once per frame without releasing driver-retained
+    // memory, avoiding per-submit command buffer realloc churn.
+    check(vk.ResetCommandPool(device, commands, 0), "reset command pool");
     if (w != core.width() || h != core.height() || core.outputs_need_recreate())
         check(vk.QueueWaitIdle(queue), "wait before reconfiguration");
     bool resized = false, rebuilt = false;
@@ -425,6 +428,7 @@ Image &HostVulkanPresenter::Impl::import_input(uint32_t index, uint32_t generati
             (desc.usage & AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE), "incompatible input AHB");
     if (i.ahb) {
         check(vk.QueueWaitIdle(queue), "wait before replacing AHB");
+        core.invalidate(false);
         destroy(i);
     }
     create_image(i, desc.width, desc.height, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, ahb);
@@ -438,18 +442,18 @@ void HostVulkanPresenter::Impl::wait() {
     in_flight = false;
 }
 
-void HostVulkanPresenter::Impl::begin() {
-    check(vk.ResetCommandBuffer(cmd, 0), "reset command buffer");
+void HostVulkanPresenter::Impl::begin(VkCommandBuffer cb) {
     auto bi = info<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    check(vk.BeginCommandBuffer(cmd, &bi), "begin command buffer");
+    check(vk.BeginCommandBuffer(cb, &bi), "begin command buffer");
 }
 
-int HostVulkanPresenter::Impl::submit(int input_fd, bool exporting, int reuse_fd) {
-    check(vk.EndCommandBuffer(cmd), "end command buffer");
+int HostVulkanPresenter::Impl::submit(VkCommandBuffer cb, int input_fd, bool exporting, bool blocking,
+                                      int reuse_fd) {
+    check(vk.EndCommandBuffer(cb), "end command buffer");
     auto submit = info<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
     submit.commandBufferCount = 1;
-    submit.pCommandBuffers = &cmd;
+    submit.pCommandBuffers = &cb;
     const VkPipelineStageFlags stages[] = {VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT};
     submit.pWaitDstStageMask = stages;
     submit.pWaitSemaphores = acquire;
@@ -477,6 +481,8 @@ int HostVulkanPresenter::Impl::submit(int input_fd, bool exporting, int reuse_fd
     if (exporting && sync_fd) {
         submit.signalSemaphoreCount = 1;
         submit.pSignalSemaphores = &release;
+    } else if (exporting) {
+        blocking = true; // No SYNC_FD export support; wait locally before presenting.
     }
     check(vk.ResetFences(device, 1, &fence), "reset fence");
     check(vk.QueueSubmit(queue, 1, &submit, fence), "submit compute");
@@ -488,13 +494,15 @@ int HostVulkanPresenter::Impl::submit(int input_fd, bool exporting, int reuse_fd
         int result = -1;
         if (vk.GetSemaphoreFdKHR(device, &get, &result) == VK_SUCCESS) return result;
         sync_fd = false; // An unsuccessful export leaves the binary semaphore signaled.
+        blocking = true; // Must wait locally if we could not export the release fence.
     }
-    wait();
+    if (blocking) wait();
     return -1;
 }
 
-void HostVulkanPresenter::Impl::transition(Image &i, VkImageLayout layout, VkAccessFlags before,
-                                          VkAccessFlags after, uint32_t src, uint32_t dst) {
+void HostVulkanPresenter::Impl::transition(VkCommandBuffer cb, Image &i, VkImageLayout layout,
+                                          VkAccessFlags before, VkAccessFlags after,
+                                          uint32_t src, uint32_t dst) {
     auto b = info<VkImageMemoryBarrier>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER);
     b.srcAccessMask = i.layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : before;
     b.dstAccessMask = after;
@@ -504,7 +512,7 @@ void HostVulkanPresenter::Impl::transition(Image &i, VkImageLayout layout, VkAcc
     b.dstQueueFamilyIndex = dst;
     b.image = i.image;
     b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    vk.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+    vk.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                           0, 0, nullptr, 0, nullptr, 1, &b);
     i.layout = layout;
 }
@@ -513,12 +521,15 @@ PresentOutcome HostVulkanPresenter::Impl::frame(Image *current, int fd) {
     core.reset_diff_state();
     const bool ran_diff = current && core.can_run_diff();
     if (ran_diff) {
-        begin();
-        transition(*current, kGeneral, 0, VK_ACCESS_SHADER_READ_BIT, VK_QUEUE_FAMILY_FOREIGN_EXT, family);
-        core.record_tile_diff(cmd, current->view);
+        VkCommandBuffer cmd_diff = cmds[0];
+        begin(cmd_diff);
+        transition(cmd_diff, *current, kGeneral, 0, VK_ACCESS_SHADER_READ_BIT,
+                   VK_QUEUE_FAMILY_FOREIGN_EXT, family);
+        core.record_tile_diff(cmd_diff, current->view);
         // A skipped frame has no second submission to release the input.
-        transition(*current, kGeneral, VK_ACCESS_SHADER_READ_BIT, 0, family, VK_QUEUE_FAMILY_FOREIGN_EXT);
-        submit(fd, false);
+        transition(cmd_diff, *current, kGeneral, VK_ACCESS_SHADER_READ_BIT, 0,
+                   family, VK_QUEUE_FAMILY_FOREIGN_EXT);
+        submit(cmd_diff, fd, false, true);
         fd = -1;
     }
     return render(core.plan_from_diff(ran_diff), current, fd, false);
@@ -532,14 +543,15 @@ PresentOutcome HostVulkanPresenter::Impl::render(umeshu_display_decision p, Imag
         return result;
     }
     if (snapshot.ahb) destroy(snapshot);
-    begin();
+    VkCommandBuffer cmd_work = cmds[1];
+    begin(cmd_work);
     const bool update = current && p.input_damage.width && p.input_damage.height;
     if (upload) {
-        core.record_upload_prev_input(cmd, rgba_staging_buf_.buffer, 0, p.input_damage.width, p.input_damage);
+        core.record_upload_prev_input(cmd_work, rgba_staging_buf_.buffer, 0, p.input_damage.width, p.input_damage);
     } else if (update) {
-        transition(*current, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0, VK_ACCESS_TRANSFER_READ_BIT,
+        transition(cmd_work, *current, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0, VK_ACCESS_TRANSFER_READ_BIT,
                    VK_QUEUE_FAMILY_FOREIGN_EXT, family);
-        core.record_update_prev_input(cmd, current->image, current->layout, p.input_damage);
+        core.record_update_prev_input(cmd_work, current->image, current->layout, p.input_damage);
     }
 
     Output *output = nullptr;
@@ -555,20 +567,22 @@ PresentOutcome HostVulkanPresenter::Impl::render(umeshu_display_decision p, Imag
             p.output_copy_rect = {0, 0, core.out_width(), core.out_height()};
         }
         auto &dst = output->image;
-        transition(dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+        transition(cmd_work, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
                    VK_QUEUE_FAMILY_FOREIGN_EXT, family);
-        core.record_render_to_output(cmd, current ? current->image : VK_NULL_HANDLE,
+        core.record_render_to_output(cmd_work, current ? current->image : VK_NULL_HANDLE,
                                      current ? current->layout : VK_IMAGE_LAYOUT_UNDEFINED,
                                      dst.image, dst.view, dst.layout, p, output->overlay, !current && !upload);
-        transition(dst, kGeneral, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, 0,
+        transition(cmd_work, dst, kGeneral, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, 0,
                    family, VK_QUEUE_FAMILY_FOREIGN_EXT);
     }
     if (update)
-        transition(*current, kGeneral, VK_ACCESS_TRANSFER_READ_BIT, 0, family, VK_QUEUE_FAMILY_FOREIGN_EXT);
+        transition(cmd_work, *current, kGeneral, VK_ACCESS_TRANSFER_READ_BIT, 0,
+                   family, VK_QUEUE_FAMILY_FOREIGN_EXT);
 
     if (output) {
         result.release = std::make_shared<OutputRelease>();
-        result.release_fence_fd = submit(fd, true, output->release ? output->release->fd.load() : -1);
+        result.release_fence_fd = submit(cmd_work, fd, true, false,
+                                         output->release ? output->release->fd.load() : -1);
         output->release = result.release;
         result.action = PresentAction::PresentOutputAhb;
         result.output_ahb = output->image.ahb;
@@ -579,18 +593,24 @@ PresentOutcome HostVulkanPresenter::Impl::render(umeshu_display_decision p, Imag
         // The game may have recycled every input slot while paused. Publish
         // an independent 1x copy without retaining a four-buffer Off pool.
         allocate_output(snapshot);
-        transition(snapshot, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+        transition(cmd_work, snapshot, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
                    VK_QUEUE_FAMILY_FOREIGN_EXT, family);
-        core.record_copy_retained_input(cmd, snapshot.image, snapshot.layout);
-        transition(snapshot, kGeneral, VK_ACCESS_TRANSFER_WRITE_BIT, 0, family, VK_QUEUE_FAMILY_FOREIGN_EXT);
-        result.release_fence_fd = submit(-1, true);
+        core.record_copy_retained_input(cmd_work, snapshot.image, snapshot.layout);
+        transition(cmd_work, snapshot, kGeneral, VK_ACCESS_TRANSFER_WRITE_BIT, 0,
+                   family, VK_QUEUE_FAMILY_FOREIGN_EXT);
+        result.release_fence_fd = submit(cmd_work, -1, true, false);
         result.action = PresentAction::PresentOutputAhb;
         result.output_ahb = snapshot.ahb;
         result.output_w = core.width();
         result.output_h = core.height();
         result.damage_rect = p.input_damage;
     } else {
-        result.release_fence_fd = submit(fd, true);
+        // PresentOriginal only reads the input AHB to update prev_input_image_.
+        // When the producer fence has already been waited on (fd < 0), skip
+        // exporting a release SYNC_FD so SurfaceFlinger can composite immediately;
+        // configure() still waits on the host fence before the next frame.
+        const bool need_export = fd >= 0;
+        result.release_fence_fd = submit(cmd_work, fd, need_export, false);
         result.action = PresentAction::PresentOriginal;
         result.damage_rect = p.input_damage;
     }

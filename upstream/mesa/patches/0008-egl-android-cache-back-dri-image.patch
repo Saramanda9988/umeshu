@@ -1,0 +1,274 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Umeshu Contributors <umeshu@local>
+Date: Sat, 26 Dec 2026 12:12:11 +0800
+Subject: [PATCH] egl/android: cache imported back-buffer DRI images per
+ swapchain slot
+
+On Android Zink/Turnip, droid_window_enqueue_buffer() destroyed
+dri2_surf->dri_image_back on every eglSwapBuffers(), forcing
+get_back_bo() to re-import the same ANativeWindowBuffer dma-bufs via
+dri2_from_dma_bufs() / vkAllocateMemory / IOCTL_KGSL_GPUOBJ_IMPORT on
+every single frame (~13.6% of main-thread CPU cycles in profiling).
+
+Cache the imported dri_image inside dri2_surf->color_buffers[] keyed
+by (buffer, handle, width, height, format, stride), invalidate stale
+entries on resize/reallocation/surface loss, and destroy cached images
+in droid_destroy_surface() before releasing ANativeWindow.
+---
+ src/egl/drivers/dri2/egl_dri2.h         |   6 ++
+ src/egl/drivers/dri2/platform_android.c | 138 ++++++++++++++++++------
+ 2 files changed, 113 insertions(+), 31 deletions(-)
+
+diff --git a/src/egl/drivers/dri2/egl_dri2.h b/src/egl/drivers/dri2/egl_dri2.h
+index 31916f8..eac6374 100644
+--- a/src/egl/drivers/dri2/egl_dri2.h
++++ b/src/egl/drivers/dri2/egl_dri2.h
+@@ -372,6 +372,12 @@ struct dri2_egl_surface {
+    int color_buffers_count;
+    struct {
+       struct ANativeWindowBuffer *buffer;
++      const void *handle;
++      int width;
++      int height;
++      int format;
++      int stride;
++      struct dri_image *dri_image;
+       int age;
+    } *color_buffers, *back;
+    uint32_t gralloc_usage;
+diff --git a/src/egl/drivers/dri2/platform_android.c b/src/egl/drivers/dri2/platform_android.c
+index 972a56f..bbfb323 100644
+--- a/src/egl/drivers/dri2/platform_android.c
++++ b/src/egl/drivers/dri2/platform_android.c
+@@ -151,14 +151,35 @@ droid_window_dequeue_buffer(struct dri2_egl_surface *dri2_surf)
+    dri2_surf->in_fence_fd = fence_fd;
+ 
+    /* Record all the buffers created by ANativeWindow and update back buffer
+-    * for updating buffer's age in swap_buffers.
++    * for updating buffer's age and cached DRI image across frames.
+     */
+    EGLBoolean updated = EGL_FALSE;
+    for (int i = 0; i < dri2_surf->color_buffers_count; i++) {
+       if (!dri2_surf->color_buffers[i].buffer) {
+          dri2_surf->color_buffers[i].buffer = dri2_surf->buffer;
++         dri2_surf->color_buffers[i].handle = dri2_surf->buffer->handle;
++         dri2_surf->color_buffers[i].width = dri2_surf->buffer->width;
++         dri2_surf->color_buffers[i].height = dri2_surf->buffer->height;
++         dri2_surf->color_buffers[i].format = dri2_surf->buffer->format;
++         dri2_surf->color_buffers[i].stride = dri2_surf->buffer->stride;
+       }
+       if (dri2_surf->color_buffers[i].buffer == dri2_surf->buffer) {
++         if (dri2_surf->color_buffers[i].handle != dri2_surf->buffer->handle ||
++             dri2_surf->color_buffers[i].width != dri2_surf->buffer->width ||
++             dri2_surf->color_buffers[i].height != dri2_surf->buffer->height ||
++             dri2_surf->color_buffers[i].format != dri2_surf->buffer->format ||
++             dri2_surf->color_buffers[i].stride != dri2_surf->buffer->stride) {
++            if (dri2_surf->color_buffers[i].dri_image) {
++               dri2_destroy_image(dri2_surf->color_buffers[i].dri_image);
++               dri2_surf->color_buffers[i].dri_image = NULL;
++            }
++            dri2_surf->color_buffers[i].handle = dri2_surf->buffer->handle;
++            dri2_surf->color_buffers[i].width = dri2_surf->buffer->width;
++            dri2_surf->color_buffers[i].height = dri2_surf->buffer->height;
++            dri2_surf->color_buffers[i].format = dri2_surf->buffer->format;
++            dri2_surf->color_buffers[i].stride = dri2_surf->buffer->stride;
++            dri2_surf->color_buffers[i].age = 0;
++         }
+          dri2_surf->back = &dri2_surf->color_buffers[i];
+          updated = EGL_TRUE;
+          break;
+@@ -170,16 +191,51 @@ droid_window_dequeue_buffer(struct dri2_egl_surface *dri2_surf)
+        * the color_buffers
+        */
+       for (int i = 0; i < dri2_surf->color_buffers_count; i++) {
++         if (dri2_surf->color_buffers[i].dri_image) {
++            dri2_destroy_image(dri2_surf->color_buffers[i].dri_image);
++            dri2_surf->color_buffers[i].dri_image = NULL;
++         }
+          dri2_surf->color_buffers[i].buffer = NULL;
++         dri2_surf->color_buffers[i].handle = NULL;
++         dri2_surf->color_buffers[i].width = 0;
++         dri2_surf->color_buffers[i].height = 0;
++         dri2_surf->color_buffers[i].format = 0;
++         dri2_surf->color_buffers[i].stride = 0;
+          dri2_surf->color_buffers[i].age = 0;
+       }
+       dri2_surf->color_buffers[0].buffer = dri2_surf->buffer;
++      dri2_surf->color_buffers[0].handle = dri2_surf->buffer->handle;
++      dri2_surf->color_buffers[0].width = dri2_surf->buffer->width;
++      dri2_surf->color_buffers[0].height = dri2_surf->buffer->height;
++      dri2_surf->color_buffers[0].format = dri2_surf->buffer->format;
++      dri2_surf->color_buffers[0].stride = dri2_surf->buffer->stride;
+       dri2_surf->back = &dri2_surf->color_buffers[0];
+    }
+ 
+    return EGL_TRUE;
+ }
+ 
++static void
++droid_clear_color_buffer_images(struct dri2_egl_surface *dri2_surf)
++{
++   for (int i = 0; i < dri2_surf->color_buffers_count; i++) {
++      if (dri2_surf->color_buffers[i].dri_image) {
++         if (dri2_surf->dri_image_back == dri2_surf->color_buffers[i].dri_image)
++            dri2_surf->dri_image_back = NULL;
++         dri2_destroy_image(dri2_surf->color_buffers[i].dri_image);
++         dri2_surf->color_buffers[i].dri_image = NULL;
++      }
++      dri2_surf->color_buffers[i].buffer = NULL;
++      dri2_surf->color_buffers[i].handle = NULL;
++      dri2_surf->color_buffers[i].width = 0;
++      dri2_surf->color_buffers[i].height = 0;
++      dri2_surf->color_buffers[i].format = 0;
++      dri2_surf->color_buffers[i].stride = 0;
++      dri2_surf->color_buffers[i].age = 0;
++   }
++   dri2_surf->back = NULL;
++}
++
+ static EGLBoolean
+ droid_window_enqueue_buffer(_EGLDisplay *disp,
+                             struct dri2_egl_surface *dri2_surf)
+@@ -195,6 +251,8 @@ droid_window_enqueue_buffer(_EGLDisplay *disp,
+     * after passing it to queueBuffer.
+     */
+    int fence_fd = dri2_surf->out_fence_fd;
++   bool cached = dri2_surf->back &&
++                 dri2_surf->back->dri_image == dri2_surf->dri_image_back;
+    dri2_surf->out_fence_fd = -1;
+    ANativeWindow_queueBuffer(dri2_surf->window, dri2_surf->buffer, fence_fd);
+ 
+@@ -202,7 +260,8 @@ droid_window_enqueue_buffer(_EGLDisplay *disp,
+    dri2_surf->back = NULL;
+ 
+    if (dri2_surf->dri_image_back) {
+-      dri2_destroy_image(dri2_surf->dri_image_back);
++      if (!cached)
++         dri2_destroy_image(dri2_surf->dri_image_back);
+       dri2_surf->dri_image_back = NULL;
+    }
+ 
+@@ -336,11 +395,11 @@ droid_create_surface(_EGLDisplay *disp, EGLint type, _EGLConfig *conf,
+          ((strcmp(dri2_dpy->driver_name, "kms_swrast") == 0) ||
+           (strcmp(dri2_dpy->driver_name, "swrast") == 0))
+             ? GRALLOC_USAGE_SW_READ_OFTEN | GRALLOC_USAGE_SW_WRITE_OFTEN
+-            : (strcmp(dri2_dpy->driver_name, "zink") == 0 &&
+-               dri2_dpy->fd_render_gpu < 0)
+-                 ? GRALLOC_USAGE_HW_RENDER | GRALLOC_USAGE_SW_READ_OFTEN |
+-                      GRALLOC_USAGE_SW_WRITE_RARELY
+-                 : GRALLOC_USAGE_HW_RENDER;
++            : (strcmp(dri2_dpy->driver_name, "zink") == 0 &&
++               dri2_dpy->fd_render_gpu < 0)
++                 ? GRALLOC_USAGE_HW_RENDER | GRALLOC_USAGE_SW_READ_OFTEN |
++                      GRALLOC_USAGE_SW_WRITE_RARELY
++                 : GRALLOC_USAGE_HW_RENDER;
+ 
+       if (dri2_surf->base.ActiveRenderBuffer == EGL_SINGLE_BUFFER)
+          dri2_surf->gralloc_usage |= dri2_dpy->front_rendering_usage;
+@@ -400,6 +459,7 @@ droid_destroy_surface(_EGLDisplay *disp, _EGLSurface *surf)
+       if (dri2_surf->buffer)
+          droid_window_cancel_buffer(dri2_surf);
+ 
++      droid_clear_color_buffer_images(dri2_surf);
+       ANativeWindow_release(dri2_surf->window);
+    }
+ 
+@@ -459,6 +519,16 @@ update_buffers(struct dri2_egl_surface *dri2_surf)
+    /* free outdated buffers and update the surface size */
+    if (dri2_surf->base.Width != dri2_surf->buffer->width ||
+        dri2_surf->base.Height != dri2_surf->buffer->height) {
++      for (int i = 0; i < dri2_surf->color_buffers_count; i++) {
++         if (&dri2_surf->color_buffers[i] != dri2_surf->back &&
++             dri2_surf->color_buffers[i].dri_image) {
++            dri2_destroy_image(dri2_surf->color_buffers[i].dri_image);
++            dri2_surf->color_buffers[i].dri_image = NULL;
++            dri2_surf->color_buffers[i].buffer = NULL;
++            dri2_surf->color_buffers[i].handle = NULL;
++            dri2_surf->color_buffers[i].age = 0;
++         }
++      }
+       dri2_surf->base.Width = dri2_surf->buffer->width;
+       dri2_surf->base.Height = dri2_surf->buffer->height;
+    }
+@@ -511,11 +581,17 @@ get_back_bo(struct dri2_egl_surface *dri2_surf)
+          return -1;
+       }
+ 
+-      dri2_surf->dri_image_back =
+-         droid_create_image_from_native_buffer(disp, dri2_surf->buffer, NULL);
+-      if (!dri2_surf->dri_image_back) {
+-         _eglLog(_EGL_WARNING, "failed to create DRI image from FD");
+-         return -1;
++      if (dri2_surf->back && dri2_surf->back->dri_image) {
++         dri2_surf->dri_image_back = dri2_surf->back->dri_image;
++      } else {
++         dri2_surf->dri_image_back =
++            droid_create_image_from_native_buffer(disp, dri2_surf->buffer, NULL);
++         if (!dri2_surf->dri_image_back) {
++            _eglLog(_EGL_WARNING, "failed to create DRI image from FD");
++            return -1;
++         }
++         if (dri2_surf->back)
++            dri2_surf->back->dri_image = dri2_surf->dri_image_back;
+       }
+ 
+       handle_in_fence_fd(dri2_surf, dri2_surf->dri_image_back);
+@@ -935,7 +1011,7 @@ droid_display_shared_buffer(struct dri_drawable *driDrawable, int fence_fd,
+ 
+       dri2_surf->base.Lost = true;
+       dri2_surf->buffer = NULL;
+-      dri2_surf->back = NULL;
++      droid_clear_color_buffer_images(dri2_surf);
+ 
+       if (dri2_surf->dri_image_back) {
+          dri2_destroy_image(dri2_surf->dri_image_back);
+@@ -1188,22 +1264,22 @@ dri2_initialize_android(_EGLDisplay *disp)
+    if (!force_pure_swrast)
+       device_opened = droid_open_device(disp, disp->Options.ForceSoftware);
+ 
+-   if (!device_opened && !force_pure_swrast && disp->Options.Zink) {
+-      dri2_dpy->driver_name = strdup("zink");
+-      if (dri2_dpy->driver_name) {
+-         dri2_dpy->loader_funcs = &droid_image_loader_funcs;
+-         dri2_dpy->fd_render_gpu = -1;
+-         dri2_detect_swrast_kopper(disp);
+-
+-         if (!dri2_create_screen(disp)) {
+-            err = "DRI2: Failed to create zink screen";
+-            goto cleanup;
+-         }
+-
+-         device_opened = EGL_TRUE;
+-      }
+-   }
+-
++   if (!device_opened && !force_pure_swrast && disp->Options.Zink) {
++      dri2_dpy->driver_name = strdup("zink");
++      if (dri2_dpy->driver_name) {
++         dri2_dpy->loader_funcs = &droid_image_loader_funcs;
++         dri2_dpy->fd_render_gpu = -1;
++         dri2_detect_swrast_kopper(disp);
++
++         if (!dri2_create_screen(disp)) {
++            err = "DRI2: Failed to create zink screen";
++            goto cleanup;
++         }
++
++         device_opened = EGL_TRUE;
++      }
++   }
++
+    if ((!device_opened && disp->Options.ForceSoftware) ||
+        force_pure_swrast) {
+       dri2_dpy->driver_name = strdup("swrast");
+@@ -1227,8 +1303,8 @@ dri2_initialize_android(_EGLDisplay *disp)
+ 
+    dri2_dpy->fd_display_gpu = dri2_dpy->fd_render_gpu;
+ 
+-   if (!dri2_dpy->pure_swrast &&
+-       !dri2_setup_device(disp, dri2_dpy->fd_render_gpu < 0)) {
++   if (!dri2_dpy->pure_swrast &&
++       !dri2_setup_device(disp, dri2_dpy->fd_render_gpu < 0)) {
+       err = "DRI2: failed to setup EGLDevice";
+       goto cleanup;
+    }
