@@ -32,6 +32,81 @@ static uint32_t pixel(CALayer *layer, unsigned x, unsigned y) {
     return value;
 }
 
+static std::vector<uint32_t> snapshot(CALayer *layer, unsigned w, unsigned h) {
+    assert(CFGetTypeID((__bridge CFTypeRef)layer.contents) == IOSurfaceGetTypeID());
+    IOSurfaceRef image = (__bridge IOSurfaceRef)layer.contents;
+    assert(IOSurfaceGetWidth(image) == w && IOSurfaceGetHeight(image) == h);
+    assert(IOSurfaceGetPixelFormat(image) == 'BGRA');
+    assert(!IOSurfaceLock(image, kIOSurfaceLockReadOnly, nullptr));
+    auto base = static_cast<const uint8_t *>(IOSurfaceGetBaseAddress(image));
+    std::vector<uint32_t> result(w * h);
+    for (unsigned y = 0; y < h; ++y)
+        memcpy(result.data() + y * w, base + y * IOSurfaceGetBytesPerRow(image), w * 4);
+    assert(!IOSurfaceUnlock(image, kIOSurfaceLockReadOnly, nullptr));
+    return result;
+}
+
+static void assertNear(uint32_t actual, uint32_t expected) {
+    // Allow for rounding of the intermediate texture and fused operations.
+    for (unsigned shift = 0; shift < 32; shift += 8)
+        assert(std::abs(int((actual >> shift) & 255) - int((expected >> shift) & 255)) <= 2);
+}
+
+static void upscalerTest() {
+    constexpr unsigned w = 83, h = 45, stride = 89;
+    auto host = umeshu_macos_host_new(w, h);
+    CALayer *layer = [CALayer layer];
+    assert(umeshu_macos_host_attach_layer(host, (__bridge void *)layer));
+    assert(umeshu_macos_host_set_upscaler_mode(host, UMESHU_DISPLAY_UPSCALER_FSR1));
+    std::vector<uint32_t> pixels(stride * h, 0xff102030);
+    auto present = [&](const umeshu_dirty_rect *hint = nullptr) {
+        return umeshu_macos_host_present_rgba(host, reinterpret_cast<const uint8_t *>(pixels.data()),
+                                              w, h, stride, hint, hint ? 1 : 0);
+    };
+    assert(present() == 1 && stats(host).full_frames == 1);
+    assert(snapshot(layer, 2 * w, 2 * h) == std::vector<uint32_t>(4 * w * h, 0xff302010));
+    assert(!present() && stats(host).deduplicated_frames == 1);
+    umeshu_dirty_rect patch{16, 16, 8, 8};
+    for (unsigned y = 16; y < 24; ++y)
+        for (unsigned x = 16; x < 24; ++x)
+            pixels[y * stride + x] = 0xff8080e0;
+    assert(present(&patch) == 1);
+    assert(stats(host).incremental_frames == 1 && stats(host).last_dirty_tiles == 1);
+    assert(pixel(layer, 40, 40) == 0xffe08080 && pixel(layer, 0, 0) == 0xff302010);
+    assertNear(pixel(layer, 32, 40), 0xffcc7574);
+
+    // Rotate beyond all four slots, including the partial bottom-right tile.
+    for (unsigned i = 0; i < 8; ++i) {
+        for (unsigned y = h - 4; y < h; ++y)
+            pixels[y * stride + w - 1 - i] = 0xff5599dd;
+        assert(present() == 1);
+        assert(pixel(layer, 40, 40) == 0xffe08080);
+    }
+    auto fsr = snapshot(layer, 2 * w, 2 * h);
+    assert(fsr.back() == 0xffdd9955);
+    auto frames = stats(host).presented_frames;
+    assert(umeshu_macos_host_set_upscaler_mode(host, UMESHU_DISPLAY_UPSCALER_ANIME4K_FAST));
+    assert(stats(host).presented_frames == frames + 1 && !present());
+    auto anime = snapshot(layer, 2 * w, 2 * h);
+    assert(anime != fsr && anime.back() == 0xffdd9955 && pixel(layer, 40, 40) == 0xffe08080);
+    assert(umeshu_macos_host_set_upscaler_mode(host, UMESHU_DISPLAY_UPSCALER_FSR1));
+    assert(snapshot(layer, 2 * w, 2 * h) == fsr); // Incremental matches a fresh full render.
+    assert(umeshu_macos_host_set_damage_overlay(host, 1) && present() == 1);
+    assert(pixel(layer, 0, 0) == 0xffff0000 && !present());
+    for (unsigned i = 0; i < 5; ++i) {
+        pixels[16 * stride + 16 + i]++;
+        assert(present() == 1);
+        assert(pixel(layer, 0, 0) == 0xff302010 && pixel(layer, 16, 16) == 0xffff0000);
+    }
+    assert(umeshu_macos_host_set_damage_overlay(host, 0) && present() == 1);
+    assert(pixel(layer, 16, 16) == 0xff302010);
+    assert(umeshu_macos_host_set_upscaler_mode(host, UMESHU_DISPLAY_UPSCALER_OFF));
+    assert(snapshot(layer, w, h).back() == 0xffdd9955 && !present());
+    assert(stats(host).metal_active);
+    umeshu_macos_host_free(host);
+    puts("Metal RGBA upscaling and retained mode changes passed");
+}
+
 template <class T> static T receive(int fd, uint16_t kind) {
     umeshu_sock_reader r{};
     assert(umeshu_sock_receive(fd, &r, umeshu_sock_deadline(3000)) == 1);
@@ -205,7 +280,14 @@ int main() {
         assert(present() == 1 && pixel(layer, 0, 0) == 0xff312010);
         assert(umeshu_macos_host_set_dedup_enabled(host, 0) && present() == 1);
         assert(umeshu_macos_host_set_dedup_enabled(host, 1) && !present());
-        assert(umeshu_macos_host_set_upscaler_mode(host, 2) && present() == 1);
+        if (MTLCreateSystemDefaultDevice()) {
+            upscalerTest();
+        } else {
+            fprintf(stderr, "SKIP Metal upscaling: no Metal device available\n");
+            assert(umeshu_macos_host_set_upscaler_mode(host, UMESHU_DISPLAY_UPSCALER_FSR1));
+            assert(present() == 1 && pixel(layer, 0, 0) == 0xff312010);
+            assert(umeshu_macos_host_set_upscaler_mode(host, UMESHU_DISPLAY_UPSCALER_OFF));
+        }
         NSDictionary *props = @{
             (__bridge id)kIOSurfaceWidth : @16,
             (__bridge id)kIOSurfaceHeight : @16,
@@ -220,11 +302,30 @@ int main() {
             auto imported = [&] {
                 return umeshu_macos_host_present_iosurface(host, IOSurfaceGetID(io), 16, 16, nullptr, 0);
             };
+            assert(umeshu_macos_host_set_upscaler_mode(host, UMESHU_DISPLAY_UPSCALER_ANIME4K_FAST));
+            assert(!IOSurfaceLock(io, 0, nullptr));
+            memset(IOSurfaceGetBaseAddress(io), 0, IOSurfaceGetAllocSize(io));
+            assert(!IOSurfaceUnlock(io, 0, nullptr));
             assert(imported() == 1 && !imported());
+            if (stats(host).metal_active) assert(snapshot(layer, 32, 32).back() == 0);
+            auto incremental = stats(host).incremental_frames;
             assert(!IOSurfaceLock(io, 0, nullptr));
             *static_cast<uint32_t *>(IOSurfaceGetBaseAddress(io)) = 0xffabcdef;
             assert(!IOSurfaceUnlock(io, 0, nullptr));
             assert(imported() == 1 && pixel(layer, 0, 0) == 0xffabcdef);
+            assert(stats(host).incremental_frames == incremental + 1);
+            if (stats(host).metal_active) {
+                auto scaled = snapshot(layer, 32, 32);
+                assertNear(scaled[1], 0xee9fbfdf);
+                assert(scaled.back() == 0);
+                // A paused refresh must use the snapshot even after the producer reuses its surface.
+                assert(!IOSurfaceLock(io, 0, nullptr));
+                static_cast<uint32_t *>(IOSurfaceGetBaseAddress(io))[1] = 0xffffffff;
+                assert(!IOSurfaceUnlock(io, 0, nullptr));
+                assert(umeshu_macos_host_set_upscaler_mode(host, UMESHU_DISPLAY_UPSCALER_OFF));
+                assert(snapshot(layer, 16, 16)[1] == 0);
+                assert(imported() == 1 && pixel(layer, 1, 0) == 0xffffffff);
+            }
         }
         assert(stats(host).metal_active == bool(MTLCreateSystemDefaultDevice()));
         socketTest(host, layer, io);
