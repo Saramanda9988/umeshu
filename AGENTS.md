@@ -13,8 +13,7 @@ Umeshu 是主要面向 ARM64 平台的 Proton-like Windows 兼容层（基于 Wi
 
 | 目录 | 内容 |
 | --- | --- |
-| `crates/` | 11 个 Rust workspace crate：规划与宿主（`umeshu-profile`、`umeshu-launch`、`umeshu-host`、`umeshu-cli`）、协议与进程内组件（`umeshu-protocol`、`umeshu-sync`、`umeshu-audio`、`umeshu-midi`、`umeshu-media`）、图形与显示（`umeshu-display`、`umeshu-gl`） |
-| `dxvk-native/` | 32 位 x86 COM 代理与 ARM64 原生 DXVK Unix 后端及宿主校验测试 |
+| `crates/` | 12 个 Rust workspace crate：规划与宿主（`umeshu-profile`、`umeshu-launch`、`umeshu-host`、`umeshu-cli`）、协议与进程内组件（`umeshu-protocol`、`umeshu-sync`、`umeshu-audio`、`umeshu-midi`、`umeshu-media`）、图形与显示（`umeshu-display`、`umeshu-gl`、`umeshu-dxvk`） |
 | `platforms/android/` | Android 运行时 AAR（`platforms/android/umeshu/`：Kotlin 壳、AIDL、分进程 C++ `host/` / `vk_loader/` / `probe/`、内置运行时包） |
 | `platforms/macos/` | macOS 嵌入式 `UmeshuRuntime.framework`（C ABI + `UmeshuMetalView`）与独立播放器 `UmeshuPlayer.app` |
 | `apps/` | `apps/mobile/`（Android 验证应用）与 `apps/plugin-android/`（独立 AIDL 插件 APK） |
@@ -70,7 +69,7 @@ Umeshu 是主要面向 ARM64 平台的 Proton-like Windows 兼容层（基于 Wi
 | 变更流程、提交规范、验证矩阵与交付自检 | 全仓库 | [workflow.md](docs/dev/workflow.md) |
 | 游戏识别、启动规划、宿主存储与桌面后端 | `umeshu-profile`、`umeshu-launch`、`umeshu-host`、`umeshu-cli` | [core-and-host.md](docs/dev/core-and-host.md) |
 | 跨进程协议与游戏进程内同步/多媒体组件 | `umeshu-protocol`、`umeshu-sync`、`umeshu-audio`、`umeshu-midi`、`umeshu-media` | [protocol-and-inproc.md](docs/dev/protocol-and-inproc.md) |
-| 增量呈现、着色器、OpenGL 与原生 DXVK | `umeshu-display`、`umeshu-gl`、`dxvk-native/`、`vk_loader` | [graphics-and-display.md](docs/dev/graphics-and-display.md) |
+| 增量呈现、着色器、OpenGL 与原生 DXVK | `umeshu-display`、`umeshu-gl`、`umeshu-dxvk`、`vk_loader` | [graphics-and-display.md](docs/dev/graphics-and-display.md) |
 | Android / macOS 平台宿主、示例应用与框架绑定 | `platforms/{android,macos}/`、`apps/`、`bindings/` | [platforms-and-bindings.md](docs/dev/platforms-and-bindings.md) |
 | 上游源码、Wine 裁剪、构建与发布打包 | `upstream/`、`tools/`、`.github/workflows/` | [upstream-and-build.md](docs/dev/upstream-and-build.md) |
 

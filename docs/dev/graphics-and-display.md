@@ -1,6 +1,6 @@
 # 图形、显示与增量超分规范
 
-> 覆盖范围：`crates/umeshu-display`、`crates/umeshu-gl`、`dxvk-native/`、`platforms/android/umeshu/src/main/cpp/vk_loader/`。
+> 覆盖范围：`crates/umeshu-display`、`crates/umeshu-gl`、`crates/umeshu-dxvk/`、`platforms/android/umeshu/src/main/cpp/vk_loader/`。
 > 本文件只约束架构边界、同步不变量与校验规则，文件落点见 [anchors.md](anchors.md)。
 
 ## 职责边界与共享核心
@@ -23,13 +23,15 @@
 - MUST `umeshu_gl.h`、WGL 上下文状态机、像素格式转换与帧率控制逻辑保持桌面可测，且与 C ABI 测试同步。
 - MUST 通过 `UMESHU_TARGET_FPS_FILE` 支持运行期动态帧率控制（`0` 不限帧或有效帧率区间），采用原生单调时钟节流，不依赖宿主回调阻塞渲染线程。
 
-## `dxvk-native/`（32 位 COM 代理与 ARM64 原生 DXVK）
+## `crates/umeshu-dxvk` 的 32 位 COM 代理与 ARM64 原生 DXVK
+
+Rust 库仅提供 ABI 常量和校验测试。Makefile 负责构建 PE 代理与 Unix 后端。
 
 - MUST `include/umeshu_dxvk_abi.h` 与 `include/umeshu_dxvk_d3d*_defs.h` 保持跨 32/64 位零隐式填充的固定宽度布局，并以 `_Static_assert` 与 `tests/test_abi_layout.c` 强制校验。
 - MUST 严禁向 32 位 x86 侧暴露 64 位 C++ 原始指针；所有对象引用必须经过线程安全、带 generation 标记的句柄表（`unix/handle_table.hpp`）。
 - MUST 超过 4 GiB 地址空间的映射数据通过 x86 bounce-buffer 桥接，不得截断高 32 位指针。
 - MUST Wine builtin PE 桥接 DLL（`dxvk_native.dll` 等）必须带有 Wine builtin DOS stub 签名（`pe/stamp_wine_builtin.py`），不得跳过校验。
-- MUST 新增或修改 COM 接口/操作码时，同步维护 `backend_mock.cpp` 与 `tests/` 下的端到端宿主测试，确保 `make -C dxvk-native host-test`（`verify.py host` 自动执行）全通过。
+- MUST 新增或修改 COM 接口/操作码时，同步维护 `backend_mock.cpp` 与 `tests/` 下的端到端宿主测试，确保 `make -C crates/umeshu-dxvk host-test`（`verify.py host` 自动执行）全通过。
 
 ## `vk_loader`（Android 进程内 Vulkan 加载器）
 

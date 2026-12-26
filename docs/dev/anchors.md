@@ -19,12 +19,12 @@
 | 原生 ARM64 视频解码（`AMediaCodec`/AHB）与色彩转换 | `crates/umeshu-media/src/`、`crates/umeshu-media/include/umeshu_media.h` | [protocol-and-inproc.md](protocol-and-inproc.md) |
 | 分块变化跟踪、帧规划、SPIR-V 着色器、Vulkan 显示核心与 Present Layer | `crates/umeshu-display/src/`、`crates/umeshu-display/shaders/`、`crates/umeshu-display/cpp/`、`crates/umeshu-display/include/umeshu_display.h` | [graphics-and-display.md](graphics-and-display.md) |
 | 原生 ARM64 OpenGL（EGL/Zink）桥接、WGL 状态机与帧率控制 | `crates/umeshu-gl/src/`、`crates/umeshu-gl/include/umeshu_gl.h` | [graphics-and-display.md](graphics-and-display.md) |
+| 32 位 x86 COM 代理、Wine builtin PE 桥接与 ARM64 原生 DXVK Unix 后端 | `crates/umeshu-dxvk/`（`src/lib.rs`、`include/`、`pe/`、`unix/`、`tests/`） | [graphics-and-display.md](graphics-and-display.md) |
 
-## 原生图形代理与平台宿主
+## 平台宿主
 
 | 职责 | 路径 | 所属领域规范 |
 | --- | --- | --- |
-| 32 位 x86 COM 代理、Wine builtin PE 桥接与 ARM64 原生 DXVK Unix 后端 | `dxvk-native/`（`include/`、`pe/`、`unix/`、`tests/`） | [graphics-and-display.md](graphics-and-display.md) |
 | Android 运行时 AAR Kotlin API 壳、会话、钩子、视图与输入控制 | `platforms/android/umeshu/src/main/kotlin/io/umeshu/runtime/` | [platforms-and-bindings.md](platforms-and-bindings.md) |
 | Android AIDL 契约（Surface 交付与插件服务） | `platforms/android/umeshu/src/main/aidl/io/umeshu/runtime/` | [platforms-and-bindings.md](platforms-and-bindings.md) |
 | Android 宿主 JNI、Vulkan 呈现适配器与 zstd 包流解码 | `platforms/android/umeshu/src/main/cpp/host/`、`.../java/io/umeshu/runtime/BundleInputStream.java` | [platforms-and-bindings.md](platforms-and-bindings.md) |

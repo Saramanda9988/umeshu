@@ -19,7 +19,7 @@
 
 | 改动范围 | 必跑命令 | 产出与依据 |
 | --- | --- | --- |
-| Rust crate、C ABI 头文件、着色器、Wine 裁剪规则、构建脚本、`dxvk-native/` | `python3 tools/verify.py host` | 在 `target/harness/` 生成报告，覆盖 Python 语法/单测、Wine 裁剪校验、`umeshu-display` Vulkan 层测试、macOS 合成器测试（macOS 上）、`dxvk-native` 宿主测试、`cargo check/clippy/test --workspace --locked` |
+| Rust crate、C ABI 头文件、着色器、Wine 裁剪规则、构建脚本、`crates/umeshu-dxvk/` | `python3 tools/verify.py host` | 在 `target/harness/` 生成报告，覆盖 Python 语法/单测、Wine 裁剪校验、`umeshu-display` Vulkan 层测试、macOS 合成器测试（macOS 上）、`make -C crates/umeshu-dxvk host-test`、`cargo check/clippy/test --workspace --locked` |
 | Wine 执行环境或基线改动 | `python3 tools/verify.py wine` | 在 `target/harness/` 生成独立报告（需将包内 `wine/bin` 置于 `PATH` 首位） |
 | `crates/umeshu-display/shaders/*.comp` 改动 | `python3 tools/compile_display_shaders.py --check`（修改后先重新生成再跑 `verify.py host`） | 确认生成的 `*_spv.h` 与 `src/shaders_spv.rs` 与 `.comp` 源码一致 |
 | Android 宿主 / JNI / AIDL / 插件 APK | `platforms/android/` 下 Gradle 构建与真机探针，必要时 `python3 tools/build_android.py collect-device` | 核对设备报告 JSON 落盘于 `target/harness/` |
@@ -38,7 +38,7 @@
 ### 协议、C ABI 与跨平台一致性
 
 - [ ] 修改 `umeshu-protocol` 时 Rust 定义与 `umeshu_protocol.h` 严格同步，不兼容改动已递增 `UMESHU_PROTOCOL_VERSION`
-- [ ] 修改任一 `crates/*/include/*.h` 或 `dxvk-native/include/*.h` 时同步更新实现与 C ABI 测试
+- [ ] 修改任一 `crates/*/include/*.h` 时同步更新实现与 C ABI 测试
 - [ ] 修改 `GameSettings` / `LaunchPlan` / `LaunchOverrides` / `SettingsSchema` 时同步核对规划、校验、宿主消费与绑定层
 
 ### 进程内与上游合规

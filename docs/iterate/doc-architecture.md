@@ -8,7 +8,7 @@
 ├── AGENTS.md                    # 面向开发 Agent 的薄路由地图与全局铁律（约 100 行）
 ├── CLAUDE.md                    # 重定向至 AGENTS.md（保证多工具单一真源）
 ├── platforms/*/README.md        # 平台局部构建、运行与自测操作说明
-├── dxvk-native/README.md        # 子模块架构与宿主测试说明
+├── crates/umeshu-dxvk/README.md # DXVK 架构与宿主测试说明
 ├── bindings/*/README.md         # 外部语言绑定使用说明
 └── docs/
     ├── dev/                     # 【内部 · Agent 开发规范层】只写约束、边界、落点与自检
@@ -16,7 +16,7 @@
     │   ├── workflow.md          # 变更原则、提交格式、验证矩阵与交付自检清单
     │   ├── core-and-host.md     # umeshu-profile / umeshu-launch / umeshu-host / umeshu-cli
     │   ├── protocol-and-inproc.md   # umeshu-protocol / umeshu-sync / umeshu-audio / umeshu-midi / umeshu-media
-    │   ├── graphics-and-display.md  # umeshu-display / umeshu-gl / dxvk-native / vk_loader
+    │   ├── graphics-and-display.md  # umeshu-display / umeshu-gl / umeshu-dxvk / vk_loader
     │   ├── platforms-and-bindings.md # platforms/{android,macos} / apps / bindings
     │   └── upstream-and-build.md    # upstream / tools / .github/workflows
     ├── outter/                  # 【外部 · 用户与集成方文档层】
