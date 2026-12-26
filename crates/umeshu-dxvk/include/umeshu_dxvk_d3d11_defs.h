@@ -96,20 +96,30 @@ static const GUID UMESHU_IID_IDXGIOutput            = {0xae02eedb,0xc735,0x4690,
 static const GUID UMESHU_IID_IDXGIAdapter           = {0x2411e7e1,0x12ac,0x4ccf,{0xbd,0x14,0x97,0x98,0xe8,0x53,0x4d,0xc0}};
 static const GUID UMESHU_IID_IDXGIAdapter1          = {0x29038f61,0x3839,0x4626,{0x91,0xfd,0x08,0x68,0x79,0x01,0x1a,0x05}};
 static const GUID UMESHU_IID_IDXGISwapChain         = {0x310d36a0,0xd2e7,0x4c0a,{0xaa,0x04,0x6a,0x9d,0x23,0xb8,0x88,0x6a}};
+static const GUID UMESHU_IID_IDXGISwapChain1        = {0x790a45f7,0x0d42,0x4876,{0x98,0x3a,0x0a,0x55,0xcf,0xe6,0xf4,0xaa}};
 static const GUID UMESHU_IID_IDXGIFactory           = {0x7b7166ec,0x21c7,0x44ae,{0xb2,0x1a,0xc9,0xae,0x32,0x1a,0xe3,0x69}};
 static const GUID UMESHU_IID_IDXGIFactory1          = {0x770aae78,0xf26f,0x4dba,{0xa8,0x29,0x25,0x3c,0x83,0xd1,0xb3,0x87}};
 static const GUID UMESHU_IID_IDXGIFactory2          = {0x50c83a1c,0xe072,0x4c48,{0x87,0xb0,0x36,0x30,0xfa,0x36,0xa6,0xd0}};
 static const GUID UMESHU_IID_IDXGIDevice            = {0x54ec77fa,0x1377,0x44e6,{0x8c,0x32,0x88,0xfd,0x5f,0x44,0xc8,0x4c}};
+static const GUID UMESHU_IID_IDXGIDevice1           = {0x77db970f,0x6276,0x48ba,{0xba,0x28,0x07,0x01,0x43,0xb4,0x39,0x2c}};
 static const GUID UMESHU_IID_ID3D11DeviceChild      = {0x1841e5c8,0x16b0,0x489b,{0xbc,0xc8,0x44,0xcf,0xb0,0xd5,0xde,0xae}};
 static const GUID UMESHU_IID_ID3D11Resource         = {0xdc8e63f3,0xd12b,0x4952,{0xb4,0x7b,0x5e,0x45,0x02,0x6a,0x86,0x2d}};
 static const GUID UMESHU_IID_ID3D11Buffer           = {0x48570b85,0xd1ee,0x4fcd,{0xa2,0x50,0xeb,0x35,0x07,0x22,0xb0,0x37}};
+static const GUID UMESHU_IID_ID3D11Texture1D        = {0xf8fb5c27,0xc6b3,0x4f75,{0xa4,0xc8,0x43,0x9a,0xf2,0xef,0x56,0x4c}};
 static const GUID UMESHU_IID_ID3D11Texture2D        = {0x6f15aaf2,0xd208,0x4e89,{0x9a,0xb4,0x48,0x95,0x35,0xd3,0x4f,0x9c}};
+static const GUID UMESHU_IID_ID3D11Texture3D        = {0x037e866e,0xf56d,0x4357,{0xa8,0xaf,0x9d,0xab,0xbe,0x6e,0x25,0x0e}};
 static const GUID UMESHU_IID_ID3D11View             = {0x839d1216,0xbb2e,0x412b,{0xb7,0xf4,0xa9,0xdb,0xeb,0xe0,0x8e,0xd1}};
 static const GUID UMESHU_IID_ID3D11RenderTargetView = {0xdfdba067,0x0b8d,0x4865,{0x87,0x5b,0xd7,0xb4,0x51,0x6c,0xc1,0x64}};
 static const GUID UMESHU_IID_ID3D11DepthStencilView = {0x9fdac92a,0x1876,0x48c3,{0xaf,0xad,0x25,0xb9,0x4f,0x84,0xa9,0xb6}};
 static const GUID UMESHU_IID_ID3D11ShaderResourceView = {0xb0e06fe0,0x8192,0x4e1a,{0xb1,0xca,0x36,0xd7,0x41,0x47,0x10,0xb2}};
+static const GUID UMESHU_IID_ID3D11UnorderedAccessView = {0x28acf509,0x7f5c,0x48f6,{0x86,0x11,0xf3,0x16,0x01,0x0a,0x63,0x80}};
 static const GUID UMESHU_IID_ID3D11VertexShader     = {0x3b301d64,0xd678,0x4289,{0x88,0x97,0x22,0xf8,0x92,0x8b,0x72,0xf3}};
+static const GUID UMESHU_IID_ID3D11GeometryShader   = {0x38325b96,0xeffb,0x4022,{0xba,0x02,0x2e,0x79,0x5b,0x70,0x27,0x5c}};
 static const GUID UMESHU_IID_ID3D11PixelShader      = {0xea82e40d,0x51dc,0x4f33,{0x93,0xd4,0xdb,0x7c,0x91,0x25,0xae,0x8c}};
+static const GUID UMESHU_IID_ID3D11HullShader       = {0x8e5c6061,0x628a,0x4c8e,{0x82,0x64,0xbb,0xe4,0x5c,0xb3,0xd5,0xdd}};
+static const GUID UMESHU_IID_ID3D11DomainShader     = {0xf582c508,0x0f36,0x490c,{0x99,0x77,0x31,0xee,0xce,0x26,0x8c,0xfa}};
+static const GUID UMESHU_IID_ID3D11ComputeShader    = {0x4f5b196e,0xc2bd,0x495e,{0xbd,0x01,0x1f,0xde,0xd3,0x8e,0x49,0x69}};
+static const GUID UMESHU_IID_ID3D11Multithread      = {0x9b7e4e00,0x342c,0x4106,{0xa1,0x9f,0x4f,0x27,0x04,0xf6,0x89,0xf0}};
 static const GUID UMESHU_IID_ID3D11InputLayout      = {0xe4819ddc,0x4cf0,0x4025,{0xbd,0x26,0x5d,0xe8,0x2a,0x3e,0x07,0xb7}};
 static const GUID UMESHU_IID_ID3D11RasterizerState  = {0x9bb4ab81,0xab1a,0x4d8f,{0xb5,0x06,0xfc,0x04,0x20,0x0b,0x6e,0xe7}};
 static const GUID UMESHU_IID_ID3D11BlendState       = {0x75b68faa,0x347d,0x4159,{0x8f,0x45,0xa0,0x64,0x0f,0x01,0xcd,0x9a}};
@@ -178,9 +188,11 @@ static inline int umeshu_guid_eq(const GUID* a, const GUID* b) {
 #define UMESHU_D3D11_MAP_WRITE_NO_OVERWRITE    5u
 
 #define UMESHU_D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST 4u
-#define UMESHU_D3D11_RESOURCE_DIMENSION_BUFFER 1u
+#define UMESHU_D3D11_RESOURCE_DIMENSION_BUFFER    1u
+#define UMESHU_D3D11_RESOURCE_DIMENSION_TEXTURE1D 2u
 #define UMESHU_D3D11_RESOURCE_DIMENSION_TEXTURE2D 3u
-#define UMESHU_D3D11_QUERY_EVENT               0u
+#define UMESHU_D3D11_RESOURCE_DIMENSION_TEXTURE3D 4u
+#define UMESHU_D3D11_QUERY_EVENT                  0u
 
 /* Windows-ABI DXGI & D3D11 descriptor structs (exact field order & types) */
 
@@ -213,6 +225,34 @@ typedef struct UmeshuDxgiSwapChainDesc {
     UINT SwapEffect;
     UINT Flags;
 } UMESHU_DXGI_SWAP_CHAIN_DESC;
+
+typedef struct UmeshuDxgiSwapChainDesc1 {
+    UINT Width;
+    UINT Height;
+    UINT Format;
+    BOOL Stereo;
+    UMESHU_DXGI_SAMPLE_DESC SampleDesc;
+    UINT BufferUsage;
+    UINT BufferCount;
+    UINT Scaling;
+    UINT SwapEffect;
+    UINT AlphaMode;
+    UINT Flags;
+} UMESHU_DXGI_SWAP_CHAIN_DESC1;
+
+typedef struct UmeshuDxgiSwapChainFullscreenDesc {
+    UMESHU_DXGI_RATIONAL RefreshRate;
+    UINT ScanlineOrdering;
+    UINT Scaling;
+    BOOL Windowed;
+} UMESHU_DXGI_SWAP_CHAIN_FULLSCREEN_DESC;
+
+typedef struct UmeshuDxgiRgba {
+    FLOAT r;
+    FLOAT g;
+    FLOAT b;
+    FLOAT a;
+} UMESHU_DXGI_RGBA;
 
 typedef struct UmeshuDxgiAdapterDesc {
     WCHAR  Description[128];
@@ -268,6 +308,37 @@ typedef struct UmeshuD3d11Texture2dDesc {
     UINT CPUAccessFlags;
     UINT MiscFlags;
 } UMESHU_D3D11_TEXTURE2D_DESC;
+
+typedef struct UmeshuD3d11Texture1dDesc {
+    UINT Width;
+    UINT MipLevels;
+    UINT ArraySize;
+    UINT Format;
+    UINT Usage;
+    UINT BindFlags;
+    UINT CPUAccessFlags;
+    UINT MiscFlags;
+} UMESHU_D3D11_TEXTURE1D_DESC;
+
+typedef struct UmeshuD3d11Texture3dDesc {
+    UINT Width;
+    UINT Height;
+    UINT Depth;
+    UINT MipLevels;
+    UINT Format;
+    UINT Usage;
+    UINT BindFlags;
+    UINT CPUAccessFlags;
+    UINT MiscFlags;
+} UMESHU_D3D11_TEXTURE3D_DESC;
+
+typedef struct UmeshuD3d11UavDesc {
+    UINT Format;
+    UINT ViewDimension;
+    UINT Param0;
+    UINT Param1;
+    UINT Param2;
+} UMESHU_D3D11_UNORDERED_ACCESS_VIEW_DESC;
 
 typedef struct UmeshuD3d11SubresourceData {
     const void* pSysMem;
@@ -404,17 +475,24 @@ typedef struct UmeshuD3d11QueryDesc {
 /* Forward declarations of COM interfaces (C vtable style) */
 typedef struct UmeshuIUnknown           UmeshuIUnknown;
 typedef struct UmeshuIDXGIFactory1      UmeshuIDXGIFactory1;
+typedef struct UmeshuIDXGIFactory2      UmeshuIDXGIFactory2;
 typedef struct UmeshuIDXGIAdapter1      UmeshuIDXGIAdapter1;
 typedef struct UmeshuIDXGIOutput        UmeshuIDXGIOutput;
 typedef struct UmeshuIDXGISwapChain     UmeshuIDXGISwapChain;
+typedef struct UmeshuIDXGISwapChain1    UmeshuIDXGISwapChain1;
+typedef struct UmeshuIDXGIDevice1       UmeshuIDXGIDevice1;
 typedef struct UmeshuID3D11Device       UmeshuID3D11Device;
 typedef struct UmeshuID3D11DeviceContext UmeshuID3D11DeviceContext;
+typedef struct UmeshuID3D11Multithread  UmeshuID3D11Multithread;
 typedef struct UmeshuID3D11Resource     UmeshuID3D11Resource;
 typedef struct UmeshuID3D11Buffer       UmeshuID3D11Buffer;
+typedef struct UmeshuID3D11Texture1D    UmeshuID3D11Texture1D;
 typedef struct UmeshuID3D11Texture2D    UmeshuID3D11Texture2D;
+typedef struct UmeshuID3D11Texture3D    UmeshuID3D11Texture3D;
 typedef struct UmeshuID3D11RenderTargetView UmeshuID3D11RenderTargetView;
 typedef struct UmeshuID3D11DepthStencilView UmeshuID3D11DepthStencilView;
 typedef struct UmeshuID3D11ShaderResourceView UmeshuID3D11ShaderResourceView;
+typedef struct UmeshuID3D11UnorderedAccessView UmeshuID3D11UnorderedAccessView;
 typedef struct UmeshuID3D11VertexShader UmeshuID3D11VertexShader;
 typedef struct UmeshuID3D11PixelShader  UmeshuID3D11PixelShader;
 typedef struct UmeshuID3D11InputLayout  UmeshuID3D11InputLayout;
@@ -467,6 +545,52 @@ typedef struct UmeshuIDXGIFactory1Vtbl {
 } UmeshuIDXGIFactory1Vtbl;
 struct UmeshuIDXGIFactory1 { const UmeshuIDXGIFactory1Vtbl* lpVtbl; };
 
+typedef struct UmeshuIDXGIFactory2Vtbl {
+    UMESHU_IDXGIOBJECT_METHODS(UmeshuIDXGIFactory2)
+    HRESULT (UMESHU_STDCALL *EnumAdapters)(UmeshuIDXGIFactory2* self, UINT adapter, UmeshuIDXGIAdapter1** ppAdapter);
+    HRESULT (UMESHU_STDCALL *MakeWindowAssociation)(UmeshuIDXGIFactory2* self, HWND windowHandle, UINT flags);
+    HRESULT (UMESHU_STDCALL *GetWindowAssociation)(UmeshuIDXGIFactory2* self, HWND* pWindowHandle);
+    HRESULT (UMESHU_STDCALL *CreateSwapChain)(UmeshuIDXGIFactory2* self, void* pDevice, UMESHU_DXGI_SWAP_CHAIN_DESC* pDesc, UmeshuIDXGISwapChain** ppSwapChain);
+    HRESULT (UMESHU_STDCALL *CreateSoftwareAdapter)(UmeshuIDXGIFactory2* self, HMODULE module, UmeshuIDXGIAdapter1** ppAdapter);
+    HRESULT (UMESHU_STDCALL *EnumAdapters1)(UmeshuIDXGIFactory2* self, UINT adapter, UmeshuIDXGIAdapter1** ppAdapter);
+    BOOL    (UMESHU_STDCALL *IsCurrent)(UmeshuIDXGIFactory2* self);
+    /* IDXGIFactory2 methods */
+    BOOL    (UMESHU_STDCALL *IsWindowedStereoEnabled)(UmeshuIDXGIFactory2* self);
+    HRESULT (UMESHU_STDCALL *CreateSwapChainForHwnd)(UmeshuIDXGIFactory2* self, void* pDevice, HWND hWnd, const UMESHU_DXGI_SWAP_CHAIN_DESC1* pDesc, const UMESHU_DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pFullscreenDesc, UmeshuIDXGIOutput* pRestrictToOutput, UmeshuIDXGISwapChain1** ppSwapChain);
+    HRESULT (UMESHU_STDCALL *CreateSwapChainForCoreWindow)(UmeshuIDXGIFactory2* self, void* pDevice, void* pWindow, const UMESHU_DXGI_SWAP_CHAIN_DESC1* pDesc, UmeshuIDXGIOutput* pRestrictToOutput, UmeshuIDXGISwapChain1** ppSwapChain);
+    HRESULT (UMESHU_STDCALL *GetSharedResourceAdapterLuid)(UmeshuIDXGIFactory2* self, HANDLE hResource, LUID* pLuid);
+    HRESULT (UMESHU_STDCALL *RegisterStereoStatusWindow)(UmeshuIDXGIFactory2* self, HWND windowHandle, UINT wMsg, DWORD* pdwCookie);
+    HRESULT (UMESHU_STDCALL *RegisterStereoStatusEvent)(UmeshuIDXGIFactory2* self, HANDLE hEvent, DWORD* pdwCookie);
+    void    (UMESHU_STDCALL *UnregisterStereoStatus)(UmeshuIDXGIFactory2* self, DWORD dwCookie);
+    HRESULT (UMESHU_STDCALL *RegisterOcclusionStatusWindow)(UmeshuIDXGIFactory2* self, HWND windowHandle, UINT wMsg, DWORD* pdwCookie);
+    HRESULT (UMESHU_STDCALL *RegisterOcclusionStatusEvent)(UmeshuIDXGIFactory2* self, HANDLE hEvent, DWORD* pdwCookie);
+    void    (UMESHU_STDCALL *UnregisterOcclusionStatus)(UmeshuIDXGIFactory2* self, DWORD dwCookie);
+    HRESULT (UMESHU_STDCALL *CreateSwapChainForComposition)(UmeshuIDXGIFactory2* self, void* pDevice, const UMESHU_DXGI_SWAP_CHAIN_DESC1* pDesc, UmeshuIDXGIOutput* pRestrictToOutput, UmeshuIDXGISwapChain1** ppSwapChain);
+} UmeshuIDXGIFactory2Vtbl;
+struct UmeshuIDXGIFactory2 { const UmeshuIDXGIFactory2Vtbl* lpVtbl; };
+
+typedef struct UmeshuIDXGIDevice1Vtbl {
+    UMESHU_IDXGIOBJECT_METHODS(UmeshuIDXGIDevice1)
+    HRESULT (UMESHU_STDCALL *GetAdapter)(UmeshuIDXGIDevice1* self, UmeshuIDXGIAdapter1** ppAdapter);
+    HRESULT (UMESHU_STDCALL *CreateSurface)(UmeshuIDXGIDevice1* self, const void* pDesc, UINT numSurfaces, UINT usage, const void* pSharedResource, void** ppSurface);
+    HRESULT (UMESHU_STDCALL *QueryResourceResidency)(UmeshuIDXGIDevice1* self, void* const* ppResources, UINT* pResidencyStatus, UINT numResources);
+    HRESULT (UMESHU_STDCALL *SetGPUThreadPriority)(UmeshuIDXGIDevice1* self, INT priority);
+    HRESULT (UMESHU_STDCALL *GetGPUThreadPriority)(UmeshuIDXGIDevice1* self, INT* pPriority);
+    /* IDXGIDevice1 methods */
+    HRESULT (UMESHU_STDCALL *SetMaximumFrameLatency)(UmeshuIDXGIDevice1* self, UINT maxLatency);
+    HRESULT (UMESHU_STDCALL *GetMaximumFrameLatency)(UmeshuIDXGIDevice1* self, UINT* pMaxLatency);
+} UmeshuIDXGIDevice1Vtbl;
+struct UmeshuIDXGIDevice1 { const UmeshuIDXGIDevice1Vtbl* lpVtbl; };
+
+typedef struct UmeshuID3D11MultithreadVtbl {
+    UMESHU_IUNKNOWN_METHODS(UmeshuID3D11Multithread)
+    void (UMESHU_STDCALL *Enter)(UmeshuID3D11Multithread* self);
+    void (UMESHU_STDCALL *Leave)(UmeshuID3D11Multithread* self);
+    BOOL (UMESHU_STDCALL *SetMultithreadProtected)(UmeshuID3D11Multithread* self, BOOL bMTProtect);
+    BOOL (UMESHU_STDCALL *GetMultithreadProtected)(UmeshuID3D11Multithread* self);
+} UmeshuID3D11MultithreadVtbl;
+struct UmeshuID3D11Multithread { const UmeshuID3D11MultithreadVtbl* lpVtbl; };
+
 typedef struct UmeshuIDXGIAdapter1Vtbl {
     UMESHU_IDXGIOBJECT_METHODS(UmeshuIDXGIAdapter1)
     HRESULT (UMESHU_STDCALL *EnumOutputs)(UmeshuIDXGIAdapter1* self, UINT output, UmeshuIDXGIOutput** ppOutput);
@@ -509,6 +633,34 @@ typedef struct UmeshuIDXGISwapChainVtbl {
 } UmeshuIDXGISwapChainVtbl;
 struct UmeshuIDXGISwapChain { const UmeshuIDXGISwapChainVtbl* lpVtbl; };
 
+typedef struct UmeshuIDXGISwapChain1Vtbl {
+    UMESHU_IDXGIOBJECT_METHODS(UmeshuIDXGISwapChain1)
+    HRESULT (UMESHU_STDCALL *GetDevice)(UmeshuIDXGISwapChain1* self, UmeshuRefIID riid, void** ppDevice);
+    HRESULT (UMESHU_STDCALL *Present)(UmeshuIDXGISwapChain1* self, UINT syncInterval, UINT flags);
+    HRESULT (UMESHU_STDCALL *GetBuffer)(UmeshuIDXGISwapChain1* self, UINT buffer, UmeshuRefIID riid, void** ppSurface);
+    HRESULT (UMESHU_STDCALL *SetFullscreenState)(UmeshuIDXGISwapChain1* self, BOOL fullscreen, UmeshuIDXGIOutput* pTarget);
+    HRESULT (UMESHU_STDCALL *GetFullscreenState)(UmeshuIDXGISwapChain1* self, BOOL* pFullscreen, UmeshuIDXGIOutput** ppTarget);
+    HRESULT (UMESHU_STDCALL *GetDesc)(UmeshuIDXGISwapChain1* self, UMESHU_DXGI_SWAP_CHAIN_DESC* pDesc);
+    HRESULT (UMESHU_STDCALL *ResizeBuffers)(UmeshuIDXGISwapChain1* self, UINT bufferCount, UINT width, UINT height, UINT newFormat, UINT swapChainFlags);
+    HRESULT (UMESHU_STDCALL *ResizeTarget)(UmeshuIDXGISwapChain1* self, const UMESHU_DXGI_MODE_DESC* pNewTargetParameters);
+    HRESULT (UMESHU_STDCALL *GetContainingOutput)(UmeshuIDXGISwapChain1* self, UmeshuIDXGIOutput** ppOutput);
+    HRESULT (UMESHU_STDCALL *GetFrameStatistics)(UmeshuIDXGISwapChain1* self, void* pStats);
+    HRESULT (UMESHU_STDCALL *GetLastPresentCount)(UmeshuIDXGISwapChain1* self, UINT* pLastPresentCount);
+    /* IDXGISwapChain1 methods */
+    HRESULT (UMESHU_STDCALL *GetDesc1)(UmeshuIDXGISwapChain1* self, UMESHU_DXGI_SWAP_CHAIN_DESC1* pDesc);
+    HRESULT (UMESHU_STDCALL *GetFullscreenDesc)(UmeshuIDXGISwapChain1* self, UMESHU_DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pDesc);
+    HRESULT (UMESHU_STDCALL *GetHwnd)(UmeshuIDXGISwapChain1* self, HWND* pHwnd);
+    HRESULT (UMESHU_STDCALL *GetCoreWindow)(UmeshuIDXGISwapChain1* self, UmeshuRefIID refiid, void** ppUnk);
+    HRESULT (UMESHU_STDCALL *Present1)(UmeshuIDXGISwapChain1* self, UINT syncInterval, UINT presentFlags, const void* pPresentParameters);
+    BOOL    (UMESHU_STDCALL *IsTemporaryMonoSupported)(UmeshuIDXGISwapChain1* self);
+    HRESULT (UMESHU_STDCALL *GetRestrictToOutput)(UmeshuIDXGISwapChain1* self, UmeshuIDXGIOutput** ppRestrictToOutput);
+    HRESULT (UMESHU_STDCALL *SetBackgroundColor)(UmeshuIDXGISwapChain1* self, const UMESHU_DXGI_RGBA* pColor);
+    HRESULT (UMESHU_STDCALL *GetBackgroundColor)(UmeshuIDXGISwapChain1* self, UMESHU_DXGI_RGBA* pColor);
+    HRESULT (UMESHU_STDCALL *SetRotation)(UmeshuIDXGISwapChain1* self, UINT rotation);
+    HRESULT (UMESHU_STDCALL *GetRotation)(UmeshuIDXGISwapChain1* self, UINT* pRotation);
+} UmeshuIDXGISwapChain1Vtbl;
+struct UmeshuIDXGISwapChain1 { const UmeshuIDXGISwapChain1Vtbl* lpVtbl; };
+
 typedef struct UmeshuID3D11ResourceVtbl {
     UMESHU_ID3D11RESOURCE_METHODS(UmeshuID3D11Resource)
 } UmeshuID3D11ResourceVtbl;
@@ -520,11 +672,30 @@ typedef struct UmeshuID3D11BufferVtbl {
 } UmeshuID3D11BufferVtbl;
 struct UmeshuID3D11Buffer { const UmeshuID3D11BufferVtbl* lpVtbl; };
 
+typedef struct UmeshuID3D11Texture1DVtbl {
+    UMESHU_ID3D11RESOURCE_METHODS(UmeshuID3D11Texture1D)
+    void (UMESHU_STDCALL *GetDesc)(UmeshuID3D11Texture1D* self, UMESHU_D3D11_TEXTURE1D_DESC* pDesc);
+} UmeshuID3D11Texture1DVtbl;
+struct UmeshuID3D11Texture1D { const UmeshuID3D11Texture1DVtbl* lpVtbl; };
+
 typedef struct UmeshuID3D11Texture2DVtbl {
     UMESHU_ID3D11RESOURCE_METHODS(UmeshuID3D11Texture2D)
     void (UMESHU_STDCALL *GetDesc)(UmeshuID3D11Texture2D* self, UMESHU_D3D11_TEXTURE2D_DESC* pDesc);
 } UmeshuID3D11Texture2DVtbl;
 struct UmeshuID3D11Texture2D { const UmeshuID3D11Texture2DVtbl* lpVtbl; };
+
+typedef struct UmeshuID3D11Texture3DVtbl {
+    UMESHU_ID3D11RESOURCE_METHODS(UmeshuID3D11Texture3D)
+    void (UMESHU_STDCALL *GetDesc)(UmeshuID3D11Texture3D* self, UMESHU_D3D11_TEXTURE3D_DESC* pDesc);
+} UmeshuID3D11Texture3DVtbl;
+struct UmeshuID3D11Texture3D { const UmeshuID3D11Texture3DVtbl* lpVtbl; };
+
+typedef struct UmeshuID3D11UnorderedAccessViewVtbl {
+    UMESHU_ID3D11DEVICECHILD_METHODS(UmeshuID3D11UnorderedAccessView)
+    void (UMESHU_STDCALL *GetResource)(UmeshuID3D11UnorderedAccessView* self, UmeshuID3D11Resource** ppResource);
+    void (UMESHU_STDCALL *GetDesc)(UmeshuID3D11UnorderedAccessView* self, UMESHU_D3D11_UNORDERED_ACCESS_VIEW_DESC* pDesc);
+} UmeshuID3D11UnorderedAccessViewVtbl;
+struct UmeshuID3D11UnorderedAccessView { const UmeshuID3D11UnorderedAccessViewVtbl* lpVtbl; };
 
 typedef struct UmeshuID3D11RenderTargetViewVtbl {
     UMESHU_ID3D11DEVICECHILD_METHODS(UmeshuID3D11RenderTargetView)

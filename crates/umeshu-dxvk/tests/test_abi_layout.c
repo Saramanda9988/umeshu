@@ -33,6 +33,17 @@ int main(void) {
     assert(sizeof(umeshu_d3d11_texture2d_desc_t) == 44);
     assert(sizeof(umeshu_d3d11_ctx_map_params_t) == 96);
     assert(sizeof(umeshu_d3d11_ctx_unmap_params_t) == 40);
+    assert(sizeof(umeshu_dxgi_get_parent_params_t) == 32);
+    assert(sizeof(umeshu_dxgi_output_get_modes_params_t) == 48);
+    assert(sizeof(umeshu_dxgi_output_find_mode_params_t) == 88);
+    assert(sizeof(umeshu_d3d11_device_ms_quality_params_t) == 40);
+    assert(sizeof(umeshu_d3d11_device_check_feature_params_t) == 40);
+    assert(sizeof(umeshu_d3d11_create_texture1d_params_t) == 80);
+    assert(sizeof(umeshu_d3d11_create_texture3d_params_t) == 80);
+    assert(sizeof(umeshu_d3d11_create_uav_params_t) == 72);
+    assert(sizeof(umeshu_d3d11_ctx_draw_instanced_params_t) == 48);
+    assert(sizeof(umeshu_d3d11_ctx_set_uavs_params_t) == 128);
+    assert(sizeof(umeshu_d3d11_ctx_om_set_rtvs_uavs_params_t) == 208);
 
     /* Ensure alignment is deterministic across 32-bit x86 and 64-bit ARM64 */
     assert(offsetof(umeshu_dxvk_ref_params_t, handle) == 16);

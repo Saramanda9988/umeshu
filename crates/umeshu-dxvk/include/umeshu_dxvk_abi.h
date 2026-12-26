@@ -49,6 +49,13 @@ enum umeshu_dxvk_object_kind {
     UMESHU_DXVK_KIND_D3D11_SAMPLER_STATE = 18,
     UMESHU_DXVK_KIND_D3D11_QUERY         = 19,
     UMESHU_DXVK_KIND_D3D11_COMMAND_LIST  = 20,
+    UMESHU_DXVK_KIND_D3D11_TEXTURE1D     = 21,
+    UMESHU_DXVK_KIND_D3D11_TEXTURE3D     = 22,
+    UMESHU_DXVK_KIND_D3D11_UAV           = 23,
+    UMESHU_DXVK_KIND_D3D11_GEOM_SHADER   = 24,
+    UMESHU_DXVK_KIND_D3D11_HULL_SHADER   = 25,
+    UMESHU_DXVK_KIND_D3D11_DOMAIN_SHADER = 26,
+    UMESHU_DXVK_KIND_D3D11_COMPUTE_SHADER = 27,
 
     /* D3D9 object kinds (64..95) */
     UMESHU_DXVK_KIND_D3D9_BASE           = 64,
@@ -138,12 +145,16 @@ enum umeshu_dxvk_opcode {
     UMESHU_DXVK_OP_DXGI_ADAPTER_GET_DESC             = 0x0104u,
     UMESHU_DXVK_OP_DXGI_ADAPTER_ENUM_OUTPUTS         = 0x0105u,
     UMESHU_DXVK_OP_DXGI_OUTPUT_GET_DESC              = 0x0106u,
+    UMESHU_DXVK_OP_DXGI_ADAPTER_GET_PARENT           = 0x0107u,
+    UMESHU_DXVK_OP_DXGI_OUTPUT_GET_DISPLAY_MODES     = 0x0108u,
+    UMESHU_DXVK_OP_DXGI_OUTPUT_FIND_CLOSEST_MODE     = 0x0109u,
     UMESHU_DXVK_OP_DXGI_SWAPCHAIN_PRESENT            = 0x0110u,
     UMESHU_DXVK_OP_DXGI_SWAPCHAIN_GET_BUFFER         = 0x0111u,
     UMESHU_DXVK_OP_DXGI_SWAPCHAIN_GET_DESC           = 0x0112u,
     UMESHU_DXVK_OP_DXGI_SWAPCHAIN_RESIZE_BUFFERS     = 0x0113u,
     UMESHU_DXVK_OP_DXGI_SWAPCHAIN_SET_FULLSCREEN     = 0x0114u,
     UMESHU_DXVK_OP_DXGI_SWAPCHAIN_GET_FULLSCREEN     = 0x0115u,
+    UMESHU_DXVK_OP_DXGI_SWAPCHAIN_GET_CONTAINING_OUTPUT = 0x0116u,
 
     /* D3D11 Device */
     UMESHU_DXVK_OP_D3D11_CREATE_DEVICE               = 0x0200u,
@@ -165,6 +176,16 @@ enum umeshu_dxvk_opcode {
     UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_QUERY         = 0x0210u,
     UMESHU_DXVK_OP_D3D11_DEVICE_CHECK_FORMAT_SUPPORT = 0x0211u,
     UMESHU_DXVK_OP_D3D11_RESOURCE_GET_INFO           = 0x0212u,
+    UMESHU_DXVK_OP_D3D11_DEVICE_GET_ADAPTER          = 0x0213u,
+    UMESHU_DXVK_OP_D3D11_DEVICE_CHECK_MS_QUALITY     = 0x0214u,
+    UMESHU_DXVK_OP_D3D11_DEVICE_CHECK_FEATURE_SUPPORT = 0x0215u,
+    UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_TEXTURE1D     = 0x0216u,
+    UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_TEXTURE3D     = 0x0217u,
+    UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_UAV           = 0x0218u,
+    UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_GS            = 0x0219u,
+    UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_HS            = 0x021Au,
+    UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_DS            = 0x021Bu,
+    UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_CS            = 0x021Cu,
 
     /* D3D11 DeviceContext */
     UMESHU_DXVK_OP_D3D11_CTX_CLEAR_RTV               = 0x0300u,
@@ -199,6 +220,37 @@ enum umeshu_dxvk_opcode {
     UMESHU_DXVK_OP_D3D11_CTX_CLEAR_STATE             = 0x031Du,
     UMESHU_DXVK_OP_D3D11_CTX_FINISH_CMDLIST          = 0x031Eu,
     UMESHU_DXVK_OP_D3D11_CTX_EXECUTE_CMDLIST         = 0x031Fu,
+    UMESHU_DXVK_OP_D3D11_CTX_DRAW_INSTANCED          = 0x0320u,
+    UMESHU_DXVK_OP_D3D11_CTX_DRAW_INDEXED_INSTANCED  = 0x0321u,
+    UMESHU_DXVK_OP_D3D11_CTX_VS_SET_SRVS             = 0x0322u,
+    UMESHU_DXVK_OP_D3D11_CTX_VS_SET_SAMPLERS         = 0x0323u,
+    UMESHU_DXVK_OP_D3D11_CTX_GS_SET_SHADER           = 0x0324u,
+    UMESHU_DXVK_OP_D3D11_CTX_GS_SET_CBUFFERS         = 0x0325u,
+    UMESHU_DXVK_OP_D3D11_CTX_GS_SET_SRVS             = 0x0326u,
+    UMESHU_DXVK_OP_D3D11_CTX_GS_SET_SAMPLERS         = 0x0327u,
+    UMESHU_DXVK_OP_D3D11_CTX_HS_SET_SHADER           = 0x0328u,
+    UMESHU_DXVK_OP_D3D11_CTX_HS_SET_CBUFFERS         = 0x0329u,
+    UMESHU_DXVK_OP_D3D11_CTX_HS_SET_SRVS             = 0x032Au,
+    UMESHU_DXVK_OP_D3D11_CTX_HS_SET_SAMPLERS         = 0x032Bu,
+    UMESHU_DXVK_OP_D3D11_CTX_DS_SET_SHADER           = 0x032Cu,
+    UMESHU_DXVK_OP_D3D11_CTX_DS_SET_CBUFFERS         = 0x032Du,
+    UMESHU_DXVK_OP_D3D11_CTX_DS_SET_SRVS             = 0x032Eu,
+    UMESHU_DXVK_OP_D3D11_CTX_DS_SET_SAMPLERS         = 0x032Fu,
+    UMESHU_DXVK_OP_D3D11_CTX_CS_SET_SHADER           = 0x0330u,
+    UMESHU_DXVK_OP_D3D11_CTX_CS_SET_CBUFFERS         = 0x0331u,
+    UMESHU_DXVK_OP_D3D11_CTX_CS_SET_SRVS             = 0x0332u,
+    UMESHU_DXVK_OP_D3D11_CTX_CS_SET_SAMPLERS         = 0x0333u,
+    UMESHU_DXVK_OP_D3D11_CTX_CS_SET_UAVS             = 0x0334u,
+    UMESHU_DXVK_OP_D3D11_CTX_DISPATCH                = 0x0335u,
+    UMESHU_DXVK_OP_D3D11_CTX_DISPATCH_INDIRECT       = 0x0336u,
+    UMESHU_DXVK_OP_D3D11_CTX_DRAW_INSTANCED_INDIRECT = 0x0337u,
+    UMESHU_DXVK_OP_D3D11_CTX_DRAW_INDEXED_INSTANCED_INDIRECT = 0x0338u,
+    UMESHU_DXVK_OP_D3D11_CTX_GENERATE_MIPS           = 0x0339u,
+    UMESHU_DXVK_OP_D3D11_CTX_RESOLVE_SUBRESOURCE     = 0x033Au,
+    UMESHU_DXVK_OP_D3D11_CTX_OM_SET_RTVS_AND_UAVS    = 0x033Bu,
+    UMESHU_DXVK_OP_D3D11_CTX_CLEAR_UAV_UINT          = 0x033Cu,
+    UMESHU_DXVK_OP_D3D11_CTX_CLEAR_UAV_FLOAT         = 0x033Du,
+    UMESHU_DXVK_OP_D3D11_CTX_SET_RESOURCE_MIN_LOD    = 0x033Eu,
 
     /* D3D10 opcode range: 0x0400..0x04FF (detailed opcodes in umeshu_dxvk_d3d10_abi.h) */
     UMESHU_DXVK_OP_D3D10_BASE                        = 0x0400u,
@@ -410,6 +462,30 @@ typedef struct umeshu_dxgi_swapchain_fullscreen_params {
     uint32_t reserved;
 } umeshu_dxgi_swapchain_fullscreen_params_t;
 
+typedef struct umeshu_dxgi_get_parent_params {
+    umeshu_dxvk_call_header_t hdr;
+    umeshu_dxvk_handle_t child;
+    umeshu_dxvk_handle_t out_parent;
+} umeshu_dxgi_get_parent_params_t;
+
+typedef struct umeshu_dxgi_output_get_modes_params {
+    umeshu_dxvk_call_header_t hdr;
+    umeshu_dxvk_handle_t output;
+    uint32_t enum_format;
+    uint32_t flags;
+    uint32_t num_modes;
+    uint32_t capacity;
+    uint64_t modes_ptr; /* umeshu_dxgi_mode_desc_t[capacity] or 0 to query count */
+} umeshu_dxgi_output_get_modes_params_t;
+
+typedef struct umeshu_dxgi_output_find_mode_params {
+    umeshu_dxvk_call_header_t hdr;
+    umeshu_dxvk_handle_t output;
+    umeshu_dxvk_handle_t device;
+    umeshu_dxgi_mode_desc_t mode_to_match;
+    umeshu_dxgi_mode_desc_t closest_match;
+} umeshu_dxgi_output_find_mode_params_t;
+
 /* D3D11 fixed-layout descriptors & parameters */
 
 typedef struct umeshu_d3d11_buffer_desc {
@@ -433,6 +509,38 @@ typedef struct umeshu_d3d11_texture2d_desc {
     uint32_t cpu_access_flags;
     uint32_t misc_flags;
 } umeshu_d3d11_texture2d_desc_t;
+
+typedef struct umeshu_d3d11_texture1d_desc {
+    uint32_t width;
+    uint32_t mip_levels;
+    uint32_t array_size;
+    uint32_t format;
+    uint32_t usage;
+    uint32_t bind_flags;
+    uint32_t cpu_access_flags;
+    uint32_t misc_flags;
+} umeshu_d3d11_texture1d_desc_t;
+
+typedef struct umeshu_d3d11_texture3d_desc {
+    uint32_t width;
+    uint32_t height;
+    uint32_t depth;
+    uint32_t mip_levels;
+    uint32_t format;
+    uint32_t usage;
+    uint32_t bind_flags;
+    uint32_t cpu_access_flags;
+    uint32_t misc_flags;
+} umeshu_d3d11_texture3d_desc_t;
+
+typedef struct umeshu_d3d11_uav_desc {
+    uint32_t format;
+    uint32_t view_dimension;
+    uint32_t param0;
+    uint32_t param1;
+    uint32_t param2;
+    uint32_t reserved;
+} umeshu_d3d11_uav_desc_t;
 
 typedef struct umeshu_d3d11_subresource_data {
     uint64_t sys_mem_ptr;
@@ -591,6 +699,52 @@ typedef struct umeshu_d3d11_device_query_u32_params {
     uint32_t input_value;
     uint32_t output_value;
 } umeshu_d3d11_device_query_u32_params_t;
+
+typedef struct umeshu_d3d11_device_ms_quality_params {
+    umeshu_dxvk_call_header_t hdr;
+    umeshu_dxvk_handle_t device;
+    uint32_t format;
+    uint32_t sample_count;
+    uint32_t out_quality_levels;
+    uint32_t reserved;
+} umeshu_d3d11_device_ms_quality_params_t;
+
+typedef struct umeshu_d3d11_device_check_feature_params {
+    umeshu_dxvk_call_header_t hdr;
+    umeshu_dxvk_handle_t device;
+    uint32_t feature;
+    uint32_t data_size;
+    uint64_t data_ptr;
+} umeshu_d3d11_device_check_feature_params_t;
+
+typedef struct umeshu_d3d11_create_texture1d_params {
+    umeshu_dxvk_call_header_t hdr;
+    umeshu_dxvk_handle_t device;
+    umeshu_d3d11_texture1d_desc_t desc;
+    uint32_t initial_data_count;
+    uint32_t reserved;
+    uint64_t initial_data_ptr;
+    umeshu_dxvk_handle_t out_texture;
+} umeshu_d3d11_create_texture1d_params_t;
+
+typedef struct umeshu_d3d11_create_texture3d_params {
+    umeshu_dxvk_call_header_t hdr;
+    umeshu_dxvk_handle_t device;
+    umeshu_d3d11_texture3d_desc_t desc;
+    uint32_t initial_data_count;
+    uint64_t initial_data_ptr;
+    umeshu_dxvk_handle_t out_texture;
+} umeshu_d3d11_create_texture3d_params_t;
+
+typedef struct umeshu_d3d11_create_uav_params {
+    umeshu_dxvk_call_header_t hdr;
+    umeshu_dxvk_handle_t device;
+    umeshu_dxvk_handle_t resource;
+    uint32_t has_desc;
+    uint32_t reserved;
+    umeshu_d3d11_uav_desc_t desc;
+    umeshu_dxvk_handle_t out_uav;
+} umeshu_d3d11_create_uav_params_t;
 
 typedef struct umeshu_d3d11_device_context_out_params {
     umeshu_dxvk_call_header_t hdr;
@@ -920,6 +1074,82 @@ typedef struct umeshu_d3d11_ctx_execute_cmdlist_params {
     uint32_t reserved;
 } umeshu_d3d11_ctx_execute_cmdlist_params_t;
 
+typedef struct umeshu_d3d11_ctx_draw_instanced_params {
+    umeshu_dxvk_call_header_t hdr;
+    umeshu_dxvk_handle_t context;
+    uint32_t count_per_instance;
+    uint32_t instance_count;
+    uint32_t start_location;
+    int32_t  base_vertex_location;
+    uint32_t start_instance_location;
+    uint32_t reserved;
+} umeshu_d3d11_ctx_draw_instanced_params_t;
+
+typedef struct umeshu_d3d11_ctx_set_uavs_params {
+    umeshu_dxvk_call_header_t hdr;
+    umeshu_dxvk_handle_t context;
+    uint32_t start_slot;
+    uint32_t count;
+    umeshu_dxvk_handle_t handles[8];
+    uint32_t initial_counts[8];
+} umeshu_d3d11_ctx_set_uavs_params_t;
+
+typedef struct umeshu_d3d11_ctx_dispatch_params {
+    umeshu_dxvk_call_header_t hdr;
+    umeshu_dxvk_handle_t context;
+    uint32_t group_x;
+    uint32_t group_y;
+    uint32_t group_z;
+    uint32_t reserved;
+} umeshu_d3d11_ctx_dispatch_params_t;
+
+typedef struct umeshu_d3d11_ctx_indirect_params {
+    umeshu_dxvk_call_header_t hdr;
+    umeshu_dxvk_handle_t context;
+    umeshu_dxvk_handle_t buffer;
+    uint32_t aligned_byte_offset;
+    uint32_t reserved;
+} umeshu_d3d11_ctx_indirect_params_t;
+
+typedef struct umeshu_d3d11_ctx_resolve_params {
+    umeshu_dxvk_call_header_t hdr;
+    umeshu_dxvk_handle_t context;
+    umeshu_dxvk_handle_t dst_resource;
+    umeshu_dxvk_handle_t src_resource;
+    uint32_t dst_subresource;
+    uint32_t src_subresource;
+    uint32_t format;
+    uint32_t reserved;
+} umeshu_d3d11_ctx_resolve_params_t;
+
+typedef struct umeshu_d3d11_ctx_om_set_rtvs_uavs_params {
+    umeshu_dxvk_call_header_t hdr;
+    umeshu_dxvk_handle_t context;
+    uint32_t num_rtvs;
+    uint32_t uav_start_slot;
+    uint32_t num_uavs;
+    uint32_t reserved;
+    umeshu_dxvk_handle_t rtvs[8];
+    umeshu_dxvk_handle_t dsv;
+    umeshu_dxvk_handle_t uavs[8];
+    uint32_t uav_initial_counts[8];
+} umeshu_d3d11_ctx_om_set_rtvs_uavs_params_t;
+
+typedef struct umeshu_d3d11_ctx_clear_uav_uint_params {
+    umeshu_dxvk_call_header_t hdr;
+    umeshu_dxvk_handle_t context;
+    umeshu_dxvk_handle_t uav;
+    uint32_t values[4];
+} umeshu_d3d11_ctx_clear_uav_uint_params_t;
+
+typedef struct umeshu_d3d11_ctx_min_lod_params {
+    umeshu_dxvk_call_header_t hdr;
+    umeshu_dxvk_handle_t context;
+    umeshu_dxvk_handle_t resource;
+    float    min_lod;
+    uint32_t reserved;
+} umeshu_d3d11_ctx_min_lod_params_t;
+
 /* Direct C entry point exported by libdxvk_native.so (used by host tests and Wine unixlib). */
 #if defined(_WIN32)
 #define UMESHU_DXVK_EXPORT __declspec(dllexport)
@@ -950,6 +1180,22 @@ UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_d3d11_ctx_map_params_t) == 96, "map para
 UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_d3d11_ctx_unmap_params_t) == 40, "unmap params size");
 UMESHU_DXVK_STATIC_ASSERT(offsetof(umeshu_d3d11_ctx_map_params_t, bounce_ptr) == 48, "map bounce_ptr offset");
 UMESHU_DXVK_STATIC_ASSERT(offsetof(umeshu_d3d11_ctx_map_params_t, direct_ptr) == 64, "map direct_ptr offset");
+UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_dxgi_get_parent_params_t) == 32, "dxgi get_parent size");
+UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_dxgi_output_get_modes_params_t) == 48, "dxgi output get_modes size");
+UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_dxgi_output_find_mode_params_t) == 88, "dxgi output find_mode size");
+UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_d3d11_device_ms_quality_params_t) == 40, "ms quality size");
+UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_d3d11_device_check_feature_params_t) == 40, "check feature size");
+UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_d3d11_create_texture1d_params_t) == 80, "create tex1d size");
+UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_d3d11_create_texture3d_params_t) == 80, "create tex3d size");
+UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_d3d11_create_uav_params_t) == 72, "create uav size");
+UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_d3d11_ctx_draw_instanced_params_t) == 48, "draw instanced size");
+UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_d3d11_ctx_set_uavs_params_t) == 128, "set uavs size");
+UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_d3d11_ctx_dispatch_params_t) == 40, "dispatch size");
+UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_d3d11_ctx_indirect_params_t) == 40, "indirect size");
+UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_d3d11_ctx_resolve_params_t) == 56, "resolve size");
+UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_d3d11_ctx_om_set_rtvs_uavs_params_t) == 208, "om rtvs uavs size");
+UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_d3d11_ctx_clear_uav_uint_params_t) == 48, "clear uav uint size");
+UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_d3d11_ctx_min_lod_params_t) == 40, "min lod size");
 
 #ifdef __cplusplus
 }

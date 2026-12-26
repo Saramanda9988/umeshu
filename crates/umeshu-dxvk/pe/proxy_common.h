@@ -50,6 +50,7 @@ int   umeshu_bounce_force_enabled(void);
 
 /* Cross-module proxy wrap helpers (linked together in host tests or via GetProcAddress on Win32). */
 UmeshuIDXGISwapChain* umeshu_wrap_dxgi_swapchain(umeshu_dxvk_handle_t handle, UmeshuID3D11Device* device);
+UmeshuIDXGIAdapter1*  umeshu_wrap_dxgi_adapter(umeshu_dxvk_handle_t handle);
 UmeshuID3D11Texture2D* umeshu_wrap_d3d11_texture2d(umeshu_dxvk_handle_t handle, UmeshuID3D11Device* device);
 
 /* Optional host-test cross-module texture wrapper hook for D3D10 (used by dxgi_proxy.c). */

@@ -6,3 +6,4 @@ EXPORTS
     DXGIDeclareAdapterRemovalSupport
     DXGIGetDebugInterface1
     umeshu_wrap_dxgi_swapchain
+    umeshu_wrap_dxgi_adapter

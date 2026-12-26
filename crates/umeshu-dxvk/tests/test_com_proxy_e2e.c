@@ -259,6 +259,121 @@ int main(void) {
     assert(scd_after.BufferDesc.Width == 128 && scd_after.BufferDesc.Height == 96);
     assert(swapchain->lpVtbl->Present(swapchain, 0, 0) == S_OK);
 
+    /* 9b. Unity 2020.3+ DXGI 1.2 + D3D11 init & resource roundtrip */
+    {
+        /* Device -> QI(IDXGIDevice1) -> GetAdapter -> GetParent(IDXGIFactory2) */
+        UmeshuIDXGIDevice1* dxgi_dev = NULL;
+        assert(device->lpVtbl->QueryInterface(device, &UMESHU_IID_IDXGIDevice1, (void**)&dxgi_dev) == S_OK);
+        assert(dxgi_dev != NULL);
+        assert(dxgi_dev->lpVtbl->SetMaximumFrameLatency(dxgi_dev, 2) == S_OK);
+        UINT lat = 0;
+        assert(dxgi_dev->lpVtbl->GetMaximumFrameLatency(dxgi_dev, &lat) == S_OK && lat == 2);
+
+        UmeshuIDXGIAdapter1* dev_adapter = NULL;
+        assert(dxgi_dev->lpVtbl->GetAdapter(dxgi_dev, &dev_adapter) == S_OK && dev_adapter != NULL);
+
+        UmeshuIDXGIFactory2* factory2 = NULL;
+        assert(dev_adapter->lpVtbl->GetParent(dev_adapter, &UMESHU_IID_IDXGIFactory2, (void**)&factory2) == S_OK);
+        assert(factory2 != NULL);
+        assert(factory2->lpVtbl->IsWindowedStereoEnabled(factory2) == FALSE);
+
+        /* Output display mode list & closest match */
+        UmeshuIDXGIOutput* out0 = NULL;
+        assert(dev_adapter->lpVtbl->EnumOutputs(dev_adapter, 0, &out0) == S_OK && out0 != NULL);
+        UINT mode_count = 0;
+        assert(out0->lpVtbl->GetDisplayModeList(out0, UMESHU_DXGI_FORMAT_R8G8B8A8_UNORM, 0, &mode_count, NULL) == S_OK);
+        assert(mode_count >= 1);
+        UMESHU_DXGI_MODE_DESC modes[8];
+        UINT cap = mode_count > 8 ? 8 : mode_count;
+        assert(out0->lpVtbl->GetDisplayModeList(out0, UMESHU_DXGI_FORMAT_R8G8B8A8_UNORM, 0, &cap, modes) == S_OK);
+        assert(cap >= 1 && modes[0].Width > 0 && modes[0].Height > 0);
+        UMESHU_DXGI_MODE_DESC req_mode, matched_mode;
+        memset(&req_mode, 0, sizeof(req_mode));
+        req_mode.Width = 1280; req_mode.Height = 720; req_mode.Format = UMESHU_DXGI_FORMAT_R8G8B8A8_UNORM;
+        assert(out0->lpVtbl->FindClosestMatchingMode(out0, &req_mode, &matched_mode, device) == S_OK);
+        assert(matched_mode.Width == 1280 && matched_mode.Height == 720);
+
+        /* CreateSwapChainForHwnd passing IDXGIDevice1* (tests tear-off unwrap) */
+        UMESHU_DXGI_SWAP_CHAIN_DESC1 scd1;
+        memset(&scd1, 0, sizeof(scd1));
+        scd1.Width = 128; scd1.Height = 128;
+        scd1.Format = UMESHU_DXGI_FORMAT_R8G8B8A8_UNORM;
+        scd1.SampleDesc.Count = 1;
+        scd1.BufferUsage = UMESHU_DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        scd1.BufferCount = 2;
+        scd1.SwapEffect = UMESHU_DXGI_SWAP_EFFECT_DISCARD;
+        UmeshuIDXGISwapChain1* sc1 = NULL;
+        assert(factory2->lpVtbl->CreateSwapChainForHwnd(
+            factory2, dxgi_dev, (HWND)(uintptr_t)0x5678, &scd1, NULL, NULL, &sc1) == S_OK);
+        assert(sc1 != NULL);
+        UMESHU_DXGI_SWAP_CHAIN_DESC1 got_scd1;
+        assert(sc1->lpVtbl->GetDesc1(sc1, &got_scd1) == S_OK);
+        assert(got_scd1.Width == 128 && got_scd1.Height == 128);
+        assert(sc1->lpVtbl->Present1(sc1, 0, 0, NULL) == S_OK);
+        UmeshuIDXGIOutput* cont_out = NULL;
+        assert(sc1->lpVtbl->GetContainingOutput(sc1, &cont_out) == S_OK && cont_out != NULL);
+
+        /* CheckFeatureSupport(FORMAT_SUPPORT) + CheckMultisampleQualityLevels */
+        struct { UINT fmt; UINT sup; } feat_fmt = { UMESHU_DXGI_FORMAT_R8G8B8A8_UNORM, 0 };
+        assert(device->lpVtbl->CheckFeatureSupport(device, 2u, &feat_fmt, sizeof(feat_fmt)) == S_OK);
+        assert(feat_fmt.fmt == UMESHU_DXGI_FORMAT_R8G8B8A8_UNORM && feat_fmt.sup != 0);
+        UINT ms_q = 0;
+        assert(device->lpVtbl->CheckMultisampleQualityLevels(device, UMESHU_DXGI_FORMAT_R8G8B8A8_UNORM, 4u, &ms_q) == S_OK);
+        assert(ms_q >= 1u);
+
+        /* Texture1D, Texture3D, UAV, ComputeShader, Multithread, DrawIndexedInstanced */
+        UMESHU_D3D11_TEXTURE1D_DESC t1d;
+        memset(&t1d, 0, sizeof(t1d));
+        t1d.Width = 16; t1d.MipLevels = 1; t1d.ArraySize = 1;
+        t1d.Format = UMESHU_DXGI_FORMAT_R8G8B8A8_UNORM; t1d.BindFlags = UMESHU_D3D11_BIND_SHADER_RESOURCE;
+        UmeshuID3D11Texture1D* tex1d = NULL;
+        assert(device->lpVtbl->CreateTexture1D(device, &t1d, NULL, (void**)&tex1d) == S_OK && tex1d != NULL);
+        UINT dim = 0;
+        tex1d->lpVtbl->GetType(tex1d, &dim);
+        assert(dim == UMESHU_D3D11_RESOURCE_DIMENSION_TEXTURE1D);
+
+        UMESHU_D3D11_TEXTURE3D_DESC t3d;
+        memset(&t3d, 0, sizeof(t3d));
+        t3d.Width = 4; t3d.Height = 4; t3d.Depth = 4; t3d.MipLevels = 1;
+        t3d.Format = UMESHU_DXGI_FORMAT_R8G8B8A8_UNORM; t3d.BindFlags = UMESHU_D3D11_BIND_SHADER_RESOURCE;
+        UmeshuID3D11Texture3D* tex3d = NULL;
+        assert(device->lpVtbl->CreateTexture3D(device, &t3d, NULL, (void**)&tex3d) == S_OK && tex3d != NULL);
+        tex3d->lpVtbl->GetType(tex3d, &dim);
+        assert(dim == UMESHU_D3D11_RESOURCE_DIMENSION_TEXTURE3D);
+
+        UmeshuID3D11UnorderedAccessView* uav = NULL;
+        assert(device->lpVtbl->CreateUnorderedAccessView(device, (UmeshuID3D11Resource*)tex3d, NULL, (void**)&uav) == S_OK && uav != NULL);
+        UmeshuID3D11Resource* uav_res = NULL;
+        uav->lpVtbl->GetResource(uav, &uav_res);
+        assert(uav_res == (UmeshuID3D11Resource*)tex3d);
+        uav_res->lpVtbl->Release(uav_res);
+
+        static const uint8_t kCsBytes[8] = { 'D','X','B','C', 5,6,7,8 };
+        void* cs = NULL;
+        assert(device->lpVtbl->CreateComputeShader(device, kCsBytes, sizeof(kCsBytes), NULL, &cs) == S_OK && cs != NULL);
+        ctx->lpVtbl->CSSetShader(ctx, cs, NULL, 0);
+        ctx->lpVtbl->CSSetUnorderedAccessViews(ctx, 0, 1, (void* const*)&uav, NULL);
+        ctx->lpVtbl->Dispatch(ctx, 1, 1, 1);
+        ctx->lpVtbl->DrawIndexedInstanced(ctx, 3, 1, 0, 0, 0);
+
+        UmeshuID3D11Multithread* mt = NULL;
+        assert(ctx->lpVtbl->QueryInterface(ctx, &UMESHU_IID_ID3D11Multithread, (void**)&mt) == S_OK && mt != NULL);
+        assert(mt->lpVtbl->SetMultithreadProtected(mt, TRUE) == FALSE);
+        assert(mt->lpVtbl->GetMultithreadProtected(mt) == TRUE);
+
+        assert(mt->lpVtbl->Release(mt) >= 1);
+        assert(((UmeshuIUnknown*)cs)->lpVtbl->Release((UmeshuIUnknown*)cs) == 0);
+        assert(uav->lpVtbl->Release(uav) == 0);
+        assert(tex3d->lpVtbl->Release(tex3d) == 0);
+        assert(tex1d->lpVtbl->Release(tex1d) == 0);
+        assert(cont_out->lpVtbl->Release(cont_out) == 0);
+        assert(sc1->lpVtbl->Release(sc1) == 0);
+        assert(out0->lpVtbl->Release(out0) == 0);
+        assert(factory2->lpVtbl->Release(factory2) == 0);
+        assert(dev_adapter->lpVtbl->Release(dev_adapter) == 0);
+        assert(dxgi_dev->lpVtbl->Release(dxgi_dev) >= 1);
+    }
+
     /* 10. Reverse-order COM release and leak verification */
     assert(cmdlist->lpVtbl->Release(cmdlist) == 0);
     assert(def_ctx->lpVtbl->Release(def_ctx) == 0);
@@ -282,8 +397,8 @@ int main(void) {
     assert(stats.live_handles == 0);
     assert(stats.created_total == stats.destroyed_total);
     assert(stats.map_bounce_count >= 2);
-    assert(stats.present_count == 2);
-    assert(stats.draw_count == 2);
+    assert(stats.present_count == 3);
+    assert(stats.draw_count == 3);
 
     printf("test_com_proxy_e2e: OK (checksum=0x%08x, center_rgba=%u,%u,%u,%u, created=%llu, destroyed=%llu, bounce_maps=%llu)\n",
            checksum, center_rgba[0], center_rgba[1], center_rgba[2], center_rgba[3],

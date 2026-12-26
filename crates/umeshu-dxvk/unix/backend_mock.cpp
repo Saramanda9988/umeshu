@@ -67,6 +67,22 @@ struct MockTexture2D {
     std::vector<uint8_t> pixels;
 };
 
+struct MockTexture1D {
+    umeshu_d3d11_texture1d_desc_t desc{};
+    std::vector<uint8_t> data;
+};
+
+struct MockTexture3D {
+    umeshu_d3d11_texture3d_desc_t desc{};
+    std::vector<uint8_t> data;
+};
+
+struct MockUav {
+    umeshu_dxvk_handle_t resource_handle = UMESHU_DXVK_HANDLE_INVALID;
+    std::shared_ptr<BackendObject> resource_obj;
+    umeshu_d3d11_uav_desc_t desc{};
+};
+
 struct MockRtv {
     umeshu_dxvk_handle_t resource_handle = UMESHU_DXVK_HANDLE_INVALID;
     std::shared_ptr<BackendObject> resource_obj;
@@ -423,6 +439,60 @@ public:
                 return S_OK;
             }
 
+            case UMESHU_DXVK_OP_DXGI_ADAPTER_GET_PARENT: {
+                auto* p = static_cast<umeshu_dxgi_get_parent_params_t*>(raw_params);
+                if (!handles.lookup(p->child, UMESHU_DXVK_KIND_DXGI_ADAPTER)) return E_INVALIDARG;
+                auto* f = new MockFactory();
+                p->out_parent = handles.insert(
+                    UMESHU_DXVK_KIND_DXGI_FACTORY, f,
+                    [](void* ptr) { delete static_cast<MockFactory*>(ptr); });
+                return p->out_parent ? S_OK : E_OUTOFMEMORY;
+            }
+
+            case UMESHU_DXVK_OP_DXGI_OUTPUT_GET_DISPLAY_MODES: {
+                auto* p = static_cast<umeshu_dxgi_output_get_modes_params_t*>(raw_params);
+                if (!handles.lookup(p->output, UMESHU_DXVK_KIND_DXGI_OUTPUT)) return E_INVALIDARG;
+                const uint32_t fmt = p->enum_format ? p->enum_format : UMESHU_DXGI_FORMAT_R8G8B8A8_UNORM;
+                const UMESHU_DXGI_MODE_DESC modes[2] = {
+                    { 1280u, 720u,  { 60000u, 1000u }, fmt, 0u, 0u },
+                    { 1920u, 1080u, { 60000u, 1000u }, fmt, 0u, 0u },
+                };
+                if (p->modes_ptr == 0) {
+                    p->num_modes = 2u;
+                    return S_OK;
+                }
+                auto* dst = reinterpret_cast<UMESHU_DXGI_MODE_DESC*>(static_cast<uintptr_t>(p->modes_ptr));
+                const uint32_t n = std::min(p->capacity, 2u);
+                for (uint32_t i = 0; i < n; i++) dst[i] = modes[i];
+                p->num_modes = n;
+                return (p->capacity < 2u) ? DXGI_ERROR_MORE_DATA : S_OK;
+            }
+
+            case UMESHU_DXVK_OP_DXGI_OUTPUT_FIND_CLOSEST_MODE: {
+                auto* p = static_cast<umeshu_dxgi_output_find_mode_params_t*>(raw_params);
+                if (!handles.lookup(p->output, UMESHU_DXVK_KIND_DXGI_OUTPUT)) return E_INVALIDARG;
+                p->closest_match = p->mode_to_match;
+                if (p->closest_match.width == 0) p->closest_match.width = 1280u;
+                if (p->closest_match.height == 0) p->closest_match.height = 720u;
+                if (p->closest_match.refresh_rate.numerator == 0 || p->closest_match.refresh_rate.denominator == 0) {
+                    p->closest_match.refresh_rate = { 60000u, 1000u };
+                }
+                if (p->closest_match.format == UMESHU_DXGI_FORMAT_UNKNOWN) {
+                    p->closest_match.format = UMESHU_DXGI_FORMAT_R8G8B8A8_UNORM;
+                }
+                return S_OK;
+            }
+
+            case UMESHU_DXVK_OP_DXGI_SWAPCHAIN_GET_CONTAINING_OUTPUT: {
+                auto* p = static_cast<umeshu_dxgi_get_parent_params_t*>(raw_params);
+                if (!handles.lookup(p->child, UMESHU_DXVK_KIND_DXGI_SWAPCHAIN)) return E_INVALIDARG;
+                auto* o = new MockOutput();
+                p->out_parent = handles.insert(
+                    UMESHU_DXVK_KIND_DXGI_OUTPUT, o,
+                    [](void* ptr) { delete static_cast<MockOutput*>(ptr); });
+                return p->out_parent ? S_OK : E_OUTOFMEMORY;
+            }
+
             case UMESHU_DXVK_OP_DXGI_SWAPCHAIN_PRESENT: {
                 auto* p = static_cast<umeshu_dxgi_swapchain_present_params_t*>(raw_params);
                 auto obj = handles.lookup(p->swapchain, UMESHU_DXVK_KIND_DXGI_SWAPCHAIN);
@@ -564,6 +634,119 @@ public:
                 if (!handles.lookup(p->device, UMESHU_DXVK_KIND_D3D11_DEVICE)) return E_INVALIDARG;
                 p->output_value = 0x0000FFFFu;
                 return S_OK;
+            }
+
+            case UMESHU_DXVK_OP_D3D11_DEVICE_GET_ADAPTER: {
+                auto* p = static_cast<umeshu_dxgi_get_parent_params_t*>(raw_params);
+                if (!handles.lookup(p->child, UMESHU_DXVK_KIND_D3D11_DEVICE)) return E_INVALIDARG;
+                auto* a = new MockAdapter();
+                p->out_parent = handles.insert(
+                    UMESHU_DXVK_KIND_DXGI_ADAPTER, a,
+                    [](void* ptr) { delete static_cast<MockAdapter*>(ptr); });
+                return p->out_parent ? S_OK : E_OUTOFMEMORY;
+            }
+
+            case UMESHU_DXVK_OP_D3D11_DEVICE_CHECK_MS_QUALITY: {
+                auto* p = static_cast<umeshu_d3d11_device_ms_quality_params_t*>(raw_params);
+                if (!handles.lookup(p->device, UMESHU_DXVK_KIND_D3D11_DEVICE)) return E_INVALIDARG;
+                p->out_quality_levels = (p->sample_count == 1u || p->sample_count == 4u) ? 1u : 0u;
+                return S_OK;
+            }
+
+            case UMESHU_DXVK_OP_D3D11_DEVICE_CHECK_FEATURE_SUPPORT: {
+                auto* p = static_cast<umeshu_d3d11_device_check_feature_params_t*>(raw_params);
+                if (!handles.lookup(p->device, UMESHU_DXVK_KIND_D3D11_DEVICE) || !p->data_ptr || p->data_size == 0) {
+                    return E_INVALIDARG;
+                }
+                auto* out = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(p->data_ptr));
+                if (p->feature == 2u && p->data_size >= 8u) {
+                    /* D3D11_FEATURE_FORMAT_SUPPORT: preserve InFormat[0..3], populate OutFormatSupport[4..7] */
+                    uint32_t sup = 0x0000FFFFu;
+                    std::memcpy(out + 4, &sup, sizeof(sup));
+                    return S_OK;
+                }
+                if (p->feature == 3u && p->data_size >= 8u) {
+                    /* D3D11_FEATURE_FORMAT_SUPPORT2 */
+                    uint32_t sup2 = 0u;
+                    std::memcpy(out + 4, &sup2, sizeof(sup2));
+                    return S_OK;
+                }
+                std::memset(out, 0, p->data_size);
+                if (p->feature == 0u && p->data_size >= 8u) {
+                    /* D3D11_FEATURE_THREADING */
+                    uint32_t vals[2] = { 1u, 1u };
+                    std::memcpy(out, vals, sizeof(vals));
+                } else if (p->feature == 4u && p->data_size >= 4u) {
+                    /* D3D11_FEATURE_D3D10_X_HARDWARE_OPTIONS */
+                    uint32_t val = 1u;
+                    std::memcpy(out, &val, sizeof(val));
+                }
+                return S_OK;
+            }
+
+            case UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_TEXTURE1D: {
+                auto* p = static_cast<umeshu_d3d11_create_texture1d_params_t*>(raw_params);
+                if (!handles.lookup(p->device, UMESHU_DXVK_KIND_D3D11_DEVICE) || p->desc.width == 0) {
+                    return E_INVALIDARG;
+                }
+                auto* tex = new MockTexture1D();
+                tex->desc = p->desc;
+                if (tex->desc.mip_levels == 0) tex->desc.mip_levels = 1;
+                if (tex->desc.array_size == 0) tex->desc.array_size = 1;
+                tex->data.assign(static_cast<size_t>(tex->desc.width) * bytesPerPixel(tex->desc.format), 0u);
+                p->out_texture = handles.insert(
+                    UMESHU_DXVK_KIND_D3D11_TEXTURE1D, tex,
+                    [](void* ptr) { delete static_cast<MockTexture1D*>(ptr); });
+                return p->out_texture ? S_OK : E_OUTOFMEMORY;
+            }
+
+            case UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_TEXTURE3D: {
+                auto* p = static_cast<umeshu_d3d11_create_texture3d_params_t*>(raw_params);
+                if (!handles.lookup(p->device, UMESHU_DXVK_KIND_D3D11_DEVICE) ||
+                    p->desc.width == 0 || p->desc.height == 0 || p->desc.depth == 0) {
+                    return E_INVALIDARG;
+                }
+                auto* tex = new MockTexture3D();
+                tex->desc = p->desc;
+                if (tex->desc.mip_levels == 0) tex->desc.mip_levels = 1;
+                tex->data.assign(static_cast<size_t>(tex->desc.width) * tex->desc.height * tex->desc.depth * bytesPerPixel(tex->desc.format), 0u);
+                p->out_texture = handles.insert(
+                    UMESHU_DXVK_KIND_D3D11_TEXTURE3D, tex,
+                    [](void* ptr) { delete static_cast<MockTexture3D*>(ptr); });
+                return p->out_texture ? S_OK : E_OUTOFMEMORY;
+            }
+
+            case UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_UAV: {
+                auto* p = static_cast<umeshu_d3d11_create_uav_params_t*>(raw_params);
+                auto res = handles.lookup(p->resource);
+                if (!handles.lookup(p->device, UMESHU_DXVK_KIND_D3D11_DEVICE) || !res) return E_INVALIDARG;
+                auto* uav = new MockUav();
+                uav->resource_handle = p->resource;
+                uav->resource_obj = std::move(res);
+                if (p->has_desc) uav->desc = p->desc;
+                p->out_uav = handles.insert(
+                    UMESHU_DXVK_KIND_D3D11_UAV, uav,
+                    [](void* ptr) { delete static_cast<MockUav*>(ptr); });
+                return p->out_uav ? S_OK : E_OUTOFMEMORY;
+            }
+
+            case UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_GS:
+            case UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_HS:
+            case UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_DS:
+            case UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_CS: {
+                auto* p = static_cast<umeshu_d3d11_create_shader_params_t*>(raw_params);
+                if (!handles.lookup(p->device, UMESHU_DXVK_KIND_D3D11_DEVICE) || !p->bytecode_ptr || p->bytecode_length == 0) {
+                    return E_INVALIDARG;
+                }
+                auto* sh = new MockShader();
+                const auto* bc = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(p->bytecode_ptr));
+                sh->bytecode.assign(bc, bc + static_cast<size_t>(p->bytecode_length));
+                uint32_t kind = UMESHU_DXVK_KIND_D3D11_COMPUTE_SHADER;
+                if (opcode == UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_GS) kind = UMESHU_DXVK_KIND_D3D11_GEOM_SHADER;
+                else if (opcode == UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_HS) kind = UMESHU_DXVK_KIND_D3D11_HULL_SHADER;
+                else if (opcode == UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_DS) kind = UMESHU_DXVK_KIND_D3D11_DOMAIN_SHADER;
+                p->out_shader = handles.insert(kind, sh, [](void* ptr) { delete static_cast<MockShader*>(ptr); });
+                return p->out_shader ? S_OK : E_OUTOFMEMORY;
             }
 
             case UMESHU_DXVK_OP_D3D11_DEVICE_GET_IMM_CONTEXT: {
@@ -1180,6 +1363,51 @@ public:
                 auto cl = handles.lookup(p->command_list, UMESHU_DXVK_KIND_D3D11_COMMAND_LIST);
                 if (!c || !cl) return E_INVALIDARG;
                 m_counters.draw.fetch_add(static_cast<MockCommandList*>(cl->ptr)->draw_calls, std::memory_order_relaxed);
+                return S_OK;
+            }
+
+            case UMESHU_DXVK_OP_D3D11_CTX_DRAW_INSTANCED:
+            case UMESHU_DXVK_OP_D3D11_CTX_DRAW_INDEXED_INSTANCED: {
+                auto* p = static_cast<umeshu_d3d11_ctx_draw_instanced_params_t*>(raw_params);
+                auto c = handles.lookup(p->context, UMESHU_DXVK_KIND_D3D11_CONTEXT);
+                if (!c) return E_INVALIDARG;
+                auto* ctx = static_cast<MockContext*>(c->ptr);
+                if (ctx->is_deferred) ctx->deferred_draws++;
+                else m_counters.draw.fetch_add(1, std::memory_order_relaxed);
+                return S_OK;
+            }
+
+            case UMESHU_DXVK_OP_D3D11_CTX_VS_SET_SRVS:
+            case UMESHU_DXVK_OP_D3D11_CTX_VS_SET_SAMPLERS:
+            case UMESHU_DXVK_OP_D3D11_CTX_GS_SET_SHADER:
+            case UMESHU_DXVK_OP_D3D11_CTX_GS_SET_CBUFFERS:
+            case UMESHU_DXVK_OP_D3D11_CTX_GS_SET_SRVS:
+            case UMESHU_DXVK_OP_D3D11_CTX_GS_SET_SAMPLERS:
+            case UMESHU_DXVK_OP_D3D11_CTX_HS_SET_SHADER:
+            case UMESHU_DXVK_OP_D3D11_CTX_HS_SET_CBUFFERS:
+            case UMESHU_DXVK_OP_D3D11_CTX_HS_SET_SRVS:
+            case UMESHU_DXVK_OP_D3D11_CTX_HS_SET_SAMPLERS:
+            case UMESHU_DXVK_OP_D3D11_CTX_DS_SET_SHADER:
+            case UMESHU_DXVK_OP_D3D11_CTX_DS_SET_CBUFFERS:
+            case UMESHU_DXVK_OP_D3D11_CTX_DS_SET_SRVS:
+            case UMESHU_DXVK_OP_D3D11_CTX_DS_SET_SAMPLERS:
+            case UMESHU_DXVK_OP_D3D11_CTX_CS_SET_SHADER:
+            case UMESHU_DXVK_OP_D3D11_CTX_CS_SET_CBUFFERS:
+            case UMESHU_DXVK_OP_D3D11_CTX_CS_SET_SRVS:
+            case UMESHU_DXVK_OP_D3D11_CTX_CS_SET_SAMPLERS:
+            case UMESHU_DXVK_OP_D3D11_CTX_CS_SET_UAVS:
+            case UMESHU_DXVK_OP_D3D11_CTX_DISPATCH:
+            case UMESHU_DXVK_OP_D3D11_CTX_DISPATCH_INDIRECT:
+            case UMESHU_DXVK_OP_D3D11_CTX_DRAW_INSTANCED_INDIRECT:
+            case UMESHU_DXVK_OP_D3D11_CTX_DRAW_INDEXED_INSTANCED_INDIRECT:
+            case UMESHU_DXVK_OP_D3D11_CTX_GENERATE_MIPS:
+            case UMESHU_DXVK_OP_D3D11_CTX_RESOLVE_SUBRESOURCE:
+            case UMESHU_DXVK_OP_D3D11_CTX_OM_SET_RTVS_AND_UAVS:
+            case UMESHU_DXVK_OP_D3D11_CTX_CLEAR_UAV_UINT:
+            case UMESHU_DXVK_OP_D3D11_CTX_CLEAR_UAV_FLOAT:
+            case UMESHU_DXVK_OP_D3D11_CTX_SET_RESOURCE_MIN_LOD: {
+                auto* p = static_cast<umeshu_d3d11_ctx_set_handle_params_t*>(raw_params);
+                if (!handles.lookup(p->context, UMESHU_DXVK_KIND_D3D11_CONTEXT)) return E_INVALIDARG;
                 return S_OK;
             }
 

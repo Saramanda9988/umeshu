@@ -94,8 +94,22 @@ struct NativeOutputVtbl {
     HRESULT (*GetPrivateData)(void*, const GUID*, UINT*, void*);
     HRESULT (*GetParent)(void*, const GUID*, void**);
     HRESULT (*GetDesc)(void*, DxvkNativeOutputDesc*);
+    HRESULT (*GetDisplayModeList)(void*, UINT, UINT, UINT*, UMESHU_DXGI_MODE_DESC*);
+    HRESULT (*FindClosestMatchingMode)(void*, const UMESHU_DXGI_MODE_DESC*, UMESHU_DXGI_MODE_DESC*, void*);
 };
 struct NativeOutput { const NativeOutputVtbl* lpVtbl; };
+
+struct NativeDxgiDeviceVtbl {
+    HRESULT (*QueryInterface)(void*, const GUID*, void**);
+    ULONG   (*AddRef)(void*);
+    ULONG   (*Release)(void*);
+    HRESULT (*SetPrivateData)(void*, const GUID*, UINT, const void*);
+    HRESULT (*SetPrivateDataInterface)(void*, const GUID*, const void*);
+    HRESULT (*GetPrivateData)(void*, const GUID*, UINT*, void*);
+    HRESULT (*GetParent)(void*, const GUID*, void**);
+    HRESULT (*GetAdapter)(void*, void**);
+};
+struct NativeDxgiDevice { const NativeDxgiDeviceVtbl* lpVtbl; };
 
 /* Per-HWND cached dimensions supplied by the x86 PE side during CreateSwapChain / ResizeBuffers. */
 struct WindowSizeCache {
@@ -419,6 +433,109 @@ public:
                 return S_OK;
             }
 
+            case UMESHU_DXVK_OP_DXGI_ADAPTER_GET_PARENT: {
+                auto* p = static_cast<umeshu_dxgi_get_parent_params_t*>(raw_params);
+                auto a = handles.lookup(p->child, UMESHU_DXVK_KIND_DXGI_ADAPTER);
+                if (!a) return E_INVALIDARG;
+                auto* adapter = static_cast<NativeAdapter*>(a->ptr);
+                void* factory = nullptr;
+                HRESULT hr = adapter->lpVtbl->GetParent(adapter, &UMESHU_IID_IDXGIFactory1, &factory);
+                if (FAILED(hr) || !factory) return hr;
+                p->out_parent = handles.insert(UMESHU_DXVK_KIND_DXGI_FACTORY, factory, releaseComObject);
+                return p->out_parent ? S_OK : E_OUTOFMEMORY;
+            }
+
+            case UMESHU_DXVK_OP_DXGI_OUTPUT_GET_DISPLAY_MODES: {
+                auto* p = static_cast<umeshu_dxgi_output_get_modes_params_t*>(raw_params);
+                auto o = handles.lookup(p->output, UMESHU_DXVK_KIND_DXGI_OUTPUT);
+                if (!o) return E_INVALIDARG;
+                auto* output = static_cast<NativeOutput*>(o->ptr);
+                UINT count = 0;
+                HRESULT hr = output->lpVtbl->GetDisplayModeList(output, p->enum_format, p->flags, &count, nullptr);
+                std::vector<UMESHU_DXGI_MODE_DESC> modes;
+                if (SUCCEEDED(hr) && count > 0) {
+                    modes.resize(count);
+                    hr = output->lpVtbl->GetDisplayModeList(output, p->enum_format, p->flags, &count, modes.data());
+                    if (SUCCEEDED(hr)) modes.resize(count);
+                    else modes.clear();
+                }
+                if (modes.empty()) {
+                    uint32_t w = 1280u, h = 720u, r = 60000u;
+                    wsiGetDisplayMode(&w, &h, &r);
+                    UMESHU_DXGI_MODE_DESC m{};
+                    m.Width = w; m.Height = h;
+                    m.RefreshRate.Numerator = r; m.RefreshRate.Denominator = 1000u;
+                    m.Format = p->enum_format ? p->enum_format : UMESHU_DXGI_FORMAT_R8G8B8A8_UNORM;
+                    modes.push_back(m);
+                    if (w != 1280u || h != 720u) {
+                        m.Width = 1280u; m.Height = 720u;
+                        modes.push_back(m);
+                    }
+                    if (w != 1920u || h != 1080u) {
+                        m.Width = 1920u; m.Height = 1080u;
+                        modes.push_back(m);
+                    }
+                }
+                if (p->modes_ptr == 0) {
+                    p->num_modes = static_cast<uint32_t>(modes.size());
+                    return S_OK;
+                }
+                auto* dst = reinterpret_cast<UMESHU_DXGI_MODE_DESC*>(static_cast<uintptr_t>(p->modes_ptr));
+                const uint32_t n = std::min(p->capacity, static_cast<uint32_t>(modes.size()));
+                for (uint32_t i = 0; i < n; i++) dst[i] = modes[i];
+                p->num_modes = n;
+                return (p->capacity < modes.size()) ? DXGI_ERROR_MORE_DATA : S_OK;
+            }
+
+            case UMESHU_DXVK_OP_DXGI_OUTPUT_FIND_CLOSEST_MODE: {
+                auto* p = static_cast<umeshu_dxgi_output_find_mode_params_t*>(raw_params);
+                auto o = handles.lookup(p->output, UMESHU_DXVK_KIND_DXGI_OUTPUT);
+                if (!o) return E_INVALIDARG;
+                auto d = p->device ? handles.lookup(p->device) : nullptr;
+                auto* output = static_cast<NativeOutput*>(o->ptr);
+                UMESHU_DXGI_MODE_DESC req{
+                    p->mode_to_match.width, p->mode_to_match.height,
+                    {p->mode_to_match.refresh_rate.numerator, p->mode_to_match.refresh_rate.denominator},
+                    p->mode_to_match.format, p->mode_to_match.scanline_ordering, p->mode_to_match.scaling
+                };
+                UMESHU_DXGI_MODE_DESC closest{};
+                HRESULT hr = output->lpVtbl->FindClosestMatchingMode(output, &req, &closest, d ? d->ptr : nullptr);
+                if (FAILED(hr)) {
+                    uint32_t w = 1280u, h = 720u, r = 60000u;
+                    wsiGetDisplayMode(&w, &h, &r);
+                    closest = req;
+                    if (closest.Width == 0) closest.Width = w;
+                    if (closest.Height == 0) closest.Height = h;
+                    if (closest.RefreshRate.Numerator == 0 || closest.RefreshRate.Denominator == 0) {
+                        closest.RefreshRate.Numerator = r;
+                        closest.RefreshRate.Denominator = 1000u;
+                    }
+                    if (closest.Format == UMESHU_DXGI_FORMAT_UNKNOWN) {
+                        closest.Format = UMESHU_DXGI_FORMAT_R8G8B8A8_UNORM;
+                    }
+                }
+                p->closest_match.width = closest.Width;
+                p->closest_match.height = closest.Height;
+                p->closest_match.refresh_rate.numerator = closest.RefreshRate.Numerator;
+                p->closest_match.refresh_rate.denominator = closest.RefreshRate.Denominator;
+                p->closest_match.format = closest.Format;
+                p->closest_match.scanline_ordering = closest.ScanlineOrdering;
+                p->closest_match.scaling = closest.Scaling;
+                return S_OK;
+            }
+
+            case UMESHU_DXVK_OP_DXGI_SWAPCHAIN_GET_CONTAINING_OUTPUT: {
+                auto* p = static_cast<umeshu_dxgi_get_parent_params_t*>(raw_params);
+                auto s = handles.lookup(p->child, UMESHU_DXVK_KIND_DXGI_SWAPCHAIN);
+                if (!s) return E_INVALIDARG;
+                auto* sc = static_cast<UmeshuIDXGISwapChain*>(s->ptr);
+                UmeshuIDXGIOutput* out = nullptr;
+                HRESULT hr = sc->lpVtbl->GetContainingOutput(sc, &out);
+                if (FAILED(hr) || !out) return hr;
+                p->out_parent = handles.insert(UMESHU_DXVK_KIND_DXGI_OUTPUT, out, releaseComObject);
+                return p->out_parent ? S_OK : E_OUTOFMEMORY;
+            }
+
             case UMESHU_DXVK_OP_DXGI_SWAPCHAIN_PRESENT: {
                 auto* p = static_cast<umeshu_dxgi_swapchain_present_params_t*>(raw_params);
                 auto s = handles.lookup(p->swapchain, UMESHU_DXVK_KIND_DXGI_SWAPCHAIN);
@@ -531,6 +648,147 @@ public:
                 HRESULT hr = dev->lpVtbl->CheckFormatSupport(dev, p->input_value, &support);
                 p->output_value = support;
                 return hr;
+            }
+
+            case UMESHU_DXVK_OP_D3D11_DEVICE_GET_ADAPTER: {
+                auto* p = static_cast<umeshu_dxgi_get_parent_params_t*>(raw_params);
+                auto d = handles.lookup(p->child, UMESHU_DXVK_KIND_D3D11_DEVICE);
+                if (!d) return E_INVALIDARG;
+                auto* dev = static_cast<UmeshuID3D11Device*>(d->ptr);
+                void* dxgi_dev_raw = nullptr;
+                HRESULT hr = dev->lpVtbl->QueryInterface(dev, &UMESHU_IID_IDXGIDevice, &dxgi_dev_raw);
+                if (FAILED(hr) || !dxgi_dev_raw) return hr;
+                auto* dxgi_dev = static_cast<NativeDxgiDevice*>(dxgi_dev_raw);
+                void* adapter = nullptr;
+                hr = dxgi_dev->lpVtbl->GetAdapter(dxgi_dev, &adapter);
+                dxgi_dev->lpVtbl->Release(dxgi_dev);
+                if (FAILED(hr) || !adapter) return hr;
+                p->out_parent = handles.insert(UMESHU_DXVK_KIND_DXGI_ADAPTER, adapter, releaseComObject);
+                return p->out_parent ? S_OK : E_OUTOFMEMORY;
+            }
+
+            case UMESHU_DXVK_OP_D3D11_DEVICE_CHECK_MS_QUALITY: {
+                auto* p = static_cast<umeshu_d3d11_device_ms_quality_params_t*>(raw_params);
+                auto d = handles.lookup(p->device, UMESHU_DXVK_KIND_D3D11_DEVICE);
+                if (!d) return E_INVALIDARG;
+                auto* dev = static_cast<UmeshuID3D11Device*>(d->ptr);
+                UINT levels = 0;
+                HRESULT hr = dev->lpVtbl->CheckMultisampleQualityLevels(dev, p->format, p->sample_count, &levels);
+                p->out_quality_levels = levels;
+                return hr;
+            }
+
+            case UMESHU_DXVK_OP_D3D11_DEVICE_CHECK_FEATURE_SUPPORT: {
+                auto* p = static_cast<umeshu_d3d11_device_check_feature_params_t*>(raw_params);
+                auto d = handles.lookup(p->device, UMESHU_DXVK_KIND_D3D11_DEVICE);
+                if (!d || !p->data_ptr || p->data_size == 0) return E_INVALIDARG;
+                auto* dev = static_cast<UmeshuID3D11Device*>(d->ptr);
+                return dev->lpVtbl->CheckFeatureSupport(
+                    dev, p->feature, reinterpret_cast<void*>(static_cast<uintptr_t>(p->data_ptr)), p->data_size);
+            }
+
+            case UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_TEXTURE1D: {
+                auto* p = static_cast<umeshu_d3d11_create_texture1d_params_t*>(raw_params);
+                auto d = handles.lookup(p->device, UMESHU_DXVK_KIND_D3D11_DEVICE);
+                if (!d) return E_INVALIDARG;
+                auto* dev = static_cast<UmeshuID3D11Device*>(d->ptr);
+                UMESHU_D3D11_TEXTURE1D_DESC td{
+                    p->desc.width, p->desc.mip_levels, p->desc.array_size, p->desc.format,
+                    p->desc.usage, p->desc.bind_flags, p->desc.cpu_access_flags, p->desc.misc_flags
+                };
+                std::vector<UMESHU_D3D11_SUBRESOURCE_DATA> init_vec;
+                if (p->initial_data_count > 0 && p->initial_data_ptr != 0) {
+                    const auto* in = reinterpret_cast<const umeshu_d3d11_subresource_data_t*>(
+                        static_cast<uintptr_t>(p->initial_data_ptr));
+                    init_vec.resize(p->initial_data_count);
+                    for (uint32_t i = 0; i < p->initial_data_count; i++) {
+                        init_vec[i].pSysMem = reinterpret_cast<const void*>(static_cast<uintptr_t>(in[i].sys_mem_ptr));
+                        init_vec[i].SysMemPitch = in[i].sys_mem_pitch;
+                        init_vec[i].SysMemSlicePitch = in[i].sys_mem_slice_pitch;
+                    }
+                }
+                void* tex = nullptr;
+                HRESULT hr = dev->lpVtbl->CreateTexture1D(
+                    dev, &td, init_vec.empty() ? nullptr : init_vec.data(), &tex);
+                if (FAILED(hr) || !tex) return hr;
+                p->out_texture = handles.insert(UMESHU_DXVK_KIND_D3D11_TEXTURE1D, tex, releaseComObject);
+                return p->out_texture ? S_OK : E_OUTOFMEMORY;
+            }
+
+            case UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_TEXTURE3D: {
+                auto* p = static_cast<umeshu_d3d11_create_texture3d_params_t*>(raw_params);
+                auto d = handles.lookup(p->device, UMESHU_DXVK_KIND_D3D11_DEVICE);
+                if (!d) return E_INVALIDARG;
+                auto* dev = static_cast<UmeshuID3D11Device*>(d->ptr);
+                UMESHU_D3D11_TEXTURE3D_DESC td{
+                    p->desc.width, p->desc.height, p->desc.depth, p->desc.mip_levels, p->desc.format,
+                    p->desc.usage, p->desc.bind_flags, p->desc.cpu_access_flags, p->desc.misc_flags
+                };
+                std::vector<UMESHU_D3D11_SUBRESOURCE_DATA> init_vec;
+                if (p->initial_data_count > 0 && p->initial_data_ptr != 0) {
+                    const auto* in = reinterpret_cast<const umeshu_d3d11_subresource_data_t*>(
+                        static_cast<uintptr_t>(p->initial_data_ptr));
+                    init_vec.resize(p->initial_data_count);
+                    for (uint32_t i = 0; i < p->initial_data_count; i++) {
+                        init_vec[i].pSysMem = reinterpret_cast<const void*>(static_cast<uintptr_t>(in[i].sys_mem_ptr));
+                        init_vec[i].SysMemPitch = in[i].sys_mem_pitch;
+                        init_vec[i].SysMemSlicePitch = in[i].sys_mem_slice_pitch;
+                    }
+                }
+                void* tex = nullptr;
+                HRESULT hr = dev->lpVtbl->CreateTexture3D(
+                    dev, &td, init_vec.empty() ? nullptr : init_vec.data(), &tex);
+                if (FAILED(hr) || !tex) return hr;
+                p->out_texture = handles.insert(UMESHU_DXVK_KIND_D3D11_TEXTURE3D, tex, releaseComObject);
+                return p->out_texture ? S_OK : E_OUTOFMEMORY;
+            }
+
+            case UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_UAV: {
+                auto* p = static_cast<umeshu_d3d11_create_uav_params_t*>(raw_params);
+                auto d = handles.lookup(p->device, UMESHU_DXVK_KIND_D3D11_DEVICE);
+                auto r = handles.lookup(p->resource);
+                if (!d || !r) return E_INVALIDARG;
+                auto* dev = static_cast<UmeshuID3D11Device*>(d->ptr);
+                UMESHU_D3D11_UNORDERED_ACCESS_VIEW_DESC desc{
+                    p->desc.format, p->desc.view_dimension, p->desc.param0, p->desc.param1, p->desc.param2
+                };
+                void* uav = nullptr;
+                HRESULT hr = dev->lpVtbl->CreateUnorderedAccessView(
+                    dev, static_cast<UmeshuID3D11Resource*>(r->ptr), p->has_desc ? &desc : nullptr, &uav);
+                if (FAILED(hr) || !uav) return hr;
+                p->out_uav = handles.insert(UMESHU_DXVK_KIND_D3D11_UAV, uav, releaseComObject);
+                return p->out_uav ? S_OK : E_OUTOFMEMORY;
+            }
+
+            case UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_GS:
+            case UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_HS:
+            case UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_DS:
+            case UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_CS: {
+                auto* p = static_cast<umeshu_d3d11_create_shader_params_t*>(raw_params);
+                auto d = handles.lookup(p->device, UMESHU_DXVK_KIND_D3D11_DEVICE);
+                if (!d || !p->bytecode_ptr) return E_INVALIDARG;
+                auto* dev = static_cast<UmeshuID3D11Device*>(d->ptr);
+                const void* bc = reinterpret_cast<const void*>(static_cast<uintptr_t>(p->bytecode_ptr));
+                const SIZE_T len = static_cast<SIZE_T>(p->bytecode_length);
+                void* sh = nullptr;
+                uint32_t kind = UMESHU_DXVK_KIND_NONE;
+                HRESULT hr = E_NOTIMPL;
+                if (opcode == UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_GS) {
+                    hr = dev->lpVtbl->CreateGeometryShader(dev, bc, len, nullptr, &sh);
+                    kind = UMESHU_DXVK_KIND_D3D11_GEOM_SHADER;
+                } else if (opcode == UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_HS) {
+                    hr = dev->lpVtbl->CreateHullShader(dev, bc, len, nullptr, &sh);
+                    kind = UMESHU_DXVK_KIND_D3D11_HULL_SHADER;
+                } else if (opcode == UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_DS) {
+                    hr = dev->lpVtbl->CreateDomainShader(dev, bc, len, nullptr, &sh);
+                    kind = UMESHU_DXVK_KIND_D3D11_DOMAIN_SHADER;
+                } else {
+                    hr = dev->lpVtbl->CreateComputeShader(dev, bc, len, nullptr, &sh);
+                    kind = UMESHU_DXVK_KIND_D3D11_COMPUTE_SHADER;
+                }
+                if (FAILED(hr) || !sh) return hr;
+                p->out_shader = handles.insert(kind, sh, releaseComObject);
+                return p->out_shader ? S_OK : E_OUTOFMEMORY;
             }
 
             case UMESHU_DXVK_OP_D3D11_DEVICE_GET_IMM_CONTEXT: {
@@ -1250,6 +1508,244 @@ public:
                 return S_OK;
             }
 
+            case UMESHU_DXVK_OP_D3D11_CTX_DRAW_INSTANCED: {
+                auto* p = static_cast<umeshu_d3d11_ctx_draw_instanced_params_t*>(raw_params);
+                auto c = handles.lookup(p->context, UMESHU_DXVK_KIND_D3D11_CONTEXT);
+                if (!c) return E_INVALIDARG;
+                auto* ctx = static_cast<UmeshuID3D11DeviceContext*>(c->ptr);
+                ctx->lpVtbl->DrawInstanced(ctx, p->count_per_instance, p->instance_count,
+                                           p->start_location, p->start_instance_location);
+                m_counters.draw.fetch_add(1, std::memory_order_relaxed);
+                return S_OK;
+            }
+
+            case UMESHU_DXVK_OP_D3D11_CTX_DRAW_INDEXED_INSTANCED: {
+                auto* p = static_cast<umeshu_d3d11_ctx_draw_instanced_params_t*>(raw_params);
+                auto c = handles.lookup(p->context, UMESHU_DXVK_KIND_D3D11_CONTEXT);
+                if (!c) return E_INVALIDARG;
+                auto* ctx = static_cast<UmeshuID3D11DeviceContext*>(c->ptr);
+                ctx->lpVtbl->DrawIndexedInstanced(ctx, p->count_per_instance, p->instance_count,
+                                                  p->start_location, p->base_vertex_location,
+                                                  p->start_instance_location);
+                m_counters.draw.fetch_add(1, std::memory_order_relaxed);
+                return S_OK;
+            }
+
+            case UMESHU_DXVK_OP_D3D11_CTX_GS_SET_SHADER:
+            case UMESHU_DXVK_OP_D3D11_CTX_HS_SET_SHADER:
+            case UMESHU_DXVK_OP_D3D11_CTX_DS_SET_SHADER:
+            case UMESHU_DXVK_OP_D3D11_CTX_CS_SET_SHADER: {
+                auto* p = static_cast<umeshu_d3d11_ctx_set_handle_params_t*>(raw_params);
+                auto c = handles.lookup(p->context, UMESHU_DXVK_KIND_D3D11_CONTEXT);
+                if (!c) return E_INVALIDARG;
+                auto sh = p->object ? handles.lookup(p->object) : nullptr;
+                auto* ctx = static_cast<UmeshuID3D11DeviceContext*>(c->ptr);
+                void* ptr = sh ? sh->ptr : nullptr;
+                if (opcode == UMESHU_DXVK_OP_D3D11_CTX_GS_SET_SHADER)
+                    ctx->lpVtbl->GSSetShader(ctx, ptr, nullptr, 0);
+                else if (opcode == UMESHU_DXVK_OP_D3D11_CTX_HS_SET_SHADER)
+                    ctx->lpVtbl->HSSetShader(ctx, ptr, nullptr, 0);
+                else if (opcode == UMESHU_DXVK_OP_D3D11_CTX_DS_SET_SHADER)
+                    ctx->lpVtbl->DSSetShader(ctx, ptr, nullptr, 0);
+                else
+                    ctx->lpVtbl->CSSetShader(ctx, ptr, nullptr, 0);
+                return S_OK;
+            }
+
+            case UMESHU_DXVK_OP_D3D11_CTX_VS_SET_SRVS:
+            case UMESHU_DXVK_OP_D3D11_CTX_VS_SET_SAMPLERS:
+            case UMESHU_DXVK_OP_D3D11_CTX_GS_SET_CBUFFERS:
+            case UMESHU_DXVK_OP_D3D11_CTX_GS_SET_SRVS:
+            case UMESHU_DXVK_OP_D3D11_CTX_GS_SET_SAMPLERS:
+            case UMESHU_DXVK_OP_D3D11_CTX_HS_SET_CBUFFERS:
+            case UMESHU_DXVK_OP_D3D11_CTX_HS_SET_SRVS:
+            case UMESHU_DXVK_OP_D3D11_CTX_HS_SET_SAMPLERS:
+            case UMESHU_DXVK_OP_D3D11_CTX_DS_SET_CBUFFERS:
+            case UMESHU_DXVK_OP_D3D11_CTX_DS_SET_SRVS:
+            case UMESHU_DXVK_OP_D3D11_CTX_DS_SET_SAMPLERS:
+            case UMESHU_DXVK_OP_D3D11_CTX_CS_SET_CBUFFERS:
+            case UMESHU_DXVK_OP_D3D11_CTX_CS_SET_SRVS:
+            case UMESHU_DXVK_OP_D3D11_CTX_CS_SET_SAMPLERS: {
+                auto* p = static_cast<umeshu_d3d11_ctx_set_slots_params_t*>(raw_params);
+                auto c = handles.lookup(p->context, UMESHU_DXVK_KIND_D3D11_CONTEXT);
+                if (!c) return E_INVALIDARG;
+                auto* ctx = static_cast<UmeshuID3D11DeviceContext*>(c->ptr);
+                const uint32_t n = std::min(p->count, 16u);
+                std::shared_ptr<BackendObject> refs[16];
+                void* ptrs[16]{};
+                for (uint32_t i = 0; i < n; i++) {
+                    if (p->handles[i]) {
+                        refs[i] = handles.lookup(p->handles[i]);
+                        ptrs[i] = refs[i] ? refs[i]->ptr : nullptr;
+                    }
+                }
+                switch (opcode) {
+                    case UMESHU_DXVK_OP_D3D11_CTX_VS_SET_SRVS:
+                        ctx->lpVtbl->VSSetShaderResources(ctx, p->start_slot, n, ptrs); break;
+                    case UMESHU_DXVK_OP_D3D11_CTX_VS_SET_SAMPLERS:
+                        ctx->lpVtbl->VSSetSamplers(ctx, p->start_slot, n, ptrs); break;
+                    case UMESHU_DXVK_OP_D3D11_CTX_GS_SET_CBUFFERS:
+                        ctx->lpVtbl->GSSetConstantBuffers(ctx, p->start_slot, n, reinterpret_cast<UmeshuID3D11Buffer* const*>(ptrs)); break;
+                    case UMESHU_DXVK_OP_D3D11_CTX_GS_SET_SRVS:
+                        ctx->lpVtbl->GSSetShaderResources(ctx, p->start_slot, n, ptrs); break;
+                    case UMESHU_DXVK_OP_D3D11_CTX_GS_SET_SAMPLERS:
+                        ctx->lpVtbl->GSSetSamplers(ctx, p->start_slot, n, ptrs); break;
+                    case UMESHU_DXVK_OP_D3D11_CTX_HS_SET_CBUFFERS:
+                        ctx->lpVtbl->HSSetConstantBuffers(ctx, p->start_slot, n, reinterpret_cast<UmeshuID3D11Buffer* const*>(ptrs)); break;
+                    case UMESHU_DXVK_OP_D3D11_CTX_HS_SET_SRVS:
+                        ctx->lpVtbl->HSSetShaderResources(ctx, p->start_slot, n, ptrs); break;
+                    case UMESHU_DXVK_OP_D3D11_CTX_HS_SET_SAMPLERS:
+                        ctx->lpVtbl->HSSetSamplers(ctx, p->start_slot, n, ptrs); break;
+                    case UMESHU_DXVK_OP_D3D11_CTX_DS_SET_CBUFFERS:
+                        ctx->lpVtbl->DSSetConstantBuffers(ctx, p->start_slot, n, reinterpret_cast<UmeshuID3D11Buffer* const*>(ptrs)); break;
+                    case UMESHU_DXVK_OP_D3D11_CTX_DS_SET_SRVS:
+                        ctx->lpVtbl->DSSetShaderResources(ctx, p->start_slot, n, ptrs); break;
+                    case UMESHU_DXVK_OP_D3D11_CTX_DS_SET_SAMPLERS:
+                        ctx->lpVtbl->DSSetSamplers(ctx, p->start_slot, n, ptrs); break;
+                    case UMESHU_DXVK_OP_D3D11_CTX_CS_SET_CBUFFERS:
+                        ctx->lpVtbl->CSSetConstantBuffers(ctx, p->start_slot, n, reinterpret_cast<UmeshuID3D11Buffer* const*>(ptrs)); break;
+                    case UMESHU_DXVK_OP_D3D11_CTX_CS_SET_SRVS:
+                        ctx->lpVtbl->CSSetShaderResources(ctx, p->start_slot, n, ptrs); break;
+                    case UMESHU_DXVK_OP_D3D11_CTX_CS_SET_SAMPLERS:
+                        ctx->lpVtbl->CSSetSamplers(ctx, p->start_slot, n, ptrs); break;
+                    default: break;
+                }
+                return S_OK;
+            }
+
+            case UMESHU_DXVK_OP_D3D11_CTX_CS_SET_UAVS: {
+                auto* p = static_cast<umeshu_d3d11_ctx_set_uavs_params_t*>(raw_params);
+                auto c = handles.lookup(p->context, UMESHU_DXVK_KIND_D3D11_CONTEXT);
+                if (!c) return E_INVALIDARG;
+                auto* ctx = static_cast<UmeshuID3D11DeviceContext*>(c->ptr);
+                const uint32_t n = std::min(p->count, 8u);
+                std::shared_ptr<BackendObject> refs[8];
+                void* ptrs[8]{};
+                for (uint32_t i = 0; i < n; i++) {
+                    if (p->handles[i]) {
+                        refs[i] = handles.lookup(p->handles[i], UMESHU_DXVK_KIND_D3D11_UAV);
+                        ptrs[i] = refs[i] ? refs[i]->ptr : nullptr;
+                    }
+                }
+                ctx->lpVtbl->CSSetUnorderedAccessViews(ctx, p->start_slot, n, ptrs, p->initial_counts);
+                return S_OK;
+            }
+
+            case UMESHU_DXVK_OP_D3D11_CTX_OM_SET_RTVS_AND_UAVS: {
+                auto* p = static_cast<umeshu_d3d11_ctx_om_set_rtvs_uavs_params_t*>(raw_params);
+                auto c = handles.lookup(p->context, UMESHU_DXVK_KIND_D3D11_CONTEXT);
+                if (!c) return E_INVALIDARG;
+                auto* ctx = static_cast<UmeshuID3D11DeviceContext*>(c->ptr);
+                std::shared_ptr<BackendObject> rtv_refs[8], uav_refs[8];
+                UmeshuID3D11RenderTargetView* rtvs[8]{};
+                void* uavs[8]{};
+                if (p->num_rtvs != 0xFFFFFFFFu) {
+                    const uint32_t n = std::min(p->num_rtvs, 8u);
+                    for (uint32_t i = 0; i < n; i++) {
+                        if (p->rtvs[i]) {
+                            rtv_refs[i] = handles.lookup(p->rtvs[i], UMESHU_DXVK_KIND_D3D11_RTV);
+                            rtvs[i] = rtv_refs[i] ? static_cast<UmeshuID3D11RenderTargetView*>(rtv_refs[i]->ptr) : nullptr;
+                        }
+                    }
+                }
+                if (p->num_uavs != 0xFFFFFFFFu) {
+                    const uint32_t n = std::min(p->num_uavs, 8u);
+                    for (uint32_t i = 0; i < n; i++) {
+                        if (p->uavs[i]) {
+                            uav_refs[i] = handles.lookup(p->uavs[i], UMESHU_DXVK_KIND_D3D11_UAV);
+                            uavs[i] = uav_refs[i] ? uav_refs[i]->ptr : nullptr;
+                        }
+                    }
+                }
+                auto dsv = p->dsv ? handles.lookup(p->dsv, UMESHU_DXVK_KIND_D3D11_DSV) : nullptr;
+                ctx->lpVtbl->OMSetRenderTargetsAndUnorderedAccessViews(
+                    ctx, p->num_rtvs, (p->num_rtvs == 0xFFFFFFFFu) ? nullptr : rtvs,
+                    dsv ? static_cast<UmeshuID3D11DepthStencilView*>(dsv->ptr) : nullptr,
+                    p->uav_start_slot, p->num_uavs, (p->num_uavs == 0xFFFFFFFFu) ? nullptr : uavs,
+                    (p->num_uavs == 0xFFFFFFFFu) ? nullptr : p->uav_initial_counts);
+                return S_OK;
+            }
+
+            case UMESHU_DXVK_OP_D3D11_CTX_DISPATCH: {
+                auto* p = static_cast<umeshu_d3d11_ctx_dispatch_params_t*>(raw_params);
+                auto c = handles.lookup(p->context, UMESHU_DXVK_KIND_D3D11_CONTEXT);
+                if (!c) return E_INVALIDARG;
+                auto* ctx = static_cast<UmeshuID3D11DeviceContext*>(c->ptr);
+                ctx->lpVtbl->Dispatch(ctx, p->group_x, p->group_y, p->group_z);
+                return S_OK;
+            }
+
+            case UMESHU_DXVK_OP_D3D11_CTX_DISPATCH_INDIRECT:
+            case UMESHU_DXVK_OP_D3D11_CTX_DRAW_INSTANCED_INDIRECT:
+            case UMESHU_DXVK_OP_D3D11_CTX_DRAW_INDEXED_INSTANCED_INDIRECT: {
+                auto* p = static_cast<umeshu_d3d11_ctx_indirect_params_t*>(raw_params);
+                auto c = handles.lookup(p->context, UMESHU_DXVK_KIND_D3D11_CONTEXT);
+                auto b = handles.lookup(p->buffer, UMESHU_DXVK_KIND_D3D11_BUFFER);
+                if (!c || !b) return E_INVALIDARG;
+                auto* ctx = static_cast<UmeshuID3D11DeviceContext*>(c->ptr);
+                auto* buf = static_cast<UmeshuID3D11Buffer*>(b->ptr);
+                if (opcode == UMESHU_DXVK_OP_D3D11_CTX_DISPATCH_INDIRECT)
+                    ctx->lpVtbl->DispatchIndirect(ctx, buf, p->aligned_byte_offset);
+                else if (opcode == UMESHU_DXVK_OP_D3D11_CTX_DRAW_INSTANCED_INDIRECT)
+                    ctx->lpVtbl->DrawInstancedIndirect(ctx, buf, p->aligned_byte_offset);
+                else
+                    ctx->lpVtbl->DrawIndexedInstancedIndirect(ctx, buf, p->aligned_byte_offset);
+                return S_OK;
+            }
+
+            case UMESHU_DXVK_OP_D3D11_CTX_GENERATE_MIPS: {
+                auto* p = static_cast<umeshu_d3d11_ctx_set_handle_params_t*>(raw_params);
+                auto c = handles.lookup(p->context, UMESHU_DXVK_KIND_D3D11_CONTEXT);
+                auto srv = handles.lookup(p->object, UMESHU_DXVK_KIND_D3D11_SRV);
+                if (!c || !srv) return E_INVALIDARG;
+                auto* ctx = static_cast<UmeshuID3D11DeviceContext*>(c->ptr);
+                ctx->lpVtbl->GenerateMips(ctx, static_cast<UmeshuID3D11ShaderResourceView*>(srv->ptr));
+                return S_OK;
+            }
+
+            case UMESHU_DXVK_OP_D3D11_CTX_RESOLVE_SUBRESOURCE: {
+                auto* p = static_cast<umeshu_d3d11_ctx_resolve_params_t*>(raw_params);
+                auto c = handles.lookup(p->context, UMESHU_DXVK_KIND_D3D11_CONTEXT);
+                auto dst = handles.lookup(p->dst_resource);
+                auto src = handles.lookup(p->src_resource);
+                if (!c || !dst || !src) return E_INVALIDARG;
+                auto* ctx = static_cast<UmeshuID3D11DeviceContext*>(c->ptr);
+                ctx->lpVtbl->ResolveSubresource(
+                    ctx, static_cast<UmeshuID3D11Resource*>(dst->ptr), p->dst_subresource,
+                    static_cast<UmeshuID3D11Resource*>(src->ptr), p->src_subresource, p->format);
+                return S_OK;
+            }
+
+            case UMESHU_DXVK_OP_D3D11_CTX_CLEAR_UAV_UINT: {
+                auto* p = static_cast<umeshu_d3d11_ctx_clear_uav_uint_params_t*>(raw_params);
+                auto c = handles.lookup(p->context, UMESHU_DXVK_KIND_D3D11_CONTEXT);
+                auto u = handles.lookup(p->uav, UMESHU_DXVK_KIND_D3D11_UAV);
+                if (!c || !u) return E_INVALIDARG;
+                auto* ctx = static_cast<UmeshuID3D11DeviceContext*>(c->ptr);
+                ctx->lpVtbl->ClearUnorderedAccessViewUint(ctx, u->ptr, p->values);
+                return S_OK;
+            }
+
+            case UMESHU_DXVK_OP_D3D11_CTX_CLEAR_UAV_FLOAT: {
+                auto* p = static_cast<umeshu_d3d11_ctx_clear_rtv_params_t*>(raw_params);
+                auto c = handles.lookup(p->context, UMESHU_DXVK_KIND_D3D11_CONTEXT);
+                auto u = handles.lookup(p->rtv, UMESHU_DXVK_KIND_D3D11_UAV);
+                if (!c || !u) return E_INVALIDARG;
+                auto* ctx = static_cast<UmeshuID3D11DeviceContext*>(c->ptr);
+                ctx->lpVtbl->ClearUnorderedAccessViewFloat(ctx, u->ptr, p->color);
+                return S_OK;
+            }
+
+            case UMESHU_DXVK_OP_D3D11_CTX_SET_RESOURCE_MIN_LOD: {
+                auto* p = static_cast<umeshu_d3d11_ctx_min_lod_params_t*>(raw_params);
+                auto c = handles.lookup(p->context, UMESHU_DXVK_KIND_D3D11_CONTEXT);
+                auto r = handles.lookup(p->resource);
+                if (!c || !r) return E_INVALIDARG;
+                auto* ctx = static_cast<UmeshuID3D11DeviceContext*>(c->ptr);
+                ctx->lpVtbl->SetResourceMinLOD(ctx, static_cast<UmeshuID3D11Resource*>(r->ptr), p->min_lod);
+                return S_OK;
+            }
+
             default:
                 return E_NOTIMPL;
         }
@@ -1300,6 +1796,12 @@ private:
             b->lpVtbl->GetDesc(b, &bd);
             return bd.ByteWidth;
         }
+        if (r->kind == UMESHU_DXVK_KIND_D3D11_TEXTURE1D) {
+            auto* t = static_cast<UmeshuID3D11Texture1D*>(r->ptr);
+            UMESHU_D3D11_TEXTURE1D_DESC td{};
+            t->lpVtbl->GetDesc(t, &td);
+            return row_pitch > 0 ? row_pitch : (static_cast<uint64_t>(td.Width) * formatBytesPerPixel(td.Format));
+        }
         if (r->kind == UMESHU_DXVK_KIND_D3D11_TEXTURE2D) {
             auto* t = static_cast<UmeshuID3D11Texture2D*>(r->ptr);
             UMESHU_D3D11_TEXTURE2D_DESC td{};
@@ -1307,6 +1809,14 @@ private:
             if (depth_pitch > 0) return depth_pitch;
             const uint32_t rp = row_pitch > 0 ? row_pitch : (td.Width * formatBytesPerPixel(td.Format));
             return static_cast<uint64_t>(rp) * td.Height;
+        }
+        if (r->kind == UMESHU_DXVK_KIND_D3D11_TEXTURE3D) {
+            auto* t = static_cast<UmeshuID3D11Texture3D*>(r->ptr);
+            UMESHU_D3D11_TEXTURE3D_DESC td{};
+            t->lpVtbl->GetDesc(t, &td);
+            if (depth_pitch > 0) return static_cast<uint64_t>(depth_pitch) * td.Depth;
+            const uint32_t rp = row_pitch > 0 ? row_pitch : (td.Width * formatBytesPerPixel(td.Format));
+            return static_cast<uint64_t>(rp) * td.Height * td.Depth;
         }
         return depth_pitch > 0 ? depth_pitch : row_pitch;
     }
