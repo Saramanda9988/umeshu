@@ -525,15 +525,27 @@ UMESHU_DLL_EXPORT UmeshuID3D11Texture2D* umeshu_wrap_d3d11_texture2d(
 static void UMESHU_STDCALL ctx_set_slots_common(
     UmeshuID3D11DeviceContext* self, uint32_t opcode, UINT startSlot, UINT count, void* const* objs, uint32_t expected_kind)
 {
-    umeshu_d3d11_ctx_set_slots_params_t p;
-    memset(&p, 0, sizeof(p));
-    p.context = ((ProxyD3d11Object*)self)->base.handle;
-    p.start_slot = startSlot;
-    p.count = count > 16u ? 16u : count;
-    for (uint32_t i = 0; i < p.count; i++) {
-        p.handles[i] = objs ? umeshu_proxy_get_handle(objs[i], expected_kind) : UMESHU_DXVK_HANDLE_INVALID;
+    if (count == 0 || startSlot >= 128u) return;
+    UINT remaining = count;
+    if (remaining > 128u - startSlot) {
+        remaining = 128u - startSlot;
     }
-    umeshu_proxy_call(opcode, &p, (uint32_t)sizeof(p));
+    const umeshu_dxvk_handle_t ctx_handle = ((ProxyD3d11Object*)self)->base.handle;
+    UINT offset = 0;
+    while (remaining > 0) {
+        const UINT chunk = remaining > 16u ? 16u : remaining;
+        umeshu_d3d11_ctx_set_slots_params_t p;
+        memset(&p, 0, sizeof(p));
+        p.context = ctx_handle;
+        p.start_slot = startSlot + offset;
+        p.count = chunk;
+        for (uint32_t i = 0; i < chunk; i++) {
+            p.handles[i] = objs ? umeshu_proxy_get_handle(objs[offset + i], expected_kind) : UMESHU_DXVK_HANDLE_INVALID;
+        }
+        umeshu_proxy_call(opcode, &p, (uint32_t)sizeof(p));
+        offset += chunk;
+        remaining -= chunk;
+    }
 }
 
 static void UMESHU_STDCALL ctx_vs_set_cb(UmeshuID3D11DeviceContext* s, UINT st, UINT n, UmeshuID3D11Buffer* const* b) {

@@ -441,9 +441,78 @@ int main(void) {
         assert(((const uint32_t*)mapped.pData)[15] == 0xFF112233u + 15u);
         ctx->lpVtbl->Unmap(ctx, (UmeshuID3D11Resource*)rb_tex, 0);
 
-        assert(rb_tex->lpVtbl->Release(rb_tex) == 0);
+        /* Staging bounce Map(MAP_WRITE) -> Unmap -> CopyResource -> shared texture (video frame upload) */
+        UMESHU_D3D11_TEXTURE2D_DESC upload_td = shared_td;
+        upload_td.Usage = UMESHU_D3D11_USAGE_STAGING;
+        upload_td.BindFlags = 0;
+        upload_td.CPUAccessFlags = UMESHU_D3D11_CPU_ACCESS_WRITE | UMESHU_D3D11_CPU_ACCESS_READ;
+        upload_td.MiscFlags = 0;
+        UmeshuID3D11Texture2D* vid_staging = NULL;
+        assert(vid_dev->lpVtbl->CreateTexture2D(vid_dev, &upload_td, NULL, &vid_staging) == S_OK && vid_staging != NULL);
+
+        memset(&mapped, 0, sizeof(mapped));
+        assert(vid_ctx->lpVtbl->Map(vid_ctx, (UmeshuID3D11Resource*)vid_staging, 0, UMESHU_D3D11_MAP_WRITE, 0, &mapped) == S_OK);
+        assert(mapped.pData != NULL);
+        for (int i = 0; i < 16; i++) ((uint32_t*)mapped.pData)[i] = 0xFF445566u + (uint32_t)i;
+        vid_ctx->lpVtbl->Unmap(vid_ctx, (UmeshuID3D11Resource*)vid_staging, 0);
+        vid_ctx->lpVtbl->CopyResource(vid_ctx, (UmeshuID3D11Resource*)shared_tex, (UmeshuID3D11Resource*)vid_staging);
+
+        ctx->lpVtbl->CopyResource(ctx, (UmeshuID3D11Resource*)rb_tex, (UmeshuID3D11Resource*)opened_tex);
+        memset(&mapped, 0, sizeof(mapped));
+        assert(ctx->lpVtbl->Map(ctx, (UmeshuID3D11Resource*)rb_tex, 0, UMESHU_D3D11_MAP_READ, 0, &mapped) == S_OK);
+        assert(((const uint32_t*)mapped.pData)[0] == 0xFF445566u);
+        assert(((const uint32_t*)mapped.pData)[15] == 0xFF445566u + 15u);
+        ctx->lpVtbl->Unmap(ctx, (UmeshuID3D11Resource*)rb_tex, 0);
+
+        /* Bind shared mirror SRV across >16 slots (chunked 128-slot path), then release PE texture & SRV
+         * while still bound on the context, push a new video frame, and draw. */
+        UmeshuID3D11ShaderResourceView* mirror_srv = NULL;
+        assert(device->lpVtbl->CreateShaderResourceView(
+            device, (UmeshuID3D11Resource*)opened_tex, NULL, &mirror_srv) == S_OK && mirror_srv != NULL);
+
+        UmeshuID3D11ShaderResourceView* wide_srvs[24];
+        memset(wide_srvs, 0, sizeof(wide_srvs));
+        wide_srvs[0] = mirror_srv;
+        wide_srvs[20] = mirror_srv;
+        ctx->lpVtbl->PSSetShaderResources(ctx, 0, 24, wide_srvs);
+        ctx->lpVtbl->VSSetShaderResources(ctx, 0, 24, (void* const*)wide_srvs);
+        ctx->lpVtbl->GSSetShaderResources(ctx, 0, 24, (void* const*)wide_srvs);
+        ctx->lpVtbl->HSSetShaderResources(ctx, 0, 24, (void* const*)wide_srvs);
+        ctx->lpVtbl->DSSetShaderResources(ctx, 0, 24, (void* const*)wide_srvs);
+        ctx->lpVtbl->CSSetShaderResources(ctx, 0, 24, (void* const*)wide_srvs);
+        /* Boundary check: startSlot=120, count=16 -> clamped to 128 */
+        ctx->lpVtbl->PSSetShaderResources(ctx, 120, 16, wide_srvs);
+
+        /* Record deferred command list using mirror SRV at slot > 16, draw, then unbind before FinishCommandList */
+        UmeshuID3D11DeviceContext* video_def_ctx = NULL;
+        assert(device->lpVtbl->CreateDeferredContext(device, 0, &video_def_ctx) == S_OK && video_def_ctx != NULL);
+        video_def_ctx->lpVtbl->PSSetShaderResources(video_def_ctx, 0, 24, wide_srvs);
+        video_def_ctx->lpVtbl->Draw(video_def_ctx, 3, 0);
+        video_def_ctx->lpVtbl->PSSetShaderResources(video_def_ctx, 0, 128, NULL);
+        UmeshuID3D11CommandList* video_cl = NULL;
+        assert(video_def_ctx->lpVtbl->FinishCommandList(video_def_ctx, FALSE, &video_cl) == S_OK && video_cl != NULL);
+
+        /* Release PE SRV and PE opened texture handles while still bound in immediate ctx & command list */
+        assert(mirror_srv->lpVtbl->Release(mirror_srv) == 0);
         assert(opened_tex->lpVtbl->Release(opened_tex) >= 1);
         assert(opened_dxgi->lpVtbl->Release(opened_dxgi) == 0);
+
+        /* Upload another frame to source shared texture, then Draw + ExecuteCommandList */
+        memset(&mapped, 0, sizeof(mapped));
+        assert(vid_ctx->lpVtbl->Map(vid_ctx, (UmeshuID3D11Resource*)vid_staging, 0, UMESHU_D3D11_MAP_WRITE, 0, &mapped) == S_OK);
+        for (int i = 0; i < 16; i++) ((uint32_t*)mapped.pData)[i] = 0xFF778899u + (uint32_t)i;
+        vid_ctx->lpVtbl->Unmap(vid_ctx, (UmeshuID3D11Resource*)vid_staging, 0);
+        vid_ctx->lpVtbl->CopyResource(vid_ctx, (UmeshuID3D11Resource*)shared_tex, (UmeshuID3D11Resource*)vid_staging);
+
+        ctx->lpVtbl->Draw(ctx, 3, 0);
+        ctx->lpVtbl->ExecuteCommandList(ctx, video_cl, FALSE);
+        ctx->lpVtbl->PSSetShaderResources(ctx, 0, 128, NULL);
+        ctx->lpVtbl->ClearState(ctx);
+
+        assert(video_cl->lpVtbl->Release(video_cl) == 0);
+        assert(video_def_ctx->lpVtbl->Release(video_def_ctx) == 0);
+        assert(vid_staging->lpVtbl->Release(vid_staging) == 0);
+        assert(rb_tex->lpVtbl->Release(rb_tex) == 0);
         assert(dxgi_res->lpVtbl->Release(dxgi_res) >= 1);
         assert(shared_tex->lpVtbl->Release(shared_tex) == 0);
         assert(vid_ctx->lpVtbl->Release(vid_ctx) == 0);
@@ -589,7 +658,7 @@ int main(void) {
     assert(stats.created_total == stats.destroyed_total);
     assert(stats.map_bounce_count >= 2);
     assert(stats.present_count == 3);
-    assert(stats.draw_count == 4);
+    assert(stats.draw_count == 6);
 
     /* Guard critical COM vtable slot indices against silent drift */
     assert(offsetof(UmeshuIDXGIResourceVtbl, GetDevice) == 7u * sizeof(void*));

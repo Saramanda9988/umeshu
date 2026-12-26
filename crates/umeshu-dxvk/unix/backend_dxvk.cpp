@@ -232,6 +232,12 @@ int32_t wsiCreateSurface(
     return -1000000000; // VK_ERROR_SURFACE_LOST_KHR
 }
 
+void addRefComObject(void* ptr) {
+    if (!ptr) return;
+    auto* unk = static_cast<UmeshuIUnknown*>(ptr);
+    unk->lpVtbl->AddRef(unk);
+}
+
 void releaseComObject(void* ptr) {
     if (!ptr) return;
     auto* unk = static_cast<UmeshuIUnknown*>(ptr);
@@ -365,6 +371,7 @@ constexpr uint64_t kMaxBounceShadowBytes = 16u * 1024u * 1024u;
 struct BounceShadowEntry {
     std::vector<uint8_t> data;
     uint64_t last_bounce_ptr = 0;
+    uint32_t row_pitch = 0;
 };
 
 struct BounceShadowStore {
@@ -434,7 +441,14 @@ struct BounceShadowStore {
         return sit != rit->second.end() ? &sit->second : nullptr;
     }
 
-    void storeLocked(const void* res, uint32_t sub, const void* data, size_t size, uint64_t bounce_ptr) {
+    void storeLocked(
+        const void* res,
+        uint32_t sub,
+        const void* data,
+        size_t size,
+        uint64_t bounce_ptr,
+        uint32_t row_pitch)
+    {
         auto& entry = by_resource[res][sub];
         if (entry.last_bounce_ptr != 0 && entry.last_bounce_ptr != bounce_ptr) {
             releaseBounceOwnerLocked(entry.last_bounce_ptr, res, sub);
@@ -444,6 +458,7 @@ struct BounceShadowStore {
             std::memcpy(entry.data.data(), data, size);
         }
         entry.last_bounce_ptr = bounce_ptr;
+        entry.row_pitch = row_pitch;
         claimBouncePtrLocked(res, sub, bounce_ptr);
         entry_count.store(static_cast<uint32_t>(by_resource.size()), std::memory_order_release);
     }
@@ -494,17 +509,28 @@ struct SharedTexState {
 
 struct SharedMirrorState {
     std::shared_ptr<SharedTexState> source;
+    std::shared_ptr<std::atomic<uint32_t>> active_counter;
     void* mirror_device = nullptr;
     void* mirror_resource = nullptr;
     UmeshuID3D11Texture2D* upload_staging = nullptr;
     std::atomic<uint64_t> synced_seq{0};
-    std::atomic<bool> alive{true};
     std::mutex sync_mutex;
 
     ~SharedMirrorState() {
         if (upload_staging) {
             releaseComObject(upload_staging);
             upload_staging = nullptr;
+        }
+        if (mirror_resource) {
+            releaseComObject(mirror_resource);
+            mirror_resource = nullptr;
+        }
+        if (mirror_device) {
+            releaseComObject(mirror_device);
+            mirror_device = nullptr;
+        }
+        if (active_counter) {
+            active_counter->fetch_sub(1, std::memory_order_acq_rel);
         }
     }
 };
@@ -519,20 +545,25 @@ enum BoundMirrorStage : uint32_t {
     kStageCount = 6,
 };
 
-constexpr uint32_t kBoundMirrorSlotsPerStage = 16u;
+constexpr uint32_t kBoundMirrorSlotsPerStage = 128u;
+constexpr uint32_t kMaxRpcSlotBatch = 16u;
 
 struct BoundMirrorState {
-    std::shared_ptr<SharedMirrorState> slots[kStageCount][kBoundMirrorSlotsPerStage];
+    std::vector<std::shared_ptr<SharedMirrorState>> slots; /* lazily kStageCount * kBoundMirrorSlotsPerStage */
+    uint32_t stage_bound_count[kStageCount]{};
     uint32_t bound_count = 0;
     uint32_t handle_refs = 0;
     bool has_any = false;
+    std::vector<std::shared_ptr<SharedMirrorState>> recorded_mirrors;
 };
 
 struct SharedRegistry {
     std::mutex mutex;
     uint32_t next_token = 0x40000001u;
     std::atomic<uint32_t> source_count{0};
-    std::atomic<uint32_t> mirror_count{0};
+    std::atomic<uint32_t> mirror_res_count{0};
+    std::atomic<uint32_t> mirror_srv_count{0};
+    std::shared_ptr<std::atomic<uint32_t>> active_mirror_count = std::make_shared<std::atomic<uint32_t>>(0);
     std::unordered_map<void*, std::shared_ptr<SharedTexState>> by_source;
     std::unordered_map<uint64_t, std::shared_ptr<SharedTexState>> by_token;
     std::unordered_map<void*, std::shared_ptr<SharedMirrorState>> mirror_by_res;
@@ -540,7 +571,20 @@ struct SharedRegistry {
 
     std::mutex bound_mutex;
     std::atomic<uint32_t> bound_mirror_total{0};
+    std::atomic<uint32_t> cmdlist_mirror_count{0};
     std::unordered_map<const void*, BoundMirrorState> bound_by_ctx;
+    std::unordered_map<const void*, std::vector<std::shared_ptr<SharedMirrorState>>> command_list_mirrors;
+
+    static void appendUniqueMirror(
+        std::vector<std::shared_ptr<SharedMirrorState>>& dst,
+        const std::shared_ptr<SharedMirrorState>& m)
+    {
+        if (!m) return;
+        for (const auto& existing : dst) {
+            if (existing.get() == m.get()) return;
+        }
+        dst.push_back(m);
+    }
 
     std::shared_ptr<SharedTexState> registerSource(
         void* owner_device,
@@ -588,23 +632,52 @@ struct SharedRegistry {
         st->owner_handles++;
     }
 
+    std::shared_ptr<SharedMirrorState> createMirror(
+        std::shared_ptr<SharedTexState> src,
+        void* mirror_device,
+        void* mirror_resource)
+    {
+        auto mirror = std::make_shared<SharedMirrorState>();
+        mirror->source = std::move(src);
+        mirror->active_counter = active_mirror_count;
+        active_mirror_count->fetch_add(1, std::memory_order_acq_rel);
+        addRefComObject(mirror_device);
+        addRefComObject(mirror_resource);
+        mirror->mirror_device = mirror_device;
+        mirror->mirror_resource = mirror_resource;
+        return mirror;
+    }
+
     void registerMirror(void* mirror_res, std::shared_ptr<SharedMirrorState> mirror) {
-        std::lock_guard<std::mutex> lock(mutex);
-        mirror_by_res[mirror_res] = std::move(mirror);
-        mirror_count.store(static_cast<uint32_t>(mirror_by_res.size()), std::memory_order_release);
+        std::shared_ptr<SharedMirrorState> prev;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            auto& slot = mirror_by_res[mirror_res];
+            prev = std::move(slot);
+            slot = std::move(mirror);
+            mirror_res_count.store(static_cast<uint32_t>(mirror_by_res.size()), std::memory_order_release);
+        }
+        prev.reset();
     }
 
     void registerSrvForResource(void* res_ptr, void* srv_ptr) {
-        if (mirror_count.load(std::memory_order_acquire) == 0) return;
-        std::lock_guard<std::mutex> lock(mutex);
-        auto it = mirror_by_res.find(res_ptr);
-        if (it != mirror_by_res.end()) {
-            mirror_by_srv[srv_ptr] = it->second;
+        if (mirror_res_count.load(std::memory_order_acquire) == 0) return;
+        std::shared_ptr<SharedMirrorState> prev;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            auto it = mirror_by_res.find(res_ptr);
+            if (it != mirror_by_res.end()) {
+                auto& slot = mirror_by_srv[srv_ptr];
+                prev = std::move(slot);
+                slot = it->second;
+                mirror_srv_count.store(static_cast<uint32_t>(mirror_by_srv.size()), std::memory_order_release);
+            }
         }
+        prev.reset();
     }
 
     std::shared_ptr<SharedMirrorState> findMirrorByRes(void* res_ptr) {
-        if (mirror_count.load(std::memory_order_acquire) == 0) return nullptr;
+        if (mirror_res_count.load(std::memory_order_acquire) == 0) return nullptr;
         std::lock_guard<std::mutex> lock(mutex);
         auto it = mirror_by_res.find(res_ptr);
         return it != mirror_by_res.end() ? it->second : nullptr;
@@ -615,7 +688,7 @@ struct SharedRegistry {
         uint32_t count,
         std::shared_ptr<SharedMirrorState>* out_resolved)
     {
-        if (mirror_count.load(std::memory_order_acquire) == 0) return false;
+        if (mirror_srv_count.load(std::memory_order_acquire) == 0) return false;
         bool any = false;
         std::lock_guard<std::mutex> lock(mutex);
         for (uint32_t i = 0; i < count; i++) {
@@ -648,13 +721,12 @@ struct SharedRegistry {
             }
             if (it->second.bound_count > 0) {
                 bound_mirror_total.fetch_sub(it->second.bound_count, std::memory_order_acq_rel);
-                for (uint32_t s = 0; s < kStageCount; s++) {
-                    for (uint32_t i = 0; i < kBoundMirrorSlotsPerStage; i++) {
-                        if (it->second.slots[s][i]) {
-                            doomed.push_back(std::move(it->second.slots[s][i]));
-                        }
-                    }
+                for (auto& m : it->second.slots) {
+                    if (m) doomed.push_back(std::move(m));
                 }
+            }
+            for (auto& m : it->second.recorded_mirrors) {
+                if (m) doomed.push_back(std::move(m));
             }
             bound_by_ctx.erase(it);
         }
@@ -668,16 +740,22 @@ struct SharedRegistry {
             std::lock_guard<std::mutex> lock(bound_mutex);
             auto it = bound_by_ctx.find(ctx);
             if (it == bound_by_ctx.end() || !it->second.has_any) return;
-            bound_mirror_total.fetch_sub(it->second.bound_count, std::memory_order_acq_rel);
-            for (uint32_t s = 0; s < kStageCount; s++) {
-                for (uint32_t i = 0; i < kBoundMirrorSlotsPerStage; i++) {
-                    if (it->second.slots[s][i]) {
-                        doomed.push_back(std::move(it->second.slots[s][i]));
+            auto& st = it->second;
+            bound_mirror_total.fetch_sub(st.bound_count, std::memory_order_acq_rel);
+            if (!st.slots.empty()) {
+                for (uint32_t s = 0; s < kStageCount; s++) {
+                    if (st.stage_bound_count[s] == 0) continue;
+                    const size_t base = static_cast<size_t>(s) * kBoundMirrorSlotsPerStage;
+                    for (uint32_t i = 0; i < kBoundMirrorSlotsPerStage; i++) {
+                        if (st.slots[base + i]) {
+                            doomed.push_back(std::move(st.slots[base + i]));
+                        }
                     }
+                    st.stage_bound_count[s] = 0;
                 }
             }
-            it->second.bound_count = 0;
-            it->second.has_any = false;
+            st.bound_count = 0;
+            st.has_any = false;
         }
         doomed.clear();
     }
@@ -690,11 +768,10 @@ struct SharedRegistry {
         uint32_t count,
         bool any_resolved)
     {
-        if (!ctx || stage >= kStageCount || start_slot >= kBoundMirrorSlotsPerStage) return;
+        if (!ctx || stage >= kStageCount || start_slot >= kBoundMirrorSlotsPerStage || count == 0) return;
         if (!any_resolved && bound_mirror_total.load(std::memory_order_acquire) == 0) return;
 
-        std::shared_ptr<SharedMirrorState> doomed[kBoundMirrorSlotsPerStage];
-        uint32_t doomed_n = 0;
+        std::vector<std::shared_ptr<SharedMirrorState>> doomed;
         {
             std::lock_guard<std::mutex> lock(bound_mutex);
             auto it = bound_by_ctx.find(ctx);
@@ -702,23 +779,26 @@ struct SharedRegistry {
                 return;
             }
             auto& st = (it != bound_by_ctx.end()) ? it->second : bound_by_ctx[ctx];
+            if (st.slots.empty()) {
+                if (!any_resolved) return;
+                st.slots.resize(static_cast<size_t>(kStageCount) * kBoundMirrorSlotsPerStage);
+            }
             const uint32_t prev_count = st.bound_count;
             const uint32_t limit = std::min(count, kBoundMirrorSlotsPerStage - start_slot);
+            const size_t base = static_cast<size_t>(stage) * kBoundMirrorSlotsPerStage;
             for (uint32_t i = 0; i < limit; i++) {
-                auto& slot = st.slots[stage][start_slot + i];
+                auto& slot = st.slots[base + start_slot + i];
                 const auto& next = resolved[i];
                 if (slot.get() == next.get()) continue;
                 if (slot) {
                     st.bound_count--;
-                    if (doomed_n < kBoundMirrorSlotsPerStage) {
-                        doomed[doomed_n++] = std::move(slot);
-                    } else {
-                        slot.reset();
-                    }
+                    st.stage_bound_count[stage]--;
+                    doomed.push_back(std::move(slot));
                 }
                 if (next) {
                     slot = next;
                     st.bound_count++;
+                    st.stage_bound_count[stage]++;
                 }
             }
             st.has_any = (st.bound_count > 0);
@@ -728,9 +808,7 @@ struct SharedRegistry {
                 bound_mirror_total.fetch_sub(prev_count - st.bound_count, std::memory_order_acq_rel);
             }
         }
-        for (uint32_t i = 0; i < doomed_n; i++) {
-            doomed[i].reset();
-        }
+        doomed.clear();
     }
 
     void collectBoundMirrors(
@@ -744,12 +822,14 @@ struct SharedRegistry {
         if (!ctx || bound_mirror_total.load(std::memory_order_acquire) == 0) return;
         std::lock_guard<std::mutex> lock(bound_mutex);
         auto it = bound_by_ctx.find(ctx);
-        if (it == bound_by_ctx.end() || !it->second.has_any) return;
+        if (it == bound_by_ctx.end() || !it->second.has_any || it->second.slots.empty()) return;
         const auto& st = it->second;
         uint32_t n = 0;
         for (uint32_t s = 0; s < kStageCount; s++) {
+            if (st.stage_bound_count[s] == 0) continue;
+            const size_t base = static_cast<size_t>(s) * kBoundMirrorSlotsPerStage;
             for (uint32_t i = 0; i < kBoundMirrorSlotsPerStage; i++) {
-                const auto& m = st.slots[s][i];
+                const auto& m = st.slots[base + i];
                 if (!m) continue;
                 bool dup = false;
                 for (uint32_t k = 0; k < n; k++) {
@@ -777,9 +857,107 @@ struct SharedRegistry {
         *out_stack_count = n;
     }
 
+    void recordDeferredMirror(const void* ctx, const std::shared_ptr<SharedMirrorState>& m) {
+        if (!ctx || !m) return;
+        std::lock_guard<std::mutex> lock(bound_mutex);
+        appendUniqueMirror(bound_by_ctx[ctx].recorded_mirrors, m);
+    }
+
+    void recordCurrentlyBoundMirrors(const void* ctx) {
+        if (!ctx || bound_mirror_total.load(std::memory_order_acquire) == 0) return;
+        std::lock_guard<std::mutex> lock(bound_mutex);
+        auto it = bound_by_ctx.find(ctx);
+        if (it == bound_by_ctx.end() || !it->second.has_any || it->second.slots.empty()) return;
+        auto& st = it->second;
+        for (uint32_t s = 0; s < kStageCount; s++) {
+            if (st.stage_bound_count[s] == 0) continue;
+            const size_t base = static_cast<size_t>(s) * kBoundMirrorSlotsPerStage;
+            for (uint32_t i = 0; i < kBoundMirrorSlotsPerStage; i++) {
+                const auto& m = st.slots[base + i];
+                if (m) appendUniqueMirror(st.recorded_mirrors, m);
+            }
+        }
+    }
+
+    void finishCommandListMirrors(const void* ctx, const void* cl_ptr, bool restore_state) {
+        if (!ctx || !cl_ptr || active_mirror_count->load(std::memory_order_acquire) == 0) return;
+        std::vector<std::shared_ptr<SharedMirrorState>> doomed;
+        {
+            std::lock_guard<std::mutex> lock(bound_mutex);
+            auto it = bound_by_ctx.find(ctx);
+            if (it == bound_by_ctx.end()) return;
+            auto& st = it->second;
+            std::vector<std::shared_ptr<SharedMirrorState>> cl_mirrors;
+            cl_mirrors.swap(st.recorded_mirrors);
+            if (st.has_any && !st.slots.empty()) {
+                for (uint32_t s = 0; s < kStageCount; s++) {
+                    if (st.stage_bound_count[s] == 0) continue;
+                    const size_t base = static_cast<size_t>(s) * kBoundMirrorSlotsPerStage;
+                    for (uint32_t i = 0; i < kBoundMirrorSlotsPerStage; i++) {
+                        const auto& m = st.slots[base + i];
+                        if (m) appendUniqueMirror(cl_mirrors, m);
+                    }
+                }
+                if (!restore_state) {
+                    bound_mirror_total.fetch_sub(st.bound_count, std::memory_order_acq_rel);
+                    for (uint32_t s = 0; s < kStageCount; s++) {
+                        if (st.stage_bound_count[s] == 0) continue;
+                        const size_t base = static_cast<size_t>(s) * kBoundMirrorSlotsPerStage;
+                        for (uint32_t i = 0; i < kBoundMirrorSlotsPerStage; i++) {
+                            if (st.slots[base + i]) {
+                                doomed.push_back(std::move(st.slots[base + i]));
+                            }
+                        }
+                        st.stage_bound_count[s] = 0;
+                    }
+                    st.bound_count = 0;
+                    st.has_any = false;
+                }
+            }
+            if (!cl_mirrors.empty()) {
+                auto& entry = command_list_mirrors[cl_ptr];
+                for (auto& old_m : entry) {
+                    if (old_m) doomed.push_back(std::move(old_m));
+                }
+                entry = std::move(cl_mirrors);
+                cmdlist_mirror_count.store(
+                    static_cast<uint32_t>(command_list_mirrors.size()), std::memory_order_release);
+            }
+        }
+        doomed.clear();
+    }
+
+    void collectCommandListMirrors(
+        const void* cl_ptr,
+        std::vector<std::shared_ptr<SharedMirrorState>>& out)
+    {
+        if (!cl_ptr || cmdlist_mirror_count.load(std::memory_order_acquire) == 0) return;
+        std::lock_guard<std::mutex> lock(bound_mutex);
+        auto it = command_list_mirrors.find(cl_ptr);
+        if (it != command_list_mirrors.end()) {
+            out = it->second;
+        }
+    }
+
+    void unregisterCommandList(const void* cl_ptr) {
+        if (!cl_ptr || cmdlist_mirror_count.load(std::memory_order_acquire) == 0) return;
+        std::vector<std::shared_ptr<SharedMirrorState>> doomed;
+        {
+            std::lock_guard<std::mutex> lock(bound_mutex);
+            auto it = command_list_mirrors.find(cl_ptr);
+            if (it != command_list_mirrors.end()) {
+                doomed = std::move(it->second);
+                command_list_mirrors.erase(it);
+                cmdlist_mirror_count.store(
+                    static_cast<uint32_t>(command_list_mirrors.size()), std::memory_order_release);
+            }
+        }
+        doomed.clear();
+    }
+
     void unregisterResource(void* ptr) {
         if (source_count.load(std::memory_order_acquire) == 0 &&
-            mirror_count.load(std::memory_order_acquire) == 0) {
+            mirror_res_count.load(std::memory_order_acquire) == 0) {
             return;
         }
         std::shared_ptr<SharedTexState> doomed_src;
@@ -804,53 +982,18 @@ struct SharedRegistry {
             if (mit != mirror_by_res.end()) {
                 doomed_mirror = std::move(mit->second);
                 mirror_by_res.erase(mit);
-                mirror_count.store(static_cast<uint32_t>(mirror_by_res.size()), std::memory_order_release);
+                mirror_res_count.store(static_cast<uint32_t>(mirror_by_res.size()), std::memory_order_release);
             }
         }
-        if (doomed_mirror) {
-            doomed_mirror->alive.store(false, std::memory_order_release);
-            UmeshuID3D11Texture2D* doomed_staging = nullptr;
-            {
-                std::lock_guard<std::mutex> slock(doomed_mirror->sync_mutex);
-                doomed_mirror->mirror_resource = nullptr;
-                doomed_staging = doomed_mirror->upload_staging;
-                doomed_mirror->upload_staging = nullptr;
-            }
-            if (doomed_staging) {
-                releaseComObject(doomed_staging);
-            }
-            if (bound_mirror_total.load(std::memory_order_acquire) != 0) {
-                std::vector<std::shared_ptr<SharedMirrorState>> detached;
-                {
-                    std::lock_guard<std::mutex> block(bound_mutex);
-                    uint32_t removed = 0;
-                    for (auto& kv : bound_by_ctx) {
-                        auto& st = kv.second;
-                        if (!st.has_any) continue;
-                        for (uint32_t s = 0; s < kStageCount; s++) {
-                            for (uint32_t i = 0; i < kBoundMirrorSlotsPerStage; i++) {
-                                if (st.slots[s][i].get() == doomed_mirror.get()) {
-                                    detached.push_back(std::move(st.slots[s][i]));
-                                    st.bound_count--;
-                                    removed++;
-                                }
-                            }
-                        }
-                        st.has_any = (st.bound_count > 0);
-                    }
-                    if (removed > 0) {
-                        bound_mirror_total.fetch_sub(removed, std::memory_order_acq_rel);
-                    }
-                }
-                detached.clear();
-            }
-        }
+        /* Keep SharedMirrorState alive if still referenced by any SRV, bound context
+         * slot, or recorded command list; its own COM refs keep mirror_resource and
+         * mirror_device valid until the last shared_ptr is released. */
         doomed_mirror.reset();
         doomed_src.reset();
     }
 
     void unregisterSrv(void* srv_ptr) {
-        if (mirror_count.load(std::memory_order_acquire) == 0) return;
+        if (mirror_srv_count.load(std::memory_order_acquire) == 0) return;
         std::shared_ptr<SharedMirrorState> doomed;
         {
             std::lock_guard<std::mutex> lock(mutex);
@@ -858,9 +1001,56 @@ struct SharedRegistry {
             if (it != mirror_by_srv.end()) {
                 doomed = std::move(it->second);
                 mirror_by_srv.erase(it);
+                mirror_srv_count.store(static_cast<uint32_t>(mirror_by_srv.size()), std::memory_order_release);
             }
         }
         doomed.reset();
+    }
+
+    void clearAll() {
+        std::vector<std::shared_ptr<SharedMirrorState>> doomed_mirrors;
+        std::vector<std::shared_ptr<SharedTexState>> doomed_sources;
+        {
+            std::lock_guard<std::mutex> lock(bound_mutex);
+            for (auto& kv : command_list_mirrors) {
+                for (auto& m : kv.second) {
+                    if (m) doomed_mirrors.push_back(std::move(m));
+                }
+            }
+            command_list_mirrors.clear();
+            cmdlist_mirror_count.store(0, std::memory_order_release);
+            for (auto& kv : bound_by_ctx) {
+                for (auto& m : kv.second.slots) {
+                    if (m) doomed_mirrors.push_back(std::move(m));
+                }
+                for (auto& m : kv.second.recorded_mirrors) {
+                    if (m) doomed_mirrors.push_back(std::move(m));
+                }
+            }
+            bound_by_ctx.clear();
+            bound_mirror_total.store(0, std::memory_order_release);
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            for (auto& kv : mirror_by_srv) {
+                if (kv.second) doomed_mirrors.push_back(std::move(kv.second));
+            }
+            mirror_by_srv.clear();
+            mirror_srv_count.store(0, std::memory_order_release);
+            for (auto& kv : mirror_by_res) {
+                if (kv.second) doomed_mirrors.push_back(std::move(kv.second));
+            }
+            mirror_by_res.clear();
+            mirror_res_count.store(0, std::memory_order_release);
+            for (auto& kv : by_source) {
+                if (kv.second) doomed_sources.push_back(std::move(kv.second));
+            }
+            by_source.clear();
+            by_token.clear();
+            source_count.store(0, std::memory_order_release);
+        }
+        doomed_mirrors.clear();
+        doomed_sources.clear();
     }
 };
 
@@ -899,6 +1089,7 @@ public:
 
     ~DxvkNativeBackend() override {
         if (m_bounce_shadows) m_bounce_shadows->clearAll();
+        if (m_shared) m_shared->clearAll();
         m_bounce_shadows.reset();
         m_shared.reset();
         if (m_d3d11_so) dlclose(m_d3d11_so);
@@ -1669,11 +1860,8 @@ public:
                         return hr;
                     }
                     logDxvkSharedOpen(false, td.Format, td.Width, td.Height, td.BindFlags);
-                    auto mirror = std::make_shared<SharedMirrorState>();
-                    mirror->source = st;
-                    mirror->mirror_device = d->ptr;
-                    mirror->mirror_resource = mirror_tex;
-                    m_shared->registerMirror(mirror_tex, mirror);
+                    auto mirror = m_shared->createMirror(st, d->ptr, mirror_tex);
+                    m_shared->registerMirror(mirror_tex, std::move(mirror));
                     p->out_resource = handles.insert(
                         UMESHU_DXVK_KIND_D3D11_TEXTURE2D, mirror_tex, makeResourceDeleter());
                     if (!p->out_resource) {
@@ -2167,6 +2355,7 @@ public:
                         m_bounce_shadows->claimBouncePtrLocked(res, p->subresource, p->bounce_ptr);
                         auto* shadow = m_bounce_shadows->findLocked(res, p->subresource);
                         if (shadow && shadow->data.size() == byte_size) {
+                            shadow->row_pitch = mapped.RowPitch;
                             if (shadow->last_bounce_ptr != p->bounce_ptr) {
                                 std::memcpy(guest_dst, shadow->data.data(), static_cast<size_t>(byte_size));
                                 shadow->last_bounce_ptr = p->bounce_ptr;
@@ -2177,7 +2366,8 @@ public:
                             m_diag.map_memcpy_bytes.fetch_add(byte_size, std::memory_order_relaxed);
                             if (byte_size <= kMaxBounceShadowBytes) {
                                 m_bounce_shadows->storeLocked(
-                                    res, p->subresource, guest_dst, static_cast<size_t>(byte_size), p->bounce_ptr);
+                                    res, p->subresource, guest_dst, static_cast<size_t>(byte_size),
+                                    p->bounce_ptr, mapped.RowPitch);
                             }
                         }
                     }
@@ -2272,6 +2462,7 @@ public:
                                 m_bounce_shadows->releaseBounceOwnerLocked(shadow->last_bounce_ptr, res, p->subresource);
                             }
                             shadow->last_bounce_ptr = am.bounce_ptr;
+                            shadow->row_pitch = am.row_pitch;
                             m_bounce_shadows->claimBouncePtrLocked(res, p->subresource, am.bounce_ptr);
                             if (copied_bytes > 0) {
                                 m_diag.unmap_copy_bytes.fetch_add(copied_bytes, std::memory_order_relaxed);
@@ -2280,14 +2471,20 @@ public:
                             std::memcpy(dst_va, guest_src, total);
                             m_diag.unmap_copy_bytes.fetch_add(total, std::memory_order_relaxed);
                             if (am.byte_size <= kMaxBounceShadowBytes) {
-                                m_bounce_shadows->storeLocked(res, p->subresource, guest_src, total, am.bounce_ptr);
+                                m_bounce_shadows->storeLocked(
+                                    res, p->subresource, guest_src, total, am.bounce_ptr, am.row_pitch);
+                            } else {
+                                m_bounce_shadows->clearSubresourceLocked(res, p->subresource);
                             }
                         }
                     } else {
                         std::memcpy(dst_va, guest_src, total);
                         m_diag.unmap_copy_bytes.fetch_add(total, std::memory_order_relaxed);
                         if (am.byte_size <= kMaxBounceShadowBytes) {
-                            m_bounce_shadows->storeLocked(res, p->subresource, guest_src, total, am.bounce_ptr);
+                            m_bounce_shadows->storeLocked(
+                                res, p->subresource, guest_src, total, am.bounce_ptr, am.row_pitch);
+                        } else {
+                            m_bounce_shadows->clearSubresourceLocked(res, p->subresource);
                         }
                     }
                 }
@@ -2337,7 +2534,11 @@ public:
                 auto* ctx = static_cast<UmeshuID3D11DeviceContext*>(c->ptr);
                 m_bounce_shadows->eraseResource(dst->ptr);
                 if (auto mirror = m_shared->findMirrorByRes(src->ptr)) {
-                    syncMirrorIfNeeded(ctx, mirror);
+                    if (ctx->lpVtbl->GetType(ctx) == 0) {
+                        syncMirrorIfNeeded(ctx, mirror);
+                    } else {
+                        m_shared->recordDeferredMirror(ctx, mirror);
+                    }
                 }
                 auto dst_shared = m_shared->findSource(dst->ptr);
                 bool captured_before = false;
@@ -2361,7 +2562,11 @@ public:
                 auto* ctx = static_cast<UmeshuID3D11DeviceContext*>(c->ptr);
                 m_bounce_shadows->eraseResource(dst->ptr);
                 if (auto mirror = m_shared->findMirrorByRes(src->ptr)) {
-                    syncMirrorIfNeeded(ctx, mirror);
+                    if (ctx->lpVtbl->GetType(ctx) == 0) {
+                        syncMirrorIfNeeded(ctx, mirror);
+                    } else {
+                        m_shared->recordDeferredMirror(ctx, mirror);
+                    }
                 }
                 auto dst_shared = (p->dst_subresource == 0) ? m_shared->findSource(dst->ptr) : nullptr;
                 bool captured_before = false;
@@ -2441,11 +2646,15 @@ public:
                 UmeshuID3D11CommandList* cl = nullptr;
                 HRESULT hr = ctx->lpVtbl->FinishCommandList(ctx, p->restore_deferred_context_state ? TRUE : FALSE, &cl);
                 if (FAILED(hr) || !cl) return hr;
-                if (!p->restore_deferred_context_state) {
-                    m_shared->clearBoundMirrors(ctx);
+                m_shared->finishCommandListMirrors(ctx, cl, p->restore_deferred_context_state != 0);
+                p->out_command_list = handles.insert(
+                    UMESHU_DXVK_KIND_D3D11_COMMAND_LIST, cl, makeCommandListDeleter());
+                if (!p->out_command_list) {
+                    m_shared->unregisterCommandList(cl);
+                    releaseComObject(cl);
+                    return E_OUTOFMEMORY;
                 }
-                p->out_command_list = handles.insert(UMESHU_DXVK_KIND_D3D11_COMMAND_LIST, cl, releaseComObject);
-                return p->out_command_list ? S_OK : E_OUTOFMEMORY;
+                return S_OK;
             }
 
             case UMESHU_DXVK_OP_D3D11_CTX_EXECUTE_CMDLIST: {
@@ -2454,8 +2663,12 @@ public:
                 auto cl = handles.lookup(p->command_list, UMESHU_DXVK_KIND_D3D11_COMMAND_LIST);
                 if (!c || !cl) return E_INVALIDARG;
                 auto* ctx = static_cast<UmeshuID3D11DeviceContext*>(c->ptr);
+                syncCommandListMirrors(ctx, cl->ptr);
                 ctx->lpVtbl->ExecuteCommandList(ctx, static_cast<UmeshuID3D11CommandList*>(cl->ptr),
                                                 p->restore_context_state ? TRUE : FALSE);
+                if (!p->restore_context_state) {
+                    m_shared->clearBoundMirrors(ctx);
+                }
                 return S_OK;
             }
 
@@ -2856,6 +3069,16 @@ private:
         };
     }
 
+    std::function<void(void*)> makeCommandListDeleter() {
+        std::weak_ptr<SharedRegistry> weak = m_shared;
+        return [weak](void* ptr) {
+            if (auto reg = weak.lock()) {
+                reg->unregisterCommandList(ptr);
+            }
+            releaseComObject(ptr);
+        };
+    }
+
     void maybeLogPeriodicStats(uint64_t presents) {
 #ifdef __ANDROID__
         if (presents == 0 || (presents % 150u) != 0) return;
@@ -2883,7 +3106,8 @@ private:
     void captureFromCpuBuffer(
         const std::shared_ptr<SharedTexState>& st,
         const void* src_ptr,
-        uint32_t src_row_pitch)
+        uint32_t src_row_pitch,
+        const char* src_kind = "cpu")
     {
         if (!st || !src_ptr || st->kind != UMESHU_DXVK_KIND_D3D11_TEXTURE2D) return;
         const uint32_t rows = texture2dTotalRows(st->tex2d_desc.Format, st->tex2d_desc.Height);
@@ -2902,7 +3126,7 @@ private:
         }
         const uint64_t next_seq = st->seq.fetch_add(1, std::memory_order_release) + 1u;
         m_diag.shared_captures.fetch_add(1, std::memory_order_relaxed);
-        logDxvkSharedCapture("cpu", next_seq, total, rp);
+        logDxvkSharedCapture(src_kind, next_seq, total, rp);
     }
 
     bool tryCaptureFromStaging(
@@ -2915,6 +3139,37 @@ private:
         auto* src_tex = static_cast<UmeshuID3D11Texture2D*>(src_obj->ptr);
         UMESHU_D3D11_TEXTURE2D_DESC sd{};
         src_tex->lpVtbl->GetDesc(src_tex, &sd);
+
+        /* Fast path: if this staging/dynamic subresource already has a fresh CPU
+         * shadow from bounce-mapped Map/Unmap, copy from it directly and avoid a
+         * synchronous GPU staging Map(READ) stall. */
+        if (m_bounce_shadows->entry_count.load(std::memory_order_acquire) != 0) {
+            const uint32_t mip_levels = sd.MipLevels ? sd.MipLevels : 1u;
+            const uint32_t mip = src_sub % mip_levels;
+            const uint32_t mip_w = (mip < 32u && (sd.Width >> mip) > 0u) ? (sd.Width >> mip) : 1u;
+            const uint32_t mip_h = (mip < 32u && (sd.Height >> mip) > 0u) ? (sd.Height >> mip) : 1u;
+            if (mip_w == st->tex2d_desc.Width && mip_h == st->tex2d_desc.Height) {
+                std::lock_guard<std::mutex> slock(m_bounce_shadows->mutex);
+                if (const auto* shadow = m_bounce_shadows->findLocked(src_obj->ptr, src_sub)) {
+                    const uint32_t rp = shadow->row_pitch > 0
+                        ? shadow->row_pitch
+                        : (st->tex2d_desc.Width * (isPlanar420Format(st->tex2d_desc.Format)
+                            ? (st->tex2d_desc.Format == 103u ? 1u : 2u)
+                            : formatBytesPerPixel(st->tex2d_desc.Format)));
+                    const uint32_t rows = texture2dTotalRows(st->tex2d_desc.Format, st->tex2d_desc.Height);
+                    const size_t st_total = static_cast<size_t>(rp) * rows;
+                    const uint64_t expected_bytes = computeSubresourceBytes(src_obj, src_sub, shadow->row_pitch, 0);
+                    if (st_total > 0 &&
+                        expected_bytes > 0 &&
+                        shadow->data.size() >= st_total &&
+                        shadow->data.size() >= static_cast<size_t>(expected_bytes)) {
+                        captureFromCpuBuffer(st, shadow->data.data(), shadow->row_pitch, "staging_shadow");
+                        return true;
+                    }
+                }
+            }
+        }
+
         if (sd.Usage != UMESHU_D3D11_USAGE_STAGING || (sd.CPUAccessFlags & UMESHU_D3D11_CPU_ACCESS_READ) == 0) {
             return false;
         }
@@ -2992,7 +3247,7 @@ private:
         UmeshuID3D11DeviceContext* ctx,
         const std::shared_ptr<SharedMirrorState>& mirror)
     {
-        if (!ctx || !mirror || !mirror->source || !mirror->alive.load(std::memory_order_acquire)) return;
+        if (!ctx || !mirror || !mirror->source) return;
         const uint64_t target_seq = mirror->source->seq.load(std::memory_order_acquire);
         if (target_seq == 0 || mirror->synced_seq.load(std::memory_order_acquire) == target_seq) {
             return;
@@ -3000,7 +3255,7 @@ private:
         if (ctx->lpVtbl->GetType(ctx) != 0) return;
 
         std::lock_guard<std::mutex> sync_lock(mirror->sync_mutex);
-        if (!mirror->alive.load(std::memory_order_acquire) || !mirror->mirror_resource) return;
+        if (!mirror->mirror_resource || !mirror->mirror_device) return;
         const uint64_t cur_target = mirror->source->seq.load(std::memory_order_acquire);
         if (cur_target == 0 || mirror->synced_seq.load(std::memory_order_acquire) == cur_target) {
             return;
@@ -3080,15 +3335,16 @@ private:
         void* const* srvs,
         uint32_t count)
     {
-        if (m_shared->mirror_count.load(std::memory_order_acquire) == 0 &&
+        if (m_shared->mirror_srv_count.load(std::memory_order_acquire) == 0 &&
             m_shared->bound_mirror_total.load(std::memory_order_acquire) == 0) {
             return;
         }
-        const uint32_t n = std::min(count, kBoundMirrorSlotsPerStage);
-        std::shared_ptr<SharedMirrorState> resolved[kBoundMirrorSlotsPerStage];
+        const uint32_t n = std::min(count, kMaxRpcSlotBatch);
+        std::shared_ptr<SharedMirrorState> resolved[kMaxRpcSlotBatch];
         const bool any_resolved = m_shared->resolveMirrorsForSrvs(srvs, n, resolved);
         m_shared->updateBoundMirrors(ctx, stage, start_slot, resolved, n, any_resolved);
         if (!any_resolved) return;
+        if (ctx->lpVtbl->GetType(ctx) != 0) return;
         for (uint32_t i = 0; i < n; i++) {
             if (!resolved[i]) continue;
             bool dup = false;
@@ -3105,15 +3361,37 @@ private:
     }
 
     void syncBoundMirrors(UmeshuID3D11DeviceContext* ctx) {
-        if (m_shared->mirror_count.load(std::memory_order_acquire) == 0) return;
-        std::shared_ptr<SharedMirrorState> stack_mirrors[kBoundMirrorSlotsPerStage];
+        if (m_shared->bound_mirror_total.load(std::memory_order_acquire) == 0) return;
+        if (ctx->lpVtbl->GetType(ctx) != 0) {
+            m_shared->recordCurrentlyBoundMirrors(ctx);
+            return;
+        }
+        std::shared_ptr<SharedMirrorState> stack_mirrors[kMaxRpcSlotBatch];
         uint32_t stack_count = 0;
         std::vector<std::shared_ptr<SharedMirrorState>> overflow;
-        m_shared->collectBoundMirrors(ctx, stack_mirrors, kBoundMirrorSlotsPerStage, &stack_count, overflow);
+        m_shared->collectBoundMirrors(ctx, stack_mirrors, kMaxRpcSlotBatch, &stack_count, overflow);
         for (uint32_t i = 0; i < stack_count; i++) {
             syncMirrorIfNeeded(ctx, stack_mirrors[i]);
         }
         for (const auto& m : overflow) {
+            syncMirrorIfNeeded(ctx, m);
+        }
+    }
+
+    void syncCommandListMirrors(UmeshuID3D11DeviceContext* ctx, const void* cl_ptr) {
+        if (!ctx || !cl_ptr || m_shared->cmdlist_mirror_count.load(std::memory_order_acquire) == 0) {
+            return;
+        }
+        std::vector<std::shared_ptr<SharedMirrorState>> mirrors;
+        m_shared->collectCommandListMirrors(cl_ptr, mirrors);
+        if (mirrors.empty()) return;
+        if (ctx->lpVtbl->GetType(ctx) != 0) {
+            for (const auto& m : mirrors) {
+                m_shared->recordDeferredMirror(ctx, m);
+            }
+            return;
+        }
+        for (const auto& m : mirrors) {
             syncMirrorIfNeeded(ctx, m);
         }
     }
