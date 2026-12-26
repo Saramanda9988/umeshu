@@ -1,0 +1,15 @@
+LIBC {
+  global:
+    pread;
+    pread64;
+    read;
+    readv;
+    preadv;
+    mmap;
+    mmap64;
+    write;
+    pwrite;
+    pwrite64;
+  local:
+    *;
+};
