@@ -87,6 +87,7 @@ func (f *fakeNativeBridge) Call(ctx context.Context, method string, args, reply 
 			"primary_executable":   "game.exe",
 			"detected_locale":      "cp932",
 			"recommended_graphics": "gdi_dirty_surface",
+			"missing_runtime_dlls": []string{"mfc42u.dll", "mscoree.dll"},
 		}
 	case "plan":
 		payload = map[string]any{"prefix_id": "vn"}
@@ -284,6 +285,23 @@ sys.exit(2)
 	return bin
 }
 
+func TestGameSettingsAndScalingModes(t *testing.T) {
+	empty, err := json.Marshal(umeshu.GameSettings{})
+	if err != nil || string(empty) != "{}" {
+		t.Fatalf("empty settings: %s, %v", empty, err)
+	}
+	for id, mode := range []umeshu.ScalingMode{
+		umeshu.ScalingFit, umeshu.ScalingInteger, umeshu.ScalingStretch, umeshu.ScalingFill,
+	} {
+		if raw, ok := mode.NativeID(); !ok || raw != uint32(id) {
+			t.Fatalf("NativeID(%q) = %d, %v", mode, raw, ok)
+		}
+	}
+	if _, ok := umeshu.ScalingMode("unknown").NativeID(); ok {
+		t.Fatal("accepted unknown scaling mode")
+	}
+}
+
 func TestDesktopClientAndService(t *testing.T) {
 	bin := writeFakeDesktopBackend(t)
 	client := umeshu.New(umeshu.Options{
@@ -314,6 +332,9 @@ func TestDesktopClientAndService(t *testing.T) {
 	}
 	if facts.Arch != "x86" || facts.Engine != "kirikiri" {
 		t.Fatalf("unexpected facts: %+v", facts)
+	}
+	if facts.MissingRuntimeDLLs == nil || len(facts.MissingRuntimeDLLs) != 0 {
+		t.Fatalf("expected empty missing runtime list, got %#v", facts.MissingRuntimeDLLs)
 	}
 
 	plan, err := client.Plan(ctx, umeshu.PlanRequest{FactsJSON: facts.Raw})
@@ -443,6 +464,20 @@ func TestMobileNativeBridgeAndErrorMapping(t *testing.T) {
 	facts, err := client.Detect(ctx, "/games/vn")
 	if err != nil || facts.Engine != "kirikiri" {
 		t.Fatalf("Detect: (%+v, %v)", facts, err)
+	}
+	if dlls := facts.MissingRuntimeDLLs; len(dlls) != 2 || dlls[0] != "mfc42u.dll" || dlls[1] != "mscoree.dll" {
+		t.Fatalf("unexpected missing DLLs: %v", dlls)
+	}
+	version := "win7"
+	settings, err := json.Marshal(umeshu.GameSettings{WindowsVersion: &version, Scaling: umeshu.ScalingFill})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Plan(ctx, umeshu.PlanRequest{FactsJSON: facts.Raw, SettingsJSON: settings}); err != nil {
+		t.Fatal(err)
+	}
+	if got := bridge.lastArgs["settings_json"]; got != `{"windows_version":"win7","scaling":"fill"}` {
+		t.Fatalf("unexpected settings JSON: %v", got)
 	}
 
 	prefixes, err := client.ListPrefixes(ctx, "")

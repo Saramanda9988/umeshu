@@ -224,7 +224,51 @@ type GameFacts struct {
 	PrimaryExecutable   string          `json:"primary_executable"`
 	DetectedLocale      string          `json:"detected_locale"`
 	RecommendedGraphics string          `json:"recommended_graphics"`
+	MissingRuntimeDLLs  []string        `json:"missing_runtime_dlls,omitempty"`
 	Raw                 json.RawMessage `json:"-"`
+}
+
+// UnmarshalJSON defaults omitted runtime dependencies to an empty list.
+func (f *GameFacts) UnmarshalJSON(data []byte) error {
+	type facts GameFacts
+	decoded := facts{MissingRuntimeDLLs: []string{}}
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	*f = GameFacts(decoded)
+	return nil
+}
+
+// ScalingMode is the wire name used by the planner and live settings.
+type ScalingMode string
+
+const (
+	ScalingFit     = "fit"
+	ScalingInteger = "integer"
+	ScalingStretch = "stretch"
+	ScalingFill    = "fill"
+)
+
+// NativeID returns the host C ABI value for a known scaling mode.
+func (mode ScalingMode) NativeID() (uint32, bool) {
+	switch mode {
+	case ScalingFit:
+		return 0, true
+	case ScalingInteger:
+		return 1, true
+	case ScalingStretch:
+		return 2, true
+	case ScalingFill:
+		return 3, true
+	default:
+		return 0, false
+	}
+}
+
+// GameSettings can be marshaled into SettingsJSON for planning or launch.
+type GameSettings struct {
+	WindowsVersion *string     `json:"windows_version,omitempty"`
+	Scaling        ScalingMode `json:"scaling,omitempty"`
 }
 
 // PlanRequest configures launch planning.

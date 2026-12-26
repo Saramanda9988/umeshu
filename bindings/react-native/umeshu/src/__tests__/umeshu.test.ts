@@ -3,8 +3,11 @@ import { describe, it } from 'node:test'
 import {
   Umeshu,
   UmeshuError,
+  UmeshuScalingModeId,
   type UmeshuHostLike,
   type UmeshuSessionEvent,
+  encodeGameSettings,
+  parseGameFacts,
   parseSessionEvent,
   serializeLaunchRequest,
 } from '../index'
@@ -181,6 +184,7 @@ describe('Umeshu React Native Nitro binding', () => {
     assert.equal(game.detectedLocale, 'cp932')
     assert.equal(game.recommendedGraphics, 'gdi_dirty_surface')
     assert.equal(game.rawJson, FACTS)
+    assert.deepEqual(game.missingRuntimeDlls, [])
 
     const plan = await api.plan({
       factsJson: game.rawJson,
@@ -196,6 +200,27 @@ describe('Umeshu React Native Nitro binding', () => {
       ['plan', FACTS, '{}', '{"scaling":"fit"}'],
       ['validate', plan],
       ['plan', FACTS, undefined, undefined],
+    ])
+  })
+
+  it('encodes fill and Windows version and preserves missing DLLs', async () => {
+    const host = new FakeHost()
+    const api = new Umeshu(host)
+    const dlls = ['mfc42u.dll', 'mscoree.dll']
+    const game = parseGameFacts({ ...JSON.parse(FACTS), missing_runtime_dlls: dlls })
+    assert.deepEqual(game.missingRuntimeDlls, dlls)
+    assert.deepEqual(JSON.parse(game.rawJson).missing_runtime_dlls, dlls)
+    assert.equal(UmeshuScalingModeId.fill, 3)
+    assert.equal(encodeGameSettings({}), '{}')
+    assert.equal(encodeGameSettings({ windowsVersion: null }), '{}')
+    await api.plan({
+      factsJson: game.rawJson,
+      settingsJson: encodeGameSettings({ windowsVersion: 'win7', scaling: 'fill' }),
+    })
+    await api.updateLiveSettings('s1', { scaling: 'fill' })
+    assert.deepEqual(host.calls, [
+      ['plan', game.rawJson, '{"windows_version":"win7","scaling":"fill"}', undefined],
+      ['update', 's1', { scaling: 'fill' }],
     ])
   })
 

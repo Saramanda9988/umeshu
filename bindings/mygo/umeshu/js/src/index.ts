@@ -54,24 +54,35 @@ export interface BackendInfo {
   readiness?: BackendReadiness | null
 }
 
-export interface GameFacts {
+export interface GameFacts extends JsonObject {
   schema_version?: number
   arch: string
   engine: string
   primary_executable: string
   detected_locale: string
   recommended_graphics: string
+  missing_runtime_dlls?: string[]
 }
+
+export const ScalingModeId = { fit: 0, integer: 1, stretch: 2, fill: 3 } as const
+export type ScalingMode = keyof typeof ScalingModeId
+
+export interface GameSettings extends JsonObject {
+  windows_version?: string | null
+  scaling?: ScalingMode | (string & {})
+}
+
+export type LaunchOverrides = JsonObject & Pick<GameSettings, 'windows_version' | 'scaling'>
 
 export interface PlanRequest {
   game_dir?: string
   facts?: JsonObject
   facts_file?: string
-  settings?: JsonObject
+  settings?: GameSettings
   settings_file?: string
   caps?: JsonObject
   caps_file?: string
-  overrides?: JsonObject
+  overrides?: LaunchOverrides
   overrides_file?: string
   plan_file?: string
 }
@@ -112,8 +123,8 @@ export interface LaunchRequest {
   prefix_root?: string
   plan?: JsonObject
   plan_file?: string
-  settings?: JsonObject
-  overrides?: JsonObject
+  settings?: GameSettings
+  overrides?: LaunchOverrides
   overrides_file?: string
   log_dir?: string
   skip_prepare?: boolean
@@ -123,7 +134,7 @@ export interface LaunchRequest {
 
 export interface LiveSettingsPatch {
   frame_rate_cap?: number
-  scaling?: 'fit' | 'integer' | 'stretch' | (string & {})
+  scaling?: ScalingMode | (string & {})
   touch_mode?: 'direct' | 'trackpad' | (string & {})
   fast_forward_mode?: 'hold' | 'toggle' | (string & {})
 }
@@ -172,8 +183,10 @@ export const deviceCaps = (): Promise<JsonObject> =>
 export const settingsSchema = (): Promise<JsonObject> =>
   call<JsonObject>(`${PREFIX}SettingsSchema`)
 
-export const detect = (gameDir: string): Promise<GameFacts> =>
-  call<GameFacts>(`${PREFIX}Detect`, gameDir)
+export const detect = async (gameDir: string): Promise<GameFacts> => {
+  const facts = await call<GameFacts>(`${PREFIX}Detect`, gameDir)
+  return { ...facts, missing_runtime_dlls: facts.missing_runtime_dlls ?? [] }
+}
 
 export const plan = (req: PlanRequest): Promise<JsonObject> =>
   call<JsonObject>(`${PREFIX}Plan`, req)

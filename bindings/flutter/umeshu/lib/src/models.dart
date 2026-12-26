@@ -1,5 +1,28 @@
 import 'dart:convert';
 
+enum UmeshuScalingMode {
+  fit(0),
+  integer(1),
+  stretch(2),
+  fill(3);
+
+  const UmeshuScalingMode(this.nativeId);
+  final int nativeId;
+}
+
+/// Encode with jsonEncode for the settingsJson argument of plan or launch.
+class UmeshuGameSettings {
+  const UmeshuGameSettings({this.windowsVersion, this.scaling});
+
+  final String? windowsVersion;
+  final UmeshuScalingMode? scaling;
+
+  Map<String, Object?> toJson() => {
+    'windows_version': ?windowsVersion,
+    'scaling': ?scaling?.name,
+  };
+}
+
 class UmeshuLaunchRequest {
   const UmeshuLaunchRequest({
     required this.title,
@@ -64,6 +87,9 @@ class UmeshuGameFacts {
       primaryExecutable = json['primary_executable'] as String,
       detectedLocale = json['detected_locale'] as String,
       recommendedGraphics = json['recommended_graphics'] as String,
+      missingRuntimeDlls = List<String>.from(
+        json['missing_runtime_dlls'] as List? ?? const [],
+      ),
       rawJson = rawJson ?? jsonEncode(json);
 
   final String arch,
@@ -71,6 +97,7 @@ class UmeshuGameFacts {
       primaryExecutable,
       detectedLocale,
       recommendedGraphics;
+  final List<String> missingRuntimeDlls;
   final String rawJson;
 }
 

@@ -18,7 +18,8 @@ export type UmeshuComponentKind =
   | 'turnip'
   | 'midi-soundfont'
 
-export type UmeshuScalingMode = 'fit' | 'integer' | 'stretch'
+export const UmeshuScalingModeId = { fit: 0, integer: 1, stretch: 2, fill: 3 } as const
+export type UmeshuScalingMode = keyof typeof UmeshuScalingModeId
 export type UmeshuTouchMode = 'direct' | 'trackpad'
 export type UmeshuFastForwardMode = 'hold' | 'toggle'
 
@@ -28,6 +29,19 @@ export type UmeshuSessionState =
   | 'running'
   | 'exited'
   | 'failed'
+
+export interface UmeshuGameSettings {
+  windowsVersion?: string | null
+  scaling?: UmeshuScalingMode
+}
+
+/** Encode settings for the settingsJson argument of plan or launch. */
+export function encodeGameSettings(settings: UmeshuGameSettings): string {
+  return JSON.stringify({
+    windows_version: settings.windowsVersion ?? undefined,
+    scaling: settings.scaling,
+  })
+}
 
 export interface UmeshuLaunchRequest {
   title: string
@@ -69,6 +83,7 @@ export interface UmeshuGameFacts {
   primaryExecutable: string
   detectedLocale: string
   recommendedGraphics: string
+  missingRuntimeDlls: string[]
   rawJson: string
 }
 
@@ -219,6 +234,7 @@ export function parseGameFacts(
     primaryExecutable: String(json.primary_executable),
     detectedLocale: String(json.detected_locale),
     recommendedGraphics: String(json.recommended_graphics),
+    missingRuntimeDlls: ((json.missing_runtime_dlls ?? []) as unknown[]).map(String),
     rawJson: rawJson ?? JSON.stringify(json),
   }
 }

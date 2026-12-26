@@ -166,6 +166,7 @@ void main() {
         ['x86', 'kirikiri', 'game.exe', 'cp932', 'gdi_dirty_surface'],
       );
       expect(game.rawJson, facts);
+      expect(game.missingRuntimeDlls, isEmpty);
       final plan = await api.plan(
         factsJson: game.rawJson,
         settingsJson: '{}',
@@ -182,6 +183,39 @@ void main() {
       ]);
     },
   );
+
+  test('encodes fill and Windows version and preserves missing DLLs', () async {
+    const settings = UmeshuGameSettings(
+      windowsVersion: 'win7',
+      scaling: UmeshuScalingMode.fill,
+    );
+    expect(jsonEncode(const UmeshuGameSettings()), '{}');
+    expect(UmeshuScalingMode.fill.nativeId, 3);
+    final game = UmeshuGameFacts.fromJson({
+      ...jsonDecode(facts) as Map<String, Object?>,
+      'missing_runtime_dlls': ['mfc42u.dll', 'mscoree.dll'],
+    });
+    expect(game.missingRuntimeDlls, ['mfc42u.dll', 'mscoree.dll']);
+    expect(
+      jsonDecode(game.rawJson)['missing_runtime_dlls'],
+      game.missingRuntimeDlls,
+    );
+    await api.plan(factsJson: game.rawJson, settingsJson: jsonEncode(settings));
+    await api.updateLiveSettings('s1', scaling: UmeshuScalingMode.fill.name);
+    expect(host.calls, [
+      [
+        'plan',
+        game.rawJson,
+        '{"windows_version":"win7","scaling":"fill"}',
+        null,
+      ],
+      [
+        'update',
+        's1',
+        {'scaling': 'fill'},
+      ],
+    ]);
+  });
 
   test(
     'installs both component formats and removes the selected kind',
