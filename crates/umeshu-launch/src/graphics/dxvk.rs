@@ -105,8 +105,11 @@ pub(crate) fn plan_dxvk(
     } else {
         0
     };
-    // Cap DXVK's shader compiler threads on Android to avoid pegging all cores on startup.
-    let compiler_threads = (caps.platform == Platform::Android).then_some(2);
+    // Cap DXVK's shader compiler threads to avoid pegging all cores on startup.
+    let compiler_threads = match caps.platform {
+        Platform::Android => Some(2),
+        Platform::Macos => Some(4),
+    };
     write_files.push(WriteFile {
         target_in_prefix: "dxvk.conf".to_string(),
         contents: build_dxvk_conf_with_options(
@@ -124,7 +127,7 @@ pub(crate) fn plan_dxvk(
     if use_turnip {
         apply_mesa_cache_and_turnip_debug(
             settings,
-            "sysmem,noubwc",
+            "sysmem",
             &mut env,
             &mut prefix_env_paths,
         );
@@ -475,10 +478,25 @@ mod tests {
     }
 
     #[test]
-    fn non_android_and_build_dxvk_conf_preserve_default_keys() {
-        let mac_conf = dxvk_conf_from_plan(Platform::Macos, BTreeMap::new());
-        assert!(!mac_conf.contains("dxvk.numCompilerThreads"));
+    fn macos_dxvk_caps_compiler_threads_by_default_and_allows_override() {
+        let default_conf = dxvk_conf_from_plan(Platform::Macos, BTreeMap::new());
+        assert!(default_conf.contains("dxvk.numCompilerThreads = 4\n"));
+        assert_eq!(default_conf.matches("dxvk.numCompilerThreads").count(), 1);
 
+        let overridden_conf = dxvk_conf_from_plan(
+            Platform::Macos,
+            BTreeMap::from([("dxvk.numCompilerThreads".to_string(), "8".to_string())]),
+        );
+        assert!(overridden_conf.contains("dxvk.numCompilerThreads = 8\n"));
+        assert!(!overridden_conf.contains("dxvk.numCompilerThreads = 4\n"));
+        assert_eq!(
+            overridden_conf.matches("dxvk.numCompilerThreads").count(),
+            1
+        );
+    }
+
+    #[test]
+    fn build_dxvk_conf_preserves_default_keys() {
         let standalone = build_dxvk_conf(&BTreeMap::new());
         assert_eq!(
             standalone,

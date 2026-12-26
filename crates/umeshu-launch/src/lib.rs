@@ -1062,7 +1062,7 @@ mod tests {
         let p = plan(&facts, &settings, &android_caps()).unwrap();
         assert_eq!(p.surface_backend, SurfaceBackendKind::Vulkan);
         assert!(p.use_turnip);
-        assert_eq!(p.env.get("TU_DEBUG").map(String::as_str), Some("sysmem,noubwc"));
+        assert_eq!(p.env.get("TU_DEBUG").map(String::as_str), Some("sysmem"));
         assert_eq!(p.env.get("UMESHU_TARGET_FPS").map(String::as_str), Some("30"));
         assert_eq!(p.env.get("DXVK_LOG_PATH").map(String::as_str), Some("none"));
         assert_eq!(p.env.get("DXVK_LOG_LEVEL").map(String::as_str), Some("warn"));
@@ -1155,7 +1155,7 @@ mod tests {
             &facts,
             &GameSettings {
                 turnip: TriState::On,
-                turnip_debug: Some("sysmem".to_string()),
+                turnip_debug: Some("sysmem,noubwc".to_string()),
                 frame_rate_cap: Some(0),
                 ..GameSettings::default()
             },
@@ -1165,7 +1165,7 @@ mod tests {
         assert!(p_forced.use_turnip);
         assert_eq!(
             p_forced.env.get("TU_DEBUG").map(String::as_str),
-            Some("sysmem")
+            Some("sysmem,noubwc")
         );
 
         let mut no_wine_vulkan_caps = android_caps();
