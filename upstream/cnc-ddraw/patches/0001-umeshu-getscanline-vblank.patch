@@ -1,0 +1,95 @@
+diff --git a/inc/dd.h b/inc/dd.h
+index fe175f7..c08cc63 100644
+--- a/inc/dd.h
++++ b/inc/dd.h
+@@ -18,6 +18,7 @@ HRESULT dd_EnumDisplayModes(DWORD dwFlags, LPDDSURFACEDESC lpDDSurfaceDesc, LPVO
+ HRESULT dd_GetCaps(LPDDCAPS_DX1 lpDDDriverCaps, LPDDCAPS_DX1 lpDDEmulCaps);
+ HRESULT dd_GetDisplayMode(LPDDSURFACEDESC lpDDSurfaceDesc);
+ HRESULT dd_GetMonitorFrequency(LPDWORD lpdwFreq);
++HRESULT dd_GetScanLine(LPDWORD lpdwScanLine);
+ HRESULT dd_GetVerticalBlankStatus(LPBOOL lpbIsInVB);
+ HRESULT dd_RestoreDisplayMode();
+ HRESULT dd_SetCooperativeLevel(HWND hwnd, DWORD dwFlags);
+diff --git a/src/IDirectDraw/IDirectDraw.c b/src/IDirectDraw/IDirectDraw.c
+index 9384714..eeacd45 100644
+--- a/src/IDirectDraw/IDirectDraw.c
++++ b/src/IDirectDraw/IDirectDraw.c
+@@ -402,10 +402,8 @@ HRESULT __stdcall IDirectDraw__GetMonitorFrequency(IDirectDrawImpl* This, LPDWOR
+ 
+ HRESULT __stdcall IDirectDraw__GetScanLine(IDirectDrawImpl* This, LPDWORD lpdwScanLine)
+ {
+-    TRACE("NOT_IMPLEMENTED -> %s(This=%p) [%p]\n", __FUNCTION__, This, _ReturnAddress());
+-    HRESULT ret = DDERR_UNSUPPORTED;
+-    TRACE("NOT_IMPLEMENTED <- %s\n", __FUNCTION__);
+-    return ret;
++    TRACE("-> %s(This=%p, lpdwScanLine=%p) [%p]\n", __FUNCTION__, This, lpdwScanLine, _ReturnAddress());
++    return dd_GetScanLine(lpdwScanLine);
+ }
+ 
+ HRESULT __stdcall IDirectDraw__GetVerticalBlankStatus(IDirectDrawImpl* This, LPBOOL lpbIsInVB)
+diff --git a/src/dd.c b/src/dd.c
+index e69063a..c040ca5 100644
+--- a/src/dd.c
++++ b/src/dd.c
+@@ -465,6 +465,7 @@ HRESULT dd_GetCaps(LPDDCAPS_DX1 lpDDDriverCaps, LPDDCAPS_DX1 lpDDEmulCaps)
+ 
+         lpDDDriverCaps->dwSize = size;
+         lpDDDriverCaps->dwCaps =
++            DDCAPS_READSCANLINE |
+             DDCAPS_BLT | 
+             DDCAPS_PALETTE | 
+             DDCAPS_BLTCOLORFILL | 
+@@ -594,26 +595,42 @@ HRESULT dd_GetMonitorFrequency(LPDWORD lpdwFreq)
+     return DD_OK;
+ }
+ 
+-HRESULT dd_GetVerticalBlankStatus(LPBOOL lpbIsInVB)
++HRESULT dd_GetScanLine(LPDWORD lpdwScanLine)
+ {
+-    if (!lpbIsInVB)
++    if (!lpdwScanLine)
+         return DDERR_INVALIDPARAMS;
+ 
+-    static DWORD last_vb;
+-    DWORD tick = GetTickCount();
+-
+-    if (last_vb + 16 > tick)
++    DWORD height = g_ddraw.height ? g_ddraw.height : 720;
++    DWORD refresh = g_config.maxfps > 0 ? g_config.maxfps : 60;
++    ULONGLONG total_lines = (ULONGLONG)height + ((ULONGLONG)height + 19) / 20;
++    LARGE_INTEGER frequency, counter;
++    if (!QueryPerformanceFrequency(&frequency) || !QueryPerformanceCounter(&counter))
+     {
+-        *lpbIsInVB = FALSE;
++        frequency.QuadPart = 1000;
++        counter.QuadPart = timeGetTime();
+     }
+-    else
++
++    /* Discard whole seconds before multiplying to preserve phase across long uptimes. */
++    ULONGLONG ticks = frequency.QuadPart;
++    ULONGLONG phase = ((counter.QuadPart % ticks) * refresh) % ticks;
++    ULONGLONG line = phase * total_lines / ticks;
++    if (line >= height)
+     {
+-        last_vb = tick;
+-        *lpbIsInVB = TRUE;
++        *lpdwScanLine = 0;
++        return DDERR_VERTICALBLANKINPROGRESS;
+     }
+ 
+-    TRACE("     lpbIsInVB = %s\n", *lpbIsInVB ? "TRUE" : "FALSE");
++    *lpdwScanLine = (DWORD)line;
++    return DD_OK;
++}
++
++HRESULT dd_GetVerticalBlankStatus(LPBOOL lpbIsInVB)
++{
++    if (!lpbIsInVB)
++        return DDERR_INVALIDPARAMS;
+ 
++    DWORD line;
++    *lpbIsInVB = dd_GetScanLine(&line) == DDERR_VERTICALBLANKINPROGRESS;
+     return DD_OK;
+ }
+ 

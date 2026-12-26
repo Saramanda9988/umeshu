@@ -231,10 +231,10 @@ index 1d88e2c..5fd71f3 100644
  wsi_deps = [ dep_displayinfo ]
 diff --git a/src/wsi/umeshu/wsi_platform_umeshu.cpp b/src/wsi/umeshu/wsi_platform_umeshu.cpp
 new file mode 100644
-index 0000000..4814b7c
+index 0000000..ea665cd
 --- /dev/null
 +++ b/src/wsi/umeshu/wsi_platform_umeshu.cpp
-@@ -0,0 +1,217 @@
+@@ -0,0 +1,237 @@
 +#if defined(DXVK_WSI_UMESHU)
 +
 +#include "../wsi_platform.h"
@@ -328,9 +328,29 @@ index 0000000..4814b7c
 +    }
 +
 +    bool getDisplayMode(HMONITOR hMonitor, uint32_t modeNumber, WsiMode* pMode) override {
-+      if (modeNumber != 0)
++      WsiMode current;
++      if (!pMode || !getCurrentDisplayMode(hMonitor, &current))
 +        return false;
-+      return getCurrentDisplayMode(hMonitor, pMode);
++      if (!modeNumber) {
++        *pMode = current;
++        return true;
++      }
++
++      static constexpr uint32_t modes[][2] = {
++        { 640, 480 }, { 800, 600 }, { 1024, 768 }, { 1280, 720 }, { 1280, 800 },
++        { 1280, 960 }, { 1280, 1024 }, { 1366, 768 }, { 1600, 900 }, { 1920, 1080 },
++      };
++      for (const auto& [width, height] : modes) {
++        if (width == current.width && height == current.height)
++          continue;
++        if (--modeNumber == 0) {
++          *pMode = current;
++          pMode->width = width;
++          pMode->height = height;
++          return true;
++        }
++      }
++      return false;
 +    }
 +
 +    bool getCurrentDisplayMode(HMONITOR hMonitor, WsiMode* pMode) override {
