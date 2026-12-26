@@ -272,6 +272,27 @@ int32_t umeshu_media_convert_video(const struct umeshu_video_convert_desc *desc)
  * zero); NaN maps to silence. Channels 0, 1, and 2 are left, right, and center
  * when downmixing to stereo. */
 int32_t umeshu_media_convert_audio(const struct umeshu_audio_convert_desc *desc);
+/* One tracker per FFmpeg wmalossless stream. Caller-owned, exclusive to one
+ * decoder thread. Zero-initialize or call flush before use and on every seek.
+ * The fields are private storage. All timestamps are in Wine's 100 ns units.
+ *
+ * Push once per successfully accepted packet (never on EAGAIN), then drain
+ * available frames before sending the next packet. Pass INT64_MIN for a
+ * missing timestamp, including the null packet that starts the final drain.
+ * Correct each decoded frame's PTS in place, before conversion or splitting.
+ * The first frame must carry packet 2's PTS to enable compensation. Ambiguous
+ * streams pass through until flush. Each correction is capped at 1200 ms.
+ * All functions return UMESHU_MEDIA_ERR_INVALID for null or misaligned
+ * pointers. The frame PTS slot must be disjoint from the tracker. */
+typedef struct UmeshuMediaAudioPtsTracker {
+    int64_t packets[2];
+    int64_t state;
+} UmeshuMediaAudioPtsTracker;
+
+int32_t umeshu_media_audio_pts_flush(UmeshuMediaAudioPtsTracker *tracker);
+int32_t umeshu_media_audio_pts_push(UmeshuMediaAudioPtsTracker *tracker, int64_t packet_pts_100ns);
+int32_t umeshu_media_audio_pts_correct(UmeshuMediaAudioPtsTracker *tracker, int64_t *frame_pts_100ns);
+
 int32_t umeshu_media_decoder_create(const struct umeshu_decoder_create_desc *desc, UmeshuMediaDecoder **out_decoder);
 void    umeshu_media_decoder_destroy(UmeshuMediaDecoder *decoder);
 int32_t umeshu_media_decoder_push_packet(UmeshuMediaDecoder *decoder, const struct umeshu_media_packet *packet);

@@ -1,6 +1,6 @@
 //! Verifies `include/umeshu_media.h` compiles as strict C11 and matches Rust `#[repr(C)]` layouts.
 
-use std::mem::{offset_of, size_of};
+use std::mem::{MaybeUninit, align_of, offset_of, size_of};
 use std::path::PathBuf;
 use std::process::Command;
 use umeshu_media::abi::{
@@ -8,6 +8,10 @@ use umeshu_media::abi::{
     UMESHU_MEDIA_ABI_VERSION, UMESHU_MEDIA_CAP_ZERO_COPY_AHB, UmeshuAudioConvertDesc,
     UmeshuDecoderCreateDesc, UmeshuMediaAhbFrame, UmeshuMediaCaps, UmeshuMediaFrame,
     UmeshuMediaPacket, UmeshuVideoConvertDesc,
+};
+use umeshu_media::{
+    UmeshuMediaAudioPtsTracker, umeshu_media_audio_pts_correct, umeshu_media_audio_pts_flush,
+    umeshu_media_audio_pts_push,
 };
 
 #[test]
@@ -43,6 +47,7 @@ fn c11_header_matches_rust_abi() {
     let stdout = String::from_utf8(run.stdout).expect("utf-8 output");
     let expected = format!(
         concat!(
+            "tracker={},{}\n",
             "abi={}\n",
             "caps={},{}\n",
             "convert={},{},{},{}\n",
@@ -52,6 +57,8 @@ fn c11_header_matches_rust_abi() {
             "ahb={},{},{},{},{},{}\n",
             "create_flags={},{},{}\n"
         ),
+        size_of::<UmeshuMediaAudioPtsTracker>(),
+        align_of::<UmeshuMediaAudioPtsTracker>(),
         UMESHU_MEDIA_ABI_VERSION,
         size_of::<UmeshuMediaCaps>(),
         offset_of!(UmeshuMediaCaps, supported_codec_mask),
@@ -200,5 +207,46 @@ fn rust_audio_descriptor_and_format_ids_match_v1() {
     ] {
         assert_eq!(format as u32, id);
         assert_eq!(AudioSampleFormat::from_u32(id), Some(format));
+    }
+}
+
+#[test]
+fn pts_ffi_validates_storage_and_resets_on_seek() {
+    use std::ptr::null_mut;
+    let mut storage = MaybeUninit::<UmeshuMediaAudioPtsTracker>::uninit();
+    let tracker = storage.as_mut_ptr();
+    let misaligned = tracker.cast::<u8>().wrapping_add(1).cast();
+    let mut pts = 12_000_000;
+    // SAFETY: Flush initializes the reserved storage. Valid calls use disjoint writable
+    // slots; intentionally null or misaligned arguments must be rejected before access.
+    unsafe {
+        assert_eq!(umeshu_media_audio_pts_flush(null_mut()), -1);
+        assert_eq!(umeshu_media_audio_pts_flush(misaligned), -1);
+        assert_eq!(umeshu_media_audio_pts_push(null_mut(), 0), -1);
+        assert_eq!(umeshu_media_audio_pts_push(misaligned, 0), -1);
+        assert_eq!(umeshu_media_audio_pts_correct(null_mut(), &mut pts), -1);
+        assert_eq!(umeshu_media_audio_pts_correct(misaligned, &mut pts), -1);
+        assert_eq!(umeshu_media_audio_pts_flush(tracker), 0);
+        assert_eq!(umeshu_media_audio_pts_push(tracker, 0), 0);
+        assert_eq!(umeshu_media_audio_pts_push(tracker, pts), 0);
+        assert_eq!(umeshu_media_audio_pts_correct(tracker, null_mut()), -1);
+        assert_eq!(umeshu_media_audio_pts_correct(tracker, tracker.cast()), -1);
+        assert_eq!(
+            umeshu_media_audio_pts_correct(tracker, misaligned.cast()),
+            -1
+        );
+        assert_eq!(umeshu_media_audio_pts_correct(tracker, &mut pts), 0);
+        assert_eq!(pts, 0);
+        assert_eq!(umeshu_media_audio_pts_flush(tracker), 0);
+        assert_eq!(umeshu_media_audio_pts_push(tracker, 900), 0);
+        pts = 900;
+        assert_eq!(umeshu_media_audio_pts_correct(tracker, &mut pts), 0);
+        assert_eq!(pts, 900);
+        assert_eq!(umeshu_media_audio_pts_flush(tracker), 0);
+        assert_eq!(umeshu_media_audio_pts_push(tracker, -500), 0);
+        assert_eq!(umeshu_media_audio_pts_push(tracker, 1000), 0);
+        pts = 1000;
+        assert_eq!(umeshu_media_audio_pts_correct(tracker, &mut pts), 0);
+        assert_eq!(pts, -500);
     }
 }

@@ -104,7 +104,17 @@ _Static_assert(_Generic(&umeshu_media_decoder_release_ahb_frame,
                         int32_t (*)(UmeshuMediaDecoder *, uint64_t, int32_t): 1, default: 0),
                "release_ahb_frame signature");
 
+_Static_assert(_Generic(&umeshu_media_audio_pts_flush,
+    int32_t (*)(UmeshuMediaAudioPtsTracker *): 1, default: 0), "PTS flush signature");
+_Static_assert(_Generic(&umeshu_media_audio_pts_push,
+    int32_t (*)(UmeshuMediaAudioPtsTracker *, int64_t): 1, default: 0), "PTS push signature");
+_Static_assert(_Generic(&umeshu_media_audio_pts_correct,
+    int32_t (*)(UmeshuMediaAudioPtsTracker *, int64_t *): 1, default: 0), "PTS correct signature");
+_Static_assert(offsetof(UmeshuMediaAudioPtsTracker, packets) == 0, "PTS packet queue");
+_Static_assert(offsetof(UmeshuMediaAudioPtsTracker, state) == 16, "PTS mode");
+
 int main(void) {
+    printf("tracker=%zu,%zu\n", sizeof(UmeshuMediaAudioPtsTracker), _Alignof(UmeshuMediaAudioPtsTracker));
     printf("abi=%u\n", (unsigned)UMESHU_MEDIA_ABI_VERSION);
     printf("caps=%zu,%zu\n", sizeof(struct umeshu_media_caps), offsetof(struct umeshu_media_caps, supported_codec_mask));
     printf("convert=%zu,%zu,%zu,%zu\n",

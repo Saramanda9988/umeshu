@@ -24,6 +24,42 @@ static float render(umeshu_midi_synth *s, unsigned frames)
     return peak;
 }
 
+/* The synthetic tone is still sounding at a non-block-aligned stop. Exercise
+ * a zero-frame event pump and callbacks that split the 64-frame window. */
+static void check_fade(umeshu_midi_synth *s, unsigned command)
+{
+    float before[2 * 333], after[2 * 65];
+    const uint8_t gm[] = {0xf0,0x7e,0x7f,9,1,0xf7};
+    const uint8_t mute[] = {0xf0,0x7f,0x7f,4,1,0,0,0xf7};
+    OK(umeshu_midi_short_msg(s, 0, NOTE_ON));
+    OK(umeshu_midi_render_f32(s, before, 333));
+    if (command == 0) OK(umeshu_midi_reset(s));
+    if (command == 1) OK(umeshu_midi_short_msg(s, 0, 0x0078bf));
+    if (command == 2) OK(umeshu_midi_sysex(s, 0, gm, sizeof(gm)));
+    if (command == 3) OK(umeshu_midi_sysex(s, 0, mute, sizeof(mute)));
+    if (command == 4) OK(umeshu_midi_set_gain(s, 0));
+    OK(umeshu_midi_render_f32(s, NULL, 0));
+    if (command == 0) OK(umeshu_midi_short_msg(s, 0, NOTE_ON));
+    OK(umeshu_midi_render_f32(s, after, 13));
+    OK(umeshu_midi_render_f32(s, after + 26, 52));
+    for (unsigned ch = 0; ch < 2; ++ch) {
+        float last = before[664 + ch];
+        assert(fabsf(last) > 0.0001f);
+        for (unsigned i = 0; i <= 64; ++i) {
+            double window = (1 + cos(acos(-1.0) * i / 64)) / 2;
+            assert(fabs(after[2 * i + ch] - last * window) < 1e-7);
+        }
+        assert(after[128 + ch] == 0);
+    }
+    if (command == 0) assert(render(s, 512) > 0.001f);
+    OK(umeshu_midi_set_gain(s, 1));
+    OK(umeshu_midi_sysex(s, 0, gm, sizeof(gm)));
+    OK(umeshu_midi_short_msg(s, 0, NOTE_ON));
+    assert(render(s, 512) > 0.001f);
+    OK(umeshu_midi_reset(s));
+    render(s, 64);
+}
+
 static void playback(umeshu_midi_synth *s)
 {
     const uint8_t gm[] = {0xf0,0x7e,0x7f,9,1,0xf7};
@@ -51,22 +87,26 @@ static void playback(umeshu_midi_synth *s)
         OK(umeshu_midi_short_msg(s, 1, NOTE_ON));
         assert(render(s, 333) > 0.001f);
         OK(umeshu_midi_sysex(s, 1, resets[i], sizes[i]));
-        assert(render(s, 128) == 0);
+        render(s, 64);
+        assert(render(s, 64) == 0);
     }
     OK(umeshu_midi_short_msg(s, 0, NOTE_ON));
     OK(umeshu_midi_short_msg(s, 1, NOTE_ON));
     OK(umeshu_midi_sysex(s, 0, mute, sizeof(mute)));
     assert(render(s, 333) > 0.001f);
     OK(umeshu_midi_sysex(s, 1, mute, sizeof(mute)));
-    assert(render(s, 333) == 0);
+    render(s, 64);
+    assert(render(s, 269) == 0);
     OK(umeshu_midi_sysex(s, 1, gm, sizeof(gm)));
     OK(umeshu_midi_short_msg(s, 1, NOTE_ON));
     OK(umeshu_midi_set_gain(s, 0));
-    assert(render(s, 333) == 0);
+    render(s, 64);
+    assert(render(s, 269) == 0);
     OK(umeshu_midi_set_gain(s, 1));
     assert(render(s, 333) > 0.001f);
     OK(umeshu_midi_reset(s));
-    assert(render(s, 777) == 0);
+    render(s, 64);
+    assert(render(s, 713) == 0);
 }
 
 static void linear_gain(const char *path)
@@ -85,6 +125,28 @@ static void linear_gain(const char *path)
     assert(fabsf(render(scaled, 2048) / base - 0.25f * 8193 / 16383) < 0.00001f);
     umeshu_midi_synth_free(reference);
     umeshu_midi_synth_free(scaled);
+}
+
+static void channel_stop_preserves_other_channel_clock(const char *path)
+{
+    umeshu_midi_synth *reference, *both;
+    float expected[2 * 512], mixed[2 * 512];
+    OK(umeshu_midi_synth_new(path, 24000, 1, &reference));
+    OK(umeshu_midi_synth_new(path, 24000, 1, &both));
+    OK(umeshu_midi_short_msg(reference, 0, NOTE_ON));
+    OK(umeshu_midi_short_msg(both, 0, NOTE_ON));
+    OK(umeshu_midi_short_msg(both, 0, 0x645190)); /* separate pitch on channel 0 */
+    OK(umeshu_midi_render_f32(reference, expected, 333));
+    OK(umeshu_midi_render_f32(both, mixed, 333));
+    float last = mixed[664];
+    OK(umeshu_midi_short_msg(both, 0, 0x0078b0));
+    OK(umeshu_midi_render_f32(reference, expected, 512));
+    OK(umeshu_midi_render_f32(both, mixed, 512));
+    assert(mixed[0] == last);
+    /* After the partial native block and transition, compare phase as well as level. */
+    for (unsigned i = 2 * 128; i < 2 * 512; ++i) assert(fabs(mixed[i] - expected[i]) < 1e-7);
+    umeshu_midi_synth_free(reference);
+    umeshu_midi_synth_free(both);
 }
 
 static void switch_group_bank(umeshu_midi_synth *s)
@@ -137,6 +199,7 @@ static void queue_test(umeshu_midi_synth *s)
     assert(pthread_join(producer, NULL) == 0);
     render(s, 64);
     OK(umeshu_midi_reset(s));
+    render(s, 64);
     assert(render(s, 64) == 0);
 }
 
@@ -167,7 +230,9 @@ int main(int argc, char **argv)
     INVALID(umeshu_midi_set_gain(s, 10.01f));
     INVALID(umeshu_midi_sysex(s, 0, NULL, 2));
     INVALID(umeshu_midi_sysex(s, 0, (const uint8_t *)"\xf0\x01", 2));
+    for (unsigned i = 0; i < 5; ++i) check_fade(s, i);
     linear_gain(argv[1]);
+    channel_stop_preserves_other_channel_clock(argv[1]);
     switch_group_bank(s);
     playback(s);
     queue_test(s);

@@ -6,6 +6,7 @@
 pub mod abi;
 pub mod android_mediacodec;
 pub mod audio;
+mod audio_pts;
 pub mod bitstream;
 pub mod color;
 pub mod decoder;
@@ -17,6 +18,10 @@ use crate::abi::{
     UmeshuMediaFormat, UmeshuMediaFrame, UmeshuMediaPacket, UmeshuVideoConvertDesc,
 };
 use crate::android_mediacodec::{has_mediacodec, has_zero_copy_ahb, mediacodec_codec_mask};
+pub use crate::audio_pts::{
+    UmeshuMediaAudioPtsTracker, umeshu_media_audio_pts_correct, umeshu_media_audio_pts_flush,
+    umeshu_media_audio_pts_push,
+};
 use crate::color::convert_video_raw;
 pub use crate::decoder::UmeshuMediaDecoder;
 

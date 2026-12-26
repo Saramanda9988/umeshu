@@ -34,7 +34,10 @@ int32_t umeshu_midi_short_msg(umeshu_midi_synth *synth, uint32_t channel_group, 
  * master volume apply to the selected group. Other messages return OK. */
 int32_t umeshu_midi_sysex(umeshu_midi_synth *synth, uint32_t channel_group,
                           const uint8_t *data, uint32_t len);
-/* All sound off and reset all controllers on every channel. */
+/* Stop every channel and reset its controllers. A sounding group fades its
+ * last stereo output over 64 rendered frames before rendering a new attack.
+ * Mode resets, channel All Sound Off (CC120), and zero master volume/output
+ * gain also smooth the transition. A zero-frame render never consumes a fade. */
 int32_t umeshu_midi_reset(umeshu_midi_synth *synth);
 /* Render frames of interleaved stereo float32, overwriting out[0 .. 2*frames).
  * When frames is zero, out may be NULL and queued events are still processed. */
