@@ -1310,7 +1310,9 @@ VKAPI_ATTR VkResult VKAPI_CALL shim_vkCreateSwapchainKHR(
     }
 
     VkImageCreateFlags img_flags = 0;
-    if (mutable_format) img_flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    if (mutable_format) {
+        img_flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+    }
     if (pCreateInfo->flags & VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR) {
         img_flags |= VK_IMAGE_CREATE_PROTECTED_BIT;
     }
