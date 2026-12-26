@@ -480,7 +480,18 @@ pub enum WindowState {
     Resized = 2,
     /// 窗口已销毁。
     Destroyed = 3,
+    /// 次级弹窗或对话框窗口可见（不得覆盖主画布尺寸）。
+    VisiblePopup = 4,
 }
+
+/// 窗口几何标志位：次级弹窗/对话框（携带于 [`WindowGeometryPayload::reserved`]，v2 向后兼容）。
+pub const WINDOW_FLAG_POPUP: u32 = 1 << 0;
+/// 窗口几何标志位：模态对话框（优先接收输入命中，不受主窗口禁用阻断）。
+pub const WINDOW_FLAG_MODAL: u32 = 1 << 1;
+/// 窗口几何标志位：窗口当前处于 `WS_DISABLED` 禁用态。
+pub const WINDOW_FLAG_DISABLED: u32 = 1 << 2;
+/// 窗口几何标志位：Vulkan Swapchain 已销毁或隐藏，允许 GDI 帧立即恢复呈现。
+pub const WINDOW_FLAG_SWAPCHAIN_INACTIVE: u32 = 1 << 3;
 
 /// 窗口创建、尺寸变更或销毁消息负载（游戏进程 → 宿主进程）。
 #[repr(C)]
