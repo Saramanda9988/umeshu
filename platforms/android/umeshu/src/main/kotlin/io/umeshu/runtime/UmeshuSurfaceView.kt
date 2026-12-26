@@ -25,6 +25,7 @@ import kotlin.math.roundToInt
 class UmeshuSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
     internal var onFramePresented: ((SurfaceSnapshot) -> Unit)? = null
     var onSnapshot: (SurfaceSnapshot) -> Unit = {}
+    @Volatile
     var snapshot = SurfaceSnapshot()
         private set(value) {
             val previousFrame = field.frame
@@ -311,8 +312,8 @@ class UmeshuSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
                     hints = RenderHints(context.applicationContext, session, generation)
                 }
                 lastPollNs = 0L
-                Choreographer.getInstance().postFrameCallback(vsync)
                 snapshot = snapshot.copy(deliveryMode = SurfaceDeliveryMode.SharedAhbFallback)
+                Choreographer.getInstance().postFrameCallback(vsync)
             } else snapshot = snapshot.copy(deliveryReason = "Host surface attach returned $rc")
             return
         }

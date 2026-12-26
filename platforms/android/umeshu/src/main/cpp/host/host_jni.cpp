@@ -292,6 +292,18 @@ std::shared_ptr<Peer> find_input_peer(const Session &s, uint32_t preferred_pid,
 
 int route_input(Session &s, umeshu_input_event_payload event) {
     const bool pointer = event.kind <= UMESHU_INPUT_MOUSE_WHEEL;
+    if (pointer && s.primary) {
+        const uint32_t cw = uint32_t(s.stat_width.load(std::memory_order_relaxed));
+        const uint32_t ch = uint32_t(s.stat_height.load(std::memory_order_relaxed));
+        const uint32_t pw = s.primary->geometry.width;
+        const uint32_t ph = s.primary->geometry.height;
+        if (cw > 0 && ch > 0 && pw > 0 && ph > 0 && (pw != cw || ph != ch)) {
+            event.x = int32_t(std::clamp<int64_t>(
+                (int64_t(event.x) * int64_t(pw) + int64_t(cw) / 2) / int64_t(cw), 0, int64_t(pw) - 1));
+            event.y = int32_t(std::clamp<int64_t>(
+                (int64_t(event.y) * int64_t(ph) + int64_t(ch) / 2) / int64_t(ch), 0, int64_t(ph) - 1));
+        }
+    }
     HostWindow *target = pointer && event.kind != UMESHU_INPUT_MOUSE_DOWN ? s.pointer_capture : nullptr;
     for (auto it = s.windows.rbegin(); !target && it != s.windows.rend(); ++it) {
         const auto &g = it->geometry;
@@ -560,19 +572,29 @@ bool set_content_size(Session &s, uint32_t w, uint32_t h) {
     return true;
 }
 
+void restore_primary_content_size(Session &s) {
+    if (s.primary && s.primary->geometry.width > 0 && s.primary->geometry.height > 0) {
+        set_content_size(s, s.primary->geometry.width, s.primary->geometry.height);
+    }
+}
+
 void select_primary(Session &s, HostWindow *primary) {
     if (s.primary != primary) {
         if (s.primary && !s.primary->popup) s.primary->detach();
-        if (s.vk_presenter) s.vk_presenter->invalidate(true);
-        s.needs_full_clear = true;
-        s.cleared_buffers = 4;
+        if (!s.vk_swapchain_active) {
+            if (s.vk_presenter) s.vk_presenter->invalidate(true);
+            s.needs_full_clear = true;
+            s.cleared_buffers = 4;
+        }
     }
     s.primary = primary;
     s.primary_peer.reset();
     if (primary) {
         const auto &peer = primary->owner;
         s.primary_peer = peer_accepts_input(*peer) ? peer : find_input_peer(s, peer->pid);
-        set_content_size(s, primary->geometry.width, primary->geometry.height);
+        if (!s.vk_swapchain_active) {
+            set_content_size(s, primary->geometry.width, primary->geometry.height);
+        }
     }
     s.active_pid = primary ? primary->owner->pid : 0;
     s.stat_pid.store(s.active_pid, std::memory_order_relaxed);
@@ -610,6 +632,7 @@ void remove_windows(Session &s, const Peer &owner, const uint64_t *id = nullptr)
 }
 
 void window_geometry(Session &s, const std::shared_ptr<Peer> &peer, umeshu_window_geometry_payload g) {
+    bool restore_after_swapchain = false;
     if (g.reserved & UMESHU_WINDOW_FLAG_SWAPCHAIN_INACTIVE) {
         s.vk_swapchain_active = false;
         s.swapchain_peer_fd = -1;
@@ -617,22 +640,33 @@ void window_geometry(Session &s, const std::shared_ptr<Peer> &peer, umeshu_windo
         if (s.vk_presenter) s.vk_presenter->invalidate(true);
         s.needs_full_clear = true;
         s.cleared_buffers = 4;
+        restore_after_swapchain = true;
     }
     if (g.state == UMESHU_WINDOW_DESTROYED) {
         remove_windows(s, *peer, &g.window_id);
         peer->slots.erase(g.window_id);
+        if (restore_after_swapchain) restore_primary_content_size(s);
         return;
     }
-    if (!g.width || !g.height || g.width > INT_MAX || g.height > INT_MAX) return;
+    if (!g.width || !g.height || g.width > INT_MAX || g.height > INT_MAX) {
+        if (restore_after_swapchain) restore_primary_content_size(s);
+        return;
+    }
     auto it = std::find_if(s.windows.begin(), s.windows.end(), [&](const HostWindow &w) {
         return w.owner == peer && w.geometry.window_id == g.window_id;
     });
     const bool popup = g.state == UMESHU_WINDOW_VISIBLE_POPUP ||
         (g.reserved & (UMESHU_WINDOW_FLAG_POPUP | UMESHU_WINDOW_FLAG_MODAL)) ||
         (g.state == UMESHU_WINDOW_RESIZED && it != s.windows.end() && it->popup);
-    if (!popup && g.state != UMESHU_WINDOW_VISIBLE_PRIMARY && g.state != UMESHU_WINDOW_RESIZED) return;
+    if (!popup && g.state != UMESHU_WINDOW_VISIBLE_PRIMARY && g.state != UMESHU_WINDOW_RESIZED) {
+        if (restore_after_swapchain) restore_primary_content_size(s);
+        return;
+    }
     if (it == s.windows.end()) {
-        if (s.windows.size() >= kMaxWindows) return;
+        if (s.windows.size() >= kMaxWindows) {
+            if (restore_after_swapchain) restore_primary_content_size(s);
+            return;
+        }
         it = s.windows.emplace(it, peer, g);
     }
     if (it->popup && g.state == UMESHU_WINDOW_RESIZED && !g.reserved)
@@ -646,6 +680,7 @@ void window_geometry(Session &s, const std::shared_ptr<Peer> &peer, umeshu_windo
             s.pointer_capture = nullptr;
         s.windows.splice(s.windows.end(), s.windows, it);
         if (s.primary == &*it) restore_primary(s);
+        else if (restore_after_swapchain) restore_primary_content_size(s);
     } else {
         if (!(g.reserved & UMESHU_WINDOW_FLAG_DISABLED)) it->detach();
         if (s.pointer_capture == &*it) s.pointer_capture = nullptr;
@@ -1258,6 +1293,7 @@ void host_loop_main(Session &s) {
                         release_vk_surface(s);
                         s.needs_full_clear = true;
                         s.cleared_buffers = 4;
+                        restore_primary_content_size(s);
                     }
                     if (!s.primary_peer) s.primary_peer = find_input_peer(s, s.active_pid);
                     if (s.active_pid == peer->pid) {

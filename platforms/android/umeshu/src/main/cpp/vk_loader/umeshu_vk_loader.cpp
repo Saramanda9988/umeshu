@@ -277,6 +277,76 @@ struct SwapchainSlot {
     bool dequeued = false;
 };
 
+struct FramePacer {
+    uint32_t target_fps = 60;
+    int64_t frame_interval_ns = 0;
+    int64_t next_present_ns = 0;
+    std::string target_fps_file;
+    time_t target_fps_mtime = 0;
+    int64_t last_fps_check_ns = 0;
+
+    void init() {
+        target_fps = resolve_target_fps();
+        frame_interval_ns = target_fps > 0 ? (1000000000LL / target_fps) : 0;
+        next_present_ns = 0;
+        target_fps_mtime = 0;
+        last_fps_check_ns = 0;
+        if (const char *fps_file = std::getenv("UMESHU_TARGET_FPS_FILE"); fps_file && fps_file[0]) {
+            target_fps_file = fps_file;
+            refresh_from_file(monotonic_now_ns());
+        } else {
+            target_fps_file.clear();
+        }
+    }
+
+    void refresh_from_file(int64_t now_ns) {
+        if (target_fps_file.empty()) return;
+        constexpr int64_t kPollIntervalNs = 1000000000LL; // 1 Hz stat check
+        if (last_fps_check_ns != 0 && (now_ns - last_fps_check_ns) < kPollIntervalNs) return;
+        last_fps_check_ns = now_ns;
+        struct stat st{};
+        if (stat(target_fps_file.c_str(), &st) != 0) return;
+        if (st.st_mtime == target_fps_mtime && target_fps_mtime != 0) return;
+        int fd = open(target_fps_file.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return;
+        char buf[32]{};
+        ssize_t n = read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+        if (n <= 0) return;
+        target_fps_mtime = st.st_mtime;
+        uint32_t fps = target_fps;
+        if (parse_target_fps_str(buf, fps) && fps != target_fps) {
+            target_fps = fps;
+            frame_interval_ns = fps > 0 ? (1000000000LL / fps) : 0;
+            next_present_ns = 0;
+            __android_log_print(ANDROID_LOG_INFO, kLogTag, "updated live target_fps=%u", fps);
+        }
+    }
+
+    // Computes the monotonic deadline to sleep until (or 0 if no sleep is needed)
+    // and advances next_present_ns. Call under any state lock, then sleep after unlocking.
+    int64_t next_deadline_ns(int64_t now_ns) {
+        refresh_from_file(now_ns);
+        if (frame_interval_ns <= 0) return 0;
+        // Pace frames natively in the kernel (0% busy-wait) instead of DXVK's
+        // x86 spin-wait FpsLimiter.
+        if (next_present_ns == 0 || now_ns > next_present_ns + frame_interval_ns) {
+            next_present_ns = now_ns + frame_interval_ns;
+            return 0;
+        }
+        const int64_t deadline = (now_ns < next_present_ns) ? next_present_ns : 0;
+        next_present_ns += frame_interval_ns;
+        return deadline;
+    }
+
+    void pace(int64_t now_ns) {
+        const int64_t deadline = next_deadline_ns(now_ns);
+        if (deadline > 0) {
+            sleep_until_monotonic_ns(deadline);
+        }
+    }
+};
+
 struct UmeshuSwapchain {
     DeviceState *dev = nullptr;
     UmeshuNativeWindow *window = nullptr;
@@ -285,38 +355,9 @@ struct UmeshuSwapchain {
     bool retired = false;
     uint32_t width = 0;
     uint32_t height = 0;
-    uint32_t target_fps = 60;
-    int64_t frame_interval_ns = 0;
-    int64_t next_present_ns = 0;
-    std::string target_fps_file;
-    time_t target_fps_mtime = 0;
-    int64_t last_fps_check_ns = 0;
+    FramePacer pacer;
     std::vector<SwapchainSlot> slots;
 };
-
-void refresh_target_fps_from_file(UmeshuSwapchain *sc, int64_t now_ns) {
-    if (!sc || sc->target_fps_file.empty()) return;
-    constexpr int64_t kPollIntervalNs = 1000000000LL; // 1 Hz stat check
-    if (sc->last_fps_check_ns != 0 && (now_ns - sc->last_fps_check_ns) < kPollIntervalNs) return;
-    sc->last_fps_check_ns = now_ns;
-    struct stat st{};
-    if (stat(sc->target_fps_file.c_str(), &st) != 0) return;
-    if (st.st_mtime == sc->target_fps_mtime && sc->target_fps_mtime != 0) return;
-    int fd = open(sc->target_fps_file.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return;
-    char buf[32]{};
-    ssize_t n = read(fd, buf, sizeof(buf) - 1);
-    close(fd);
-    if (n <= 0) return;
-    sc->target_fps_mtime = st.st_mtime;
-    uint32_t fps = sc->target_fps;
-    if (parse_target_fps_str(buf, fps) && fps != sc->target_fps) {
-        sc->target_fps = fps;
-        sc->frame_interval_ns = fps > 0 ? (1000000000LL / fps) : 0;
-        sc->next_present_ns = 0;
-        __android_log_print(ANDROID_LOG_INFO, kLogTag, "updated live target_fps=%u", fps);
-    }
-}
 
 using PFN_ANativeWindowBuffer_getHardwareBuffer =
     struct AHardwareBuffer *(*)(UmeshuNativeWindowBuffer *anwb);
@@ -335,6 +376,7 @@ PFN_AHardwareBuffer_to_ANativeWindowBuffer g_ahb_to_anb = nullptr;
 PFN_AHardwareBuffer_getNativeHandle g_ahb_get_native_handle = nullptr;
 
 AHardwareBuffer *lookup_socket_window_ahb(UmeshuNativeWindow *win, UmeshuNativeWindowBuffer *anb);
+bool is_socket_native_window(const UmeshuNativeWindow *win);
 
 std::mutex g_state_mutex;
 std::unordered_map<VkInstance, InstanceState *> g_instances;
@@ -1231,12 +1273,7 @@ VKAPI_ATTR VkResult VKAPI_CALL shim_vkCreateSwapchainKHR(
     sc->window = window;
     sc->width = width;
     sc->height = height;
-    sc->target_fps = resolve_target_fps();
-    if (const char *fps_file = std::getenv("UMESHU_TARGET_FPS_FILE"); fps_file && fps_file[0]) {
-        sc->target_fps_file = fps_file;
-        refresh_target_fps_from_file(sc, monotonic_now_ns());
-    }
-    sc->frame_interval_ns = sc->target_fps > 0 ? (1000000000LL / sc->target_fps) : 0;
+    sc->pacer.init();
     if (window->common.incRef) {
         window->common.incRef(&window->common);
         sc->owns_window_ref = true;
@@ -1354,7 +1391,7 @@ VKAPI_ATTR VkResult VKAPI_CALL shim_vkCreateSwapchainKHR(
     __android_log_print(ANDROID_LOG_INFO, kLogTag,
                         "created swapchain %ux%u format=%d images=%u usage=0x%llx target_fps=%u",
                         width, height, static_cast<int>(pCreateInfo->imageFormat), image_count,
-                        static_cast<unsigned long long>(combined_usage), sc->target_fps);
+                        static_cast<unsigned long long>(combined_usage), sc->pacer.target_fps);
     *pSwapchain = to_vk_handle<VkSwapchainKHR>(sc);
     return VK_SUCCESS;
 }
@@ -1512,21 +1549,8 @@ VKAPI_ATTR VkResult VKAPI_CALL shim_vkQueuePresentKHR(
                 sc->slots[idx].dequeued = false;
                 if (qrc != 0) {
                     r = VK_ERROR_OUT_OF_DATE_KHR;
-                } else {
-                    refresh_target_fps_from_file(sc, now);
-                    if (sc->frame_interval_ns > 0) {
-                        // Pace frames natively in the kernel (0% busy-wait) instead of DXVK's
-                        // x86 spin-wait FpsLimiter.
-                        if (sc->next_present_ns == 0 ||
-                            now > sc->next_present_ns + sc->frame_interval_ns) {
-                            sc->next_present_ns = now + sc->frame_interval_ns;
-                        } else {
-                            if (now < sc->next_present_ns) {
-                                sleep_until_monotonic_ns(sc->next_present_ns);
-                            }
-                            sc->next_present_ns += sc->frame_interval_ns;
-                        }
-                    }
+                } else if (!is_socket_native_window(sc->window)) {
+                    sc->pacer.pace(now);
                 }
             } else {
                 if (release_fence >= 0) close(release_fence);
@@ -1781,6 +1805,7 @@ struct UmeshuSocketNativeWindow {
     struct umeshu_sock_reader reader{};
     bool surface_active = false;
     uint32_t surface_gen = 0;
+    FramePacer pacer;
     std::vector<UmeshuSocketWindowSlot> slots;
 
     void releaseSlotsLocked() {
@@ -2029,6 +2054,10 @@ int sock_win_query(const UmeshuNativeWindow *win, int what, int *value) {
     }
 }
 
+bool is_socket_native_window(const UmeshuNativeWindow *win) {
+    return win && win->query == sock_win_query;
+}
+
 AHardwareBuffer *lookup_socket_window_ahb(UmeshuNativeWindow *win, UmeshuNativeWindowBuffer *anb) {
     if (!win || !anb || win->query != sock_win_query) return nullptr;
     auto *w = reinterpret_cast<UmeshuSocketNativeWindow *>(win);
@@ -2139,32 +2168,41 @@ int sock_win_queue(UmeshuNativeWindow *win, UmeshuNativeWindowBuffer *buf, int f
         return -EINVAL;
     }
     auto *w = reinterpret_cast<UmeshuSocketNativeWindow *>(win);
-    std::lock_guard<std::mutex> lock(w->mutex);
-    uint32_t idx = UINT32_MAX;
-    for (uint32_t i = 0; i < w->slots.size(); ++i) {
-        if (w->slots[i].anb == buf) {
-            w->slots[i].dequeued = false;
-            idx = i;
-            break;
-        }
-    }
-    if (idx < w->slots.size() && w->sock_fd >= 0) {
-        w->drainControlLocked(0);
-        if (w->surface_active && w->registerSlotLocked(idx)) {
-            struct umeshu_frame_present_payload fp{};
-            fp.window_id = w->hwnd ? w->hwnd : 1u;
-            fp.slot_index = idx;
-            fp.generation = w->surface_gen;
-            fp.width = w->slots[idx].width;
-            fp.height = w->slots[idx].height;
-            fp.backend = UMESHU_BACKEND_VULKAN_SWAPCHAIN;
-            fp.dirty_count = 0;
-            if (send_packet_with_fd(w->sock_fd, UMESHU_MSG_FRAME_PRESENT, &fp, sizeof(fp), fence_fd) < 0) {
-                w->closeSocketLocked();
+    int64_t sleep_target_ns = 0;
+    {
+        std::lock_guard<std::mutex> lock(w->mutex);
+        uint32_t idx = UINT32_MAX;
+        for (uint32_t i = 0; i < w->slots.size(); ++i) {
+            if (w->slots[i].anb == buf) {
+                w->slots[i].dequeued = false;
+                idx = i;
+                break;
             }
         }
+        if (idx < w->slots.size() && w->sock_fd >= 0) {
+            w->drainControlLocked(0);
+            if (w->surface_active && w->registerSlotLocked(idx)) {
+                struct umeshu_frame_present_payload fp{};
+                fp.window_id = w->hwnd ? w->hwnd : 1u;
+                fp.slot_index = idx;
+                fp.generation = w->surface_gen;
+                fp.width = w->slots[idx].width;
+                fp.height = w->slots[idx].height;
+                fp.backend = UMESHU_BACKEND_VULKAN_SWAPCHAIN;
+                fp.dirty_count = 0;
+                if (send_packet_with_fd(w->sock_fd, UMESHU_MSG_FRAME_PRESENT, &fp, sizeof(fp), fence_fd) < 0) {
+                    w->closeSocketLocked();
+                }
+            }
+        }
+        if (fence_fd >= 0) close(fence_fd);
+        if (idx < w->slots.size()) {
+            sleep_target_ns = w->pacer.next_deadline_ns(monotonic_now_ns());
+        }
     }
-    if (fence_fd >= 0) close(fence_fd);
+    if (sleep_target_ns > 0) {
+        sleep_until_monotonic_ns(sleep_target_ns);
+    }
     return 0;
 }
 
@@ -2173,6 +2211,7 @@ UmeshuSocketNativeWindow *create_socket_native_window(uint64_t hwnd, uint32_t wi
     w->hwnd = hwnd;
     w->width = width ? width : 1280u;
     w->height = height ? height : 720u;
+    w->pacer.init();
     w->base.common.magic = 0x5f77696e; // '_win'
     w->base.common.version = sizeof(UmeshuNativeWindow);
     w->base.common.incRef = sock_win_inc_ref;
