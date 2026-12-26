@@ -91,6 +91,116 @@ fn write_rgb(dst: &mut [MaybeUninit<u8>], format: PixelFormat, r: u8, g: u8, b: 
     };
 }
 
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn convert_yuv420_row_to_rgba32_neon(
+    y_row: &[u8],
+    u_ptr: *const u8,
+    v_ptr: *const u8,
+    nv12: bool,
+    dst_row: &mut [MaybeUninit<u8>],
+    dst_fmt: PixelFormat,
+    matrix: ColorMatrix,
+) -> usize {
+    use core::arch::aarch64::{
+        int32x4_t, uint8x8_t, uint8x8x4_t, vaddq_s32, vcombine_s16, vdup_n_u32, vdup_n_u8,
+        vdupq_n_s16, vdupq_n_s32, vget_high_s16, vget_low_s16, vld1_u8, vmlal_s16, vmovl_u8,
+        vmull_s16, vqmovun_s16, vqshrn_n_s32, vqsub_u8, vreinterpret_u8_u32, vreinterpretq_s16_u16,
+        vset_lane_u32, vst4_u8, vsubq_s16, vuzp1_u8, vuzp2_u8, vzip1_u8,
+    };
+
+    let (y_bias, c_y, c_rv, c_gu, c_gv, c_bu): (u8, i16, i16, i16, i16, i16) = match matrix {
+        ColorMatrix::Bt601Limited => (16, 1192, 1634, -401, -832, 2066),
+        ColorMatrix::Bt709Limited => (16, 1192, 1836, -218, -546, 2163),
+        ColorMatrix::Bt601Full => (0, 1024, 1436, -352, -731, 1815),
+    };
+
+    let width = y_row.len();
+    let mut x = 0usize;
+    let dst_base = dst_row.as_mut_ptr().cast::<u8>();
+
+    // SAFETY: Every pointer load/store stays strictly within `x + 8 <= width` (and `(x / 2) + 4`
+    // chroma samples for 4:2:0) and `dst_row` has length `width * 4`.
+    unsafe {
+        let v_y_bias = vdup_n_u8(y_bias);
+        let v_128 = vdupq_n_s16(128);
+        let v_512 = vdupq_n_s32(512);
+        let v_cy = vget_low_s16(vdupq_n_s16(c_y));
+        let v_rv = vget_low_s16(vdupq_n_s16(c_rv));
+        let v_gu = vget_low_s16(vdupq_n_s16(c_gu));
+        let v_gv = vget_low_s16(vdupq_n_s16(c_gv));
+        let v_bu = vget_low_s16(vdupq_n_s16(c_bu));
+        let v_alpha = vdup_n_u8(0xff);
+        let v_zero32 = vdup_n_u32(0);
+        let is_rgba = dst_fmt == PixelFormat::Rgba;
+
+        #[inline(always)]
+        unsafe fn shift_pack_u8(lo: int32x4_t, hi: int32x4_t) -> uint8x8_t {
+            // `vqshrn_n_s32::<10>` computes arithmetic right shift by 10 with signed 16-bit
+            // saturation; `vqmovun_s16` saturates to [0, 255] identically to `clamp_u8(v >> 10)`.
+            // SAFETY: Pure NEON register arithmetic.
+            unsafe { vqmovun_s16(vcombine_s16(vqshrn_n_s32::<10>(lo), vqshrn_n_s32::<10>(hi))) }
+        }
+
+        while x + 8 <= width {
+            let y8 = vld1_u8(y_row.as_ptr().add(x));
+            let y_sub = if y_bias != 0 { vqsub_u8(y8, v_y_bias) } else { y8 };
+            let y16 = vreinterpretq_s16_u16(vmovl_u8(y_sub));
+
+            let (u4, v4) = if nv12 {
+                let uv8 = vld1_u8(u_ptr.add(x));
+                (vuzp1_u8(uv8, uv8), vuzp2_u8(uv8, uv8))
+            } else {
+                let cx = x / 2;
+                let u_word = core::ptr::read_unaligned(u_ptr.add(cx).cast::<u32>());
+                let v_word = core::ptr::read_unaligned(v_ptr.add(cx).cast::<u32>());
+                (
+                    vreinterpret_u8_u32(vset_lane_u32::<0>(u_word, v_zero32)),
+                    vreinterpret_u8_u32(vset_lane_u32::<0>(v_word, v_zero32)),
+                )
+            };
+
+            let u8_dup = vzip1_u8(u4, u4);
+            let v8_dup = vzip1_u8(v4, v4);
+            let d16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(u8_dup)), v_128);
+            let e16 = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(v8_dup)), v_128);
+
+            let y_lo = vget_low_s16(y16);
+            let y_hi = vget_high_s16(y16);
+            let d_lo = vget_low_s16(d16);
+            let d_hi = vget_high_s16(d16);
+            let e_lo = vget_low_s16(e16);
+            let e_hi = vget_high_s16(e16);
+
+            let c_lo = vaddq_s32(vmull_s16(y_lo, v_cy), v_512);
+            let c_hi = vaddq_s32(vmull_s16(y_hi, v_cy), v_512);
+
+            let r_lo = vmlal_s16(c_lo, e_lo, v_rv);
+            let r_hi = vmlal_s16(c_hi, e_hi, v_rv);
+
+            let g_lo = vmlal_s16(vmlal_s16(c_lo, d_lo, v_gu), e_lo, v_gv);
+            let g_hi = vmlal_s16(vmlal_s16(c_hi, d_hi, v_gu), e_hi, v_gv);
+
+            let b_lo = vmlal_s16(c_lo, d_lo, v_bu);
+            let b_hi = vmlal_s16(c_hi, d_hi, v_bu);
+
+            let r8 = shift_pack_u8(r_lo, r_hi);
+            let g8 = shift_pack_u8(g_lo, g_hi);
+            let b8 = shift_pack_u8(b_lo, b_hi);
+
+            let out = if is_rgba {
+                uint8x8x4_t(r8, g8, b8, v_alpha)
+            } else {
+                uint8x8x4_t(b8, g8, r8, v_alpha)
+            };
+            vst4_u8(dst_base.add(x * 4), out);
+            x += 8;
+        }
+    }
+
+    x
+}
+
 /// Tight row stride in bytes, measured on the Y plane for planar formats.
 #[must_use]
 pub fn default_stride(format: PixelFormat, width: u32) -> Option<usize> {
@@ -257,7 +367,24 @@ pub unsafe fn convert_video_raw(desc: &UmeshuVideoConvertDesc) -> MediaStatus {
                 let uv_row = &uv_plane[(row / 2) * uv_stride..(row / 2) * uv_stride + uv_w_bytes];
                 let dst_row =
                     &mut dst[dst_row_idx * dst_stride..dst_row_idx * dst_stride + width * bpp];
-                for x in 0..width {
+                #[allow(unused_mut)]
+                let mut start_x = 0usize;
+                #[cfg(target_arch = "aarch64")]
+                if matches!(dst_fmt, PixelFormat::Bgra | PixelFormat::Bgrx | PixelFormat::Rgba) {
+                    // SAFETY: `y_row`, `uv_row`, and `dst_row` cover `width` pixels with 4 bpp.
+                    start_x = unsafe {
+                        convert_yuv420_row_to_rgba32_neon(
+                            y_row,
+                            uv_row.as_ptr(),
+                            core::ptr::null(),
+                            true,
+                            dst_row,
+                            dst_fmt,
+                            matrix,
+                        )
+                    };
+                }
+                for x in start_x..width {
                     let uv_idx = (x / 2) * 2;
                     let (r, g, b) =
                         yuv_to_rgb(y_row[x], uv_row[uv_idx], uv_row[uv_idx + 1], matrix);
@@ -319,7 +446,24 @@ pub unsafe fn convert_video_raw(desc: &UmeshuVideoConvertDesc) -> MediaStatus {
                 let v_row = &v_plane[(row / 2) * uv_stride..(row / 2) * uv_stride + uv_w];
                 let dst_row =
                     &mut dst[dst_row_idx * dst_stride..dst_row_idx * dst_stride + width * bpp];
-                for x in 0..width {
+                #[allow(unused_mut)]
+                let mut start_x = 0usize;
+                #[cfg(target_arch = "aarch64")]
+                if matches!(dst_fmt, PixelFormat::Bgra | PixelFormat::Bgrx | PixelFormat::Rgba) {
+                    // SAFETY: `y_row`, `u_row`, `v_row`, and `dst_row` cover `width` pixels with 4 bpp.
+                    start_x = unsafe {
+                        convert_yuv420_row_to_rgba32_neon(
+                            y_row,
+                            u_row.as_ptr(),
+                            v_row.as_ptr(),
+                            false,
+                            dst_row,
+                            dst_fmt,
+                            matrix,
+                        )
+                    };
+                }
+                for x in start_x..width {
                     let cx = x / 2;
                     let (r, g, b) = yuv_to_rgb(y_row[x], u_row[cx], v_row[cx], matrix);
                     write_rgb(&mut dst_row[x * bpp..(x + 1) * bpp], dst_fmt, r, g, b, 0xff);

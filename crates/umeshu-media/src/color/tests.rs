@@ -147,3 +147,79 @@ fn rejects_short_legacy_rgb_stride_and_capacity() {
         }
     }
 }
+
+#[test]
+fn wide_yuv420_rows_match_scalar_reference_for_rgba32_outputs() {
+    for width in [16usize, 17, 24] {
+        let height = 2usize;
+        let uv_w = width.div_ceil(2);
+        let mut y_plane = vec![0u8; width * height];
+        let mut u_plane = vec![0u8; uv_w];
+        let mut v_plane = vec![0u8; uv_w];
+        let mut nv12_uv = vec![0u8; uv_w * 2];
+
+        for (i, y) in y_plane.iter_mut().enumerate() {
+            *y = ((i * 37 + 13) % 256) as u8;
+        }
+        for cx in 0..uv_w {
+            let u = ((cx * 53 + 29) % 256) as u8;
+            let v = ((cx * 71 + 211) % 256) as u8;
+            u_plane[cx] = u;
+            v_plane[cx] = v;
+            nv12_uv[cx * 2] = u;
+            nv12_uv[cx * 2 + 1] = v;
+        }
+
+        let mut nv12 = y_plane.clone();
+        nv12.extend_from_slice(&nv12_uv);
+        let mut i420 = y_plane.clone();
+        i420.extend_from_slice(&u_plane);
+        i420.extend_from_slice(&v_plane);
+
+        for matrix in [
+            ColorMatrix::Bt601Limited,
+            ColorMatrix::Bt709Limited,
+            ColorMatrix::Bt601Full,
+        ] {
+            for dst_fmt in [F::Bgra, F::Bgrx, F::Rgba] {
+                let mut expected = vec![0u8; width * height * 4];
+                for row in 0..height {
+                    for x in 0..width {
+                        let cx = x / 2;
+                        let (r, g, b) = yuv_to_rgb(
+                            y_plane[row * width + x],
+                            u_plane[cx],
+                            v_plane[cx],
+                            matrix,
+                        );
+                        let off = (row * width + x) * 4;
+                        expected[off..off + 4].copy_from_slice(&match dst_fmt {
+                            F::Rgba => [r, g, b, 0xff],
+                            _ => [b, g, r, 0xff],
+                        });
+                    }
+                }
+
+                for (src_fmt, src_buf) in [(F::Nv12, &nv12), (F::I420, &i420)] {
+                    let mut actual = vec![0u8; width * height * 4];
+                    let desc = UmeshuVideoConvertDesc {
+                        abi_version: UMESHU_MEDIA_ABI_VERSION,
+                        src_format: src_fmt as u32,
+                        dst_format: dst_fmt as u32,
+                        color_matrix: matrix as u32,
+                        width: width as u32,
+                        height: height as i32,
+                        src_y: src_buf.as_ptr() as u64,
+                        dst: actual.as_mut_ptr() as u64,
+                        dst_size: actual.len() as u32,
+                        ..Default::default()
+                    };
+                    // SAFETY: Source and destination buffers match declared dimensions.
+                    let rc = unsafe { umeshu_media_convert_video(&desc) };
+                    assert_eq!(rc, MediaStatus::Ok.as_i32());
+                    assert_eq!(actual, expected, "width={width} {src_fmt:?}->{dst_fmt:?} {matrix:?}");
+                }
+            }
+        }
+    }
+}
