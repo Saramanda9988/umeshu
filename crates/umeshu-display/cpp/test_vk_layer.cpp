@@ -6,6 +6,7 @@
 #include <vulkan/vulkan.h>
 #include <vulkan/vk_layer.h>
 #include "all_display_shaders_spv.h"
+#include "umeshu_vk_display_core.hpp"
 
 #include <algorithm>
 #include <array>
@@ -51,6 +52,14 @@ std::map<VkPipeline, std::string> pipelines;
 std::map<VkDescriptorSet, std::array<VkImageView, 2>> inputs;
 VkSwapchainCreateInfoKHR last{};
 VkDescriptorSet bound_set{};
+std::map<VkDescriptorSet, std::vector<VkDescriptorImageInfo>> descriptor_images;
+std::map<VkDescriptorSet, std::array<VkBuffer, 5>> descriptor_buffers;
+std::map<VkBuffer, uint32_t> indirect_counts;
+std::array<uint32_t, 6> push_words{};
+std::vector<uint32_t> indirect_groups;
+VkCommandBuffer expected_cmd{};
+bool indirect_visible = false, diff_visible = false, expanded_visible = false;
+uint32_t bilinear_dispatches = 0;
 std::string pipeline;
 std::vector<std::string> dispatches;
 std::vector<VkExtent3D> copies;
@@ -200,6 +209,12 @@ VkResult AllocateDescriptorSets(VkDevice, const VkDescriptorSetAllocateInfo *ci,
     return VK_SUCCESS;
 }
 void UpdateDescriptorSets(VkDevice, uint32_t n, const VkWriteDescriptorSet *w, uint32_t, const VkCopyDescriptorSet *) {
+    auto &image_infos = descriptor_images[w[0].dstSet];
+    image_infos.clear();
+    for (uint32_t i = 0; i < n; ++i) {
+        if (w[i].pImageInfo) image_infos.push_back(*w[i].pImageInfo);
+        if (w[i].pBufferInfo) descriptor_buffers[w[i].dstSet][i] = w[i].pBufferInfo->buffer;
+    }
     if (n == 3 && w[2].pBufferInfo) diff_buffers[w[2].dstSet] = w[2].pBufferInfo->buffer;
     for (uint32_t i = 0; i < n; ++i)
         if (w[i].pImageInfo && i < 2) inputs[w[i].dstSet][i] = w[i].pImageInfo->imageView;
@@ -214,11 +229,35 @@ VkResult EndCommandBuffer(VkCommandBuffer) { return VK_SUCCESS; }
 void CmdBindPipeline(VkCommandBuffer, VkPipelineBindPoint, VkPipeline p) { pipeline = pipelines.at(p); }
 void CmdBindDescriptorSets(VkCommandBuffer, VkPipelineBindPoint, VkPipelineLayout, uint32_t, uint32_t,
                            const VkDescriptorSet *set, uint32_t, const uint32_t *) { bound_set = *set; }
-void CmdPushConstants(VkCommandBuffer, VkPipelineLayout, VkShaderStageFlags, uint32_t, uint32_t, const void *) {}
-void CmdPipelineBarrier(VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags, VkDependencyFlags,
-                        uint32_t, const VkMemoryBarrier *, uint32_t, const VkBufferMemoryBarrier *,
+void CmdPushConstants(VkCommandBuffer, VkPipelineLayout, VkShaderStageFlags, uint32_t, uint32_t size, const void *p) {
+    assert(size <= sizeof(push_words));
+    std::memcpy(push_words.data(), p, size);
+}
+void CmdFillBuffer(VkCommandBuffer cmd, VkBuffer b, VkDeviceSize offset, VkDeviceSize size, uint32_t value) {
+    if (expected_cmd) assert(cmd == expected_cmd);
+    auto &words = mapped.at(bindings.at(b));
+    assert((offset + size) / 4 <= words.size() && offset % 4 == 0 && size % 4 == 0);
+    std::fill_n(words.begin() + offset / 4, size / 4, value);
+}
+void CmdPipelineBarrier(VkCommandBuffer cmd, VkPipelineStageFlags src, VkPipelineStageFlags dst, VkDependencyFlags,
+                        uint32_t count, const VkMemoryBarrier *memory, uint32_t, const VkBufferMemoryBarrier *,
                         uint32_t n, const VkImageMemoryBarrier *b) {
+    if (expected_cmd) {
+        assert(cmd == expected_cmd && src != VK_PIPELINE_STAGE_ALL_COMMANDS_BIT && dst != VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    }
+    if (count && src == VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT && (dst & VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) &&
+        (memory->srcAccessMask & VK_ACCESS_SHADER_WRITE_BIT) && (memory->dstAccessMask & VK_ACCESS_SHADER_READ_BIT)) {
+        if (pipeline == "tile_diff" && (memory->dstAccessMask & VK_ACCESS_SHADER_WRITE_BIT)) diff_visible = true;
+        if (pipeline == "tile_expand") expanded_visible = true;
+    }
+    if (count && (dst & VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT) && (memory->dstAccessMask & VK_ACCESS_INDIRECT_COMMAND_READ_BIT))
+        indirect_visible = true;
     for (uint32_t i = 0; i < n; ++i) {
+        if (b[i].newLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            assert(dst == VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT && b[i].dstAccessMask == VK_ACCESS_SHADER_READ_BIT);
+            if (b[i].oldLayout == VK_IMAGE_LAYOUT_GENERAL)
+                assert(src == VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT && (b[i].srcAccessMask & VK_ACCESS_SHADER_WRITE_BIT));
+        }
         assert(layouts[b[i].image] == b[i].oldLayout);
         layouts[b[i].image] = b[i].newLayout;
     }
@@ -234,27 +273,65 @@ void CmdBlitImage(VkCommandBuffer, VkImage a, VkImageLayout al, VkImage b, VkIma
     assert(n == 1 && layouts[a] == al && layouts[b] == bl);
     pixels[b] = pixels[a];
 }
-void CmdDispatch(VkCommandBuffer, uint32_t x, uint32_t y, uint32_t z) {
+void check_descriptors(VkCommandBuffer cmd) {
+    if (expected_cmd) assert(cmd == expected_cmd);
+    const auto &descriptors = descriptor_images.at(bound_set);
+    for (size_t i = 0; i < descriptors.size(); ++i) {
+        const auto &im = descriptors[i];
+        bool sampled = im.sampler && !(pipeline == "tile_diff" && i == 0);
+        assert(im.imageLayout == (sampled ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL));
+        assert(layouts.at(views.at(im.imageView)) == im.imageLayout);
+    }
+    if (pipeline == "fsr1_easu" && (push_words[4] & 2)) ++bilinear_dispatches;
+}
+void CmdDispatch(VkCommandBuffer cmd, uint32_t x, uint32_t y, uint32_t z) {
     assert(x && y && z);
+    check_descriptors(cmd);
     dispatches.push_back(pipeline);
     if (pipeline == "tile_diff") {
-        assert(x == 8 && y == 6);
+        diff_visible = false;
+        assert(x == push_words[2] && y == push_words[3]);
         auto &words = mapped.at(bindings.at(diff_buffers.at(bound_set)));
         assert(!words[0] && words[1] == UINT32_MAX && !words[8]);
         auto &v = inputs.at(bound_set);
         auto a = views.at(v[0]), b = views.at(v[1]);
-        assert(layouts[a] == VK_IMAGE_LAYOUT_GENERAL && layouts[b] == VK_IMAGE_LAYOUT_GENERAL);
+        assert(layouts[a] == VK_IMAGE_LAYOUT_GENERAL && layouts[b] == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         if (pixels[a] != pixels[b]) {
             words[0] = 1;
             words[1] = words[2] = words[3] = words[4] = 2;
-            words[8] = 1u << (2 * x + 2);
+            words[8 + (2 * x + 2) / 32] = 1u << ((2 * x + 2) % 32);
         }
+    } else if (pipeline == "tile_expand") {
+        if (expected_cmd && !push_words[3]) assert(diff_visible);
+        expanded_visible = false;
+        auto &words = mapped.at(bindings.at(descriptor_buffers.at(bound_set)[0]));
+        const auto cols = push_words[0], rows = push_words[1], radius = push_words[2];
+        assert(words[5] == 0);
+        for (uint32_t ty = 0; ty < rows; ++ty) for (uint32_t tx = 0; tx < cols; ++tx) {
+            bool active = push_words[3] != 0;
+            for (auto j = ty - std::min(ty, radius); !active && j <= std::min(rows-1, ty+radius); ++j)
+                for (auto i = tx - std::min(tx, radius); !active && i <= std::min(cols-1, tx+radius); ++i) {
+                    const auto bit = j * cols + i;
+                    active = (words[8 + bit / 32] >> (bit % 32)) & 1;
+                }
+            words[5] += active;
+        }
+    } else if (pipeline == "tile_finalize_indirect") {
+        assert(expanded_visible);
+        auto &buffers = descriptor_buffers.at(bound_set);
+        indirect_counts[buffers[1]] = mapped.at(bindings.at(buffers[0]))[5];
+        indirect_visible = false;
     }
 }
-void CmdDispatchIndirect(VkCommandBuffer, VkBuffer, VkDeviceSize) { dispatches.push_back(pipeline + "*"); }
+void CmdDispatchIndirect(VkCommandBuffer cmd, VkBuffer b, VkDeviceSize offset) {
+    check_descriptors(cmd);
+    assert(indirect_visible && offset == 0);
+    indirect_groups.push_back(indirect_counts.at(b));
+    dispatches.push_back(pipeline + "*");
+}
 
 VkResult QueueSubmit(VkQueue q, uint32_t n, const VkSubmitInfo *s, VkFence f) {
-    assert(q == queue);
+    assert(!expected_cmd && q == queue);
     for (uint32_t i = 0; i < n; ++i) {
         if (!s[i].commandBufferCount) ++empty_submits;
         for (uint32_t j = 0; j < s[i].waitSemaphoreCount; ++j) {
@@ -267,7 +344,7 @@ VkResult QueueSubmit(VkQueue q, uint32_t n, const VkSubmitInfo *s, VkFence f) {
     return VK_SUCCESS;
 }
 VkResult WaitForFences(VkDevice, uint32_t n, const VkFence *f, VkBool32, uint64_t) {
-    assert(n == 1 && signals.count(*f));
+    assert(!expected_cmd && n == 1 && signals.count(*f));
     return VK_SUCCESS;
 }
 VkResult ResetFences(VkDevice, uint32_t n, const VkFence *f) {
@@ -352,7 +429,7 @@ PFN_vkVoidFunction gdpa(VkDevice, const char *entry) {
     PROC(UpdateDescriptorSets); PROC(CreateDescriptorSetLayout); PROC(DestroyDescriptorSetLayout);
     PROC(CreatePipelineLayout); PROC(DestroyPipelineLayout); PROC(CreateShaderModule); PROC(DestroyShaderModule);
     PROC(CreateComputePipelines); PROC(DestroyPipeline); PROC(CmdPipelineBarrier); PROC(CmdCopyImage);
-    PROC(CmdBlitImage); PROC(CmdBindPipeline); PROC(CmdBindDescriptorSets); PROC(CmdPushConstants);
+    PROC(CmdFillBuffer); PROC(CmdBlitImage); PROC(CmdBindPipeline); PROC(CmdBindDescriptorSets); PROC(CmdPushConstants);
     PROC(CmdDispatch); PROC(CmdDispatchIndirect);
     return nullptr;
 }
@@ -517,10 +594,88 @@ struct Swap {
 void expect(std::initializer_list<std::string> calls) {
     assert(dispatches == std::vector<std::string>(calls));
 }
+void single_pass(uint32_t mode) {
+    umeshu_display::VkDisplayCore core;
+    VkPhysicalDeviceMemoryProperties memory{};
+    VkPhysicalDeviceProperties props{};
+    GetPhysicalDeviceMemoryProperties(gpu, &memory);
+    GetPhysicalDeviceProperties(gpu, &props);
+    assert(core.init(device, gdpa, memory, props.limits, 2));
+    core.set_upscaler_mode(mode);
+    assert(core.configure(1280, 48));
+    auto input = make<VkImage>(), output = make<VkImage>();
+    auto view = make<VkImageView>();
+    views[view] = input;
+    layouts[input] = VK_IMAGE_LAYOUT_GENERAL;
+    auto layout = layouts[output] = VK_IMAGE_LAYOUT_UNDEFINED;
+    expected_cmd = make<VkCommandBuffer>();
+    auto record = [&] {
+        dispatches.clear();
+        indirect_groups.clear();
+        assert(core.recordDiffAndUpscaleSinglePass(expected_cmd, input, view, output, {}, layout));
+        assert(copies.back().width == 2560 && layouts[output] == layout);
+    };
+    pixels[input] = 1;
+    record();
+    assert(dispatches.size() == 2 && indirect_groups.empty());
+    for (int color : {1, 2}) {
+        pixels[input] = color;
+        record();
+        if (mode == UMESHU_DISPLAY_UPSCALER_FSR1)
+            expect({"tile_diff", "tile_expand", "tile_finalize_indirect", "fsr1_easu*", "fsr1_rcas*"});
+        else
+            expect({"tile_diff", "tile_expand", "tile_finalize_indirect", "anime4k_fast_luma*", "anime4k_fast_upscale*"});
+        assert(indirect_groups == std::vector<uint32_t>(2, color == 1 ? 0 : 9));
+    }
+    core.set_video_hint(true);
+    auto before = bilinear_dispatches;
+    record();
+    expect({"fsr1_easu"});
+    assert(bilinear_dispatches == before + 1);
+    core.set_video_hint(false);
+    record();
+    assert(dispatches.size() == 2 && indirect_groups.empty());
+    // CPU slot histories must restart after a GPU-only frame.
+    core.reset_diff_state();
+    core.record_tile_diff(expected_cmd, view);
+    assert(core.plan_from_diff(true).action == UMESHU_DISPLAY_ACTION_FULL_FRAME);
+    // Exercise measured CPU planning and real filter selection together.
+    const umeshu_display_rect whole{0, 0, 1280, 48}, empty{};
+    auto cpu_frame = [&](const umeshu_display_rect &dirty) {
+        dispatches.clear();
+        auto p = core.plan_from_dirty_rects(&dirty, 1);
+        if (p.action != UMESHU_DISPLAY_ACTION_SKIP) {
+            umeshu_display_rect border{};
+            core.record_update_prev_input(expected_cmd, input, VK_IMAGE_LAYOUT_GENERAL, p.input_damage);
+            core.record_render_to_output(expected_cmd, input, VK_IMAGE_LAYOUT_GENERAL, output, {}, layout,
+                                         p, border, false);
+        }
+        return p.action;
+    };
+    for (int i = 0; i < 2; ++i) {
+        assert(cpu_frame(whole) == UMESHU_DISPLAY_ACTION_FULL_FRAME);
+        assert(dispatches.size() == 2);
+    }
+    assert(cpu_frame(whole) == UMESHU_DISPLAY_ACTION_FULL_FRAME);
+    expect({"fsr1_easu"});
+    assert(bilinear_dispatches == before + 2);
+    for (int i = 0; i < 5; ++i) assert(cpu_frame(empty) == UMESHU_DISPLAY_ACTION_SKIP);
+    assert(cpu_frame(empty) == UMESHU_DISPLAY_ACTION_FULL_FRAME);
+    assert(dispatches.size() == 2 && bilinear_dispatches == before + 2);
+    assert(core.plan_output_rects(false, nullptr, 0) == 1);
+    drop(expected_cmd);
+    expected_cmd = {};
+    drop(view);
+    drop(input);
+    drop(output);
+}
 } // namespace
 
 int main() {
     start();
+    single_pass(UMESHU_DISPLAY_UPSCALER_FSR1);
+    single_pass(UMESHU_DISPLAY_UPSCALER_ANIME4K_FAST);
+    std::puts("PASS single command buffer, sampled layouts, zero and sparse indirect dispatch, video hint");
     unsetenv("UMESHU_DISPLAY_CONFIG_FILE");
     unsetenv("UMESHU_DISPLAY_DEDUP");
     unsetenv("UMESHU_DISPLAY_DAMAGE_OVERLAY");
@@ -544,7 +699,7 @@ int main() {
         assert(waited_id == 3);
 #endif
         for (int color = 21; color < 26; ++color) OK(s.frame(color));
-        assert(copies.back().width == 24 && copies.back().height == 24);
+        assert(copies.back().width == 48 && copies.back().height == 48);
     }
     std::puts("PASS virtual 1x images, 2x FSR1, full -> skip -> incremental, out-of-order WSI");
     setenv("UMESHU_DISPLAY_UPSCALER", "anime4k_fast", 1);
@@ -714,23 +869,25 @@ constexpr VkResult VK_ERROR_SURFACE_LOST_KHR = -6, VK_ERROR_OUT_OF_DATE_KHR = -5
 enum : uint32_t {
     VK_FALSE = 0, VK_TRUE = 1, VK_LAYER_LINK_INFO = 0, VK_LOADER_DATA_CALLBACK,
     VK_IMAGE_LAYOUT_UNDEFINED = 0, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
     VK_IMAGE_USAGE_TRANSFER_DST_BIT = 1, VK_IMAGE_USAGE_TRANSFER_SRC_BIT = 2,
     VK_IMAGE_USAGE_STORAGE_BIT = 4, VK_IMAGE_USAGE_SAMPLED_BIT = 8, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT = 16,
     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT = 1, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT = 2,
     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT = 4, VK_QUEUE_GRAPHICS_BIT = 1, VK_QUEUE_COMPUTE_BIT = 2,
     VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR = 1, VK_SWAPCHAIN_CREATE_PROTECTED_BIT_KHR = 2,
     LAYER_NEGOTIATE_INTERFACE_STRUCT, VK_API_VERSION_1_1 = 0x401000,
-    VK_ACCESS_HOST_READ_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT, VK_ACCESS_MEMORY_READ_BIT,
-    VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-    VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+    VK_ACCESS_HOST_READ_BIT = 1, VK_ACCESS_INDIRECT_COMMAND_READ_BIT = 2, VK_ACCESS_MEMORY_READ_BIT = 4,
+    VK_ACCESS_MEMORY_WRITE_BIT = 8, VK_ACCESS_SHADER_READ_BIT = 16, VK_ACCESS_SHADER_WRITE_BIT = 32,
+    VK_ACCESS_TRANSFER_READ_BIT = 64, VK_ACCESS_TRANSFER_WRITE_BIT = 128, VK_BUFFER_USAGE_TRANSFER_DST_BIT = 4,
+    VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT = 8,
     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_COMMAND_BUFFER_LEVEL_PRIMARY, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
     VK_FILTER_NEAREST, VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT,
     VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
     VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, VK_PIPELINE_BIND_POINT_COMPUTE,
-    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
-    VK_PIPELINE_STAGE_HOST_BIT, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLE_COUNT_1_BIT,
+    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT = 1, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT = 2, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT = 4,
+    VK_PIPELINE_STAGE_HOST_BIT = 8, VK_PIPELINE_STAGE_TRANSFER_BIT = 16,
+    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT = 32, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT = 64, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLE_COUNT_1_BIT,
     VK_SHADER_STAGE_COMPUTE_BIT, VK_SHARING_MODE_CONCURRENT,
     VK_STRUCTURE_TYPE_ACQUIRE_NEXT_IMAGE_INFO_KHR, VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
     VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -846,6 +1003,7 @@ FN(void, CmdBindPipeline, VkCommandBuffer, VkPipelineBindPoint, VkPipeline);
 FN(void, CmdBlitImage, VkCommandBuffer, VkImage, VkImageLayout, VkImage, VkImageLayout, uint32_t, const VkImageBlit*, VkFilter);
 FN(void, CmdCopyImage, VkCommandBuffer, VkImage, VkImageLayout, VkImage, VkImageLayout, uint32_t, const VkImageCopy*);
 FN(void, CmdDispatch, VkCommandBuffer, uint32_t, uint32_t, uint32_t);
+FN(void, CmdFillBuffer, VkCommandBuffer, VkBuffer, VkDeviceSize, VkDeviceSize, uint32_t);
 FN(void, CmdDispatchIndirect, VkCommandBuffer, VkBuffer, VkDeviceSize);
 FN(void, CmdPipelineBarrier, VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags, VkDependencyFlags, uint32_t, const VkMemoryBarrier*, uint32_t, const VkBufferMemoryBarrier*, uint32_t, const VkImageMemoryBarrier*);
 FN(void, CmdPushConstants, VkCommandBuffer, VkPipelineLayout, VkShaderStageFlags, uint32_t, uint32_t, const void*);

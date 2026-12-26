@@ -1,9 +1,14 @@
 //! 将 GPU 分块差分结果转换为超分辨率计算范围与各输出槽位的拷贝范围。
 
+use crate::bypass::UpscalerBypassController;
+pub use crate::regions::MAX_DAMAGE_RECTS;
+use crate::regions::Regions;
 use umeshu_profile::UpscalerMode;
 
 /// 正方形分块的边长，单位为输入像素。
 pub const TILE_SIZE: u32 = 8;
+/// Effective filter ID for the bilinear HD video pass.
+pub const UPSCALER_BILINEAR: u32 = 3;
 /// 输出缓冲池的最少槽位数。
 pub const MIN_OUTPUT_SLOTS: usize = 2;
 /// 输出缓冲池的最多槽位数。
@@ -43,7 +48,7 @@ impl PixelRect {
         }
     }
 
-    fn from_edges(x: u32, y: u32, right: u32, bottom: u32) -> Self {
+    pub(crate) fn from_edges(x: u32, y: u32, right: u32, bottom: u32) -> Self {
         if x >= right || y >= bottom {
             return Self::default();
         }
@@ -55,11 +60,11 @@ impl PixelRect {
         }
     }
 
-    fn right(self) -> u32 {
+    pub(crate) fn right(self) -> u32 {
         self.x.saturating_add(self.width)
     }
 
-    fn bottom(self) -> u32 {
+    pub(crate) fn bottom(self) -> u32 {
         self.y.saturating_add(self.height)
     }
 
@@ -226,6 +231,28 @@ pub struct FrameDecision {
     pub output_damage_rect: PixelRect,
 }
 
+/// Bitmap-based plan with exact tile coverage and bounded output regions.
+#[derive(Debug, Clone, Copy)]
+pub struct FramePlan {
+    /// Legacy decision, including bounding boxes.
+    pub decision: FrameDecision,
+    /// Number of tiles after expansion, before rectangle coalescing or forced refresh.
+    pub active_tiles: u32,
+    damage: Regions,
+    copies: Regions,
+}
+
+impl FramePlan {
+    /// Changed regions for the compositor.
+    pub fn output_damage_rects(&self) -> &[PixelRect] {
+        self.damage.as_slice()
+    }
+    /// Regions to copy from the retained canvas to the selected output slot.
+    pub fn output_copy_rects(&self) -> &[PixelRect] {
+        self.copies.as_slice()
+    }
+}
+
 /// 跟踪器生命周期内的帧统计。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(C)]
@@ -244,13 +271,13 @@ pub struct DamageStats {
 
 #[derive(Debug, Clone, Copy, Default)]
 struct OutputSlot {
-    debt: Option<PixelRect>,
+    debt: Regions,
     full_dirty: bool,
 }
 
 impl OutputSlot {
     const INVALID: Self = Self {
-        debt: None,
+        debt: Regions::EMPTY,
         full_dirty: true,
     };
 }
@@ -264,7 +291,11 @@ pub struct OutputPoolDamageTracker {
     retained_valid: bool,
     slots: Vec<OutputSlot>,
     next_slot: usize,
-    pending_dropped_damage: Option<PixelRect>,
+    pending_dropped_damage: Regions,
+    pending_full: bool,
+    bypass: UpscalerBypassController,
+    damage: Regions,
+    copies: Regions,
     stats: DamageStats,
 }
 
@@ -279,7 +310,11 @@ impl OutputPoolDamageTracker {
             retained_valid: false,
             slots: vec![OutputSlot::INVALID; slot_count.clamp(MIN_OUTPUT_SLOTS, MAX_OUTPUT_SLOTS)],
             next_slot: 0,
-            pending_dropped_damage: None,
+            pending_dropped_damage: Regions::default(),
+            pending_full: false,
+            bypass: UpscalerBypassController::default(),
+            damage: Regions::default(),
+            copies: Regions::default(),
             stats: DamageStats::default(),
         }
     }
@@ -299,6 +334,7 @@ impl OutputPoolDamageTracker {
         if self.grid != grid || self.upscaler != upscaler {
             self.grid = grid;
             self.upscaler = upscaler;
+            self.bypass.reset(self.bypass_eligible());
             self.invalidate_all();
         }
         self.dedup_enabled = dedup_enabled;
@@ -309,6 +345,7 @@ impl OutputPoolDamageTracker {
     pub fn set_upscaler(&mut self, mode: UpscalerMode) {
         if self.upscaler != mode {
             self.upscaler = mode;
+            self.bypass.reset(self.bypass_eligible());
             self.invalidate_all();
         }
     }
@@ -320,9 +357,13 @@ impl OutputPoolDamageTracker {
 
     /// 使保留画布和所有输出槽位失效，适用于表面重建或视口变化。
     pub fn invalidate_all(&mut self) {
+        self.bypass.break_streak();
         self.retained_valid = false;
         self.slots.fill(OutputSlot::INVALID);
-        self.pending_dropped_damage = None;
+        self.pending_dropped_damage = Regions::default();
+        self.pending_full = false;
+        self.damage = Regions::default();
+        self.copies = Regions::default();
     }
 
     /// 当前输出像素尺寸。
@@ -354,8 +395,12 @@ impl OutputPoolDamageTracker {
             let rect = self
                 .grid
                 .damage(dirty_tiles, min_tx, min_ty, max_tx, max_ty);
-            self.pending_dropped_damage =
-                Some(self.pending_dropped_damage.unwrap_or_default().union(rect));
+            self.pending_dropped_damage.include(rect);
+            self.pending_full |= dirty_tiles >= self.grid.total_tiles()
+                || self
+                    .grid
+                    .tile_bbox_to_pixel_rect(min_tx, min_ty, max_tx, max_ty)
+                    .is_empty();
         }
     }
 
@@ -370,18 +415,142 @@ impl OutputPoolDamageTracker {
         max_tx: u32,
         max_ty: u32,
     ) -> FrameDecision {
+        let input = self
+            .grid
+            .damage(dirty_tiles, min_tx, min_ty, max_tx, max_ty);
+        let invalid_bounds = dirty_tiles > 0
+            && self
+                .grid
+                .tile_bbox_to_pixel_rect(min_tx, min_ty, max_tx, max_ty)
+                .is_empty();
+        self.observe(dirty_tiles);
+        let expanded =
+            Regions::one(input.expand(self.radius_px(), self.grid.width, self.grid.height));
+        // A filled tile rectangle is the only shape recoverable from this
+        // legacy summary. For sparse summaries use the measured lower bound.
+        let tile_area = |r: PixelRect| {
+            u64::from(r.width.div_ceil(TILE_SIZE)) * u64::from(r.height.div_ceil(TILE_SIZE))
+        };
+        let active = if tile_area(input) == u64::from(dirty_tiles) {
+            let r = input.expand(
+                self.radius_px().div_ceil(TILE_SIZE) * TILE_SIZE,
+                self.grid.width,
+                self.grid.height,
+            );
+            tile_area(r).min(u64::from(u32::MAX)) as u32
+        } else {
+            dirty_tiles
+        };
+        self.finish_frame(dirty_tiles, active, input, expanded, invalid_bounds)
+    }
+
+    fn bypass_eligible(&self) -> bool {
+        self.upscaler != UpscalerMode::Off && (self.grid.width >= 1280 || self.grid.height >= 720)
+    }
+
+    /// Effective filter for this frame (3 denotes bilinear).
+    pub fn effective_upscaler(&self) -> u32 {
+        if self.bypass.active {
+            UPSCALER_BILINEAR
+        } else {
+            self.upscaler.to_raw()
+        }
+    }
+
+    /// Mark the start or end of video playback. Transitions invalidate every slot.
+    pub fn set_video_hint(&mut self, enabled: bool) {
+        let old = self.bypass.active;
+        self.bypass.hint(enabled, self.bypass_eligible());
+        if self.bypass.active != old {
+            self.invalidate_all();
+        }
+    }
+
+    fn radius_px(&self) -> u32 {
+        if self.bypass.active {
+            1
+        } else {
+            self.upscaler.receptive_field_px()
+        }
+    }
+
+    fn observe(&mut self, dirty: u32) {
+        if self
+            .bypass
+            .observe(self.bypass_eligible(), dirty, self.grid.total_tiles())
+        {
+            self.invalidate_all();
+        }
+    }
+
+    /// Plan a full refresh when no comparison was made. Unknown coverage
+    /// interrupts the video detector's streak without counting as a video frame.
+    pub fn plan_full_refresh(&mut self) -> FrameDecision {
+        self.bypass.break_streak();
+        let total = self.grid.total_tiles();
+        let full = PixelRect::full(self.grid.width, self.grid.height);
+        self.finish_frame(total, total, full, Regions::one(full), true)
+    }
+
+    /// Plan from raw row-major tile bits, least significant bit first.
+    /// Invalid lengths and unrepresentable grids leave the tracker untouched.
+    pub fn plan_bitmap(&mut self, bits: &[u32]) -> Option<FramePlan> {
+        let total = self.grid.cols.checked_mul(self.grid.rows)?;
+        if total == 0 || bits.len() != self.grid.bitmap_words() as usize {
+            return None;
+        }
+        // Both the configured heavy filters and bilinear cover one neighbouring tile.
+        let damage = self
+            .grid
+            .bitmap_damage(bits, self.radius_px().div_ceil(TILE_SIZE));
+        self.observe(damage.dirty);
+        let decision = self.finish_frame(
+            damage.dirty,
+            damage.active,
+            damage.input,
+            damage.expanded,
+            false,
+        );
+        Some(FramePlan {
+            decision,
+            active_tiles: damage.active,
+            damage: self.damage,
+            copies: self.copies,
+        })
+    }
+
+    /// Output-space rectangles for the most recently planned presentation.
+    pub fn output_damage_rects(&self) -> &[PixelRect] {
+        self.damage.as_slice()
+    }
+
+    /// Output-space rectangles to copy into the selected slot, including its debt.
+    pub fn output_copy_rects(&self) -> &[PixelRect] {
+        self.copies.as_slice()
+    }
+
+    fn finish_frame(
+        &mut self,
+        dirty_tiles: u32,
+        active_tiles: u32,
+        input: PixelRect,
+        mut expanded: Regions,
+        invalid_bounds: bool,
+    ) -> FrameDecision {
+        self.damage = Regions::default();
+        self.copies = Regions::default();
         let total_tiles = self.grid.total_tiles();
         self.stats.last_dirty_tiles = dirty_tiles;
         self.stats.last_total_tiles = total_tiles;
         let mut decision = FrameDecision {
             output_slot: self.next_slot as u32,
             scale_factor: self.upscaler.scale_factor(),
-            expand_radius_tiles: self.upscaler.expand_radius_tiles(),
+            expand_radius_tiles: self.radius_px().div_ceil(TILE_SIZE),
             dirty_tiles,
             total_tiles,
             ..Default::default()
         };
-        let unchanged = dirty_tiles == 0 && self.pending_dropped_damage.is_none();
+        let unchanged = dirty_tiles == 0 && self.pending_dropped_damage.as_slice().is_empty();
         if self.retained_valid && unchanged && self.dedup_enabled {
             self.stats.deduplicated_frames += 1;
             return decision;
@@ -392,7 +561,8 @@ impl OutputPoolDamageTracker {
         let full_input = PixelRect::full(self.grid.width, self.grid.height);
         let (out_w, out_h) = self.output_size();
         let full_output = PixelRect::full(out_w, out_h);
-        let pending = self.pending_dropped_damage.take().unwrap_or_default();
+        let pending = std::mem::take(&mut self.pending_dropped_damage);
+        let force_full = std::mem::take(&mut self.pending_full) || invalid_bounds;
         if !self.retained_valid || (unchanged && self.upscaler == UpscalerMode::Off) {
             // 首帧的所有槽位均需完整拷贝。静止画面直通时仅需提交当前槽位。
             self.retained_valid = true;
@@ -403,21 +573,18 @@ impl OutputPoolDamageTracker {
             decision.expanded_input_damage = full_input;
             decision.output_copy_rect = full_output;
             decision.output_damage_rect = full_output;
+            self.damage = Regions::one(full_output);
+            self.copies = self.damage;
             return decision;
         }
 
-        decision.input_damage = self
-            .grid
-            .damage(dirty_tiles, min_tx, min_ty, max_tx, max_ty)
-            .union(pending);
-        decision.expanded_input_damage = decision.input_damage.expand(
-            self.upscaler.receptive_field_px(),
-            self.grid.width,
-            self.grid.height,
-        );
-        // 整帧派发仅改变计算方式，拷贝仍以实际变化范围为准。
-        if decision.expanded_input_damage == full_input
-            || u64::from(dirty_tiles) * 1000
+        decision.input_damage = input.union(pending.bounds());
+        for &r in pending.as_slice() {
+            expanded.include(r.expand(self.radius_px(), self.grid.width, self.grid.height));
+        }
+        decision.expanded_input_damage = expanded.bounds();
+        if force_full
+            || u64::from(active_tiles) * 1000
                 > u64::from(total_tiles) * u64::from(DEFAULT_FULL_FRAME_THRESHOLD_PERMILLE)
         {
             decision.action = DispatchAction::FullFrame;
@@ -426,24 +593,29 @@ impl OutputPoolDamageTracker {
             decision.action = DispatchAction::Incremental;
             self.stats.incremental_frames += 1;
         }
-        let frame_damage =
-            decision
-                .expanded_input_damage
-                .scale(decision.scale_factor, out_w, out_h);
-        if !unchanged {
-            for slot in &mut self.slots {
-                slot.debt = Some(slot.debt.unwrap_or_default().union(frame_damage));
+        for &r in expanded.as_slice() {
+            self.damage
+                .add(r.scale(decision.scale_factor, out_w, out_h));
+        }
+        for slot in self.slots.iter_mut().filter(|s| !s.full_dirty) {
+            for &r in self.damage.as_slice() {
+                slot.debt.include(r);
             }
         }
-
         let slot = std::mem::take(&mut self.slots[slot_idx]);
-        if slot.full_dirty {
-            decision.output_copy_rect = full_output;
-            decision.output_damage_rect = full_output;
+        self.copies = if slot.full_dirty {
+            Regions::one(full_output)
         } else {
-            decision.output_copy_rect = slot.debt.unwrap_or(frame_damage);
-            decision.output_damage_rect = frame_damage;
-        }
+            slot.debt
+        };
+        // Legacy clients use the full damage bound when initializing a slot.
+        // Region-aware clients can initialize it and present only the frame change.
+        decision.output_damage_rect = if slot.full_dirty {
+            full_output
+        } else {
+            self.damage.bounds()
+        };
+        decision.output_copy_rect = self.copies.bounds();
         decision
     }
 }
@@ -614,7 +786,7 @@ mod tests {
     }
 
     #[test]
-    fn full_dispatch_uses_strict_threshold_or_full_expanded_bounds() {
+    fn full_dispatch_uses_strict_tile_threshold() {
         let mut t = tracker(2, UpscalerMode::Off, true);
         let _ = t.plan_frame(0, 0, 0, 0, 0);
         assert_eq!(
@@ -626,14 +798,14 @@ mod tests {
         assert_eq!(above.output_damage_rect, PixelRect::full(80, 56));
         assert_eq!(
             t.plan_frame(2, 0, 0, 9, 9).action,
-            DispatchAction::FullFrame
+            DispatchAction::Incremental
         );
-        assert_eq!(t.stats().full_frames, 3);
+        assert_eq!(t.stats().full_frames, 2);
         assert!(t.reconfigure(82, 82, UpscalerMode::Fsr1, true));
         let _ = t.plan_frame(0, 0, 0, 0, 0);
         let d = t.plan_frame(2, 0, 0, 9, 9);
         assert_eq!(d.input_damage, PixelRect::full(80, 80));
-        assert_eq!(d.action, DispatchAction::FullFrame);
+        assert_eq!(d.action, DispatchAction::Incremental);
     }
 
     #[test]
@@ -698,12 +870,164 @@ mod tests {
         assert_eq!(d.input_damage, rect(32, 32, 16, 16));
         assert_eq!(d.output_damage_rect, rect(60, 60, 40, 40));
         assert_eq!(d.output_copy_rect, rect(12, 12, 88, 88));
-        for (count, min, max) in [(100, 0, 0), (1, 15, 16), (2, 0, u32::MAX)] {
+        for (count, min, max) in [(100, 0, 0), (1, 15, 16), (2, 9, 2)] {
             t.record_dropped_frame(count, min, min, max, max);
             assert_eq!(
                 t.plan_frame(0, 0, 0, 0, 0).action,
                 DispatchAction::FullFrame
             );
+        }
+    }
+    fn bitmap(grid: TileGrid, coords: &[(u32, u32)]) -> Vec<u32> {
+        let mut bits = vec![0; grid.bitmap_words() as usize];
+        for &(x, y) in coords {
+            let bit = y * grid.cols + x;
+            bits[(bit / 32) as usize] |= 1 << (bit % 32);
+        }
+        bits
+    }
+
+    #[test]
+    fn diagonal_tiles_stay_sparse_and_slot_copies_include_only_outstanding_changes() {
+        let mut t = tracker(2, UpscalerMode::Fsr1, false);
+        let _ = t.plan_frame(0, 0, 0, 0, 0);
+        let corners = bitmap(t.grid, &[(0, 0), (9, 9)]);
+        let frame = t.plan_bitmap(&corners).unwrap();
+        assert_eq!(frame.decision.action, DispatchAction::Incremental);
+        assert_eq!((frame.decision.dirty_tiles, frame.active_tiles), (2, 8));
+        assert_eq!(
+            frame.output_damage_rects(),
+            &[rect(0, 0, 32, 32), rect(128, 128, 32, 32)]
+        );
+        assert_eq!(frame.output_copy_rects(), &[PixelRect::full(160, 160)]);
+        let middle = t.plan_bitmap(&bitmap(t.grid, &[(5, 5)])).unwrap();
+        assert_eq!(middle.output_damage_rects(), &[rect(64, 64, 48, 48)]);
+        assert_eq!(middle.output_copy_rects().len(), 3);
+        for &r in frame.output_damage_rects() {
+            assert!(middle.output_copy_rects().contains(&r));
+        }
+        let empty = t.plan_bitmap(&bitmap(t.grid, &[])).unwrap();
+        assert!(empty.output_damage_rects().is_empty());
+        assert_eq!(empty.output_copy_rects(), middle.output_damage_rects());
+    }
+
+    #[test]
+    fn expanded_tile_coverage_controls_dispatch_independently_of_rectangles() {
+        let mut t = tracker(2, UpscalerMode::Anime4kFast, true);
+        let _ = t.plan_frame(0, 0, 0, 0, 0);
+        let points: Vec<_> = (1..10)
+            .step_by(3)
+            .flat_map(|y| (1..10).step_by(3).map(move |x| (x, y)))
+            .collect();
+        let p = t.plan_bitmap(&bitmap(t.grid, &points)).unwrap();
+        assert_eq!((p.decision.dirty_tiles, p.active_tiles), (9, 81));
+        assert_eq!(p.decision.action, DispatchAction::FullFrame);
+        assert_eq!(p.output_damage_rects(), &[rect(0, 0, 144, 144)]);
+    }
+
+    #[test]
+    fn bitmap_runs_clip_padding_and_coalesce_by_extra_area() {
+        let mut t = tracker(2, UpscalerMode::Off, true);
+        t.reconfigure(323, 19, UpscalerMode::Off, true);
+        let _ = t.plan_frame(0, 0, 0, 0, 0);
+        let mut points = vec![
+            (0, 0),
+            (2, 0),
+            (7, 0),
+            (12, 0),
+            (17, 0),
+            (22, 0),
+            (27, 0),
+            (32, 0),
+            (40, 0),
+        ];
+        points.extend([(40, 1), (40, 2)]);
+        let mut bits = bitmap(t.grid, &points);
+        *bits.last_mut().unwrap() |= u32::MAX << (t.grid.total_tiles() % 32);
+        let p = t.plan_bitmap(&bits).unwrap();
+        assert_eq!(p.active_tiles, 11);
+        let regions = p.output_damage_rects();
+        assert_eq!(regions.len(), 8);
+        assert!(regions.contains(&rect(0, 0, 24, 8)));
+        assert!(regions.contains(&rect(320, 0, 3, 19)));
+        for &(x, y) in &points {
+            assert_eq!(
+                regions
+                    .iter()
+                    .filter(|r| r.x <= 8 * x
+                        && 8 * x < r.right()
+                        && r.y <= 8 * y
+                        && 8 * y < r.bottom())
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn hd_bypass_counts_consecutive_raw_frames_and_refreshes_on_both_transitions() {
+        for (width, height, mode) in [
+            (1280, 480, UpscalerMode::Fsr1),
+            (640, 720, UpscalerMode::Anime4kFast),
+        ] {
+            let mut t = OutputPoolDamageTracker::new(2);
+            t.reconfigure(width, height, mode, true);
+            let total = t.grid.total_tiles();
+            let _ = t.plan_frame(0, 0, 0, 0, 0);
+            for _ in 0..8 {
+                assert_eq!(t.plan_frame(0, 0, 0, 0, 0).action, DispatchAction::Skip);
+            }
+            // A single below-threshold frame breaks the high streak.
+            let high = total * 80 / 100;
+            let low = total * 35 / 100;
+            for dirty in [high, high, high - 1, high, high] {
+                let _ = t.plan_frame(dirty, 0, 0, t.grid.cols - 1, t.grid.rows - 1);
+                assert_eq!(t.effective_upscaler(), mode.to_raw());
+            }
+            let entered = t.plan_frame(high, 0, 0, t.grid.cols - 1, t.grid.rows - 1);
+            assert_eq!(entered.action, DispatchAction::FullFrame);
+            assert_eq!(t.effective_upscaler(), 3);
+            assert_eq!(t.output_size(), (2 * width, 2 * height));
+            for dirty in [low, low, low, low, low, low + 1, low, low, low, low, low] {
+                let _ = t.plan_frame(dirty, 0, 0, t.grid.cols - 1, t.grid.rows - 1);
+                assert_eq!(t.effective_upscaler(), 3);
+            }
+            let restored = t.plan_frame(0, 0, 0, 0, 0);
+            assert_eq!(restored.action, DispatchAction::FullFrame);
+            assert_eq!(
+                restored.output_copy_rect,
+                PixelRect::full(2 * width, 2 * height)
+            );
+            assert_eq!(t.effective_upscaler(), mode.to_raw());
+            assert_eq!(t.plan_frame(0, 0, 0, 0, 0).action, DispatchAction::Skip);
+            t.set_video_hint(true);
+            assert_eq!(
+                t.plan_frame(0, 0, 0, 0, 0).action,
+                DispatchAction::FullFrame
+            );
+            assert_eq!(t.effective_upscaler(), 3);
+            t.set_video_hint(false);
+            assert_eq!(
+                t.plan_frame(0, 0, 0, 0, 0).action,
+                DispatchAction::FullFrame
+            );
+            assert_eq!(t.effective_upscaler(), mode.to_raw());
+        }
+    }
+
+    #[test]
+    fn sd_transitions_and_hd_passthrough_keep_configured_filter() {
+        for (w, h, mode) in [
+            (640, 480, UpscalerMode::Fsr1),
+            (1280, 720, UpscalerMode::Off),
+        ] {
+            let mut t = OutputPoolDamageTracker::new(2);
+            t.reconfigure(w, h, mode, true);
+            t.set_video_hint(true);
+            for _ in 0..8 {
+                let _ = t.plan_frame(t.grid.total_tiles(), 0, 0, t.grid.cols - 1, t.grid.rows - 1);
+                assert_eq!(t.effective_upscaler(), mode.to_raw());
+            }
         }
     }
 }

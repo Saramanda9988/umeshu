@@ -288,6 +288,24 @@ int main(void) {
     assert(umeshu_display_damage_tracker_set_upscaler(t, UMESHU_DISPLAY_UPSCALER_ANIME4K_FAST));
     assert(umeshu_display_damage_tracker_invalidate(t));
     assert(umeshu_display_damage_tracker_set_upscaler(t, UMESHU_DISPLAY_UPSCALER_OFF));
+    assert(umeshu_display_damage_tracker_reconfigure(t, 1280, 8, UMESHU_DISPLAY_UPSCALER_FSR1, 1));
+    assert(umeshu_display_damage_tracker_plan_frame(t, 0, 0, 0, 0, 0, &d));
+    uint32_t bits[5] = {1, 0, 0, 0, 1u << 31};
+    struct umeshu_display_rect rects[UMESHU_DISPLAY_MAX_DAMAGE_RECTS] = {0};
+    assert(!umeshu_display_damage_tracker_plan_bitmap(t, bits, 4, &d));
+    assert(umeshu_display_damage_tracker_plan_bitmap(t, bits, 5, &d));
+    assert(d.action == UMESHU_DISPLAY_ACTION_INCREMENTAL && d.dirty_tiles == 2);
+    assert(umeshu_display_plan_output_damage_rects(t, 0, NULL, 0) == 2);
+    assert(umeshu_display_plan_output_damage_rects(t, 0, rects, 1) == 2 && rects[0].width == 0);
+    assert(umeshu_display_plan_output_damage_rects(t, 0, rects, 8) == 2);
+    assert(rects[0].width == 32 && rects[1].x == 2528);
+    assert(umeshu_display_plan_output_damage_rects(t, 1, rects, 8) == 1 && rects[0].width == 2560);
+    assert(umeshu_display_set_video_hint(t, 1));
+    assert(umeshu_display_effective_upscaler(t) == UMESHU_DISPLAY_UPSCALER_BILINEAR);
+    assert(umeshu_display_damage_tracker_plan_bitmap(t, bits, 5, &d));
+    assert(d.action == UMESHU_DISPLAY_ACTION_FULL_FRAME);
+    assert(umeshu_display_set_video_hint(t, 0));
+    assert(umeshu_display_effective_upscaler(t) == UMESHU_DISPLAY_UPSCALER_FSR1);
     umeshu_display_damage_tracker_free(t);
     return 0;
 }

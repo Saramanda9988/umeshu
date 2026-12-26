@@ -130,7 +130,8 @@ vec4 easu(ivec2 dst) {
 
 void main() {
     uvec2 tile;
-    if (pc.full_frame != 0u) {
+    // Bit 0 selects full dispatch; bit 1 selects the bilinear video pass.
+    if ((pc.full_frame & 1u) != 0u) {
         tile = gl_WorkGroupID.xy;
         if (tile.x >= pc.tiles_x) return;
     } else {
@@ -145,7 +146,17 @@ void main() {
         for (int x = 0; x < 2; ++x) {
             ivec2 dst_pos = dst_base + ivec2(x, y);
             if (all(lessThan(dst_pos, ivec2(pc.dst_w, pc.dst_h)))) {
-                imageStore(uOutput, dst_pos, easu(dst_pos));
+                vec4 color;
+                if ((pc.full_frame & 2u) != 0u) {
+                    vec2 pos = (vec2(dst_pos) + 0.5) * 0.5 - 0.5;
+                    ivec2 p = ivec2(floor(pos));
+                    vec2 t = fract(pos);
+                    color = mix(mix(source(p), source(p + ivec2(1, 0)), t.x),
+                                mix(source(p + ivec2(0, 1)), source(p + ivec2(1, 1)), t.x), t.y);
+                } else {
+                    color = easu(dst_pos);
+                }
+                imageStore(uOutput, dst_pos, color);
             }
         }
     }

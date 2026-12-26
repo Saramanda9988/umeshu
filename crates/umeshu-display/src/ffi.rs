@@ -1,7 +1,7 @@
 //! C interface for incremental frame planning.
 
 use crate::damage::{
-    DamageStats, DispatchAction, FrameDecision, OutputPoolDamageTracker, TILE_SIZE,
+    DamageStats, DispatchAction, FrameDecision, OutputPoolDamageTracker, PixelRect, TILE_SIZE,
 };
 use umeshu_profile::UpscalerMode;
 
@@ -202,4 +202,118 @@ pub unsafe extern "C" fn umeshu_display_damage_tracker_get_stats(
     // SAFETY: 输出非空，调用方保证统计空间完整可写。
     unsafe { out_stats.write(tracker.0.stats()) };
     1
+}
+
+/// Mark video playback active (nonzero) or ended (zero).
+///
+/// # Safety
+/// A non-null handle must be valid and exclusively borrowed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_display_set_video_hint(
+    tracker: *mut UmeshuDisplayDamageTracker,
+    active: i32,
+) -> i32 {
+    // SAFETY: caller owns exclusive access to this handle.
+    let Some(t) = (unsafe { tracker.as_mut() }) else {
+        return 0;
+    };
+    t.0.set_video_hint(active != 0);
+    1
+}
+
+/// Return the effective filter, or OFF for a null handle.
+///
+/// # Safety
+/// A non-null handle must be valid and readable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_display_effective_upscaler(
+    tracker: *const UmeshuDisplayDamageTracker,
+) -> u32 {
+    // SAFETY: caller keeps the handle readable for the call.
+    unsafe { tracker.as_ref() }.map_or(UMESHU_DISPLAY_UPSCALER_OFF, |t| t.0.effective_upscaler())
+}
+
+/// Plan a full frame with unknown change coverage (no diff measurement).
+///
+/// # Safety
+/// The handle must be exclusive and the output must be independently writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_display_damage_tracker_plan_full(
+    tracker: *mut UmeshuDisplayDamageTracker,
+    out_decision: *mut FrameDecision,
+) -> i32 {
+    // SAFETY: caller owns exclusive access to this handle.
+    let Some(t) = (unsafe { tracker.as_mut() }) else {
+        return 0;
+    };
+    if out_decision.is_null() || t.0.output_size() == (0, 0) {
+        return 0;
+    }
+    // SAFETY: caller supplies an independent, aligned and writable decision.
+    unsafe {
+        out_decision.write(t.0.plan_full_refresh());
+    }
+    1
+}
+
+/// Plan a frame using its raw tile bitmap. Invalid arguments leave the tracker unchanged.
+///
+/// # Safety
+/// The handle must be exclusive. The input words must be readable and the output
+/// must be writable and aligned. All three objects must be disjoint.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_display_damage_tracker_plan_bitmap(
+    tracker: *mut UmeshuDisplayDamageTracker,
+    words: *const u32,
+    word_count: usize,
+    out_decision: *mut FrameDecision,
+) -> i32 {
+    // SAFETY: caller owns exclusive access to this handle.
+    let Some(t) = (unsafe { tracker.as_mut() }) else {
+        return 0;
+    };
+    if words.is_null() || out_decision.is_null() || word_count > isize::MAX as usize / 4 {
+        return 0;
+    }
+    // SAFETY: caller supplies word_count readable, aligned words.
+    let bits = unsafe { std::slice::from_raw_parts(words, word_count) };
+    let Some(plan) = t.0.plan_bitmap(bits) else {
+        return 0;
+    };
+    // SAFETY: caller supplies an independent writable decision.
+    unsafe {
+        out_decision.write(plan.decision);
+    }
+    1
+}
+
+/// Query the last plan's compositor or slot-copy rectangles. Returns the required
+/// count, copying only when the entire result fits.
+///
+/// # Safety
+/// A non-null handle must be readable. A non-null output must be an independent
+/// writable array of capacity aligned rectangles.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_display_plan_output_damage_rects(
+    tracker: *const UmeshuDisplayDamageTracker,
+    slot_copy: i32,
+    out: *mut PixelRect,
+    capacity: usize,
+) -> usize {
+    // SAFETY: caller keeps the tracker readable for the call.
+    let Some(t) = (unsafe { tracker.as_ref() }) else {
+        return 0;
+    };
+    let rects = if slot_copy != 0 {
+        t.0.output_copy_rects()
+    } else {
+        t.0.output_damage_rects()
+    };
+    if !out.is_null() && capacity >= rects.len() {
+        // SAFETY: output is independent and has room for the whole slice.
+        unsafe {
+            std::ptr::copy_nonoverlapping(rects.as_ptr(), out, rects.len());
+        }
+    }
+    rects.len()
 }

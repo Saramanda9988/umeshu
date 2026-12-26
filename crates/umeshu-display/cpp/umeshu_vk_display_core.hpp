@@ -29,6 +29,7 @@ public:
     void set_upscaler_mode(uint32_t mode);
     void set_damage_overlay(bool enabled);
     void set_dedup_enabled(bool enabled);
+    void set_video_hint(bool active);
     void invalidate(bool discard_input = false);
     bool has_retained_input() const;
     bool can_run_diff() const;
@@ -53,6 +54,21 @@ public:
     void reset_diff_state();
     void record_tile_diff(VkCommandBuffer cmd, VkImageView current_view);
     umeshu_display_decision plan_from_diff(bool ran_diff);
+
+    // GPU-only alternative for configured 2x filters. Sample and copy current
+    // in GENERAL. Acquire output for transfer writes. Initializes on first use,
+    // then dispatches only active tiles and copies the entire retained canvas
+    // to the caller's slot. No CPU skip statistics or coverage readback; video
+    // hints can select bilinear. Complete the previous frame before recording
+    // (shared scratch and descriptor sets). Recreate the core after abandoning
+    // recorded transitions. Returns false before recording on invalid setup.
+    bool recordDiffAndUpscaleSinglePass(VkCommandBuffer cmd, VkImage current, VkImageView current_view,
+                                        VkImage output, VkImageView output_view, VkImageLayout &output_layout);
+
+    // Rectangles from the latest CPU plan, before caller overrides or HUD
+    // borders. The standalone build returns a conservative bounding rectangle.
+    // Returns required count, copying only if the entire set fits.
+    size_t plan_output_rects(bool slot_copy, umeshu_display_rect *out, size_t capacity) const;
 
     // Alternative to reset/diff/plan for complete CPU frames with explicit
     // damage. Zero rectangles means the entire frame may have changed.

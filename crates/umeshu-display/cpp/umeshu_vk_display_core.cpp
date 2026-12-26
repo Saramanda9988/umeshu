@@ -16,6 +16,8 @@ constexpr uint32_t kTile = UMESHU_DISPLAY_TILE_SIZE;
 constexpr VkFormat kRgba = VK_FORMAT_R8G8B8A8_UNORM;
 constexpr auto kCompute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
 constexpr auto kGeneral = VK_IMAGE_LAYOUT_GENERAL;
+constexpr auto kSampled = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+constexpr auto kTransfer = VK_PIPELINE_STAGE_TRANSFER_BIT;
 using Rect = umeshu_display_rect;
 using Decision = umeshu_display_decision;
 
@@ -70,8 +72,21 @@ struct DamageTracker {
         require(umeshu_display_damage_tracker_reconfigure(handle, w, h, mode, dedup) &&
                 umeshu_display_damage_tracker_output_size(handle, &ow, &oh), "configure damage tracker");
     }
-    Decision plan(const DiffHeader &d) {
+    size_t rects(bool copies, Rect *out, size_t capacity) const {
+        return umeshu_display_plan_output_damage_rects(handle, copies, out, capacity);
+    }
+    uint32_t effective() const { return umeshu_display_effective_upscaler(handle); }
+    void video_hint(bool active) { umeshu_display_set_video_hint(handle, active); }
+    Decision plan(const DiffHeader &d, const uint32_t *bits, size_t words) {
         Decision result{};
+        if (!bits) {
+            require(umeshu_display_damage_tracker_plan_full(handle, &result), "plan full refresh");
+            return result;
+        }
+        if (d.dirty_tile_count) {
+            require(umeshu_display_damage_tracker_plan_bitmap(handle, bits, words, &result), "plan tile bitmap");
+            return result;
+        }
         require(umeshu_display_damage_tracker_plan_frame(handle, d.dirty_tile_count, d.bbox_min_tx,
                 d.bbox_min_ty, d.bbox_max_tx, d.bbox_max_ty, &result), "plan frame");
         return result;
@@ -91,34 +106,89 @@ struct DamageTracker {
     std::vector<Slot> slots;
     explicit DamageTracker(uint32_t count) : slots(count) {}
     umeshu_display_stats counters{};
+    Decision last{};
+    size_t rects(bool copies, Rect *out, size_t capacity) const {
+        const Rect &r = copies ? last.output_copy_rect : last.output_damage_rect;
+        if (!r.width || !r.height) return 0;
+        if (out && capacity) *out = r;
+        return 1;
+    }
 
     void invalidate() {
+        last = {};
         valid = false;
+        high = low = 0;
         std::fill(slots.begin(), slots.end(), Slot{});
     }
     void set_dedup(bool enabled) { dedup = enabled; }
     umeshu_display_stats stats() const { return counters; }
     void configure(uint32_t width, uint32_t height, uint32_t filter, bool enabled,
                    uint32_t &ow, uint32_t &oh) {
-        if (w != width || h != height || mode != filter) invalidate();
+        const bool changed = w != width || h != height || mode != filter;
         w = width;
         h = height;
         mode = filter;
+        if (changed) { invalidate(); bypass = eligible() && video; }
         dedup = enabled;
         ow = mode ? 2 * w : w;
         oh = mode ? 2 * h : h;
     }
-    Decision plan(const DiffHeader &d) {
+    bool bypass = false, video = false;
+    uint32_t high = 0, low = 0;
+    bool eligible() const { return mode && (w >= 1280 || h >= 720); }
+    uint32_t effective() const { return bypass ? UMESHU_DISPLAY_UPSCALER_BILINEAR : mode; }
+    void video_hint(bool active) {
+        if (active == video && (active || !bypass)) return;
+        video = active;
+        if (bypass != (eligible() && video)) invalidate();
+        bypass = eligible() && video;
+        high = low = 0;
+    }
+    // The standalone C++ build exposes a bounding box. Count the same expanded
+    // bitmap as tile_expand, without treating clean space inside that box as dirty.
+    bool full_dispatch(const Decision &p, const uint32_t *bits) const {
+        const uint64_t limit = uint64_t(p.total_tiles) * 65 / 100;
+        if (!bits || p.dirty_tiles > limit) return true;
+        if (!p.dirty_tiles || !p.expand_radius_tiles) return false;
+        const uint32_t cols = groups(w), rows = groups(h);
+        const auto &r = p.expanded_input_damage;
+        uint32_t active = 0;
+        for (uint32_t y = r.y / kTile; y < groups(r.y + r.height); ++y) {
+            for (uint32_t x = r.x / kTile; x < groups(r.x + r.width); ++x) {
+                bool found = false;
+                for (auto j = y ? y - 1 : 0; !found && j < std::min(y + 2, rows); ++j)
+                    for (auto i = x ? x - 1 : 0; !found && i < std::min(x + 2, cols); ++i) {
+                        const auto index = j * cols + i;
+                        found = (bits[index / 32] >> (index % 32)) & 1;
+                    }
+                if (found && ++active > limit) return true;
+            }
+        }
+        return false;
+    }
+    Decision plan(const DiffHeader &d, const uint32_t *bits, size_t) {
         Decision p{};
         p.output_slot = next;
         const uint32_t scale = p.scale_factor = mode ? 2 : 1;
-        const uint32_t radius = mode == UMESHU_DISPLAY_UPSCALER_FSR1 ? 2 : mode ? 6 : 0;
-        p.expand_radius_tiles = groups(radius);
+        p.expand_radius_tiles = mode ? 1 : 0;
         p.dirty_tiles = counters.last_dirty_tiles = d.dirty_tile_count;
         p.total_tiles = counters.last_total_tiles = groups(w) * groups(h);
+        if (!bits) high = low = 0;
+        else if (eligible()) {
+            const auto pct = uint64_t(p.dirty_tiles) * 100;
+            const auto total = uint64_t(p.total_tiles);
+            high = !bypass && pct >= total * 80 ? high + 1 : 0;
+            low = bypass && pct <= total * 35 ? low + 1 : 0;
+            if (high == 3 || low == 6) {
+                bypass = !bypass;
+                high = low = 0;
+                invalidate();
+            }
+        }
         if (valid && !p.dirty_tiles && dedup) {
             ++counters.deduplicated_frames;
             p.action = UMESHU_DISPLAY_ACTION_SKIP;
+            last = p;
             return p;
         }
         auto &slot = slots[next];
@@ -138,9 +208,8 @@ struct DamageTracker {
                 p.input_damage = p.dirty_tiles >= p.total_tiles || right <= x || bottom <= y
                     ? input : Rect{x, y, right - x, bottom - y};
             }
-            const Rect r = p.expanded_input_damage = expand(p.input_damage, radius, w, h);
-            const bool full = (r.width == w && r.height == h) ||
-                              uint64_t(p.dirty_tiles) * 1000 > uint64_t(p.total_tiles) * 650;
+            const Rect r = p.expanded_input_damage = expand(p.input_damage, p.expand_radius_tiles * kTile, w, h);
+            const bool full = full_dispatch(p, bits);
             p.action = full ? UMESHU_DISPLAY_ACTION_FULL_FRAME : UMESHU_DISPLAY_ACTION_INCREMENTAL;
             Rect damage{r.x * scale, r.y * scale, r.width * scale, r.height * scale};
             for (auto &s : slots) s.debt = unite(s.debt, damage);
@@ -150,6 +219,7 @@ struct DamageTracker {
         slot = {{}, false};
         if (p.action == UMESHU_DISPLAY_ACTION_FULL_FRAME) ++counters.full_frames;
         else ++counters.incremental_frames;
+        last = p;
         return p;
     }
 };
@@ -177,6 +247,7 @@ T info(VkStructureType type) {
 struct DeviceFunctions {
 #define DECLARE(name) PFN_vk##name name = nullptr;
     DEVICE_FUNCTIONS(DECLARE)
+    DECLARE(CmdFillBuffer)
 #ifdef VK_VERSION_1_0
     DECLARE(CmdCopyBufferToImage)
 #endif
@@ -198,11 +269,12 @@ struct Buffer {
 struct Binding {
     VkImageView view{};
     VkBuffer buffer{};
+    VkImageLayout layout = kGeneral;
     Binding() = default;
     Binding(VkImageView v) : view(v) {}
-    Binding(const Image &i) : view(i.view) {}
+    Binding(const Image &i) : view(i.view), layout(i.layout) {}
     Binding(const Buffer &b) : buffer(b.buffer) {}
-    bool operator==(const Binding &o) const { return view == o.view && buffer == o.buffer; }
+    bool operator==(const Binding &o) const { return view == o.view && buffer == o.buffer && layout == o.layout; }
 };
 constexpr uint32_t kMaxCachedSets = 4;
 struct Pipeline {
@@ -255,18 +327,17 @@ struct VkDisplayCore::Impl {
     void rebuild(uint32_t, uint32_t, bool resized);
 
     void barrier(VkCommandBuffer, VkPipelineStageFlags, VkAccessFlags, VkPipelineStageFlags, VkAccessFlags);
-    void transition(VkCommandBuffer, Image &, VkImageLayout, VkAccessFlags, VkAccessFlags);
+    void transition(VkCommandBuffer, Image &, VkImageLayout);
+    void tile_diff(VkCommandBuffer, VkImageView, bool host_read);
     void copy(VkCommandBuffer, VkImage, VkImageLayout, VkImage, VkImageLayout, Rect);
     void dispatch(VkCommandBuffer, Pipeline &, std::initializer_list<Binding>, const void *,
                   uint32_t, uint32_t);
     template<class Copy>
     void update_input(VkCommandBuffer cmd, Copy copy_region) {
         auto &prev = prev_input_image_;
-        transition(cmd, prev, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                   VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        transition(cmd, prev, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         copy_region(prev);
-        transition(cmd, prev, kGeneral, VK_ACCESS_TRANSFER_WRITE_BIT,
-                   VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
+        transition(cmd, prev, kSampled);
         prev_input_valid_ = true;
         // Off without an overlay presents the original and has no render pass.
         if (!upscaler_mode_ && !damage_overlay_) force_full = false;
@@ -308,6 +379,7 @@ void VkDisplayCore::Impl::init(PFN_vkGetDeviceProcAddr gdpa) {
     DEVICE_FUNCTIONS(LOAD)
 #undef LOAD
 #undef DEVICE_FUNCTIONS
+    vk.CmdFillBuffer = reinterpret_cast<PFN_vkCmdFillBuffer>(gdpa(device, "vkCmdFillBuffer"));
 #ifdef VK_VERSION_1_0
     // Image-only clients can run without the staging upload entry point.
     vk.CmdCopyBufferToImage = reinterpret_cast<PFN_vkCmdCopyBufferToImage>(gdpa(device, "vkCmdCopyBufferToImage"));
@@ -510,7 +582,7 @@ void VkDisplayCore::Impl::rebuild(uint32_t w, uint32_t h, bool resized) {
         const uint64_t total = uint64_t(tiles_x) * tiles_y;
         create_image(prev_input_image_, w, h, kRgba, VK_IMAGE_USAGE_SAMPLED_BIT |
                      VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
-        create_buffer(diff_state_buf_, sizeof(DiffHeader) + ((total + 31) / 32) * 4, true);
+        create_buffer(diff_state_buf_, sizeof(DiffHeader) + ((total + 31) / 32) * 4, true, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         create_buffer(active_tiles_buf_, total * 4);
         create_buffer(indirect_cmd_buf_, sizeof(VkDispatchIndirectCommand), false, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
     }
@@ -565,6 +637,10 @@ umeshu_display_stats VkDisplayCore::stats() const {
     return impl_ ? impl_->tracker.stats() : umeshu_display_stats{};
 }
 
+size_t VkDisplayCore::plan_output_rects(bool slot_copy, Rect *out, size_t capacity) const {
+    return impl_ ? impl_->tracker.rects(slot_copy, out, capacity) : 0;
+}
+
 void VkDisplayCore::invalidate(bool discard_input) {
     if (impl_) impl_->invalidate(discard_input);
 }
@@ -585,6 +661,13 @@ void VkDisplayCore::set_damage_overlay(bool enabled) {
     }
 }
 
+void VkDisplayCore::set_video_hint(bool active) {
+    if (!impl_) return;
+    const auto before = impl_->tracker.effective();
+    impl_->tracker.video_hint(active);
+    if (impl_->tracker.effective() != before) invalidate();
+}
+
 void VkDisplayCore::set_dedup_enabled(bool enabled) {
     if (impl_ && impl_->dedup_enabled_ != enabled) {
         impl_->dedup_enabled_ = enabled;
@@ -600,18 +683,35 @@ void VkDisplayCore::Impl::barrier(VkCommandBuffer cmd, VkPipelineStageFlags src,
     vk.CmdPipelineBarrier(cmd, src, dst, 0, 1, &b, 0, nullptr, 0, nullptr);
 }
 
-void VkDisplayCore::Impl::transition(VkCommandBuffer cmd, Image &i, VkImageLayout layout, VkAccessFlags before,
-                                     VkAccessFlags after) {
+namespace {
+struct AccessScope { VkPipelineStageFlags stage; VkAccessFlags access; };
+AccessScope image_scope(VkImageLayout layout) {
+    switch (layout) {
+    case VK_IMAGE_LAYOUT_UNDEFINED: return {VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0};
+    case VK_IMAGE_LAYOUT_PRESENT_SRC_KHR: return {VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0};
+    case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL: return {kTransfer, VK_ACCESS_TRANSFER_READ_BIT};
+    case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL: return {kTransfer, VK_ACCESS_TRANSFER_WRITE_BIT};
+    case kSampled: return {kCompute, VK_ACCESS_SHADER_READ_BIT};
+    case kGeneral: return {kCompute, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+    default:
+        // External outputs are acquired and made available by the caller.
+        return {VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0};
+    }
+}
+} // namespace
+
+void VkDisplayCore::Impl::transition(VkCommandBuffer cmd, Image &i, VkImageLayout layout) {
+    const auto before = image_scope(i.layout), after = image_scope(layout);
     auto b = info<VkImageMemoryBarrier>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER);
-    b.srcAccessMask = i.layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : before;
-    b.dstAccessMask = after;
+    b.srcAccessMask = before.access;
+    b.dstAccessMask = after.access;
     b.oldLayout = i.layout;
     b.newLayout = layout;
     b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     b.image = i.image;
     b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    vk.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+    vk.CmdPipelineBarrier(cmd, before.stage, after.stage,
                           0, 0, nullptr, 0, nullptr, 1, &b);
     i.layout = layout;
 }
@@ -676,7 +776,7 @@ void VkDisplayCore::Impl::dispatch(VkCommandBuffer cmd, Pipeline &p,
                 write.pBufferInfo = &buffers[i];
             } else {
                 images[i].imageView = r.view;
-                images[i].imageLayout = kGeneral;
+                images[i].imageLayout = r.layout;
                 if (p.types[i] == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) images[i].sampler = sampler;
                 write.pImageInfo = &images[i];
             }
@@ -701,18 +801,54 @@ void VkDisplayCore::reset_diff_state() {
 }
 
 void VkDisplayCore::record_tile_diff(VkCommandBuffer cmd, VkImageView current_view) {
+    impl_->tile_diff(cmd, current_view, true);
+}
+
+void VkDisplayCore::Impl::tile_diff(VkCommandBuffer cmd, VkImageView current_view, bool host_read) {
+    const DiffPush pc{width, height, tiles_x, tiles_y};
+    dispatch(cmd, diff, {current_view, prev_input_image_, diff_state_buf_}, &pc, tiles_x, tiles_y);
+    barrier(cmd, kCompute, VK_ACCESS_SHADER_WRITE_BIT,
+            host_read ? kCompute | VK_PIPELINE_STAGE_HOST_BIT : kCompute,
+            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                (host_read ? VK_ACCESS_HOST_READ_BIT : 0));
+}
+
+bool VkDisplayCore::recordDiffAndUpscaleSinglePass(VkCommandBuffer cmd, VkImage current,
+        VkImageView current_view, VkImage output, VkImageView output_view, VkImageLayout &output_layout) {
+    if (!impl_ || !impl_->vk.CmdFillBuffer || !cmd || !current || !current_view || !output || !upscaler_mode() ||
+        !width() || outputs_need_recreate() || (damage_overlay() && !output_view)) return false;
     auto &s = *impl_;
-    const DiffPush pc{s.width, s.height, s.tiles_x, s.tiles_y};
-    s.dispatch(cmd, s.diff, {current_view, s.prev_input_image_, s.diff_state_buf_}, &pc, s.tiles_x, s.tiles_y);
-    s.barrier(cmd, kCompute, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT | kCompute,
-              VK_ACCESS_HOST_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    // A GPU-only plan cannot assign CPU slot debt. The next CPU plan must
+    // refresh all slots, while successive GPU frames keep the retained canvas.
+    s.tracker.invalidate();
+    const bool diff = can_run_diff();
+    const auto &state = s.diff_state_buf_;
+    // Three disjoint fills initialize both bbox minima to UINT_MAX and clear
+    // all counters and bitmap words without a host mapping or readback.
+    s.vk.CmdFillBuffer(cmd, state.buffer, 0, 4, 0);
+    s.vk.CmdFillBuffer(cmd, state.buffer, 4, 8, UINT32_MAX);
+    s.vk.CmdFillBuffer(cmd, state.buffer, 12, state.size - 12, 0);
+    s.barrier(cmd, kTransfer, VK_ACCESS_TRANSFER_WRITE_BIT, kCompute,
+              VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    if (diff) s.tile_diff(cmd, current_view, false);
+    Decision p{};
+    p.action = diff ? UMESHU_DISPLAY_ACTION_INCREMENTAL : UMESHU_DISPLAY_ACTION_FULL_FRAME;
+    p.scale_factor = 2;
+    p.expand_radius_tiles = 1;
+    p.input_damage = {0, 0, width(), height()};
+    p.output_copy_rect = {0, 0, out_width(), out_height()};
+    record_update_prev_input(cmd, current, kGeneral, p.input_damage);
+    Rect border{};
+    record_render_to_output(cmd, current, kGeneral, output, output_view, output_layout, p, border, false);
+    return true;
 }
 
 Decision VkDisplayCore::plan_from_diff(bool ran_diff) {
     auto &s = *impl_;
     DiffHeader header{s.tiles_x * s.tiles_y, 0, 0, s.tiles_x - 1, s.tiles_y - 1, 0, {}};
     if (ran_diff) std::memcpy(&header, s.diff_state_buf_.mapped, sizeof(header));
-    return s.tracker.plan(header);
+    const auto *bits = static_cast<const uint32_t *>(s.diff_state_buf_.mapped) + sizeof(header) / 4;
+    return s.tracker.plan(header, ran_diff ? bits : nullptr, (s.diff_state_buf_.size - sizeof(header)) / 4);
 }
 
 Decision VkDisplayCore::plan_from_dirty_rects(const Rect *rects, uint32_t rect_count) {
@@ -722,7 +858,8 @@ Decision VkDisplayCore::plan_from_dirty_rects(const Rect *rects, uint32_t rect_c
     DiffHeader header{};
     std::memcpy(&header, state.mapped, sizeof(header));
     auto *bitmap = reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(state.mapped) + sizeof(header));
-    if (!can_run_diff() || !rect_count || !rects) {
+    const bool implicit_full = !can_run_diff() || !rect_count || !rects;
+    if (implicit_full) {
         // Full dispatch uses force_all, so no per-tile stores are necessary.
         header = {s.tiles_x * s.tiles_y, 0, 0, s.tiles_x - 1, s.tiles_y - 1, 0, {}};
     } else {
@@ -747,7 +884,7 @@ Decision VkDisplayCore::plan_from_dirty_rects(const Rect *rects, uint32_t rect_c
         }
     }
     std::memcpy(state.mapped, &header, sizeof(header));
-    return s.tracker.plan(header);
+    return s.tracker.plan(header, implicit_full ? nullptr : bitmap, (state.size - sizeof(header)) / 4);
 }
 
 void VkDisplayCore::record_upload_prev_input(VkCommandBuffer cmd, VkBuffer staging_buf,
@@ -781,8 +918,10 @@ void VkDisplayCore::record_update_prev_input(VkCommandBuffer cmd, VkImage curren
 }
 
 void VkDisplayCore::record_copy_retained_input(VkCommandBuffer cmd, VkImage dst_img, VkImageLayout dst_layout) {
-    const auto &prev = impl_->prev_input_image_;
+    auto &prev = impl_->prev_input_image_;
+    impl_->transition(cmd, prev, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     impl_->copy(cmd, prev.image, prev.layout, dst_img, dst_layout, {0, 0, width(), height()});
+    impl_->transition(cmd, prev, kSampled);
     impl_->force_full = false;
 }
 
@@ -801,24 +940,30 @@ void VkDisplayCore::Impl::upscale(VkCommandBuffer cmd, const Decision &p) {
 
     auto &canvas = retained_upscaled_image_;
     auto &mid = intermediate_image_;
-    transition(cmd, mid, kGeneral, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT);
-    transition(cmd, canvas, kGeneral, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+    transition(cmd, canvas, kGeneral);
     const uint32_t x = full ? tiles_x : 0;
     const ScalePush scale{width, height, out_w, out_h, full, tiles_x};
+    if (tracker.effective() == UMESHU_DISPLAY_UPSCALER_BILINEAR) {
+        auto linear = scale;
+        linear.full_frame |= 2u;
+        dispatch(cmd, easu, {prev_input_image_, canvas, active_tiles_buf_, diff_state_buf_}, &linear, x, tiles_y);
+        transition(cmd, canvas, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        return;
+    }
+    transition(cmd, mid, kGeneral);
     const auto first = {Binding(prev_input_image_), Binding(mid), Binding(active_tiles_buf_), Binding(diff_state_buf_)};
     if (upscaler_mode_ == UMESHU_DISPLAY_UPSCALER_FSR1) {
         dispatch(cmd, easu, first, &scale, x, tiles_y);
-        barrier(cmd, kCompute, VK_ACCESS_SHADER_WRITE_BIT, kCompute, VK_ACCESS_SHADER_READ_BIT);
+        transition(cmd, mid, kSampled);
         const RcasPush sharpen{out_w, out_h, full, tiles_x, 0.2f, 0};
         dispatch(cmd, rcas, {mid, canvas, active_tiles_buf_, diff_state_buf_}, &sharpen, x, tiles_y);
     } else {
         const LumaPush gradient{width, height, full, tiles_x, {}};
         dispatch(cmd, luma, first, &gradient, x, tiles_y);
-        barrier(cmd, kCompute, VK_ACCESS_SHADER_WRITE_BIT, kCompute, VK_ACCESS_SHADER_READ_BIT);
+        transition(cmd, mid, kSampled);
         dispatch(cmd, anime, {prev_input_image_, mid, canvas, active_tiles_buf_, diff_state_buf_}, &scale, x, tiles_y);
     }
-    transition(cmd, canvas, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_SHADER_WRITE_BIT,
-               VK_ACCESS_TRANSFER_READ_BIT);
+    transition(cmd, canvas, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 }
 
 void VkDisplayCore::record_render_to_output(VkCommandBuffer cmd, VkImage current_img,
@@ -827,29 +972,27 @@ void VkDisplayCore::record_render_to_output(VkCommandBuffer cmd, VkImage current
     auto &s = *impl_;
     auto &canvas = s.retained_upscaled_image_;
     if (!upscaler_mode()) {
-        const auto &prev = s.prev_input_image_;
-        s.transition(cmd, canvas, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
-                     VK_ACCESS_TRANSFER_WRITE_BIT);
+        auto &prev = s.prev_input_image_;
+        s.transition(cmd, canvas, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         const bool retained = is_retained_reprocess || !current_img;
+        if (retained) s.transition(cmd, prev, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         s.copy(cmd, retained ? prev.image : current_img, retained ? prev.layout : current_layout,
                canvas.image, canvas.layout, decision.input_damage);
-        s.transition(cmd, canvas, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
-                     VK_ACCESS_TRANSFER_READ_BIT);
+        if (retained) s.transition(cmd, prev, kSampled);
+        s.transition(cmd, canvas, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     }
     s.upscale(cmd, decision);
 
     Image dst{output_img, {}, output_view, output_layout};
     if (dst.layout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
-        s.transition(cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_MEMORY_WRITE_BIT,
-                     VK_ACCESS_TRANSFER_WRITE_BIT);
+        s.transition(cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     // Restore the old borders in this slot, even outside this frame's damage.
     s.copy(cmd, canvas.image, canvas.layout, dst.image, dst.layout,
            unite(decision.output_copy_rect, slot_overlay_rect));
     slot_overlay_rect = {};
     if (damage_overlay()) {
         const uint32_t full = decision.action == UMESHU_DISPLAY_ACTION_FULL_FRAME;
-        s.transition(cmd, dst, kGeneral, VK_ACCESS_TRANSFER_WRITE_BIT,
-                     VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        s.transition(cmd, dst, kGeneral);
         const OverlayPush pc{s.out_w, s.out_h, decision.scale_factor, full, s.tiles_x,
                              full ? 0xB000BFFFu : 0xB0FFFF00u};
         s.dispatch(cmd, s.overlay, {dst, s.active_tiles_buf_, s.diff_state_buf_}, &pc,

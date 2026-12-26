@@ -8,6 +8,9 @@
 extern "C" {
 #endif
 
+#define UMESHU_DISPLAY_MAX_DAMAGE_RECTS 8u
+/* Effective filter only. Output dimensions retain the configured scale. */
+#define UMESHU_DISPLAY_UPSCALER_BILINEAR 3u
 #define UMESHU_DISPLAY_TILE_SIZE 8u
 #define UMESHU_DISPLAY_UPSCALER_OFF 0u
 #define UMESHU_DISPLAY_UPSCALER_FSR1 1u
@@ -69,6 +72,21 @@ int32_t umeshu_display_damage_tracker_plan_frame(UmeshuDisplayDamageTracker *tra
                                                  uint32_t dirty_tiles, uint32_t min_tx,
                                                  uint32_t min_ty, uint32_t max_tx, uint32_t max_ty,
                                                  struct umeshu_display_decision *out_decision);
+/* Full refresh without a measured dirty count. Interrupts coverage streaks. */
+int32_t umeshu_display_damage_tracker_plan_full(UmeshuDisplayDamageTracker *tracker,
+                                                struct umeshu_display_decision *out_decision);
+/* Raw 8x8 tile bitmap in row-major order, LSB first, no row padding.
+ * word_count must equal ceil(total_tiles / 32). Final padding bits are ignored. */
+int32_t umeshu_display_damage_tracker_plan_bitmap(UmeshuDisplayDamageTracker *tracker,
+                                                  const uint32_t *words, size_t word_count,
+                                                  struct umeshu_display_decision *out_decision);
+/* Latest plan, output pixels. slot_copy selects slot debt (nonzero) or presentation (0).
+ * Returns required count (0..8). Writes only if out is non-null and capacity suffices. */
+size_t umeshu_display_plan_output_damage_rects(const UmeshuDisplayDamageTracker *tracker,
+                                               int32_t slot_copy, struct umeshu_display_rect *out,
+                                               size_t capacity);
+int32_t umeshu_display_set_video_hint(UmeshuDisplayDamageTracker *tracker, int32_t active);
+uint32_t umeshu_display_effective_upscaler(const UmeshuDisplayDamageTracker *tracker);
 int32_t umeshu_display_damage_tracker_get_stats(const UmeshuDisplayDamageTracker *tracker,
                                                 struct umeshu_display_stats *out_stats);
 

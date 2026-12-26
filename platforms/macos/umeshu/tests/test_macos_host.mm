@@ -307,6 +307,13 @@ int main() {
             assert(present() == 1 && pixel(layer, 0, 0) == 0xff312010);
             assert(umeshu_macos_host_set_upscaler_mode(host, UMESHU_DISPLAY_UPSCALER_OFF));
         }
+        NSDictionary *props32 = @{
+            (__bridge id)kIOSurfaceWidth : @32,
+            (__bridge id)kIOSurfaceHeight : @32,
+            (__bridge id)kIOSurfaceBytesPerElement : @4,
+            (__bridge id)kIOSurfacePixelFormat : @(uint32_t('BGRA'))
+        };
+        IOSurfaceRef io32 = IOSurfaceCreate((__bridge CFDictionaryRef)props32);
         NSDictionary *props = @{
             (__bridge id)kIOSurfaceWidth : @16,
             (__bridge id)kIOSurfaceHeight : @16,
@@ -314,40 +321,45 @@ int main() {
             (__bridge id)kIOSurfacePixelFormat : @(uint32_t('BGRA'))
         };
         IOSurfaceRef io = IOSurfaceCreate((__bridge CFDictionaryRef)props);
-        if (!io) {
+        if (!io || !io32) {
             assert(CFGetTypeID((__bridge CFTypeRef)layer.contents) == CGImageGetTypeID());
             fprintf(stderr, "SKIP IOSurfaceLookup: IOSurface service unavailable\n");
         } else {
             auto imported = [&] {
-                return umeshu_macos_host_present_iosurface(host, IOSurfaceGetID(io), 16, 16, nullptr, 0);
+                return umeshu_macos_host_present_iosurface(host, IOSurfaceGetID(io32), 32, 32, nullptr, 0);
             };
             assert(umeshu_macos_host_set_upscaler_mode(host, UMESHU_DISPLAY_UPSCALER_ANIME4K_FAST));
-            assert(!IOSurfaceLock(io, 0, nullptr));
-            memset(IOSurfaceGetBaseAddress(io), 0, IOSurfaceGetAllocSize(io));
-            assert(!IOSurfaceUnlock(io, 0, nullptr));
+            assert(!IOSurfaceLock(io32, 0, nullptr));
+            memset(IOSurfaceGetBaseAddress(io32), 0, IOSurfaceGetAllocSize(io32));
+            assert(!IOSurfaceUnlock(io32, 0, nullptr));
             assert(imported() == 1 && !imported());
-            if (stats(host).metal_active) assert(snapshot(layer, 32, 32).back() == 0);
+            if (stats(host).metal_active) assert(snapshot(layer, 64, 64).back() == 0);
             auto incremental = stats(host).incremental_frames;
-            assert(!IOSurfaceLock(io, 0, nullptr));
-            *static_cast<uint32_t *>(IOSurfaceGetBaseAddress(io)) = 0xffabcdef;
-            assert(!IOSurfaceUnlock(io, 0, nullptr));
+            assert(!IOSurfaceLock(io32, 0, nullptr));
+            *static_cast<uint32_t *>(IOSurfaceGetBaseAddress(io32)) = 0xffabcdef;
+            assert(!IOSurfaceUnlock(io32, 0, nullptr));
             assert(imported() == 1 && pixel(layer, 0, 0) == 0xffabcdef);
             assert(stats(host).incremental_frames == incremental + 1);
             if (stats(host).metal_active) {
-                auto scaled = snapshot(layer, 32, 32);
+                auto scaled = snapshot(layer, 64, 64);
                 assertNear(scaled[1], 0xee9fbfdf);
                 assert(scaled.back() == 0);
                 // A paused refresh must use the snapshot even after the producer reuses its surface.
-                assert(!IOSurfaceLock(io, 0, nullptr));
-                static_cast<uint32_t *>(IOSurfaceGetBaseAddress(io))[1] = 0xffffffff;
-                assert(!IOSurfaceUnlock(io, 0, nullptr));
+                assert(!IOSurfaceLock(io32, 0, nullptr));
+                static_cast<uint32_t *>(IOSurfaceGetBaseAddress(io32))[1] = 0xffffffff;
+                assert(!IOSurfaceUnlock(io32, 0, nullptr));
                 assert(umeshu_macos_host_set_upscaler_mode(host, UMESHU_DISPLAY_UPSCALER_OFF));
-                assert(snapshot(layer, 16, 16)[1] == 0);
+                assert(snapshot(layer, 32, 32)[1] == 0);
                 assert(imported() == 1 && pixel(layer, 1, 0) == 0xffffffff);
             }
+            assert(!IOSurfaceLock(io, 0, nullptr));
+            memset(IOSurfaceGetBaseAddress(io), 0, IOSurfaceGetAllocSize(io));
+            *static_cast<uint32_t *>(IOSurfaceGetBaseAddress(io)) = 0xffabcdef;
+            assert(!IOSurfaceUnlock(io, 0, nullptr));
         }
         assert(stats(host).metal_active == bool(MTLCreateSystemDefaultDevice()));
         socketTest(host, layer, io);
+        if (io32) CFRelease(io32);
         if (io) CFRelease(io);
         printf("macOS compositor passed (Metal %u)\n", s.metal_active);
     }
