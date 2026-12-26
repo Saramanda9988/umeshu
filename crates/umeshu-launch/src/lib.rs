@@ -1062,7 +1062,8 @@ mod tests {
         let p = plan(&facts, &settings, &android_caps()).unwrap();
         assert_eq!(p.surface_backend, SurfaceBackendKind::Vulkan);
         assert!(p.use_turnip);
-        assert_eq!(p.env.get("TU_DEBUG").map(String::as_str), Some("sysmem"));
+        assert!(!p.env.contains_key("TU_DEBUG"));
+        assert!(!p.env.contains_key("FD_DEV_FEATURES"));
         assert_eq!(p.env.get("UMESHU_TARGET_FPS").map(String::as_str), Some("30"));
         assert_eq!(p.env.get("DXVK_LOG_PATH").map(String::as_str), Some("none"));
         assert_eq!(p.env.get("DXVK_LOG_LEVEL").map(String::as_str), Some("warn"));

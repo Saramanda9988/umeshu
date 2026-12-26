@@ -369,7 +369,7 @@ pub fn settings_schema() -> SettingsSchema {
                 options: vec![],
                 default_value: Value::Null,
                 requires_restart: true,
-                description: "Override TU_DEBUG environment variable (default 'sysmem,noubwc' when Turnip is active).".to_string(),
+                description: "Override TU_DEBUG environment variable (empty by default on DXVK for automatic GMEM/UBWC; 'sysmem,noubwc' on OpenGL/Zink).".to_string(),
             },
             SettingFieldSchema {
                 key: "fex_tso".to_string(),

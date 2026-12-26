@@ -126,8 +126,9 @@ pub(crate) fn plan_dxvk(
 
     if use_turnip {
         apply_mesa_cache_and_turnip_debug(
+            caps,
             settings,
-            "sysmem",
+            "",
             &mut env,
             &mut prefix_env_paths,
         );
@@ -335,8 +336,39 @@ pub(crate) fn resolve_turnip(
     }
 }
 
-/// 启用 Mesa 单文件着色器磁盘缓存并设置 Turnip `TU_DEBUG`。
+/// 判断当前设备是否需要为 Adreno 740 启用 `TP_UBWC_FLAG_HINT`。
+///
+/// Mesa Turnip 为兼容早期 Android 13/14 的 v6xx 固件，对 Adreno 740 默认关闭
+/// `TPL1_DBG_ECO_CNTL1.TP_UBWC_FLAG_HINT`。Android 15/16 及 v676+ 高通系统驱动
+/// 启用了该位；两端不一致会导致 UBWC 出现竖条、16x4 黑块与棋盘格花屏。
+pub(crate) fn needs_a740_tp_ubwc_flag_hint(caps: &DeviceCaps) -> bool {
+    let is_a740 = caps.gpu.contains("740")
+        || caps
+            .system_vulkan
+            .as_ref()
+            .is_some_and(|vk| vk.device_name.contains("740"))
+        || caps
+            .turnip_vulkan
+            .as_ref()
+            .is_some_and(|vk| vk.device_name.contains("740"));
+    if !is_a740 {
+        return false;
+    }
+    if caps.api_level >= 35 {
+        return true;
+    }
+    // Qualcomm Vulkan driverVersion encoding: (major << 22) | (minor << 12) | patch,
+    // e.g. 512.676.1 -> 0x802a4001.
+    caps.system_vulkan.as_ref().is_some_and(|vk| {
+        let major = vk.driver_version >> 22;
+        let minor = (vk.driver_version >> 12) & 0x3ff;
+        major == 512 && minor >= 676
+    })
+}
+
+/// 启用 Mesa 单文件着色器磁盘缓存并设置 Turnip `TU_DEBUG` 与设备特性标志。
 pub(crate) fn apply_mesa_cache_and_turnip_debug(
+    caps: &DeviceCaps,
     settings: &GameSettings,
     default_turnip_debug: &str,
     env: &mut BTreeMap<String, String>,
@@ -361,6 +393,13 @@ pub(crate) fn apply_mesa_cache_and_turnip_debug(
         "256M".to_string(),
     );
 
+    if needs_a740_tp_ubwc_flag_hint(caps) {
+        env.insert(
+            "FD_DEV_FEATURES".to_string(),
+            "enable_tp_ubwc_flag_hint=1".to_string(),
+        );
+    }
+
     match settings.turnip_debug.as_deref() {
         Some("") => {
             // 用户显式留空，表示不注入 TU_DEBUG
@@ -369,7 +408,9 @@ pub(crate) fn apply_mesa_cache_and_turnip_debug(
             env.insert("TU_DEBUG".to_string(), custom.to_string());
         }
         None => {
-            env.insert("TU_DEBUG".to_string(), default_turnip_debug.to_string());
+            if !default_turnip_debug.is_empty() {
+                env.insert("TU_DEBUG".to_string(), default_turnip_debug.to_string());
+            }
         }
     }
 }
@@ -502,5 +543,52 @@ mod tests {
             standalone,
             "# umeshu-managed-v2\nd3d9.maxFrameRate = 0\ndxgi.maxFrameRate = 0\ndxvk.latencySleep = False\n"
         );
+    }
+
+    #[test]
+    fn a740_tp_ubwc_flag_hint_matches_android_15_or_v676_blobs() {
+        let a740_old = DeviceCaps {
+            platform: Platform::Android,
+            gpu: "Adreno (TM) 740".to_string(),
+            api_level: 34,
+            system_vulkan: Some(VulkanCaps {
+                device_name: "Adreno (TM) 740".to_string(),
+                api_version: VK_API_VERSION_1_3,
+                driver_version: (512 << 22) | (615 << 12),
+                ..VulkanCaps::default()
+            }),
+            ..DeviceCaps::default()
+        };
+        assert!(!needs_a740_tp_ubwc_flag_hint(&a740_old));
+
+        let a740_android16 = DeviceCaps {
+            api_level: 36,
+            ..a740_old.clone()
+        };
+        assert!(needs_a740_tp_ubwc_flag_hint(&a740_android16));
+
+        let a740_v676_api34 = DeviceCaps {
+            system_vulkan: Some(VulkanCaps {
+                device_name: "Adreno (TM) 740".to_string(),
+                api_version: VK_API_VERSION_1_3,
+                driver_version: (512 << 22) | (676 << 12) | 1,
+                ..VulkanCaps::default()
+            }),
+            ..a740_old.clone()
+        };
+        assert!(needs_a740_tp_ubwc_flag_hint(&a740_v676_api34));
+
+        let a750_android16 = DeviceCaps {
+            gpu: "Adreno (TM) 750".to_string(),
+            api_level: 36,
+            system_vulkan: Some(VulkanCaps {
+                device_name: "Adreno (TM) 750".to_string(),
+                api_version: VK_API_VERSION_1_3,
+                driver_version: (512 << 22) | (762 << 12),
+                ..VulkanCaps::default()
+            }),
+            ..a740_old
+        };
+        assert!(!needs_a740_tp_ubwc_flag_hint(&a750_android16));
     }
 }

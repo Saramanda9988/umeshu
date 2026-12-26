@@ -52,6 +52,7 @@ pub(crate) fn plan_opengl(
                 // track_renderpasses targets GMEM tiling (disabled on desktop GPUs) and
                 // causes Adreno 740 VK_ERROR_DEVICE_LOST under sysmem,noubwc.
                 apply_mesa_cache_and_turnip_debug(
+                    caps,
                     settings,
                     "sysmem,noubwc",
                     &mut env,
