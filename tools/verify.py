@@ -144,6 +144,25 @@ def wine(run):
                 cmd = rf"C:\windows\{folder}\cmd.exe"
                 run.command(label, ["wine", cmd, "/d", "/c", "echo Umeshu-%PROCESSOR_ARCHITECTURE%"],
                             env=env, expected="Umeshu-" + arch, timeout=60)
+            # Mixed-architecture launcher handoff checks: entry exits before child finishes.
+            handoffs = [
+                ("pe64-spawns-pe32", r"C:\windows\system32\cmd.exe", r"C:\windows\syswow64\cmd.exe", "Umeshu-x86"),
+                ("pe32-spawns-pe64", r"C:\windows\syswow64\cmd.exe", r"C:\windows\sysnative\cmd.exe", "Umeshu-AMD64"),
+            ]
+            for label, parent_cmd, child_cmd, expected_marker in handoffs:
+                marker = Path(scratch) / f"{label}.txt"
+                win_marker = "Z:" + str(marker).replace("/", "\\")
+                child_script = (
+                    f'start "" /b {child_cmd} /d /c '
+                    f'"ping -n 2 127.0.0.1 >nul && echo Umeshu-%PROCESSOR_ARCHITECTURE%> {win_marker}"'
+                )
+                run.command(label, ["wine", parent_cmd, "/d", "/c", child_script], env=env, timeout=60)
+                run.command(f"{label}-wait-session", ["wineserver", "-w"], env=env, timeout=60)
+                actual_marker = marker.read_text(encoding="ascii", errors="replace").strip() if marker.is_file() else ""
+                if actual_marker != expected_marker:
+                    raise RuntimeError(
+                        f"{label} child marker mismatch: expected {expected_marker!r}, got {actual_marker!r}"
+                    )
         finally:
             if Path(env["WINEPREFIX"]).exists():
                 run.command("stop-private-server", ["wineserver", "-k"], env=env, timeout=30)
