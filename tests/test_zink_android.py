@@ -1,7 +1,6 @@
-"""Unit tests for Android Mesa Zink packaging, Meson flags, patches, and release workflow wiring."""
+"""Unit tests for Android Mesa Zink packaging, Meson flags, submodule pin, and release workflow wiring."""
 from pathlib import Path
 import sys
-import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -12,7 +11,6 @@ import upstream
 
 BUILD_ANDROID = ROOT / "tools" / "build_android.py"
 RELEASE_YML = ROOT / ".github" / "workflows" / "release.yml"
-MESA_PATCHES_DIR = ROOT / "upstream" / "mesa" / "patches"
 
 
 class ZinkAndroidConfigTest(unittest.TestCase):
@@ -64,32 +62,29 @@ class ZinkAndroidConfigTest(unittest.TestCase):
         for forbidden_dep in ("libhardware.so", "libcutils.so", "libutils.so", "libui.so", "libdrm.so"):
             self.assertIn(forbidden_dep, build_android.ZINK_ANDROID_FORBIDDEN_NEEDED)
 
-    def test_mesa_patches_exist_and_apply_cleanly_when_checkout_present(self) -> None:
-        patch_names = [p.name for p in upstream.patches("mesa")]
-        self.assertIn("0001-android-stub-static-hardware.patch", patch_names)
-        self.assertIn("0002-zink-android-vulkan-library-env.patch", patch_names)
-        self.assertIn("0003-meson-android-kgsl-zink-no-libdrm.patch", patch_names)
-        self.assertIn("0004-android-egl-zink-without-drm.patch", patch_names)
-        self.assertIn("0005-android-egl-opengl-and-dmabuf-without-libdrm.patch", patch_names)
-        self.assertIn("0006-egl-dri2-gl31-compat-when-supported.patch", patch_names)
-        self.assertIn("0007-zink-android-bo-cache-and-device-lost.patch", patch_names)
+    def test_mesa_submodule_pin_and_fork_changes_present(self) -> None:
+        mesa = upstream.load_versions()["mesa"]
+        self.assertEqual(mesa.get("submodule"), "upstream/mesa")
+        self.assertEqual(mesa.get("branch"), "umeshu-26.3.0")
+        self.assertEqual(upstream.patches("mesa"), [])
 
-        checkout = upstream.UPSTREAM / "src" / "mesa"
+        pin = upstream.submodule_pin("upstream/mesa")
+        self.assertIsNotNone(pin, "upstream/mesa must be tracked as a git submodule")
+
+        checkout = ROOT / "upstream" / "mesa"
         if (checkout / ".git").exists():
-            rev = upstream.load_versions()["mesa"]["rev"]
-            with tempfile.TemporaryDirectory(prefix="mesa-patch-test-") as td:
-                td_path = Path(td)
-                lf_patches = []
-                for patch in upstream.patches("mesa"):
-                    staged = td_path / patch.name
-                    staged.write_bytes(patch.read_bytes().replace(b"\r\n", b"\n"))
-                    lf_patches.append(staged)
-                upstream.prepare_tree(
-                    td_path / "mesa",
-                    checkout,
-                    rev,
-                    lf_patches,
-                )
+            row = upstream.inspect("mesa", mesa)
+            self.assertEqual(row["state"], "submodule")
+            self.assertTrue(row["matches_pin"], f"mesa submodule pin mismatch: {row}")
+            self.assertFalse(row["dirty"], f"mesa submodule is dirty: {row}")
+
+            # Spot-check that the key Umeshu fork changes are present on the submodule branch.
+            zink_screen = (checkout / "src/gallium/drivers/zink/zink_screen.c").read_text(encoding="utf-8")
+            self.assertIn("UMESHU_VULKAN_LIBRARY", zink_screen)
+            platform_android = (checkout / "src/egl/drivers/dri2/platform_android.c").read_text(encoding="utf-8")
+            self.assertIn("droid_clear_color_buffer_images", platform_android)
+            zink_bo = (checkout / "src/gallium/drivers/zink/zink_bo.c").read_text(encoding="utf-8")
+            self.assertIn("128 * 1024 * 1024", zink_bo)
 
     def test_release_workflow_builds_and_verifies_zink_arm64(self) -> None:
         text = RELEASE_YML.read_text(encoding="utf-8")
@@ -125,9 +120,14 @@ class ZinkAndroidConfigTest(unittest.TestCase):
 
         wf = RELEASE_YML.read_text(encoding="utf-8")
         self.assertIn(
-            "key: turnip-v3-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.mesa_rev }}-${{ hashFiles('upstream/mesa/patches/**', 'tools/build_android.py') }}",
+            "key: turnip-v4-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.mesa_rev }}-${{ hashFiles('tools/build_android.py') }}",
             wf,
         )
+        self.assertIn(
+            "key: zink-v2-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.mesa_rev }}-${{ hashFiles('tools/build_android.py') }}",
+            wf,
+        )
+        self.assertIn('["git", "rev-parse", "HEAD:upstream/mesa"]', wf)
 
 
 if __name__ == "__main__":

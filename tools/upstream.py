@@ -12,11 +12,7 @@ from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 UPSTREAM = ROOT / "upstream"
-FALLBACK_MIRRORS = {
-    "https://gitlab.freedesktop.org/mesa/mesa.git": (
-        "https://github.com/mirror/mesa.git",
-    ),
-}
+FALLBACK_MIRRORS = {}
 
 
 def load_versions():

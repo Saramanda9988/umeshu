@@ -1,6 +1,6 @@
 # 上游组件版本清单。
 #
-# Wine 由 Umeshu 维护独立 fork，并以 git submodule 形式固定在 upstream/wine（精确提交由仓库 gitlink 决定）。
+# Wine 与 Mesa 由 Umeshu 维护独立 fork，并以 git submodule 形式固定在 upstream/wine 与 upstream/mesa（精确提交由仓库 gitlink 决定）。
 # 其余上游源码不进入本仓库：构建脚本按这里的版本拉取到 upstream/src/，再按顺序应用 upstream/<名称>/patches/ 下的补丁。
 # 补丁目录在出现第一个补丁时创建。升级某个上游时，同时改这里的版本并重新验证它的补丁。
 # version 为发布标签，rev 为该标签对应的提交号。待选组件在接入时固定两者。
@@ -68,11 +68,13 @@ license = "MIT"
 role = "Android ARM64 与 macOS Apple Silicon 的 DirectDraw 支持，首版验证 GDI 渲染器"
 
 [mesa]
-url = "https://gitlab.freedesktop.org/mesa/mesa.git"
+url = "https://github.com/Saramanda9988/mesa.git"
+submodule = "upstream/mesa"
+branch = "umeshu-26.3.0"
 version = "mesa-26.3.0"
-rev = "0a6fa60abb737d26ac8a316a4aad7c9ddf64f9e4"
+upstream_rev = "0a6fa60abb737d26ac8a316a4aad7c9ddf64f9e4"
 license = "MIT"
-role = "Android 骁龙设备的候选 Adreno Vulkan 驱动，按 GPU 及驱动能力验证"
+role = "Android 骁龙设备的 Adreno Turnip Vulkan 驱动与 Zink OpenGL-on-Vulkan 运行时（保留完整上游目录，通过 Meson 开关裁剪）"
 
 [gstreamer]
 url = "https://gitlab.freedesktop.org/gstreamer/gstreamer.git"

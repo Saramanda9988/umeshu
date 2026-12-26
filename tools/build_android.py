@@ -202,7 +202,7 @@ def check_env(args):
 
 def stage_file(source, destination):
     resolved = destination.resolve()
-    for protected in (ROOT / "upstream/src", ROOT / "upstream/wine"):
+    for protected in (ROOT / "upstream/src", ROOT / "upstream/wine", ROOT / "upstream/mesa"):
         if resolved.is_relative_to(protected.resolve()):
             raise RuntimeError(f"Cannot stage build output in an upstream checkout: {destination}")
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -597,12 +597,37 @@ def build_dxvk_probes(args):
     return 0
 
 
-def turnip(args):
+def _mesa_source():
+    """Return the verified Mesa source checkout (submodule at upstream/mesa)."""
     component = "mesa"
-    revision = upstream.load_versions()[component]["rev"]
+    pin = upstream.load_versions()[component]
+    if "submodule" in pin:
+        rel = pin["submodule"]
+        checkout = ROOT / rel
+        if not (checkout / ".git").exists():
+            raise RuntimeError(
+                f"Missing initialized Mesa submodule at {checkout}. "
+                f"Run: git submodule update --init --depth 1 {rel}"
+            )
+        pinned = upstream.submodule_pin(rel)
+        actual = subprocess.check_output(
+            ["git", "--no-optional-locks", "-C", str(checkout), "rev-parse", "--verify", "HEAD^{commit}"],
+            text=True,
+        ).strip()
+        if pinned and actual != pinned and os.environ.get("MESA_ALLOW_UNPINNED") != "1":
+            raise RuntimeError(
+                f"Mesa submodule HEAD ({actual}) differs from pinned gitlink ({pinned}); "
+                "set MESA_ALLOW_UNPINNED=1 to override"
+            )
+        return checkout
     checkout = upstream.UPSTREAM / "src" / component
     if not (checkout / ".git").exists():
         raise RuntimeError(f"Missing {checkout}. Run tools/upstream.py fetch --component {component}")
+    return checkout
+
+
+def turnip(args):
+    src = _mesa_source()
     meson = shutil.which("meson")
     ninja = shutil.which("ninja")
     pkg_config = shutil.which("pkg-config")
@@ -626,8 +651,6 @@ def turnip(args):
 
     with tempfile.TemporaryDirectory(prefix="turnip-") as scratch:
         scratch_dir = Path(scratch)
-        src = scratch_dir / component
-        upstream.prepare_tree(src, checkout, revision, upstream.patches(component))
         # Expose only Android NDK's public libz.so to cross pkg-config so host
         # .pc files are never picked up and Meson does not download WrapDB fallbacks.
         pc_dir = scratch_dir / "pkgconfig"
@@ -731,11 +754,7 @@ def turnip(args):
 
 def zink_android(args):
     """Build pinned Mesa Zink OpenGL-on-Vulkan shared libraries for Android arm64-v8a."""
-    component = "mesa"
-    revision = upstream.load_versions()[component]["rev"]
-    checkout = upstream.UPSTREAM / "src" / component
-    if not (checkout / ".git").exists():
-        raise RuntimeError(f"Missing {checkout}. Run tools/upstream.py fetch --component {component}")
+    src = _mesa_source()
     meson = shutil.which("meson")
     ninja = shutil.which("ninja")
     pkg_config = shutil.which("pkg-config")
@@ -759,8 +778,6 @@ def zink_android(args):
 
     with tempfile.TemporaryDirectory(prefix="zink-android-") as scratch:
         scratch_dir = Path(scratch)
-        src = scratch_dir / component
-        upstream.prepare_tree(src, checkout, revision, upstream.patches(component))
         pc_dir = scratch_dir / "pkgconfig"
         pc_dir.mkdir()
         (pc_dir / "zlib.pc").write_text(

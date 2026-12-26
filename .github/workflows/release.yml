@@ -144,6 +144,10 @@ jobs:
               ["git", "rev-parse", "HEAD:upstream/wine"],
               text=True,
           ).strip()
+          mesa_rev = subprocess.check_output(
+              ["git", "rev-parse", "HEAD:upstream/mesa"],
+              text=True,
+          ).strip()
           with open("upstream/versions.toml", "rb") as vf:
               versions = tomllib.load(vf)
 
@@ -161,7 +165,7 @@ jobs:
               "llvm_mingw_tag": llvm_mingw_tag,
               "wine_rev": wine_rev,
               "dxvk_rev": versions["dxvk"]["rev"],
-              "mesa_rev": versions["mesa"]["rev"],
+              "mesa_rev": mesa_rev,
               "fex_rev": versions["fex"]["rev"],
               "freetype_rev": versions["freetype"]["rev"],
               "ffmpeg_rev": versions["ffmpeg"]["rev"],
@@ -355,7 +359,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: target/turnip/libvulkan_freedreno.so
-          key: turnip-v3-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.mesa_rev }}-${{ hashFiles('upstream/mesa/patches/**', 'tools/build_android.py') }}
+          key: turnip-v4-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.mesa_rev }}-${{ hashFiles('tools/build_android.py') }}
 
       - name: Install Mesa Turnip build dependencies
         if: steps.turnip-cache.outputs.cache-hit != 'true'
@@ -376,14 +380,7 @@ jobs:
           "${SDKMANAGER}" "ndk;${ANDROID_NDK_VERSION}"
           echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}" >> "${GITHUB_ENV}"
 
-      - name: Cache pinned Mesa source checkout
-        if: steps.turnip-cache.outputs.cache-hit != 'true'
-        uses: actions/cache@v4
-        with:
-          path: upstream/src/mesa
-          key: mesa-src-v1-${{ needs.prepare.outputs.mesa_rev }}
-
-      - name: Fetch pinned Mesa source and build Turnip arm64-v8a driver
+      - name: Checkout pinned Mesa submodule and build Turnip arm64-v8a driver
         if: steps.turnip-cache.outputs.cache-hit != 'true'
         run: |
           python3 tools/upstream.py fetch --component mesa
@@ -412,7 +409,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: target/zink
-          key: zink-v1-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.mesa_rev }}-${{ hashFiles('upstream/mesa/patches/**', 'tools/build_android.py') }}
+          key: zink-v2-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.mesa_rev }}-${{ hashFiles('tools/build_android.py') }}
 
       - name: Install Mesa Zink build dependencies
         if: steps.zink-cache.outputs.cache-hit != 'true'
@@ -433,14 +430,7 @@ jobs:
           "${SDKMANAGER}" "ndk;${ANDROID_NDK_VERSION}"
           echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}" >> "${GITHUB_ENV}"
 
-      - name: Cache pinned Mesa source checkout
-        if: steps.zink-cache.outputs.cache-hit != 'true'
-        uses: actions/cache@v4
-        with:
-          path: upstream/src/mesa
-          key: mesa-src-v1-${{ needs.prepare.outputs.mesa_rev }}
-
-      - name: Fetch pinned Mesa source and build Zink arm64-v8a runtime
+      - name: Checkout pinned Mesa submodule and build Zink arm64-v8a runtime
         if: steps.zink-cache.outputs.cache-hit != 'true'
         run: |
           python3 tools/upstream.py fetch --component mesa

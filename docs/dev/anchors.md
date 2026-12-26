@@ -38,9 +38,9 @@
 
 | 职责 | 路径 | 所属领域规范 |
 | --- | --- | --- |
-| Wine fork 子模块（分支 `umeshu-11.0`） | `upstream/wine` | [upstream-and-build.md](upstream-and-build.md) |
+| Wine 与 Mesa fork 子模块（`umeshu-11.0`、`umeshu-26.3.0`） | `upstream/wine`、`upstream/mesa` | [upstream-and-build.md](upstream-and-build.md) |
 | 上游组件版本、提交号、校验和与许可清单 | `upstream/versions.toml` | [upstream-and-build.md](upstream-and-build.md) |
-| 上游补丁目录（DXVK / Mesa 等） | `upstream/<名称>/patches/` | [upstream-and-build.md](upstream-and-build.md) |
+| 上游补丁目录（DXVK / FreeType / FFmpeg 等） | `upstream/<名称>/patches/` | [upstream-and-build.md](upstream-and-build.md) |
 | 宿主与 Wine 统一验证入口 | `tools/verify.py` | [workflow.md](workflow.md) |
 | Android / macOS 构建、打包与设备报告采集脚本 | `tools/build_android.py`、`tools/build_macos.py`、`tools/build_prefix_template.py` | [upstream-and-build.md](upstream-and-build.md) |
 | 上游拉取与 pin 校验、Wine 裁剪与 NLS 同步、着色器编译生成 | `tools/upstream.py`、`tools/wine_prune.py`、`tools/compile_display_shaders.py` | [upstream-and-build.md](upstream-and-build.md) |

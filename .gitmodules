@@ -3,3 +3,8 @@
 	url = https://github.com/Saramanda9988/wine.git
 	branch = umeshu-11.0
 	shallow = true
+[submodule "upstream/mesa"]
+	shallow = true
+	path = upstream/mesa
+	url = https://github.com/Saramanda9988/mesa.git
+	branch = umeshu-26.3.0
