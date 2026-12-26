@@ -10,6 +10,8 @@ import shutil
 import subprocess
 import tempfile
 
+from build_android import add_pe_commands, verify_dxvk_pe_set
+from ffmpeg_config import FFMPEG_FLAGS
 import upstream
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -121,6 +123,32 @@ def display_layer(args):
     return 0
 
 
+def ffmpeg(args):
+    if not apple_silicon():
+        raise RuntimeError(f"Building FFmpeg requires a native {MACOS_TARGET} host")
+    pin = upstream.load_versions()["ffmpeg"]
+    checkout = upstream.UPSTREAM / "src/ffmpeg"
+    prefix = args.out_dir.resolve()
+    with tempfile.TemporaryDirectory(prefix="ffmpeg-") as scratch:
+        src = Path(scratch) / "ffmpeg"
+        upstream.prepare_tree(src, checkout if checkout.is_dir() else pin["url"],
+                              pin["rev"], upstream.patches("ffmpeg"))
+        subprocess.run([
+            "./configure", "--target-os=darwin", "--arch=aarch64", "--cc=clang",
+            "--install-name-dir=@loader_path", f"--prefix={prefix}", *FFMPEG_FLAGS,
+        ], cwd=src, check=True)
+        subprocess.run(["make", "-j" + os.environ.get("JOBS", str(os.cpu_count() or 2))], cwd=src, check=True)
+        output_dir(prefix)
+        subprocess.run(["make", "install"], cwd=src, check=True)
+    for lib in ("avutil", "avcodec", "avformat"):
+        dylib = prefix / "lib" / f"lib{lib}.dylib"
+        subprocess.run(["lipo", "-verify_arch", "arm64", dylib], check=True)
+        subprocess.run(["codesign", "--force", "--sign", os.environ.get("CODESIGN_IDENTITY", "-"),
+                        dylib.resolve(strict=True)], check=True)
+    print(prefix)
+    return 0
+
+
 WINE_COMMANDS = r'''
 scripts=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 src="$root/upstream/wine"
@@ -139,6 +167,18 @@ cd "$work"
 python3 "$root/tools/wine_prune.py" --platform macos verify
 # Includes --disable-win16 --disable-po --without-x --without-wayland and --with-coreaudio.
 flags=$(python3 "$root/tools/wine_prune.py" --platform macos flags)
+ff_prefix="${FFMPEG_PREFIX:-$root/target/macos-runtime/ffmpeg}"
+media_flags="--without-ffmpeg"
+if [ -d "$ff_prefix" ]; then
+    for lib in avutil avcodec avformat; do
+        test -s "$ff_prefix/lib/lib$lib.dylib"
+        test -s "$ff_prefix/lib/pkgconfig/lib$lib.pc"
+    done
+    export PKG_CONFIG_PATH="$ff_prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+    export FFMPEG_CFLAGS="-I$ff_prefix/include"
+    export FFMPEG_LIBS="-L$ff_prefix/lib -lavformat -lavcodec -lavutil"
+    media_flags="--with-ffmpeg --without-gstreamer --with-umeshu-media"
+fi
 # win32u.so opens Vulkan from wine/lib/wine/aarch64-unix. Prefer the Vulkan
 # loader for layer support and keep its name relative when the bundle moves.
 for lib in libvulkan.1.dylib libvulkan.dylib libMoltenVK.dylib; do
@@ -153,9 +193,31 @@ CC="$(xcrun --find clang)" CXX="$(xcrun --find clang++)" \
     CFLAGS="${WINE_CFLAGS:--Os}" CROSSCFLAGS="${WINE_CROSSCFLAGS:--Os}" \
     LDFLAGS="${LDFLAGS:-} $frameworks" \
     "$src/configure" --build="$target" --prefix="$prefix" --enable-archs=arm64ec,aarch64,i386 \
-    --disable-tests --with-vulkan $flags
+    --disable-tests --with-vulkan $media_flags $flags
+if [ -d "$ff_prefix" ]; then
+    grep -q '^#define HAVE_FFMPEG 1$' include/config.h
+fi
 make -j"${JOBS:-$(sysctl -n hw.ncpu)}" all
 make install-lib
+if [ -d "$ff_prefix" ]; then
+    # The codecs refer to one another by @loader_path. Keep one copy beside
+    # both Wine consumers so these names also resolve after bundle relocation.
+    unix_dir="$prefix/lib/wine/aarch64-unix"
+    for lib in avutil avcodec avformat; do
+        dylib="$ff_prefix/lib/lib$lib.dylib"
+        id=$(otool -D "$dylib" | tail -n 1)
+        case "$id" in
+            @loader_path/lib"$lib".*.dylib) ;;
+            *) echo "Unexpected FFmpeg install name: $id" >&2; exit 1 ;;
+        esac
+        cp -L "$dylib" "$unix_dir/${id#@loader_path/}"
+    done
+    for module in winedmo winegstreamer; do
+        image="$unix_dir/$module.so"
+        otool -L "$image" | grep -Fq '@loader_path/libavcodec.'
+        codesign --force --sign "${CODESIGN_IDENTITY:--}" "$image"
+    done
+fi
 python3 "$root/tools/wine_prune.py" --platform macos prune-nls "$prefix"
 test -x "$prefix/bin/wineserver"
 # Wine 11 starts child processes with the architecture-specific loader.
@@ -240,6 +302,10 @@ def bundle(args):
         for name in COMPONENTS:
             source = runtime / name
             if source.is_dir():
+                if name == "dxvk":
+                    for arch in ("x32", "x64", "arm64ec"):
+                        if (source / arch).is_dir():
+                            verify_dxvk_pe_set(source / arch)
                 shutil.copytree(source, stage / "runtime" / name, symlinks=True)
                 components.append(name)
         manifest = dict(version=args.version, target=MACOS_TARGET, backend="bin/umeshu-backend",
@@ -266,6 +332,10 @@ def bundle(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(required=True)
+    add_pe_commands(commands, RUNTIME)
+    media = commands.add_parser("ffmpeg", help="build pinned ARM64 shared codecs for wine-plan")
+    media.add_argument("--out-dir", type=Path, default=RUNTIME / "ffmpeg")
+    media.set_defaults(run=ffmpeg)
     env = commands.add_parser("check-env", help="report macOS build prerequisites")
     env.add_argument("--strict", action="store_true", help="exit 2 for missing required tools or sources")
     env.set_defaults(run=check_env)

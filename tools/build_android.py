@@ -16,6 +16,7 @@ import tempfile
 from zipfile import ZipFile, ZipInfo
 
 import upstream
+from ffmpeg_config import FFMPEG_FLAGS
 from verify import check_pe
 import wine_prune
 
@@ -32,7 +33,7 @@ DXVK_NATIVE_ARM64_LIBS = (
     "libdxvk_d3d9.so",
     "libdxvk_d3d8.so",
 )
-DXVK_NATIVE_PROXY_DLLS = (
+DXVK_PE_DLLS = (
     "dxgi.dll",
     "d3d11.dll",
     "d3d10core.dll",
@@ -324,6 +325,20 @@ def find_dxvk_toolchain(cpu):
     return tools
 
 
+def build_d3d10_frontend(cc, arch, destination):
+    source = ROOT / "crates/umeshu-dxvk"
+    flags = {
+        "x32": ["-Wl,--enable-stdcall-fixup,--kill-at"],
+        "x64": [],
+        "arm64ec": ["-marm64x"],
+    }[arch]
+    subprocess.run([
+        cc, "-Os", "-shared", "-s", *flags, "-I", source / "include",
+        source / "pe/d3d10_proxy.c", source / "pe" / (destination.stem + ".def"),
+        "-o", destination,
+    ], check=True)
+
+
 def dxvk(args):
     arch_filter = getattr(args, "arch", "all")
     component = "dxvk-arm64ec" if arch_filter == "arm64ec" else "dxvk"
@@ -347,7 +362,6 @@ def dxvk(args):
         if (arch_filter == "all" and t[0] != "arm64ec") or t[0] == arch_filter
     )
     toolchains = {subdir: find_dxvk_toolchain(cpu) for subdir, cpu, _, _ in targets}
-    required_dlls = ("d3d9.dll", "d3d11.dll", "dxgi.dll")
 
     def meson_quote(value):
         return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
@@ -388,9 +402,9 @@ def dxvk(args):
             if opts_file is not None:
                 opts_text = opts_file.read_text(encoding="utf-8", errors="replace")
                 if "'enable_d3d8'" in opts_text or '"enable_d3d8"' in opts_text:
-                    meson_opts.append("-Denable_d3d8=false")
+                    meson_opts.append("-Denable_d3d8=true")
                 if "'enable_d3d10'" in opts_text or '"enable_d3d10"' in opts_text:
-                    meson_opts.append("-Denable_d3d10=false")
+                    meson_opts.append("-Denable_d3d10=true")
             build_env = dict(os.environ)
             if subdir == "arm64ec":
                 # Proton's ARM64 build uses an ARM64X image so the DLL can be
@@ -424,15 +438,23 @@ def dxvk(args):
                     return direct
                 return next((p for p in install_dir.rglob(name) if p.is_file()), None)
 
-            for name in required_dlls:
+            images = []
+            for name in DXVK_PE_DLLS:
                 dll = locate_dll(name)
+                # Some revisions ship only d3d10core. The public entry DLLs
+                # can use the same D3D10CoreCreateDevice ABI in a PE build.
+                if not dll and name in ("d3d10.dll", "d3d10_1.dll"):
+                    dll = build_dir / name
+                    build_d3d10_frontend(tools["c"], subdir, dll)
                 if not dll:
                     raise RuntimeError(f"DXVK {subdir} build did not produce {name}")
                 if machine is None:
                     check_pe_any(dll, (0xAA64, 0x8664, 0xA641))
                 else:
                     check_pe(dll, machine)
-                stage_file(dll, args.out_dir / subdir / name)
+                images.append(dll)
+            for dll in images:
+                stage_file(dll, args.out_dir / subdir / dll.name)
     return 0
 
 
@@ -570,7 +592,7 @@ def dxvk_native(args):
         check_wine_builtin_stamp(bridge_dll)
         stage_file(bridge_dll, args.out_dir / "i386-windows" / "dxvk_native.dll")
 
-        for dll_name in DXVK_NATIVE_PROXY_DLLS:
+        for dll_name in DXVK_PE_DLLS:
             dll = bridge_out / dll_name
             check_pe(dll, 0x014c)
             stage_file(dll, args.out_dir / "x32-native" / dll_name)
@@ -1085,14 +1107,7 @@ cd "$ff_src"
     --cxx="$ndk_bin/aarch64-linux-android33-clang++" \
     --ar="$ndk_bin/llvm-ar" --nm="$ndk_bin/llvm-nm" \
     --ranlib="$ndk_bin/llvm-ranlib" --strip="$ndk_bin/llvm-strip" \
-    --enable-shared --disable-static --disable-programs --disable-doc --disable-debug --enable-small \
-    --disable-avdevice --disable-swresample --disable-swscale --disable-postproc --disable-avfilter --disable-network \
-    --disable-everything --disable-autodetect --enable-zlib --enable-neon --enable-asm --enable-pic \
-    --enable-demuxer=asf,asf_o,avi,mov,mpegps,mpegts,mpegvideo,matroska,ogg,wav,mp3,aac,flac,flv,bink,smacker,ivf,obu,rawvideo \
-    --enable-parser=h264,hevc,mpegvideo,mpeg4video,mpegaudio,aac,aac_latm,vp8,vp9,av1,vc1,vorbis,opus,flac \
-    --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,aac_adtstoasc,null \
-    --enable-decoder=h264,hevc,vp8,vp9,av1,vp6,vp6f,vp6a,mpeg4,msmpeg4v1,msmpeg4v2,msmpeg4v3,wmv1,wmv2,wmv3,vc1,mpeg1video,mpeg2video,cinepak,indeo3,indeo4,indeo5,theora,msvideo1,msrle,huffyuv,utvideo,bink,binkaudio_dct,binkaudio_rdft,smackvid,smackaud,truemotion1,truemotion2,flv,qtrle,mjpeg,rawvideo,aac,aac_latm,mp1,mp2,mp3,wmav1,wmav2,wmapro,wmavoice,wmalossless,vorbis,opus,flac,pcm_u8,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_f64le,adpcm_ms,adpcm_ima_wav \
-    --enable-protocol=file
+    @FFMPEG_FLAGS@
 make -j"${JOBS:-2}"
 make install
 for lib in libavutil.so libavcodec.so libavformat.so; do
@@ -1207,7 +1222,7 @@ for arch in aarch64 i386; do
     alignment=$(pe_file_alignment "$pe")
     test "$alignment" = 512 || { printf '%s FileAlignment is %s, expected 512\n' "$pe" "$alignment" >&2; exit 1; }
 done
-'''
+'''.replace("@FFMPEG_FLAGS@", shlex.join(FFMPEG_FLAGS))
 
 FEX_COMMANDS = r'''
 # Initialize the MinGW build dependencies at the gitlinks in the pinned tree.
@@ -1278,6 +1293,13 @@ def wine_fex_plan(args):
         path.chmod(0o755)
         print(f"{path}\n{script}")
     return 0
+
+
+def verify_dxvk_pe_set(directory):
+    for name in DXVK_PE_DLLS:
+        dll = directory / name
+        if not dll.is_file() or not dll.stat().st_size:
+            raise RuntimeError(f"Incomplete DXVK PE component: missing or empty {dll}")
 
 
 def runtime_bundle(args):
@@ -1355,8 +1377,9 @@ def runtime_bundle(args):
                         continue
                     staged_any = False
                     if subdir == "x32-native":
-                        dlls = [sub / name for name in sorted(DXVK_NATIVE_PROXY_DLLS) if (sub / name).is_file()]
+                        dlls = [sub / name for name in sorted(DXVK_PE_DLLS) if (sub / name).is_file()]
                     else:
+                        verify_dxvk_pe_set(sub)
                         dlls = sorted(sub.glob("*.dll"))
                     for dll in dlls:
                         add_bytes(zf, f"runtime/dxvk/{subdir}/{dll.name}", dll.read_bytes(), comp_id)
@@ -1458,6 +1481,21 @@ def collect_device(args):
     return int(malformed)
 
 
+def add_pe_commands(commands, stage):
+    ddraw = commands.add_parser("cnc-ddraw", help="build the pinned x86 DirectDraw DLL")
+    ddraw.add_argument("--out-dir", type=Path, default=stage / "cnc-ddraw", help="staging directory")
+    ddraw.set_defaults(run=cnc_ddraw)
+    dxvk_cmd = commands.add_parser("dxvk", help="build pinned x32, x64, or ARM64EC DXVK DLLs")
+    dxvk_cmd.add_argument(
+        "--arch",
+        choices=("all", "x32", "x64", "arm64ec"),
+        default="all",
+        help="architecture to build (default: x32 and x64; use arm64ec for Proton ARM64 DXVK)",
+    )
+    dxvk_cmd.add_argument("--out-dir", type=Path, default=stage / "dxvk", help="staging directory")
+    dxvk_cmd.set_defaults(run=dxvk)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(required=True)
@@ -1469,18 +1507,7 @@ def main():
         probes.add_argument("--out-dir", type=Path,
                             help=f"destination (default: existing app assets/probes or target/{probe_dir})")
         probes.set_defaults(run=build_probes, probe_dir=probe_dir)
-    ddraw = commands.add_parser("cnc-ddraw", help="build the pinned x86 DirectDraw DLL")
-    ddraw.add_argument("--out-dir", type=Path, default=TARGET / "cnc-ddraw", help="destination (default: target/cnc-ddraw)")
-    ddraw.set_defaults(run=cnc_ddraw)
-    dxvk_cmd = commands.add_parser("dxvk", help="build pinned x32, x64, or ARM64EC DXVK DLLs")
-    dxvk_cmd.add_argument(
-        "--arch",
-        choices=("all", "x32", "x64", "arm64ec"),
-        default="all",
-        help="architecture to build (default: x32 and x64; use arm64ec for Proton ARM64 DXVK)",
-    )
-    dxvk_cmd.add_argument("--out-dir", type=Path, default=TARGET / "dxvk", help="destination (default: target/dxvk)")
-    dxvk_cmd.set_defaults(run=dxvk)
+    add_pe_commands(commands, TARGET)
     dxvk_native_cmd = commands.add_parser(
         "dxvk-native",
         help="build ARM64 native DXVK (.so) and x86 PE proxy DLLs (dxvk_native/dxgi/d3d11/d3d10/d3d9/d3d8)",

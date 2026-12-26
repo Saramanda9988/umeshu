@@ -17,7 +17,7 @@
 - MUST 每次修改裁剪配置或升级 `upstream/wine` 后，必须同时通过 Android 与 macOS 两个目标的裁剪校验（`python3 tools/wine_prune.py verify` 与 `--platform macos verify`，`verify.py host` 在存在 `upstream/wine/configure.ac` 时自动执行）。
 - MUST 遵守各组件体积与优化分级原则：
   - Android PE 映像按 512 字节文件对齐链接，关闭 Win16 与无关语种目录（`--disable-win16`、`--disable-po`）；
-  - Wine 默认 `-Os`、FFmpeg 启用 `--enable-small`、FreeType / DXVK / Turnip 使用尺寸优先配置、Rust release 使用 `opt-level = "s"` + thin LTO + `strip = "symbols"`；
+  - Wine 默认 `-Os`、FFmpeg 保留默认解码速度优化，通过组件白名单控制体积、FreeType / DXVK / Turnip 使用尺寸优先配置、Rust release 使用 `opt-level = "s"` + thin LTO + `strip = "symbols"`；
   - FEX 保持 `-O3` 运行性能，仅做符号剥离，不得为了体积牺牲转译热路径优化。
 
 ## 构建、打包与产物契约

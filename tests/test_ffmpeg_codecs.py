@@ -1,16 +1,20 @@
-"""Unit tests for the pruned FFmpeg 7.1.6 codec list in tools/build_android.py."""
+"""Unit tests for the pruned FFmpeg 7.1.6 codec list used by both runtime builds."""
 from pathlib import Path
 import re
+import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-BUILD_ANDROID = ROOT / "tools" / "build_android.py"
+sys.path.insert(0, str(ROOT / "tools"))
+
+import build_android
+from ffmpeg_config import FFMPEG_FLAGS
 
 COMPONENT_FLAGS = ("demuxer", "parser", "bsf", "decoder")
 
 
 def _extract_ffmpeg_lists() -> dict[str, list[str]]:
-    text = BUILD_ANDROID.read_text(encoding="utf-8")
+    text = build_android.WINE_COMMANDS
     lists: dict[str, list[str]] = {}
     for kind in COMPONENT_FLAGS:
         matches = re.findall(rf"--enable-{kind}=([a-z0-9_,]+)", text)
@@ -46,7 +50,7 @@ class FfmpegCodecsConfigTest(unittest.TestCase):
                 )
 
     def test_configure_block_has_no_inline_comments_after_continuations(self) -> None:
-        text = BUILD_ANDROID.read_text(encoding="utf-8")
+        text = build_android.WINE_COMMANDS
         marker = "./configure --target-os=android --arch=aarch64 --enable-cross-compile \\"
         idx = text.find(marker)
         self.assertNotEqual(idx, -1, "FFmpeg configure command not found")
@@ -60,6 +64,11 @@ class FfmpegCodecsConfigTest(unittest.TestCase):
             if not line.rstrip().endswith("\\"):
                 break
 
+    def test_android_uses_speed_optimized_shared_configuration(self):
+        self.assertNotIn("--enable-small", build_android.WINE_COMMANDS)
+        for flag in FFMPEG_FLAGS:
+            self.assertIn(flag, build_android.WINE_COMMANDS.split())
+
     def test_target_components_present(self) -> None:
         lists = _extract_ffmpeg_lists()
 
@@ -69,7 +78,7 @@ class FfmpegCodecsConfigTest(unittest.TestCase):
             f"missing demuxers: {sorted(expected_demuxers - set(lists['demuxer']))}",
         )
 
-        expected_parsers = {"av1", "opus", "vp8", "vp9", "flac"}
+        expected_parsers = {"av1", "opus", "vp8", "vp9", "flac", "mjpeg", "ac3"}
         self.assertTrue(
             expected_parsers.issubset(lists["parser"]),
             f"missing parsers: {sorted(expected_parsers - set(lists['parser']))}",
@@ -95,6 +104,8 @@ class FfmpegCodecsConfigTest(unittest.TestCase):
             "truemotion2",
             "flv",
             "qtrle",
+            "h263i", "h263p", "wmv3image", "vc1image", "svq1", "svq3", "ac3",
+            "adpcm_ima_qt", "adpcm_adx", "pcm_s8", "pcm_s16be", "pcm_alaw", "pcm_mulaw",
         }
         self.assertTrue(
             expected_decoders.issubset(lists["decoder"]),
