@@ -400,6 +400,18 @@ int main(void) {
     assert(stats.present_count == 3);
     assert(stats.draw_count == 3);
 
+    /* Guard critical COM vtable slot indices against silent drift */
+    assert(offsetof(UmeshuID3D11DeviceVtbl, GetExceptionMode) == 42u * sizeof(void*));
+    assert(sizeof(UmeshuID3D11DeviceVtbl) == 43u * sizeof(void*));
+    assert(offsetof(UmeshuID3D11DeviceContextVtbl, SetResourceMinLOD) == 55u * sizeof(void*));
+    assert(offsetof(UmeshuID3D11DeviceContextVtbl, GetResourceMinLOD) == 56u * sizeof(void*));
+    assert(offsetof(UmeshuID3D11DeviceContextVtbl, ResolveSubresource) == 57u * sizeof(void*));
+    assert(offsetof(UmeshuID3D11DeviceContextVtbl, CSSetConstantBuffers) == 71u * sizeof(void*));
+    assert(offsetof(UmeshuID3D11DeviceContextVtbl, ClearState) == 110u * sizeof(void*));
+    assert(offsetof(UmeshuID3D11DeviceContextVtbl, Flush) == 111u * sizeof(void*));
+    assert(offsetof(UmeshuID3D11DeviceContextVtbl, FinishCommandList) == 114u * sizeof(void*));
+    assert(sizeof(UmeshuID3D11DeviceContextVtbl) == 115u * sizeof(void*));
+
     printf("test_com_proxy_e2e: OK (checksum=0x%08x, center_rgba=%u,%u,%u,%u, created=%llu, destroyed=%llu, bounce_maps=%llu)\n",
            checksum, center_rgba[0], center_rgba[1], center_rgba[2], center_rgba[3],
            (unsigned long long)stats.created_total,

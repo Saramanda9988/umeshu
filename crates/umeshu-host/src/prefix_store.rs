@@ -2,8 +2,9 @@
 
 use crate::paths::{delete_tree, location, reject_link, resolve_target_in_prefix};
 use serde::Serialize;
-use std::fs::{self, File, TryLockError};
+use std::fs::{self, File};
 use std::io;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -36,7 +37,25 @@ impl Drop for PrefixLock {
     fn drop(&mut self) {
         // Unlock explicitly: a concurrently spawned child can briefly share this
         // open file description, which would otherwise keep the lock held after close.
-        let _ = self.0.unlock();
+        let _ = flock_raw(self.0.as_raw_fd(), libc::LOCK_UN);
+    }
+}
+
+/// Use `flock(2)` directly because Rust's `File::try_lock()` returns
+/// `ErrorKind::Unsupported` on Android even though Bionic provides `flock`.
+fn flock_raw(fd: std::os::fd::RawFd, op: libc::c_int) -> io::Result<()> {
+    loop {
+        // SAFETY: `fd` is an open file descriptor owned by `File`; `flock` only
+        // mutates kernel advisory lock state on that open file description.
+        let rc = unsafe { libc::flock(fd, op) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
     }
 }
 
@@ -47,15 +66,18 @@ impl Drop for PrefixLock {
 pub fn lock_prefix(dir: &Path) -> io::Result<PrefixLock> {
     reject_link(dir)?;
     let file = File::open(dir)?;
-    file.try_lock().map_err(|err| match err {
-        TryLockError::WouldBlock => io::Error::new(
-            io::ErrorKind::WouldBlock,
-            format!("cannot lock prefix {}: already locked", dir.display()),
-        ),
-        TryLockError::Error(inner) => io::Error::new(
-            inner.kind(),
-            format!("cannot lock prefix {}: {inner}", dir.display()),
-        ),
+    flock_raw(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB).map_err(|err| {
+        if err.kind() == io::ErrorKind::WouldBlock {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!("cannot lock prefix {}: already locked", dir.display()),
+            )
+        } else {
+            io::Error::new(
+                err.kind(),
+                format!("cannot lock prefix {}: {err}", dir.display()),
+            )
+        }
     })?;
     let locked = file.metadata()?;
     let named = fs::symlink_metadata(dir)?;

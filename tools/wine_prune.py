@@ -302,6 +302,7 @@ SEED_KEEP_GROUPS: dict[str, tuple[str, ...]] = {
         "dlls/mferror",
         "dlls/msauddecmft",
         "dlls/colorcnv",
+        "dlls/msvproc",
         "dlls/vidreszr",
         "dlls/evr",
         "dlls/dxva2",

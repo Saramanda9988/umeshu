@@ -274,7 +274,9 @@ bool isWriteMap(uint32_t map_type) {
            map_type == UMESHU_D3D11_MAP_WRITE_NO_OVERWRITE;
 }
 
-uint64_t mapKey(umeshu_dxvk_handle_t ctx, umeshu_dxvk_handle_t res, uint32_t sub) {
+uint64_t mapKey(const void* ctx_ptr, const void* res_ptr, uint32_t sub) {
+    const uint64_t ctx = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ctx_ptr));
+    const uint64_t res = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(res_ptr));
     return (ctx * 0x9E3779B97F4A7C15ULL) ^ res ^ (static_cast<uint64_t>(sub) << 17);
 }
 
@@ -1340,7 +1342,7 @@ public:
                     p->direct_ptr = static_cast<uint64_t>(va);
                     p->used_bounce = 0;
                     std::lock_guard<std::mutex> lock(m_map_mutex);
-                    m_active_maps[mapKey(p->context, p->resource, p->subresource)] =
+                    m_active_maps[mapKey(ctx, res, p->subresource)] =
                         ActiveDxvkMap{mapped.pData, 0, byte_size, p->map_type, false};
                     m_counters.map_direct.fetch_add(1, std::memory_order_relaxed);
                     return S_OK;
@@ -1361,7 +1363,7 @@ public:
                 p->used_bounce = 1;
                 {
                     std::lock_guard<std::mutex> lock(m_map_mutex);
-                    m_active_maps[mapKey(p->context, p->resource, p->subresource)] =
+                    m_active_maps[mapKey(ctx, res, p->subresource)] =
                         ActiveDxvkMap{mapped.pData, p->bounce_ptr, byte_size, p->map_type, true};
                 }
                 m_counters.map_bounce.fetch_add(1, std::memory_order_relaxed);
@@ -1373,9 +1375,11 @@ public:
                 auto c = handles.lookup(p->context, UMESHU_DXVK_KIND_D3D11_CONTEXT);
                 auto r = handles.lookup(p->resource);
                 if (!c || !r) return E_INVALIDARG;
+                auto* ctx = static_cast<UmeshuID3D11DeviceContext*>(c->ptr);
+                auto* res = static_cast<UmeshuID3D11Resource*>(r->ptr);
                 {
                     std::lock_guard<std::mutex> lock(m_map_mutex);
-                    auto it = m_active_maps.find(mapKey(p->context, p->resource, p->subresource));
+                    auto it = m_active_maps.find(mapKey(ctx, res, p->subresource));
                     if (it != m_active_maps.end()) {
                         const ActiveDxvkMap am = it->second;
                         if (am.used_bounce && isWriteMap(am.map_type) && am.bounce_ptr != 0 && am.mapped_va && am.byte_size > 0) {
@@ -1385,8 +1389,7 @@ public:
                         m_active_maps.erase(it);
                     }
                 }
-                auto* ctx = static_cast<UmeshuID3D11DeviceContext*>(c->ptr);
-                ctx->lpVtbl->Unmap(ctx, static_cast<UmeshuID3D11Resource*>(r->ptr), p->subresource);
+                ctx->lpVtbl->Unmap(ctx, res, p->subresource);
                 return S_OK;
             }
 
@@ -1806,8 +1809,14 @@ private:
             auto* t = static_cast<UmeshuID3D11Texture2D*>(r->ptr);
             UMESHU_D3D11_TEXTURE2D_DESC td{};
             t->lpVtbl->GetDesc(t, &td);
-            if (depth_pitch > 0) return depth_pitch;
             const uint32_t rp = row_pitch > 0 ? row_pitch : (td.Width * formatBytesPerPixel(td.Format));
+            /* Planar 4:2:0 video formats (NV12=103, P010=104, P016=105) place UV immediately after Y. */
+            if (td.Format == 103u || td.Format == 104u || td.Format == 105u) {
+                const uint64_t uv_rows = (static_cast<uint64_t>(td.Height) + 1u) / 2u;
+                const uint64_t planar_bytes = static_cast<uint64_t>(rp) * (static_cast<uint64_t>(td.Height) + uv_rows);
+                return std::max<uint64_t>(depth_pitch, planar_bytes);
+            }
+            if (depth_pitch > 0) return depth_pitch;
             return static_cast<uint64_t>(rp) * td.Height;
         }
         if (r->kind == UMESHU_DXVK_KIND_D3D11_TEXTURE3D) {

@@ -1059,6 +1059,10 @@ static void UMESHU_STDCALL ctx_set_min_lod(UmeshuID3D11DeviceContext* s, UmeshuI
     p.min_lod = minLod;
     umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_CTX_SET_RESOURCE_MIN_LOD, &p, (uint32_t)sizeof(p));
 }
+static FLOAT UMESHU_STDCALL ctx_get_min_lod(UmeshuID3D11DeviceContext* s, UmeshuID3D11Resource* res) {
+    (void)s; (void)res;
+    return 0.0f;
+}
 static void UMESHU_STDCALL ctx_resolve_subresource(
     UmeshuID3D11DeviceContext* s, UmeshuID3D11Resource* dst, UINT dstSub,
     UmeshuID3D11Resource* src, UINT srcSub, UINT format)
@@ -1145,7 +1149,8 @@ static const UmeshuID3D11DeviceContextVtbl g_context_vtbl = {
     ctx_noop_so, ctx_noop_auto, ctx_draw_idx_inst_ind, ctx_draw_inst_ind, ctx_dispatch,
     ctx_dispatch_ind, ctx_rs_set_state, ctx_rs_set_viewports, ctx_rs_set_scissors, ctx_copy_region,
     ctx_copy_resource, ctx_update_subresource, ctx_noop_csc, ctx_clear_rtv, ctx_clear_uav_uint,
-    ctx_clear_uav_float, ctx_clear_dsv, ctx_generate_mips, ctx_set_min_lod, ctx_resolve_subresource,
+    ctx_clear_uav_float, ctx_clear_dsv, ctx_generate_mips, ctx_set_min_lod, ctx_get_min_lod,
+    ctx_resolve_subresource,
     ctx_exec_cmdlist, ctx_hs_set_srvs, ctx_hs_set_shader, ctx_hs_set_samplers, ctx_hs_set_cb,
     ctx_ds_set_srvs, ctx_ds_set_shader, ctx_ds_set_samplers, ctx_ds_set_cb, ctx_cs_set_srvs,
     ctx_cs_set_uavs, ctx_cs_set_shader, ctx_cs_set_samplers, ctx_cs_set_cb,

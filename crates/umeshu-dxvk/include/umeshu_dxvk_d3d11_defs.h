@@ -861,6 +861,7 @@ typedef struct UmeshuID3D11DeviceContextVtbl {
     void    (UMESHU_STDCALL *ClearDepthStencilView)(UmeshuID3D11DeviceContext* self, UmeshuID3D11DepthStencilView* pDepthStencilView, UINT clearFlags, FLOAT depth, UINT8 stencil);
     void    (UMESHU_STDCALL *GenerateMips)(UmeshuID3D11DeviceContext* self, UmeshuID3D11ShaderResourceView* pShaderResourceView);
     void    (UMESHU_STDCALL *SetResourceMinLOD)(UmeshuID3D11DeviceContext* self, UmeshuID3D11Resource* pResource, FLOAT minLOD);
+    FLOAT   (UMESHU_STDCALL *GetResourceMinLOD)(UmeshuID3D11DeviceContext* self, UmeshuID3D11Resource* pResource);
     void    (UMESHU_STDCALL *ResolveSubresource)(UmeshuID3D11DeviceContext* self, UmeshuID3D11Resource* pDstResource, UINT dstSubresource, UmeshuID3D11Resource* pSrcResource, UINT srcSubresource, UINT format);
     void    (UMESHU_STDCALL *ExecuteCommandList)(UmeshuID3D11DeviceContext* self, UmeshuID3D11CommandList* pCommandList, BOOL restoreContextState);
     void    (UMESHU_STDCALL *HSSetShaderResources)(UmeshuID3D11DeviceContext* self, UINT startSlot, UINT numViews, void* const* ppSRVs);
