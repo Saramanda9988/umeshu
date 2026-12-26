@@ -105,9 +105,15 @@ pub(crate) fn plan_dxvk(
     } else {
         0
     };
+    // Cap DXVK's shader compiler threads on Android to avoid pegging all cores on startup.
+    let compiler_threads = (caps.platform == Platform::Android).then_some(2);
     write_files.push(WriteFile {
         target_in_prefix: "dxvk.conf".to_string(),
-        contents: build_dxvk_conf_with_fps(&settings.dxvk_conf_overrides, fps),
+        contents: build_dxvk_conf_with_options(
+            &settings.dxvk_conf_overrides,
+            fps,
+            compiler_threads,
+        ),
         overwrite: true,
     });
 
@@ -393,19 +399,27 @@ pub(crate) fn apply_live_fps_control(
 /// 生成受 Umeshu 管理的 `dxvk.conf` 文本，并合并用户额外覆盖项。
 #[must_use]
 pub fn build_dxvk_conf(overrides: &BTreeMap<String, String>) -> String {
-    build_dxvk_conf_with_fps(overrides, 0)
+    build_dxvk_conf_with_options(overrides, 0, None)
 }
 
-fn build_dxvk_conf_with_fps(overrides: &BTreeMap<String, String>, fps: u32) -> String {
+fn build_dxvk_conf_with_options(
+    overrides: &BTreeMap<String, String>,
+    fps: u32,
+    compiler_threads: Option<u32>,
+) -> String {
     let fps = fps.to_string();
-    let base_defaults = [
+    let threads = compiler_threads.map(|n| n.to_string());
+    let mut base_defaults = vec![
         ("d3d9.maxFrameRate", fps.as_str()),
         ("dxgi.maxFrameRate", fps.as_str()),
         ("dxvk.latencySleep", "False"),
     ];
+    if let Some(ref threads) = threads {
+        base_defaults.push(("dxvk.numCompilerThreads", threads.as_str()));
+    }
 
     let mut out = String::from("# umeshu-managed-v2\n");
-    for (key, default_val) in base_defaults {
+    for &(key, default_val) in &base_defaults {
         let val = overrides
             .get(key)
             .map(String::as_str)
@@ -419,4 +433,56 @@ fn build_dxvk_conf_with_fps(overrides: &BTreeMap<String, String>, fps: u32) -> S
         out.push_str(&format!("{key} = {val}\n"));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dxvk_conf_from_plan(platform: Platform, overrides: BTreeMap<String, String>) -> String {
+        let caps = DeviceCaps {
+            platform,
+            ..DeviceCaps::default()
+        };
+        let settings = GameSettings {
+            dxvk_conf_overrides: overrides,
+            ..GameSettings::default()
+        };
+        let plan = plan_dxvk(ExecutableArch::X64, &settings, &caps);
+        plan.write_files
+            .into_iter()
+            .find(|w| w.target_in_prefix == "dxvk.conf")
+            .expect("dxvk.conf must be emitted")
+            .contents
+    }
+
+    #[test]
+    fn android_dxvk_caps_compiler_threads_by_default_and_allows_override() {
+        let default_conf = dxvk_conf_from_plan(Platform::Android, BTreeMap::new());
+        assert!(default_conf.contains("dxvk.numCompilerThreads = 2\n"));
+        assert_eq!(default_conf.matches("dxvk.numCompilerThreads").count(), 1);
+
+        let overridden_conf = dxvk_conf_from_plan(
+            Platform::Android,
+            BTreeMap::from([("dxvk.numCompilerThreads".to_string(), "4".to_string())]),
+        );
+        assert!(overridden_conf.contains("dxvk.numCompilerThreads = 4\n"));
+        assert!(!overridden_conf.contains("dxvk.numCompilerThreads = 2\n"));
+        assert_eq!(
+            overridden_conf.matches("dxvk.numCompilerThreads").count(),
+            1
+        );
+    }
+
+    #[test]
+    fn non_android_and_build_dxvk_conf_preserve_default_keys() {
+        let mac_conf = dxvk_conf_from_plan(Platform::Macos, BTreeMap::new());
+        assert!(!mac_conf.contains("dxvk.numCompilerThreads"));
+
+        let standalone = build_dxvk_conf(&BTreeMap::new());
+        assert_eq!(
+            standalone,
+            "# umeshu-managed-v2\nd3d9.maxFrameRate = 0\ndxgi.maxFrameRate = 0\ndxvk.latencySleep = False\n"
+        );
+    }
 }

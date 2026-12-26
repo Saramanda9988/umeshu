@@ -8,6 +8,8 @@ use umeshu_profile::{AudioDriver, FontSmoothing, GameFacts, GameSettings, TextLo
 
 const FONT_REG_ROOT: &str =
     r"HKEY_LOCAL_MACHINE\Software\Microsoft\Windows NT\CurrentVersion";
+const FONTS_REG_PATH: &str =
+    r"HKEY_LOCAL_MACHINE\Software\Microsoft\Windows NT\CurrentVersion\Fonts";
 const FONT_SUBSTITUTES_PATH: &str =
     r"HKEY_LOCAL_MACHINE\Software\Microsoft\Windows NT\CurrentVersion\FontSubstitutes";
 const FONT_LINK_PATH: &str =
@@ -111,6 +113,7 @@ pub(crate) fn plan_fonts_and_drivers(
     let mut substitutions: Vec<(String, String)> = Vec::new();
 
     if let Some(cjk_font) = cjk {
+        let mut registered_system_fonts = HashSet::new();
         let cjk_ext = font_extension(&cjk_font.file_name);
         let cjk_target_file = format!("umeshu_cjk.{cjk_ext}");
         stage_files.push(StageFile {
@@ -119,17 +122,30 @@ pub(crate) fn plan_fonts_and_drivers(
             mode: StageMode::SymlinkOrCopy,
             optional: true,
         });
+        register_system_font(
+            cjk_font,
+            &cjk_target_file,
+            &mut registered_system_fonts,
+            &mut registry,
+        );
 
         if let Some(latin_font) = latin
             && latin_font.path != cjk_font.path
         {
             let latin_ext = font_extension(&latin_font.file_name);
+            let latin_target_file = format!("umeshu_latin.{latin_ext}");
             stage_files.push(StageFile {
                 asset_id: format!("system_font:{}", latin_font.path),
-                target_in_prefix: format!("drive_c/windows/Fonts/umeshu_latin.{latin_ext}"),
+                target_in_prefix: format!("drive_c/windows/Fonts/{latin_target_file}"),
                 mode: StageMode::SymlinkOrCopy,
                 optional: true,
             });
+            register_system_font(
+                latin_font,
+                &latin_target_file,
+                &mut registered_system_fonts,
+                &mut registry,
+            );
         }
 
         let is_serif = cjk_font.file_name.to_ascii_lowercase().contains("serif");
@@ -179,15 +195,19 @@ pub(crate) fn plan_fonts_and_drivers(
                 && (is_mono(&f.file_name) || f.families.iter().any(|name| is_mono(name)))
         }) {
             if font.path != cjk_font.path && latin.is_none_or(|f| f.path != font.path) {
+                let mono_target_file = format!("umeshu_mono.{}", font_extension(&font.file_name));
                 stage_files.push(StageFile {
                     asset_id: format!("system_font:{}", font.path),
-                    target_in_prefix: format!(
-                        "drive_c/windows/Fonts/umeshu_mono.{}",
-                        font_extension(&font.file_name)
-                    ),
+                    target_in_prefix: format!("drive_c/windows/Fonts/{mono_target_file}"),
                     mode: StageMode::SymlinkOrCopy,
                     optional: true,
                 });
+                register_system_font(
+                    font,
+                    &mono_target_file,
+                    &mut registered_system_fonts,
+                    &mut registry,
+                );
             }
             for (region, aliases) in [
                 ("SC", &["SimSun", "NSimSun"][..]),
@@ -380,7 +400,7 @@ fn stage_bundled_fonts(
         let target_name = format!("umeshu_game_{index}_{sanitized}.{raw_ext}");
         index += 1;
         registry.push(RegistryEntry {
-            path: format!(r"{FONT_REG_ROOT}\Fonts"),
+            path: FONTS_REG_PATH.to_string(),
             name: format!("{target_name} (TrueType)"),
             value: RegistryValue::String(target_name.clone()),
         });
@@ -390,6 +410,50 @@ fn stage_bundled_fonts(
             mode: StageMode::SymlinkOrCopy,
             optional: true,
         });
+    }
+}
+
+fn register_system_font(
+    font: &SystemFontInfo,
+    target_file: &str,
+    registered: &mut HashSet<String>,
+    registry: &mut Vec<RegistryEntry>,
+) {
+    let mut push_family = |raw_family: &str| {
+        let family = raw_family.trim();
+        if !family.is_empty() && registered.insert(family.to_lowercase()) {
+            registry.push(RegistryEntry {
+                path: FONTS_REG_PATH.to_string(),
+                name: format!("{family} (TrueType)"),
+                value: RegistryValue::String(target_file.to_string()),
+            });
+        }
+    };
+
+    let mut had_family = false;
+    for family in &font.families {
+        if !family.trim().is_empty() {
+            had_family = true;
+            push_family(family);
+        }
+    }
+    if !had_family {
+        let fallback_stem = font
+            .file_name
+            .rsplit_once('.')
+            .map(|(stem, _)| stem)
+            .filter(|stem| !stem.trim().is_empty())
+            .unwrap_or(font.file_name.as_str())
+            .trim();
+        if !fallback_stem.is_empty() {
+            push_family(fallback_stem);
+        } else {
+            let target_stem = target_file
+                .rsplit_once('.')
+                .map(|(stem, _)| stem)
+                .unwrap_or(target_file);
+            push_family(target_stem);
+        }
     }
 }
 
@@ -527,4 +591,139 @@ pub(crate) fn stamp_key(stages: &[StageFile], registry: &[RegistryEntry]) -> Str
         stage.target_in_prefix.hash(&mut hash);
     }
     format!("v5|{:016x}", hash.finish())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use umeshu_profile::{
+        BundledConfigs, EngineKind, ExecutableArch, GraphicsPath, PROFILE_SCHEMA_VERSION,
+    };
+
+    fn minimal_facts() -> GameFacts {
+        GameFacts {
+            schema_version: PROFILE_SCHEMA_VERSION,
+            primary_executable: "game.exe".to_string(),
+            executables: vec![],
+            arch: ExecutableArch::X64,
+            engine: EngineKind::UnityIl2Cpp,
+            detected_locale: TextLocale::JapaneseShiftJis,
+            recommended_graphics: GraphicsPath::DxvkVulkan,
+            proxy_dlls: vec![],
+            bundled_fonts: vec![],
+            bundled_configs: BundledConfigs::default(),
+            missing_runtime_dlls: vec![],
+            disc_images: vec![],
+        }
+    }
+
+    #[test]
+    fn registers_staged_cjk_latin_and_mono_system_fonts_in_hklm_fonts() {
+        let caps = DeviceCaps {
+            platform: Platform::Android,
+            system_fonts: vec![
+                SystemFontInfo {
+                    path: "/system/fonts/Roboto-Regular.ttf".to_string(),
+                    file_name: "Roboto-Regular.ttf".to_string(),
+                    families: vec!["Roboto".to_string(), "roboto".to_string()],
+                    is_latin_fallback: true,
+                },
+                SystemFontInfo {
+                    path: "/system/fonts/NotoSansCJK-Regular.ttc".to_string(),
+                    file_name: "NotoSansCJK-Regular.ttc".to_string(),
+                    families: vec![
+                        "Noto Sans CJK JP".to_string(),
+                        "Noto Sans CJK SC".to_string(),
+                        "Noto Sans CJK JP".to_string(),
+                    ],
+                    is_latin_fallback: false,
+                },
+                SystemFontInfo {
+                    path: "/system/fonts/NotoSansMonoCJK-Regular.ttc".to_string(),
+                    file_name: "NotoSansMonoCJK-Regular.ttc".to_string(),
+                    families: vec![
+                        "Noto Sans Mono CJK JP".to_string(),
+                        "Noto Sans Mono CJK SC".to_string(),
+                    ],
+                    is_latin_fallback: false,
+                },
+            ],
+            ..DeviceCaps::default()
+        };
+
+        let out = plan_fonts_and_drivers(
+            &minimal_facts(),
+            &GameSettings::default(),
+            &caps,
+            TextLocale::JapaneseShiftJis,
+        );
+
+        let font_entries: Vec<(&str, &str)> = out
+            .registry
+            .iter()
+            .filter(|e| e.path == FONTS_REG_PATH)
+            .map(|e| match &e.value {
+                RegistryValue::String(v) => (e.name.as_str(), v.as_str()),
+                other => panic!("unexpected registry value type: {other:?}"),
+            })
+            .collect();
+
+        assert_eq!(
+            font_entries,
+            vec![
+                ("Noto Sans CJK JP (TrueType)", "umeshu_cjk.ttc"),
+                ("Noto Sans CJK SC (TrueType)", "umeshu_cjk.ttc"),
+                ("Roboto (TrueType)", "umeshu_latin.ttf"),
+                ("Noto Sans Mono CJK JP (TrueType)", "umeshu_mono.ttc"),
+                ("Noto Sans Mono CJK SC (TrueType)", "umeshu_mono.ttc"),
+            ]
+        );
+    }
+
+    #[test]
+    fn falls_back_to_file_stem_when_system_font_families_empty() {
+        let caps = DeviceCaps {
+            platform: Platform::Android,
+            system_fonts: vec![
+                SystemFontInfo {
+                    path: "/system/fonts/DroidSansFallback.ttf".to_string(),
+                    file_name: "DroidSansFallback.ttf".to_string(),
+                    families: vec![],
+                    is_latin_fallback: false,
+                },
+                SystemFontInfo {
+                    path: "/system/fonts/Roboto-Regular.ttf".to_string(),
+                    file_name: "Roboto-Regular.ttf".to_string(),
+                    families: vec!["   ".to_string()],
+                    is_latin_fallback: true,
+                },
+            ],
+            ..DeviceCaps::default()
+        };
+
+        let out = plan_fonts_and_drivers(
+            &minimal_facts(),
+            &GameSettings::default(),
+            &caps,
+            TextLocale::SimplifiedChineseGbk,
+        );
+
+        let font_entries: Vec<(&str, &str)> = out
+            .registry
+            .iter()
+            .filter(|e| e.path == FONTS_REG_PATH)
+            .map(|e| match &e.value {
+                RegistryValue::String(v) => (e.name.as_str(), v.as_str()),
+                other => panic!("unexpected registry value type: {other:?}"),
+            })
+            .collect();
+
+        assert_eq!(
+            font_entries,
+            vec![
+                ("DroidSansFallback (TrueType)", "umeshu_cjk.ttf"),
+                ("Roboto-Regular (TrueType)", "umeshu_latin.ttf"),
+            ]
+        );
+    }
 }
