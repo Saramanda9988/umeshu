@@ -374,6 +374,16 @@ struct Chain {
     std::vector<Slot> slots;
     uint32_t cursor = 0, pending = UINT32_MAX;
     bool retired = false, storage = false, bgra = false;
+    static constexpr uint32_t kChangedThreshold = 8;
+    static constexpr uint32_t kReprobeInterval = 30;
+    uint32_t consecutive_changed_frames = 0;
+    uint32_t passthrough_frames = 0;
+    uint32_t last_mode = 0;
+    bool last_hud = false, last_dedup = true;
+    void reset_adaptive_dedup() {
+        consecutive_changed_frames = 0;
+        passthrough_frames = 0;
+    }
     // DXVK waits on a separate thread, possibly several presents later.
     // Each skipped ID refers to the most recent actually submitted picture.
     std::array<uint64_t, 16> real_ids{};
@@ -483,12 +493,19 @@ struct Chain {
 
     bool configure() {
         auto &c = settings.current;
+        if (c.mode != last_mode || c.hud != last_hud || c.dedup != last_dedup) {
+            reset_adaptive_dedup();
+            last_mode = c.mode;
+            last_hud = c.hud;
+            last_dedup = c.dedup;
+        }
         core.set_dedup_enabled(c.dedup);
         core.set_damage_overlay(c.hud);
         core.set_upscaler_mode(c.mode);
         bool rebuilt = false;
         if (!core.configure(size.width, size.height, nullptr, &rebuilt)) return false;
         if (rebuilt) {
+            reset_adaptive_dedup();
             staging_overlay = {};
             for (auto &s : slots) {
                 s.overlay = {};
@@ -711,12 +728,66 @@ struct Chain {
         return d.submit(q, 1, &s, complete);
     }
 
+    bool should_passthrough() {
+        if (core.upscaler_mode() != UMESHU_DISPLAY_UPSCALER_OFF || core.damage_overlay()) {
+            return false;
+        }
+        if (!settings.current.dedup) {
+            if (core.has_retained_input()) core.invalidate(true);
+            return true;
+        }
+        if (consecutive_changed_frames < kChangedThreshold) {
+            return false;
+        }
+        // Discard stale retained input so later config reloads cannot reuse an
+        // outdated frame, then periodically re-probe for static scenes.
+        if (core.has_retained_input()) core.invalidate(true);
+        if (++passthrough_frames >= kReprobeInterval) {
+            reset_adaptive_dedup();
+            core.invalidate(true);
+        }
+        return true;
+    }
+
+    void record_frame_outcome(uint32_t action) {
+        if (core.upscaler_mode() != UMESHU_DISPLAY_UPSCALER_OFF || core.damage_overlay()) {
+            return;
+        }
+        if (action == UMESHU_DISPLAY_ACTION_SKIP) {
+            reset_adaptive_dedup();
+        } else {
+            ++consecutive_changed_frames;
+        }
+    }
+
     VkResult frame(VkQueue q, VkPresentInfoKHR &p, bool &forwarded) {
         auto idx = *p.pImageIndices;
         auto &game = slots[idx].game;
         auto r = wait();
         if (r != VK_SUCCESS) return r;
         if (!configure()) return VK_ERROR_OUT_OF_DATE_KHR;
+        if (should_passthrough()) {
+            uint32_t real = 0;
+            auto acquired = d.AcquireNextImageKHR(d.handle, swap, UINT64_MAX, acquire_sem, {}, &real);
+            if (acquired != VK_SUCCESS && acquired != VK_SUBOPTIMAL_KHR) return acquired;
+            if (real >= slots.size()) return VK_ERROR_OUT_OF_DATE_KHR;
+            auto &slot = slots[real];
+            if ((r = begin()) != VK_SUCCESS) return r;
+            Rect full{0, 0, output.width, output.height};
+            transition(game, src);
+            copy(game, slot.real, full);
+            for (auto &other : slots) other.debt = full;
+            slot.debt = {};
+            transition(slot.real, present);
+            transition(game, present);
+            if ((r = submit(q, idx, p, slot.ready)) != VK_SUCCESS) return r;
+            p.waitSemaphoreCount = 1;
+            p.pWaitSemaphores = &slot.ready;
+            p.pImageIndices = &real;
+            forwarded = true;
+            r = d.show(q, &p);
+            return r == VK_SUCCESS ? acquired : r;
+        }
         core.reset_diff_state();
         bool diff = core.can_run_diff();
         Image *current = nullptr;
@@ -730,6 +801,7 @@ struct Chain {
         auto decision = core.plan_from_diff(diff);
         if (decision.action == UMESHU_DISPLAY_ACTION_SKIP) {
             // plan_from_diff increments the core's deduplicated_frames counter.
+            record_frame_outcome(decision.action);
             return VK_SUCCESS;
         }
         uint32_t real = 0;
@@ -747,6 +819,7 @@ struct Chain {
         p.pImageIndices = &real;
         forwarded = true;
         r = d.show(q, &p);
+        if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) record_frame_outcome(decision.action);
         return r == VK_SUCCESS ? acquired : r;
     }
 };
@@ -982,6 +1055,7 @@ VKAPI_ATTR VkResult VKAPI_CALL layer_vkQueuePresentKHR(VkQueue q, const VkPresen
                 }
                 c->slots[index].acquired = false;
                 if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
+                    c->reset_adaptive_dedup();
                     c->core.invalidate(true);
                     c->retired = true;
                 }

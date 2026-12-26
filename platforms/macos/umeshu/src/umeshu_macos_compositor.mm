@@ -492,6 +492,20 @@ struct Metal {
         return true;
     }
 
+    bool copyDirect(id<MTLTexture> input, id<MTLTexture> dst, uint32_t w, uint32_t h) {
+        id<MTLCommandBuffer> cmd = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        if (!enc) return false;
+        uint32_t origin[] = {0, 0};
+        [enc setComputePipelineState:copy];
+        [enc setTexture:input atIndex:0];
+        [enc setTexture:dst atIndex:1];
+        [enc setBytes:origin length:sizeof(origin) atIndex:0];
+        [enc dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        [enc endEncoding];
+        return finish(cmd);
+    }
+
     bool render(id<MTLTexture> input, const Surface &slot, const umeshu_display_decision &plan,
                 uint32_t cols, uint32_t rows, uint32_t mode, bool hud,
                 const Regions &copies, const Regions &damage) {
@@ -574,6 +588,11 @@ struct Compositor {
     int32_t rect[4]{};
     double scale = 1;
     bool hud = false, dedup = true, valid = false, bitmap = false;
+    static constexpr uint32_t kChangedThreshold = 8;
+    static constexpr uint32_t kReprobeInterval = 30;
+    uint32_t consecutive_high_coverage_frames = 0;
+    uint32_t passthrough_frames = 0;
+    uint32_t passthrough_slot = 0;
     CALayer *layer = nil;
     __weak UmeshuMetalView *view = nil;
     std::array<Surface, slots> pool;
@@ -593,8 +612,19 @@ struct Compositor {
         umeshu_host_session_free(session);
     }
 
+    void resetAdaptiveDedup() {
+        consecutive_high_coverage_frames = 0;
+        passthrough_frames = 0;
+    }
+
+    bool shouldPassthrough(bool retained) const {
+        return mode == UMESHU_DISPLAY_UPSCALER_OFF && !hud && stats.metal_active && !retained &&
+               consecutive_high_coverage_frames >= kChangedThreshold;
+    }
+
     void invalidate() {
         valid = false;
+        resetAdaptiveDedup();
         umeshu_display_damage_tracker_invalidate(tracker);
     }
 
@@ -614,6 +644,7 @@ struct Compositor {
         resetOutputs();
         gpu.prev_input_texture = gpu.upload = nil;
         valid = false;
+        resetAdaptiveDedup();
     }
 
     void commit(id image = nil) {
@@ -790,12 +821,37 @@ struct Compositor {
             }
         }
         const uint32_t cols = (w + 7) / 8, rows = (h + 7) / 8;
+        const bool was_valid = valid;
         id<MTLTexture> input = nil;
         if (stats.metal_active) {
             if (!gpu.prepare(w, h, ow, oh, mode, cols * rows)) return fallback(in, w, h, retained);
             if (!retained) {
                 input = importMetal(in, w, h);
-                if (!input || (valid && !gpu.compare(input, cols, rows))) return fallback(in, w, h, false);
+                if (!input) return fallback(in, w, h, false);
+                if (shouldPassthrough(retained)) {
+                    auto &slot = pool[passthrough_slot];
+                    if (IOSurfaceIsInUse(slot.ref()) && !slot.allocate(ow, oh))
+                        return fallback(in, w, h, false);
+                    if (!slot.texture)
+                        slot.texture = gpu.texture(ow, oh, MTLPixelFormatBGRA8Unorm,
+                                                   MTLTextureUsageShaderWrite, slot.ref());
+                    if (!slot.texture || !gpu.copyDirect(input, slot.texture, ow, oh))
+                        return fallback(in, w, h, false);
+                    passthrough_slot = (passthrough_slot + 1) % slots;
+                    slot.borders = Regions{};
+                    if (valid) {
+                        valid = false;
+                        umeshu_display_damage_tracker_invalidate(tracker);
+                    }
+                    commit(slot.image);
+                    stats.last_dirty_tiles = cols * rows;
+                    stats.last_total_tiles = cols * rows;
+                    ++stats.presented_frames;
+                    ++stats.full_frames;
+                    if (dedup && ++passthrough_frames >= kReprobeInterval) resetAdaptiveDedup();
+                    return 1;
+                }
+                if (valid && !gpu.compare(input, cols, rows)) return fallback(in, w, h, false);
             }
         } else if (!retained && !cpuDiff(in, w, h, cols)) {
             invalidate();
@@ -816,6 +872,7 @@ struct Compositor {
         stats.last_dirty_tiles = plan.dirty_tiles;
         stats.last_total_tiles = plan.total_tiles;
         if (plan.action == UMESHU_DISPLAY_ACTION_SKIP) {
+            resetAdaptiveDedup();
             ++stats.deduplicated_frames;
             return 0;
         }
@@ -848,6 +905,14 @@ struct Compositor {
             return -EIO;
         }
         valid = true;
+        passthrough_slot = (plan.output_slot + 1) % slots;
+        if (mode == UMESHU_DISPLAY_UPSCALER_OFF && !hud && stats.metal_active && !retained) {
+            const bool high_coverage = was_valid && plan.dirty_tiles > 0 &&
+                (plan.action == UMESHU_DISPLAY_ACTION_FULL_FRAME ||
+                 uint64_t(plan.dirty_tiles) * 2 >= uint64_t(plan.total_tiles));
+            if (high_coverage) ++consecutive_high_coverage_frames;
+            else consecutive_high_coverage_frames = 0;
+        }
         commit(image);
         ++stats.presented_frames;
         if (plan.action == UMESHU_DISPLAY_ACTION_INCREMENTAL) ++stats.incremental_frames;
@@ -950,6 +1015,7 @@ int32_t umeshu_macos_host_set_upscaler_mode(UmeshuMacHost *host, uint32_t mode) 
     if (c.mode == mode) return 1;
     if (!umeshu_display_damage_tracker_set_upscaler(c.tracker, mode)) return 0;
     c.mode = mode;
+    c.resetAdaptiveDedup();
     c.resetOutputs();
     if (c.valid) {
         @autoreleasepool {
@@ -968,6 +1034,7 @@ int32_t umeshu_macos_host_set_video_hint(UmeshuMacHost *host, int32_t active) {
     if (!host) return 0;
     auto &c = *host->display;
     std::lock_guard lock(c.mutex);
+    c.resetAdaptiveDedup();
     return umeshu_display_set_video_hint(c.tracker, active);
 }
 
@@ -983,6 +1050,7 @@ int32_t umeshu_macos_host_set_damage_overlay(UmeshuMacHost *host, int32_t enable
     std::lock_guard lock(c.mutex);
     if (c.hud != bool(enabled)) {
         c.hud = enabled;
+        c.resetAdaptiveDedup();
         umeshu_display_damage_tracker_invalidate(c.tracker);
     }
     return 1;
@@ -992,7 +1060,10 @@ int32_t umeshu_macos_host_set_dedup_enabled(UmeshuMacHost *host, int32_t enabled
     if (!host) return 0;
     auto &c = *host->display;
     std::lock_guard lock(c.mutex);
-    c.dedup = enabled;
+    if (c.dedup != bool(enabled)) {
+        c.dedup = enabled;
+        c.resetAdaptiveDedup();
+    }
     return umeshu_display_damage_tracker_set_dedup(c.tracker, enabled);
 }
 
