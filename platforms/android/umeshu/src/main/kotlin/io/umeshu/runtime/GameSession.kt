@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import android.system.Os
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.RandomAccessFile
@@ -16,6 +17,24 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.thread
 import kotlin.concurrent.withLock
+
+internal fun wineCommand(loader: String, executable: File, args: List<String>): List<String> = buildList {
+    add(loader)
+    if (executable.extension.equals("bat", ignoreCase = true)) {
+        add("cmd.exe")
+        add("/c")
+        val batch = "Z:" + executable.absolutePath.replace('/', '\\')
+        // Match the desktop launcher. Keep cmd /c from stripping the first and last quotes.
+        if (batch.any { it == ' ' || it == '\t' } &&
+            args.any { arg -> arg.isEmpty() || arg.any { it == ' ' || it == '\t' || it == '"' } }) {
+            add("@")
+        }
+        add(batch)
+    } else {
+        add(executable.absolutePath)
+    }
+    addAll(args)
+}
 
 internal class GameSession(
     context: Context,
@@ -204,6 +223,7 @@ internal class GameSession(
         var env: Map<String, String>? = null
         var socket: File? = null
         var hostHandle = 0L
+        var presenterDiagnostic: JSONObject? = null
         var attached = false
         var child: Process? = null
         val waiterLock = Any()
@@ -287,7 +307,7 @@ internal class GameSession(
             )
             request.checkActive()
 
-            val command = listOf(env.getValue("WINELOADER"), executableFile.absolutePath) + planAfterHook.args
+            val command = wineCommand(env.getValue("WINELOADER"), executableFile, planAfterHook.args)
             val builder = ProcessBuilder(command)
                 .directory(workingDirFile)
                 .redirectInput(File("/dev/null"))
@@ -405,6 +425,9 @@ internal class GameSession(
                 }
             }
             if (hostHandle != 0L) {
+                presenterDiagnostic = runCatching {
+                    UmeshuHostBridge.nativeGetPresenterDiagnostic(hostHandle)?.let { JSONObject(it) }
+                }.getOrNull()
                 cleanup { UmeshuHostBridge.nativeDestroyHostSession(hostHandle) }
             }
             socket?.let { cleanup { Files.deleteIfExists(it.toPath()) } }
@@ -421,9 +444,10 @@ internal class GameSession(
             abnormal -> "$title exited with code $exitCode"
             else -> "$title exited normally"
         }
+        val diagnostics = SessionDiagnostics(effectivePlan?.missingRuntimeDlls.orEmpty(), presenterDiagnostic)
         val reportError = logDir?.let { dir ->
             runCatching {
-                writeReport(dir, title, gameDir, effectivePlan, exitCode, abnormal, stopped, summary)
+                writeReport(dir, title, gameDir, effectivePlan, exitCode, abnormal, stopped, summary, diagnostics)
             }.exceptionOrNull()
         }
         val detail = if (reportError == null) {
@@ -432,9 +456,9 @@ internal class GameSession(
             "$summary. Could not write session report: ${reportError.message}"
         }
         val finalState = if (failure != null) {
-            GameState.Failed(title, detail, logDir)
+            GameState.Failed(title, detail, logDir, diagnostics)
         } else {
-            GameState.Exited(title, exitCode, abnormal, detail, logDir)
+            GameState.Exited(title, exitCode, abnormal, detail, logDir, diagnostics)
         }
         publish(activeHandle, hooks, finalState) {
             hooks.onExit(title, exitCode, abnormal, logDir)
@@ -457,6 +481,7 @@ internal class GameSession(
         abnormal: Boolean,
         stopped: Boolean,
         summary: String,
+        diagnostics: SessionDiagnostics,
     ) {
         fun tail(name: String): String {
             val file = File(logDir, name)
@@ -473,6 +498,8 @@ internal class GameSession(
         val json = JSONObject()
             .put("title", title)
             .put("plan", plan?.toJson() ?: JSONObject.NULL)
+            .put("missingRuntimeDlls", JSONArray(diagnostics.missingRuntimeDlls))
+            .put("presenterDiagnostic", diagnostics.presenterDiagnostic ?: JSONObject.NULL)
             .put("gameDir", gameDir?.path ?: JSONObject.NULL)
             .put("exitCode", exitCode ?: JSONObject.NULL)
             .put("abnormal", abnormal)

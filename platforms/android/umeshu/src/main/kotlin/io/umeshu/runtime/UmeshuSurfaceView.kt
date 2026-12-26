@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Build
 import android.os.RemoteException
 import android.text.InputType
+import android.view.Choreographer
 import android.view.InputDevice
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
@@ -45,6 +46,21 @@ class UmeshuSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
     private val ack = LongArray(8)
     private val presenterStats = LongArray(6)
     private val poll = Runnable { pollFrames() }
+    private var hints: RenderHints? = null
+    private var lastPollNs = 0L
+    private val vsync = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            if (!canDispatchInput() || delivery != null) return
+            Choreographer.getInstance().postFrameCallback(this)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                hints?.sample(display?.refreshRate ?: 60f)
+            }
+            if (frameTimeNanos - lastPollNs >= HOST_POLL_INTERVAL_MS * 1_000_000L) {
+                lastPollNs = frameTimeNanos
+                pollFrames()
+            }
+        }
+    }
     private var softKeyboardVisible = false
     private var activeMouseButton = 0
 
@@ -173,6 +189,10 @@ class UmeshuSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
         }
     }
 
+    /** Explicit video playback hint. Automatic coverage tracking remains in the display core. */
+    fun setVideoHint(active: Boolean): Boolean =
+        session != 0L && Host.nativeSetVideoHint(session, active)
+
     fun setTouchMode(mode: TouchMode) {
         if (closed || snapshot.touchMode == mode) return
         inputController.setTouchMode(mode)
@@ -287,8 +307,12 @@ class UmeshuSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
         if (remote == null) {
             val rc = Host.nativeAttachHostSurface(session, surface, generation, w, h, producer, flags)
             if (rc == 0) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    hints = RenderHints(context.applicationContext, session, generation)
+                }
+                lastPollNs = 0L
+                Choreographer.getInstance().postFrameCallback(vsync)
                 snapshot = snapshot.copy(deliveryMode = SurfaceDeliveryMode.SharedAhbFallback)
-                postDelayed(poll, HOST_POLL_INTERVAL_MS)
             } else snapshot = snapshot.copy(deliveryReason = "Host surface attach returned $rc")
             return
         }
@@ -329,6 +353,11 @@ class UmeshuSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
     private fun releaseSurface(reason: Int) {
         if (snapshot.deliveryMode == null) return
         removeCallbacks(poll)
+        Choreographer.getInstance().removeFrameCallback(vsync)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            hints?.close()
+            hints = null
+        }
         val generation = snapshot.generation
         if (delivery == null) {
             val rc = Host.nativeDetachHostSurface(session, generation, reason)
@@ -382,7 +411,6 @@ class UmeshuSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
                     )
                 }
             }
-            if (snapshot.deliveryMode != null) postDelayed(poll, HOST_POLL_INTERVAL_MS)
             return
         }
         var frame = snapshot.frame

@@ -17,6 +17,14 @@ object UmeshuProtocol {
     const val ACK_FAILED = 3
     const val ACK_FRAME_PRESENTED = 4
     const val SURFACE_FLAG_USE_TURNIP = 1
+    const val WINDOW_VISIBLE_PRIMARY = 1
+    const val WINDOW_RESIZED = 2
+    const val WINDOW_DESTROYED = 3
+    const val WINDOW_VISIBLE_POPUP = 4
+    const val WINDOW_FLAG_POPUP = 1
+    const val WINDOW_FLAG_MODAL = 1 shl 1
+    const val WINDOW_FLAG_DISABLED = 1 shl 2
+    const val WINDOW_FLAG_SWAPCHAIN_INACTIVE = 1 shl 3
     const val MOUSE_LEFT = 1
     const val MOUSE_RIGHT = 2
     const val MOUSE_MIDDLE = 3

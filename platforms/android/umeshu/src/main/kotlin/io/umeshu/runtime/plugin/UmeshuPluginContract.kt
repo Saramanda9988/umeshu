@@ -29,6 +29,7 @@ object UmeshuPluginContract {
     const val EXTRA_RESULT_EXIT_CODE = "io.umeshu.extra.RESULT_EXIT_CODE"
     const val EXTRA_RESULT_ABNORMAL = "io.umeshu.extra.RESULT_ABNORMAL"
     const val EXTRA_RESULT_LOG_DIR = "io.umeshu.extra.RESULT_LOG_DIR"
+    const val EXTRA_RESULT_DIAGNOSTICS = "io.umeshu.extra.RESULT_DIAGNOSTICS"
     const val EXTRA_RESULT_SUMMARY = "io.umeshu.extra.RESULT_SUMMARY"
 
     fun okEnvelope(value: Any?): String = JSONObject()

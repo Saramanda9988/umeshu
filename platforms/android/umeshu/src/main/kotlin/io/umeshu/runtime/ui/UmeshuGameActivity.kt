@@ -6,6 +6,7 @@ import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Bundle
 import android.util.TypedValue
 import android.view.Gravity
@@ -54,21 +55,26 @@ class UmeshuGameActivity : Activity() {
     private var loadingStatus: TextView? = null
     private var overlay: LinearLayout? = null
     private var exitDialog: AlertDialog? = null
-    private val back = OnBackInvokedCallback { confirmStop() }
+    private var unregisterBack: (() -> Unit)? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        window.attributes = window.attributes.apply {
-            layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            }
         }
         surfaceView = UmeshuSurfaceView(this)
         root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         root.addView(surfaceView, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         setContentView(root)
-        window.setDecorFitsSystemWindows(false)
-        window.insetsController?.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, back)
+        applyImmersiveFullscreen()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val back = OnBackInvokedCallback { confirmStop() }
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, back)
+            unregisterBack = { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(back) }
+        }
         startGame(intent)
     }
 
@@ -220,7 +226,7 @@ class UmeshuGameActivity : Activity() {
 
     private fun complete(owner: Session, exitCode: Int?, abnormal: Boolean, logDir: File?, summary: String) {
         if (owner.finished) return
-        val result = UmeshuSessionResult(owner.id, owner.title, exitCode, abnormal, logDir?.path, summary)
+        val result = UmeshuSessionResult(owner.id, owner.title, exitCode, abnormal, logDir?.path, summary, owner.state.diagnostics)
         UmeshuSessions.exit(owner, result)
         if (session !== owner || isDestroyed) return
         session = null
@@ -399,6 +405,7 @@ class UmeshuGameActivity : Activity() {
         val baseMargin = dp(10)
         container.setPadding(baseMargin, baseMargin, baseMargin, baseMargin)
         container.setOnApplyWindowInsetsListener { view, insets ->
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return@setOnApplyWindowInsetsListener insets
             val safe = insets.getInsetsIgnoringVisibility(
                 WindowInsets.Type.displayCutout() or WindowInsets.Type.systemBars(),
             )
@@ -427,6 +434,9 @@ class UmeshuGameActivity : Activity() {
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).roundToInt()
 
+    @Deprecated("For Android versions before API 33")
+    override fun onBackPressed() = confirmStop()
+
     private fun confirmStop() {
         val owner = session ?: return
         if (exitDialog?.isShowing == true) return
@@ -434,9 +444,30 @@ class UmeshuGameActivity : Activity() {
             .setNegativeButton("Cancel", null).setPositiveButton("Exit") { _, _ -> owner.stop() }.show()
     }
 
+    @Suppress("DEPRECATION")
+    private fun applyImmersiveFullscreen() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.setDecorFitsSystemWindows(false)
+            window.insetsController?.apply {
+                systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                hide(WindowInsets.Type.systemBars())
+            }
+        } else {
+            window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+                View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) applyImmersiveFullscreen()
+    }
+
     override fun onResume() {
         super.onResume()
-        window.insetsController?.hide(WindowInsets.Type.systemBars())
+        applyImmersiveFullscreen()
         surfaceView.onForeground()
     }
 
@@ -450,7 +481,8 @@ class UmeshuGameActivity : Activity() {
         session = null
         owner?.stop()
         exitDialog?.dismiss()
-        onBackInvokedDispatcher.unregisterOnBackInvokedCallback(back)
+        unregisterBack?.invoke()
+        unregisterBack = null
         executor.shutdownNow()
         surfaceView.close()
         super.onDestroy()

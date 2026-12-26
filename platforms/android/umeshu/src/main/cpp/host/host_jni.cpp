@@ -8,7 +8,11 @@
 #include <new>
 #include <algorithm>
 #include <atomic>
+#include <array>
+#include <chrono>
 #include <climits>
+#include <list>
+#include <utility>
 #include <cmath>
 #include <android/hardware_buffer.h>
 #include <android/log.h>
@@ -21,8 +25,11 @@
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
+#include <unistd.h>
 
 namespace {
+constexpr size_t kMaxWindows = 128;
+
 struct Peer {
     explicit Peer(int socket) : fd(socket) {}
     struct Slot {
@@ -31,6 +38,10 @@ struct Peer {
         size_t mapped_size = 0;
         AHardwareBuffer *ahb = nullptr;
         uint32_t generation = 0, width = 0, height = 0, stride_pixels = 0, ahb_format = 0;
+        Slot() = default;
+        Slot(const Slot &) = delete;
+        Slot &operator=(const Slot &) = delete;
+        ~Slot() { reset(); }
         void reset() {
             if (mapping && mapped_size) munmap(mapping, mapped_size);
             mapping = nullptr;
@@ -44,15 +55,41 @@ struct Peer {
     };
     ~Peer() {
         umeshu_sock_reader_reset_fds(&reader);
-        for (auto &slot : slots) slot.reset();
         close(fd);
     }
     int fd;
     uint32_t pid = 0, role = 0;
     const int64_t handshake_deadline = umeshu_sock_deadline(3000);
     umeshu_sock_reader reader{};
-    Slot slots[UMESHU_MAX_SWAPCHAIN_SLOTS];
+    // Slot indices are local to a window, even within one Wine process.
+    std::unordered_map<uint64_t, std::array<Slot, UMESHU_MAX_SWAPCHAIN_SLOTS>> slots;
     std::mutex receive_lock;
+};
+
+struct HostWindow {
+    std::shared_ptr<Peer> owner;
+    umeshu_window_geometry_payload geometry;
+    bool popup = false, inferred = false;
+    ASurfaceControl *layer = nullptr;
+    int32_t buffer_width = 0, buffer_height = 0;
+
+    HostWindow(std::shared_ptr<Peer> peer, const umeshu_window_geometry_payload &g)
+        : owner(std::move(peer)), geometry(g) {}
+    HostWindow(const HostWindow &) = delete;
+    HostWindow &operator=(const HostWindow &) = delete;
+    ~HostWindow() { detach(); }
+    void detach() {
+        if (!layer) return;
+        if (auto *tx = ASurfaceTransaction_create()) {
+            ASurfaceTransaction_setVisibility(tx, layer, ASURFACE_TRANSACTION_VISIBILITY_HIDE);
+            ASurfaceTransaction_reparent(tx, layer, nullptr);
+            ASurfaceTransaction_apply(tx);
+            ASurfaceTransaction_delete(tx);
+        }
+        ASurfaceControl_release(layer);
+        layer = nullptr;
+        buffer_width = buffer_height = 0;
+    }
 };
 
 struct PendingPresent {
@@ -129,6 +166,19 @@ struct Session {
     std::shared_ptr<Peer> peer; // Legacy accept/poll API.
     std::vector<std::shared_ptr<Peer>> peers;
     std::shared_ptr<Peer> primary_peer;
+    // Back to front. Structural changes take mutex then render_mutex. Layer state
+    // uses render_mutex alone and input reads only geometry under mutex.
+    std::list<HostWindow> windows;
+    HostWindow *primary = nullptr;
+    HostWindow *pointer_capture = nullptr;
+    HostWindow *window(const Peer &owner, uint64_t id) {
+        for (auto &w : windows)
+            if (w.owner.get() == &owner && w.geometry.window_id == id) return &w;
+        return nullptr;
+    }
+    bool primary_disabled() const {
+        return primary && (primary->geometry.reserved & UMESHU_WINDOW_FLAG_DISABLED);
+    }
     std::thread loop_thread;
     bool loop_started = false, legacy_accepting = false;
     std::shared_ptr<Peer> legacy_handshake;
@@ -147,7 +197,8 @@ struct Session {
     std::shared_ptr<umeshu_host::OutputRelease> vk_current_release;
     uint32_t vk_upscaler_mode = UMESHU_DISPLAY_UPSCALER_OFF;
     bool vk_damage_overlay = false;
-    bool vk_dedup_enabled = true;
+    bool vk_dedup_enabled = true, video_hint = false;
+    int swapchain_peer_fd = -1;
     int32_t vk_src_w = 0, vk_src_h = 0;
     bool vk_visible = false;
     bool vk_swapchain_active = false; // The child layer can also display filtered GDI frames.
@@ -164,6 +215,8 @@ struct Session {
     uint32_t active_pid = 0, last_ack_state = 0;
     int32_t last_ack_status = 0;
     // Lock-free telemetry mirrors read by the UI thread without contending on render_mutex.
+    std::atomic<int> render_tid{0};
+    std::atomic<int64_t> frame_work_ns{0};
     std::atomic<uint64_t> stat_frames{0};
     std::atomic<uint64_t> stat_dedup_frames{0}, stat_inc_frames{0}, stat_full_frames{0};
     std::atomic<uint32_t> stat_dirty_tiles{0}, stat_total_tiles{0};
@@ -177,6 +230,24 @@ struct Session {
     double scale_x = 0, scale_y = 0;
 #endif
 };
+
+// Measure host work only, excluding socket poll and idle time between game frames.
+struct FrameWork {
+    Session &session;
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point start = Clock::now();
+    ~FrameWork() {
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start);
+        session.frame_work_ns.store(ns.count(), std::memory_order_relaxed);
+    }
+};
+
+int64_t client_offset(const Session &s, const HostWindow &window, bool horizontal) {
+    auto origin = [horizontal](const HostWindow &w) -> int64_t {
+        return horizontal ? w.geometry.client_x : w.geometry.client_y;
+    };
+    return origin(window) - (s.primary ? origin(*s.primary) : 0);
+}
 
 // Calls such as poll can outlive the Java owner's close. Pin their descriptors until they return.
 std::mutex sessions_lock;
@@ -219,6 +290,35 @@ std::shared_ptr<Peer> find_input_peer(const Session &s, uint32_t preferred_pid,
     return nullptr;
 }
 
+int route_input(Session &s, umeshu_input_event_payload event) {
+    const bool pointer = event.kind <= UMESHU_INPUT_MOUSE_WHEEL;
+    HostWindow *target = pointer && event.kind != UMESHU_INPUT_MOUSE_DOWN ? s.pointer_capture : nullptr;
+    for (auto it = s.windows.rbegin(); !target && it != s.windows.rend(); ++it) {
+        const auto &g = it->geometry;
+        if (!it->popup || (g.reserved & UMESHU_WINDOW_FLAG_DISABLED)) continue;
+        const auto x = event.x - client_offset(s, *it, true);
+        const auto y = event.y - client_offset(s, *it, false);
+        if (!pointer || s.primary_disabled() || (g.reserved & UMESHU_WINDOW_FLAG_MODAL) ||
+            (x >= 0 && y >= 0 && x < g.width && y < g.height)) target = &*it;
+    }
+    if (event.kind == UMESHU_INPUT_MOUSE_DOWN) s.pointer_capture = target;
+    if (event.kind == UMESHU_INPUT_MOUSE_UP) s.pointer_capture = nullptr;
+    if (target) {
+        event.window_id = target->geometry.window_id;
+        if (pointer) {
+            // Wine adds the target client origin when injecting mouse events.
+            event.x = int32_t(std::clamp<int64_t>(event.x - client_offset(s, *target, true), INT_MIN, INT_MAX));
+            event.y = int32_t(std::clamp<int64_t>(event.y - client_offset(s, *target, false), INT_MIN, INT_MAX));
+        }
+        auto peer = peer_accepts_input(*target->owner) ? target->owner : find_input_peer(s, target->owner->pid);
+        return peer ? send_to(*peer, UMESHU_MSG_INPUT_EVENT, event) : 0;
+    }
+    auto peer = s.primary && s.primary_peer ? s.primary_peer :
+        find_input_peer(s, uint32_t(s.stat_pid.load(std::memory_order_relaxed)));
+    if (s.primary && peer == s.primary_peer) event.window_id = s.primary->geometry.window_id;
+    return peer ? send_to(*peer, UMESHU_MSG_INPUT_EVENT, event) : 0;
+}
+
 // All writers use the session mutex, including initial state replay.
 template<class P>
 int broadcast(Session &s, uint16_t kind, const P &payload) {
@@ -241,11 +341,7 @@ int transmit(jlong handle, uint16_t kind, const P &payload, uint32_t delivered =
             s->lifecycle_cmd = payload.command;
             s->lifecycle_epoch = payload.epoch;
         }
-        if (kind == UMESHU_MSG_INPUT_EVENT) {
-            const uint32_t active_pid = uint32_t(s->stat_pid.load(std::memory_order_relaxed));
-            auto target = find_input_peer(*s, active_pid);
-            return target ? send_to(*target, kind, payload) : 0;
-        }
+        if constexpr (std::is_same_v<P, umeshu_input_event_payload>) return route_input(*s, payload);
         if (delivered) s->generation = delivered;
         return broadcast(*s, kind, payload);
     }
@@ -338,10 +434,53 @@ void release_vk_surface(Session &s) {
     }
     s.vk_visible = false;
     s.vk_swapchain_active = false;
+    s.swapchain_peer_fd = -1;
     s.vk_geom_dirty = true;
 }
 
+void layout_popup(const Session &s, const HostWindow &w, ASurfaceTransaction *tx, int z) {
+    if (s.width <= 0 || s.height <= 0 || s.vp_rect[2] <= 0 || s.vp_rect[3] <= 0) {
+        ASurfaceTransaction_setVisibility(tx, w.layer, ASURFACE_TRANSACTION_VISIBILITY_HIDE);
+        return;
+    }
+    const auto &g = w.geometry;
+    auto project = [&](int axis, int64_t pos) {
+        const double extent = axis ? s.height : s.width;
+        return int32_t(std::clamp(s.vp_rect[axis] + std::round(pos * double(s.vp_rect[axis + 2]) / extent),
+                                  double(INT_MIN / 2), double(INT_MAX / 2)));
+    };
+    const auto x = client_offset(s, w, true), y = client_offset(s, w, false);
+    ARect dst{project(0, x), project(1, y), project(0, x + g.width), project(1, y + g.height)};
+    if (dst.right <= dst.left || dst.bottom <= dst.top) {
+        ASurfaceTransaction_setVisibility(tx, w.layer, ASURFACE_TRANSACTION_VISIBILITY_HIDE);
+        return;
+    }
+    ASurfaceTransaction_setZOrder(tx, w.layer, z);
+    ASurfaceTransaction_setGeometry(tx, w.layer, {0, 0, w.buffer_width, w.buffer_height}, dst, 0);
+    ASurfaceTransaction_setVisibility(tx, w.layer, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
+}
+
+void update_popup_layers(Session &s, ASurfaceTransaction *tx = nullptr) {
+    const bool own_transaction = !tx;
+    int z = 2; // Parent GDI at 0, Vulkan child at 1.
+    for (auto &w : s.windows) {
+        if (!w.layer || !w.buffer_width) continue;
+        if (!tx && !(tx = ASurfaceTransaction_create())) return;
+        layout_popup(s, w, tx, z++);
+    }
+    if (tx && own_transaction) {
+        ASurfaceTransaction_apply(tx);
+        ASurfaceTransaction_delete(tx);
+    }
+}
+
+void detach_popups(Session &s) {
+    s.pointer_capture = nullptr;
+    for (auto &w : s.windows) w.detach();
+}
+
 void update_vk_surface_geometry(Session &s) {
+    update_popup_layers(s);
     if (s.vk_surface && s.vk_visible && s.width > 0 && s.height > 0 &&
         s.vp_rect[2] > 0 && s.vp_rect[3] > 0) {
         if (ASurfaceTransaction *tx = ASurfaceTransaction_create()) {
@@ -388,11 +527,12 @@ bool set_view_size(Session &s, jint w, jint h) {
         s.vp_rect[0] = s.left = (w - s.vp_rect[2]) / 2;
         s.vp_rect[1] = s.top = (h - s.vp_rect[3]) / 2;
     } else {
-        s.scale_x = s.scale_y = std::min(double(w) / s.width, double(h) / s.height);
-        s.vp_rect[2] = std::clamp(jint(std::round(s.width * s.scale_x)), 1, w);
-        s.vp_rect[3] = std::clamp(jint(std::round(s.height * s.scale_y)), 1, h);
-        s.vp_rect[0] = s.left = (w - s.vp_rect[2]) / 2;
-        s.vp_rect[1] = s.top = (h - s.vp_rect[3]) / 2;
+        const double sx = double(w) / s.width, sy = double(h) / s.height;
+        s.scale_x = s.scale_y = s.scaling_mode == 3 ? std::max(sx, sy) : std::min(sx, sy);
+        s.vp_rect[2] = jint(std::clamp(std::round(s.width * s.scale_x), 1., double(INT_MAX)));
+        s.vp_rect[3] = jint(std::clamp(std::round(s.height * s.scale_y), 1., double(INT_MAX)));
+        s.vp_rect[0] = s.left = jint(std::floor((w - s.vp_rect[2]) / 2.));
+        s.vp_rect[1] = s.top = jint(std::floor((h - s.vp_rect[3]) / 2.));
     }
 #endif
     update_vk_surface_geometry(s);
@@ -418,6 +558,104 @@ bool set_content_size(Session &s, uint32_t w, uint32_t h) {
         sync_buffer_geometry(s);
     }
     return true;
+}
+
+void select_primary(Session &s, HostWindow *primary) {
+    if (s.primary != primary) {
+        if (s.primary && !s.primary->popup) s.primary->detach();
+        if (s.vk_presenter) s.vk_presenter->invalidate(true);
+        s.needs_full_clear = true;
+        s.cleared_buffers = 4;
+    }
+    s.primary = primary;
+    s.primary_peer.reset();
+    if (primary) {
+        const auto &peer = primary->owner;
+        s.primary_peer = peer_accepts_input(*peer) ? peer : find_input_peer(s, peer->pid);
+        set_content_size(s, primary->geometry.width, primary->geometry.height);
+    }
+    s.active_pid = primary ? primary->owner->pid : 0;
+    s.stat_pid.store(s.active_pid, std::memory_order_relaxed);
+}
+
+void clear_inferred_popups(Session &s) {
+    s.windows.remove_if([&](HostWindow &w) {
+        if (!w.inferred) return false;
+        if (s.pointer_capture == &w) s.pointer_capture = nullptr;
+        return true;
+    });
+}
+
+void restore_primary(Session &s) {
+    clear_inferred_popups(s);
+    auto it = std::find_if(s.windows.rbegin(), s.windows.rend(), [](const auto &w) { return !w.popup; });
+    select_primary(s, it == s.windows.rend() ? nullptr : &*it);
+}
+
+void remove_windows(Session &s, const Peer &owner, const uint64_t *id = nullptr) {
+    bool primary_removed = false;
+    s.windows.remove_if([&](HostWindow &w) {
+        if (w.owner.get() != &owner || (id && w.geometry.window_id != *id)) return false;
+        if (s.pointer_capture == &w) s.pointer_capture = nullptr;
+        if (s.primary == &w) {
+            primary_removed = true;
+            s.primary = nullptr;
+        }
+        return true;
+    });
+    if (primary_removed) {
+        restore_primary(s);
+        update_popup_layers(s);
+    }
+}
+
+void window_geometry(Session &s, const std::shared_ptr<Peer> &peer, umeshu_window_geometry_payload g) {
+    if (g.reserved & UMESHU_WINDOW_FLAG_SWAPCHAIN_INACTIVE) {
+        s.vk_swapchain_active = false;
+        s.swapchain_peer_fd = -1;
+        if (s.primary) s.primary->detach();
+        if (s.vk_presenter) s.vk_presenter->invalidate(true);
+        s.needs_full_clear = true;
+        s.cleared_buffers = 4;
+    }
+    if (g.state == UMESHU_WINDOW_DESTROYED) {
+        remove_windows(s, *peer, &g.window_id);
+        peer->slots.erase(g.window_id);
+        return;
+    }
+    if (!g.width || !g.height || g.width > INT_MAX || g.height > INT_MAX) return;
+    auto it = std::find_if(s.windows.begin(), s.windows.end(), [&](const HostWindow &w) {
+        return w.owner == peer && w.geometry.window_id == g.window_id;
+    });
+    const bool popup = g.state == UMESHU_WINDOW_VISIBLE_POPUP ||
+        (g.reserved & (UMESHU_WINDOW_FLAG_POPUP | UMESHU_WINDOW_FLAG_MODAL)) ||
+        (g.state == UMESHU_WINDOW_RESIZED && it != s.windows.end() && it->popup);
+    if (!popup && g.state != UMESHU_WINDOW_VISIBLE_PRIMARY && g.state != UMESHU_WINDOW_RESIZED) return;
+    if (it == s.windows.end()) {
+        if (s.windows.size() >= kMaxWindows) return;
+        it = s.windows.emplace(it, peer, g);
+    }
+    if (it->popup && g.state == UMESHU_WINDOW_RESIZED && !g.reserved)
+        g.reserved = it->geometry.reserved & (UMESHU_WINDOW_FLAG_POPUP | UMESHU_WINDOW_FLAG_MODAL);
+    it->geometry = g;
+    it->popup = popup;
+    it->inferred = false;
+    if (popup) {
+        if ((g.reserved & UMESHU_WINDOW_FLAG_MODAL) ||
+            (s.pointer_capture == &*it && (g.reserved & UMESHU_WINDOW_FLAG_DISABLED)))
+            s.pointer_capture = nullptr;
+        s.windows.splice(s.windows.end(), s.windows, it);
+        if (s.primary == &*it) restore_primary(s);
+    } else {
+        if (!(g.reserved & UMESHU_WINDOW_FLAG_DISABLED)) it->detach();
+        if (s.pointer_capture == &*it) s.pointer_capture = nullptr;
+        // Keep primary candidates below all popups, in activation order.
+        auto first_popup = std::find_if(s.windows.begin(), s.windows.end(), [](const auto &w) { return w.popup; });
+        s.windows.splice(first_popup, s.windows, it);
+        select_primary(s, &*it);
+        if (!s.primary_disabled()) clear_inferred_popups(s);
+    }
+    update_popup_layers(s);
 }
 
 umeshu_surface_delivered_payload surface_delivery(const Session &s) {
@@ -521,15 +759,21 @@ bool submit_ahb(Session &s, AHardwareBuffer *ahb, int32_t w, int32_t h, int fenc
         ASurfaceTransaction_setGeometry(tx, s.vk_surface, src, dst, 0);
     }
     ASurfaceTransaction_setBuffer(tx, s.vk_surface, ahb, fence_fd); // Transfers fd ownership.
-    const umeshu_display_rect &d = outcome.damage_rect;
-    if (d.width && d.height) {
+    if (!configure_layer && outcome.damage_count && outcome.damage_count <= outcome.damage.size()) {
         using SetDamage = void (*)(ASurfaceTransaction *, ASurfaceControl *, const ARect *, uint32_t);
         static const auto set_damage = reinterpret_cast<SetDamage>(
             dlsym(RTLD_DEFAULT, "ASurfaceTransaction_setDamageRegion"));
-        if (set_damage) {
-            ARect rect{int32_t(d.x), int32_t(d.y), int32_t(d.x + d.width), int32_t(d.y + d.height)};
-            set_damage(tx, s.vk_surface, &rect, 1);
+        ARect rects[UMESHU_DISPLAY_MAX_DAMAGE_RECTS];
+        uint32_t count = 0;
+        for (size_t i = 0; i < outcome.damage_count; ++i) {
+            const auto &d = outcome.damage[i];
+            if (!d.width || !d.height || d.x >= uint32_t(w) || d.y >= uint32_t(h)) continue;
+            rects[count++] = {int32_t(d.x), int32_t(d.y),
+                int32_t(d.x + std::min(d.width, uint32_t(w) - d.x)),
+                int32_t(d.y + std::min(d.height, uint32_t(h) - d.y))};
         }
+        // Leave the default full damage for unknown or entirely clipped regions.
+        if (set_damage && count) set_damage(tx, s.vk_surface, rects, count);
     }
     if (s.vk_current_release) {
         auto *previous = new (std::nothrow) PreviousOutput{s.vk_surface, s.vk_current_release};
@@ -561,6 +805,7 @@ void sync_presenter_settings(Session &s) {
     s.vk_presenter->set_upscaler_mode(s.vk_upscaler_mode);
     s.vk_presenter->set_damage_overlay(s.vk_damage_overlay);
     s.vk_presenter->set_dedup_enabled(s.vk_dedup_enabled);
+    s.vk_presenter->set_video_hint(s.video_hint);
 }
 
 void refresh_retained_frame(Session &s) {
@@ -601,13 +846,71 @@ void clear_vk_background(Session &s) {
     }
 }
 
-void present_shared_frame(Session &s, const Peer::Slot &slot, const umeshu_frame_present_payload &f) {
+// Each popup has its own child layer. SurfaceFlinger retains the submitted buffer
+// until replacement, so closing a modal exposes the live Vulkan or GDI canvas.
+void present_popup(Session &s, HostWindow &w, const Peer::Slot &slot, int &fence_fd) {
+    if (!w.layer) w.layer = ASurfaceControl_createFromWindow(s.host_window, "umeshu-popup");
+    if (!w.layer) return;
+    AHardwareBuffer *buffer = slot.ahb;
+    std::unique_ptr<AHardwareBuffer, decltype(&AHardwareBuffer_release)> owned(nullptr, AHardwareBuffer_release);
+    if (!buffer) {
+        AHardwareBuffer_Desc desc{};
+        desc.width = slot.width;
+        desc.height = slot.height;
+        desc.layers = 1;
+        desc.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+        desc.usage = AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE;
+        if (s.vk_presenter && s.vk_presenter->available()) {
+            buffer = s.vk_presenter->allocate_popup(desc);
+        } else {
+            int rc = AHardwareBuffer_allocate(&desc, &buffer);
+            if (rc == ENOMEM || rc == -ENOMEM) rc = AHardwareBuffer_allocate(&desc, &buffer);
+            if (rc) {
+                __android_log_print(ANDROID_LOG_WARN, "umeshu_host", "popup AHB allocation failed errno=%d", rc);
+                return;
+            }
+        }
+        if (!buffer) return;
+        owned.reset(buffer);
+        AHardwareBuffer_describe(buffer, &desc);
+        void *bits = nullptr;
+        if (desc.stride < slot.width ||
+            AHardwareBuffer_lock(buffer, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, nullptr, &bits)) return;
+        for (uint32_t y = 0; y < slot.height; ++y) {
+            memcpy(static_cast<uint32_t *>(bits) + size_t(y) * desc.stride,
+                   static_cast<const uint32_t *>(slot.mapping) + size_t(y) * slot.stride_pixels,
+                   size_t(slot.width) * 4);
+        }
+        if (AHardwareBuffer_unlock(buffer, nullptr)) return;
+    }
+    auto *tx = ASurfaceTransaction_create();
+    if (!tx) return;
+    w.buffer_width = int32_t(slot.width);
+    w.buffer_height = int32_t(slot.height);
+    ASurfaceTransaction_setBuffer(tx, w.layer, buffer, std::exchange(fence_fd, -1));
+    ASurfaceTransaction_setBufferTransparency(tx, w.layer, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
+    update_popup_layers(s, tx);
+    ASurfaceTransaction_apply(tx);
+    ASurfaceTransaction_delete(tx);
+    s.stat_frames.store(++s.presented_frames, std::memory_order_relaxed);
+}
+
+void present_shared_frame(Session &s, Peer &peer, const umeshu_frame_present_payload &f) {
+    auto slots = peer.slots.find(f.window_id);
+    if (slots == peer.slots.end()) return;
+    const auto &slot = slots->second[f.slot_index];
     if (!slot.mapping || slot.fd < 0 || slot.generation != f.generation ||
         slot.width != f.width || slot.height != f.height ||
         slot.ahb_format != WINDOW_FORMAT_RGBA_8888) return;
     std::lock_guard lock(s.render_mutex);
     if (!s.host_window || !s.surface_active || s.surface_gen != f.generation) return;
-    if (s.vk_swapchain_active) return;
+    FrameWork work{s};
+    auto *window = s.window(peer, f.window_id);
+    if (window && (window->popup || (s.primary_disabled() && (s.vk_swapchain_active || window != s.primary)))) {
+        int unused = -1;
+        present_popup(s, *window, slot, unused);
+        return;
+    }
     if ((s.vk_upscaler_mode != UMESHU_DISPLAY_UPSCALER_OFF || s.vk_damage_overlay) &&
         s.vp_rect[2] > 0 && s.vp_rect[3] > 0 && (!s.vk_presenter || s.vk_presenter->available()) &&
         prepare_vk_surface(s) && s.vk_presenter) {
@@ -651,7 +954,7 @@ void present_shared_frame(Session &s, const Peer::Slot &slot, const umeshu_frame
     }
 }
 
-void present_ahb_frame(Session &s, const Peer::Slot &slot, const umeshu_frame_present_payload &f, int acquire_fence_fd) {
+void present_ahb_frame(Session &s, Peer &peer, const Peer::Slot &slot, const umeshu_frame_present_payload &f, int acquire_fence_fd) {
     struct FenceGuard {
         int fd;
         ~FenceGuard() { if (fd >= 0) close(fd); }
@@ -662,8 +965,14 @@ void present_ahb_frame(Session &s, const Peer::Slot &slot, const umeshu_frame_pr
     std::lock_guard lock(s.render_mutex);
     if (!s.host_window || !s.surface_active || s.surface_gen != f.generation) return;
     if (s.vp_rect[2] <= 0 || s.vp_rect[3] <= 0) return;
+    FrameWork work{s};
+    if (auto *window = s.window(peer, f.window_id); window && window->popup) {
+        present_popup(s, *window, slot, fence.fd);
+        return;
+    }
     if (!prepare_vk_surface(s)) return;
-    if (f.backend == UMESHU_BACKEND_VULKAN_SWAPCHAIN && !s.vk_swapchain_active) {
+    if (!s.vk_swapchain_active || s.swapchain_peer_fd != peer.fd) {
+        s.swapchain_peer_fd = peer.fd;
         s.vk_swapchain_active = true;
         if (s.vk_presenter) s.vk_presenter->invalidate(true);
     }
@@ -721,6 +1030,36 @@ int admit_peer(Session &s, const std::shared_ptr<Peer> &peer) {
     return 0;
 }
 
+// Both session locks held. Never resize the main canvas from a dialog buffer.
+bool prepare_window_frame(Session &s, const std::shared_ptr<Peer> &peer, const umeshu_frame_present_payload &f) {
+    const bool vulkan = f.backend == UMESHU_BACKEND_VULKAN_SWAPCHAIN;
+    auto *window = s.window(*peer, f.window_id);
+    if (window && window->popup) return true;
+    if (!vulkan && s.primary_disabled()) {
+        if (!window) {
+            // Some producers send a dialog before its geometry. Center it until
+            // the first geometry packet, or remove it when the owner is enabled.
+            if (s.windows.size() >= kMaxWindows) return false;
+            auto center = [](int32_t origin, int32_t extent, uint32_t size) {
+                return int32_t(std::clamp<int64_t>(int64_t(origin) + (extent - int32_t(size)) / 2, INT_MIN, INT_MAX));
+            };
+            const auto &g = s.primary->geometry;
+            umeshu_window_geometry_payload dialog{f.window_id,
+                center(g.client_x, s.width, f.width), center(g.client_y, s.height, f.height),
+                f.width, f.height, UMESHU_WINDOW_VISIBLE_POPUP, UMESHU_WINDOW_FLAG_POPUP | UMESHU_WINDOW_FLAG_MODAL};
+            auto &popup = s.windows.emplace_back(peer, dialog);
+            popup.popup = popup.inferred = true;
+        }
+        return true;
+    }
+    if (!vulkan && s.vk_swapchain_active) return false;
+    if (window && window != s.primary) select_primary(s, window);
+    if (!s.primary) s.primary_peer = peer_accepts_input(*peer) ? peer : find_input_peer(s, peer->pid);
+    s.active_pid = peer->pid;
+    s.stat_pid.store(s.active_pid, std::memory_order_relaxed);
+    return set_content_size(s, f.width, f.height);
+}
+
 int handle_packet(Session &s, const std::shared_ptr<Peer> &peer, PendingPresent &pending) {
     auto &reader = peer->reader;
     if (!peer->pid) return admit_peer(s, peer);
@@ -733,27 +1072,34 @@ int handle_packet(Session &s, const std::shared_ptr<Peer> &peer, PendingPresent 
         umeshu_sock_reader_reset_fds(&reader);
         return -EPROTO;
     }
+    auto flush = [&] {
+        if (!pending.active) return;
+        auto f = pending.finalized();
+        pending.clear();
+        present_shared_frame(s, *peer, f);
+    };
     switch (reader.header.kind) {
     case UMESHU_MSG_BUFFER_REGISTER: {
         auto r = read_payload<umeshu_buffer_register_payload>(*peer);
         const int fd = reader.fds[0];
         reader.fd_count = 0;
-        if (r.slot_index >= UMESHU_MAX_SWAPCHAIN_SLOTS || !r.width || !r.height ||
-            r.width > INT_MAX || r.height > INT_MAX || r.stride_pixels < r.width || !r.ahb_format) {
+        if (r.generation < s.stat_gen.load() || r.slot_index >= UMESHU_MAX_SWAPCHAIN_SLOTS ||
+            !r.width || !r.height || r.width > INT_MAX || r.height > INT_MAX || r.stride_pixels < r.width || !r.ahb_format) {
             close(fd);
             break;
         }
-        if (pending.active && pending.frame.slot_index == r.slot_index) {
-            auto f = pending.finalized();
-            pending.clear();
-            present_shared_frame(s, peer->slots[f.slot_index], f);
+        if (pending.active && pending.frame.window_id == r.window_id &&
+            pending.frame.slot_index == r.slot_index) flush();
+        if (!peer->slots.count(r.window_id) && peer->slots.size() >= kMaxWindows) {
+            close(fd);
+            break;
         }
         struct stat st{};
         if (fstat(fd, &st) != 0) {
             close(fd);
             break;
         }
-        auto &slot = peer->slots[r.slot_index];
+        auto &slot = peer->slots[r.window_id][r.slot_index];
         if (S_ISSOCK(st.st_mode)) {
             AHardwareBuffer *ahb = nullptr;
             int rc = AHardwareBuffer_recvHandleFromUnixSocket(fd, &ahb);
@@ -799,68 +1145,40 @@ int handle_packet(Session &s, const std::shared_ptr<Peer> &peer, PendingPresent 
         break;
     }
     case UMESHU_MSG_WINDOW_GEOMETRY: {
-        auto g = read_payload<umeshu_window_geometry_payload>(*peer);
-        if (g.state == UMESHU_WINDOW_DESTROYED) {
-            std::lock_guard lock(s.mutex);
-            std::lock_guard render(s.render_mutex);
-            if (s.primary_peer == peer) {
-                s.primary_peer = find_input_peer(s, 0, peer.get());
-            }
-            if (s.active_pid == peer->pid) {
-                s.active_pid = s.primary_peer ? s.primary_peer->pid : 0;
-                s.stat_pid.store(s.active_pid, std::memory_order_relaxed);
-            }
-            break;
-        }
-        if ((g.state != UMESHU_WINDOW_VISIBLE_PRIMARY && g.state != UMESHU_WINDOW_RESIZED) ||
-            !g.width || !g.height) break;
+        flush(); // Finish the previous window before changing its role or releasing its slots.
         std::lock_guard lock(s.mutex);
         std::lock_guard render(s.render_mutex);
-        if (set_content_size(s, g.width, g.height)) {
-            if (peer_accepts_input(*peer)) {
-                s.primary_peer = peer;
-            }
-            s.active_pid = peer->pid;
-            s.stat_pid.store(s.active_pid, std::memory_order_relaxed);
-        }
+        window_geometry(s, peer, read_payload<umeshu_window_geometry_payload>(*peer));
         break;
     }
     case UMESHU_MSG_FRAME_PRESENT: {
         auto f = read_payload<umeshu_frame_present_payload>(*peer);
-        int fence_fd = -1;
-        if (reader.fd_count == 1) {
-            fence_fd = reader.fds[0];
-            reader.fd_count = 0;
+        const bool vulkan = f.backend == UMESHU_BACKEND_VULKAN_SWAPCHAIN;
+        if (pending.active && (pending.frame.window_id != f.window_id || vulkan)) flush();
+        int fence_fd = reader.fd_count ? reader.fds[0] : -1;
+        reader.fd_count = 0;
+        auto slots = peer->slots.find(f.window_id);
+        if (slots == peer->slots.end() || f.slot_index >= UMESHU_MAX_SWAPCHAIN_SLOTS ||
+            (!vulkan && f.backend != UMESHU_BACKEND_GDI_SURFACE)) {
+            if (fence_fd >= 0) close(fence_fd);
+            break;
         }
+        const auto &slot = slots->second[f.slot_index];
         bool ready = false;
         {
             std::lock_guard lock(s.mutex);
             std::lock_guard render(s.render_mutex);
-            if (f.backend != UMESHU_BACKEND_VULKAN_SWAPCHAIN && s.vk_swapchain_active &&
-                s.surface_gen == f.generation) {
-                ready = false;
-            } else if (s.surface_active && s.surface_gen == f.generation) {
-                if (peer_accepts_input(*peer)) {
-                    s.primary_peer = peer;
-                } else if (auto input_peer = find_input_peer(s, peer->pid)) {
-                    s.primary_peer = input_peer;
-                }
-                s.active_pid = peer->pid;
-                s.stat_pid.store(s.active_pid, std::memory_order_relaxed);
-                ready = (uint32_t(s.width) == f.width && uint32_t(s.height) == f.height) ||
-                    set_content_size(s, f.width, f.height);
+            if (s.surface_active && s.surface_gen == f.generation && slot.generation == f.generation &&
+                f.width == slot.width && f.height == slot.height &&
+                (vulkan ? slot.ahb != nullptr : slot.mapping != nullptr)) {
+                ready = prepare_window_frame(s, peer, f);
             }
         }
-        if (!ready || f.slot_index >= UMESHU_MAX_SWAPCHAIN_SLOTS) {
-            if (fence_fd >= 0) close(fence_fd);
-            break;
-        }
-        if (f.backend == UMESHU_BACKEND_VULKAN_SWAPCHAIN) {
-            pending.clear();
-            present_ahb_frame(s, peer->slots[f.slot_index], f, fence_fd);
+        if (ready && vulkan) {
+            present_ahb_frame(s, *peer, slot, f, fence_fd);
         } else {
             if (fence_fd >= 0) close(fence_fd);
-            pending.merge(f);
+            if (ready) pending.merge(f);
         }
         break;
     }
@@ -883,6 +1201,11 @@ int handle_packet(Session &s, const std::shared_ptr<Peer> &peer, PendingPresent 
 }
 
 void host_loop_main(Session &s) {
+    s.render_tid.store(gettid());
+    struct ResetTid {
+        Session &session;
+        ~ResetTid() { session.render_tid.store(0); }
+    } reset_tid{s};
     // This thread owns the readers and slots. Pending handshakes have their own deadline
     // and stay out of s.peers until the ACK and initial state have been sent in order.
     std::vector<std::shared_ptr<Peer>> connections;
@@ -919,7 +1242,7 @@ void host_loop_main(Session &s) {
                 }
                 if (pending.active && status >= 0) {
                     auto f = pending.finalized();
-                    present_shared_frame(s, peer->slots[f.slot_index], f);
+                    present_shared_frame(s, *peer, f);
                 }
             }
             bool disconnected = !(fds[i].revents & POLLIN) && (fds[i].revents & (POLLERR | POLLHUP | POLLNVAL));
@@ -928,12 +1251,10 @@ void host_loop_main(Session &s) {
                 if (s.primary_peer == peer) s.primary_peer.reset();
                 s.peers.erase(std::remove(s.peers.begin(), s.peers.end(), peer), s.peers.end());
                 s.stat_peers.store(int64_t(s.peers.size()), std::memory_order_relaxed);
-                const bool has_vk_peer = std::any_of(
-                    s.peers.begin(), s.peers.end(),
-                    [](const auto &p) { return p->role == UMESHU_ROLE_VULKAN_WSI; });
                 {
                     std::lock_guard render(s.render_mutex);
-                    if (peer->role == UMESHU_ROLE_VULKAN_WSI && !has_vk_peer && s.vk_swapchain_active) {
+                    remove_windows(s, *peer);
+                    if (s.swapchain_peer_fd == peer->fd && s.vk_swapchain_active) {
                         release_vk_surface(s);
                         s.needs_full_clear = true;
                         s.cleared_buffers = 4;
@@ -1070,6 +1391,7 @@ extern "C" JNIEXPORT void JNICALL HOST(nativeDestroyHostSession)(JNIEnv *, jobje
     if (s->loop_thread.joinable()) s->loop_thread.join();
     for (int fd : s->wake_pipe) if (fd >= 0) close(fd);
     std::lock_guard render(s->render_mutex);
+    detach_popups(*s);
     release_vk_surface(*s);
     s->vk_presenter.reset();
     if (s->host_window) ANativeWindow_release(s->host_window);
@@ -1171,7 +1493,7 @@ extern "C" JNIEXPORT jboolean JNICALL HOST(nativeSetViewSize)(JNIEnv *env, jobje
 extern "C" JNIEXPORT jboolean JNICALL HOST(nativeSetScalingMode)(JNIEnv *env, jobject, jlong handle,
         jint mode, jintArray out) {
     auto s = lookup(handle);
-    if (!s || mode < 0 || mode > 2 || (out && env->GetArrayLength(out) < 4)) return false;
+    if (!s || mode < 0 || mode > 3 || (out && env->GetArrayLength(out) < 4)) return false;
     std::lock_guard render(s->render_mutex);
     if (s->vk_presenter) s->vk_presenter->invalidate();
 #ifdef UMESHU_HAS_RUST_HOST
@@ -1235,6 +1557,40 @@ extern "C" JNIEXPORT jboolean JNICALL HOST(nativeSetFrameDedupEnabled)(JNIEnv *,
     s->vk_dedup_enabled = enabled;
     if (s->vk_presenter) s->vk_presenter->set_dedup_enabled(enabled);
     return true;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL HOST(nativeSetVideoHint)(JNIEnv *, jobject, jlong handle, jboolean active) {
+    auto s = lookup(handle);
+    if (!s) return false;
+    std::lock_guard render(s->render_mutex);
+    s->video_hint = active;
+    if (s->vk_presenter) s->vk_presenter->set_video_hint(active);
+    return true;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL HOST(nativeGetRenderTiming)(JNIEnv *env, jobject, jlong handle,
+        jint generation, jlongArray out) {
+    auto s = lookup(handle);
+    if (!s || !out || env->GetArrayLength(out) < 2 || generation <= 0) return false;
+    std::lock_guard lock(s->mutex);
+    if (s->closed || s->stat_gen.load() != generation) return false;
+    jlong values[] = {s->render_tid.load(), s->frame_work_ns.exchange(0)};
+    env->SetLongArrayRegion(out, 0, 2, values);
+    return !env->ExceptionCheck();
+}
+
+extern "C" JNIEXPORT jstring JNICALL HOST(nativeGetPresenterDiagnostic)(JNIEnv *env, jobject, jlong handle) {
+    auto s = lookup(handle);
+    if (!s) return nullptr;
+    std::lock_guard render(s->render_mutex);
+    if (!s->vk_presenter) return nullptr;
+    const auto &d = s->vk_presenter->last_error();
+    if (!d.phase) return nullptr;
+    using umeshu_probe::quote;
+    const auto json = "{\"phase\":" + quote(d.phase) + ",\"error_kind\":" + quote(d.error_kind) +
+        ",\"vk_result\":" + std::to_string(d.vk_result) + ",\"errno\":" + std::to_string(d.sys_errno) +
+        ",\"message\":" + quote(d.message) + ",\"recovered\":" + umeshu_probe::boolean(d.recovered) + "}";
+    return utf8_to_jstring(env, json.c_str());
 }
 
 extern "C" JNIEXPORT jboolean JNICALL HOST(nativeGetPresenterStats)(JNIEnv *env, jobject, jlong handle,
@@ -1305,6 +1661,7 @@ extern "C" JNIEXPORT jint JNICALL HOST(nativeAttachHostSurface)(JNIEnv *env, job
         ANativeWindow_release(win);
         return rc;
     }
+    detach_popups(*s);
     release_vk_surface(*s);
     if (s->host_window) ANativeWindow_release(s->host_window);
     s->host_window = win;
@@ -1316,7 +1673,8 @@ extern "C" JNIEXPORT jint JNICALL HOST(nativeAttachHostSurface)(JNIEnv *env, job
     s->surface_producer = producer;
     s->surface_flags = flags;
     s->last_ack_state = s->last_ack_status = 0;
-    s->stat_gen.store(gen, std::memory_order_relaxed);
+    s->frame_work_ns.store(0);
+    s->stat_gen.store(gen);
     s->stat_ack_state.store(0, std::memory_order_relaxed);
     s->stat_ack_status.store(0, std::memory_order_relaxed);
     return broadcast(*s, UMESHU_MSG_SURFACE_DELIVERED, surface_delivery(*s));
@@ -1330,7 +1688,9 @@ extern "C" JNIEXPORT jint JNICALL HOST(nativeDetachHostSurface)(JNIEnv *, jobjec
     if (s->closed) return -ENOTCONN;
     std::lock_guard render(s->render_mutex);
     if (!s->surface_active || s->surface_gen != uint32_t(gen)) return 0;
+    s->stat_gen.store(0);
     broadcast(*s, UMESHU_MSG_SURFACE_RELEASE, umeshu_surface_release_payload{1, uint32_t(gen), uint32_t(reason)});
+    detach_popups(*s);
     release_vk_surface(*s);
     ANativeWindow_release(s->host_window);
     s->host_window = nullptr;

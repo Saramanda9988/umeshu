@@ -9,6 +9,7 @@ import io.umeshu.runtime.DefaultUmeshuRuntime
 import io.umeshu.runtime.GameHandle
 import io.umeshu.runtime.GameState
 import io.umeshu.runtime.LiveSettingsPatch
+import io.umeshu.runtime.SessionDiagnostics
 import io.umeshu.runtime.SurfaceSnapshot
 import io.umeshu.runtime.UmeshuRuntime
 import io.umeshu.runtime.UmeshuRuntimeConfig
@@ -36,10 +37,12 @@ data class UmeshuSessionResult(
     val abnormal: Boolean,
     val logDir: String?,
     val summary: String,
+    val diagnostics: SessionDiagnostics? = null,
 ) {
     fun toJson(): JSONObject = JSONObject().put("session_id", sessionId).put("title", title)
         .put("exit_code", exitCode ?: JSONObject.NULL).put("abnormal", abnormal)
         .put("log_dir", logDir ?: JSONObject.NULL).put("summary", summary)
+        .apply { diagnostics?.let { put("diagnostics", it.toJson()) } }
 
     internal fun toIntent(): Intent = Intent().apply {
         putExtra(Contract.EXTRA_SESSION_ID, sessionId)
@@ -48,6 +51,7 @@ data class UmeshuSessionResult(
         putExtra(Contract.EXTRA_RESULT_ABNORMAL, abnormal)
         putExtra(Contract.EXTRA_RESULT_LOG_DIR, logDir)
         putExtra(Contract.EXTRA_RESULT_SUMMARY, summary)
+        diagnostics?.let { putExtra(Contract.EXTRA_RESULT_DIAGNOSTICS, it.toJson().toString()) }
     }
 
     companion object {
@@ -60,6 +64,9 @@ data class UmeshuSessionResult(
                 abnormal = data.getBooleanExtra(Contract.EXTRA_RESULT_ABNORMAL, false),
                 logDir = data.getStringExtra(Contract.EXTRA_RESULT_LOG_DIR),
                 summary = data.getStringExtra(Contract.EXTRA_RESULT_SUMMARY) ?: return null,
+                diagnostics = data.getStringExtra(Contract.EXTRA_RESULT_DIAGNOSTICS)?.let {
+                    runCatching { SessionDiagnostics.fromJson(JSONObject(it)) }.getOrNull()
+                },
             )
         }
     }

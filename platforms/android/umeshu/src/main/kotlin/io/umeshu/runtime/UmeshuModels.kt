@@ -51,7 +51,8 @@ private fun mapToJson(map: Map<String, String>): JSONObject =
 enum class ScalingMode(val wire: String, val nativeId: Int) {
     FIT("fit", 0),
     INTEGER("integer", 1),
-    STRETCH("stretch", 2);
+    STRETCH("stretch", 2),
+    FILL("fill", 3);
 
     companion object {
         fun fromWire(value: String?): ScalingMode =
@@ -158,6 +159,7 @@ data class GameFacts(
     val bundledFonts: List<String> = emptyList(),
     val bundledConfigs: BundledConfigs = BundledConfigs(),
     val discImages: List<String> = emptyList(),
+    val missingRuntimeDlls: List<String> = emptyList(),
 ) {
     fun summary(): String = "$arch · $engine · $detectedLocale · $recommendedGraphics"
 
@@ -173,6 +175,7 @@ data class GameFacts(
         put("bundled_fonts", listToJson(bundledFonts))
         put("bundled_configs", bundledConfigs.toJson())
         put("disc_images", listToJson(discImages))
+        if (missingRuntimeDlls.isNotEmpty()) put("missing_runtime_dlls", listToJson(missingRuntimeDlls))
     }
 
     companion object {
@@ -198,6 +201,7 @@ data class GameFacts(
                 bundledFonts = obj.optStringList("bundled_fonts"),
                 bundledConfigs = bundledConfigs,
                 discImages = obj.optStringList("disc_images"),
+                missingRuntimeDlls = obj.optStringList("missing_runtime_dlls"),
             )
         }
 
@@ -234,6 +238,7 @@ data class GameSettings(
     val fexX87ReducedPrecision: String = "auto",
     val dxvkConfOverrides: Map<String, String> = emptyMap(),
     val wineDebug: String? = null,
+    val windowsVersion: String? = null,
 ) {
     val upscalerMode: UpscalerMode get() = UpscalerMode.fromWire(upscaler)
 
@@ -241,6 +246,7 @@ data class GameSettings(
         put("schema_version", schemaVersion)
         put("executable", executable ?: JSONObject.NULL)
         put("working_dir", workingDir ?: JSONObject.NULL)
+        put("windows_version", windowsVersion ?: JSONObject.NULL)
         put("text_locale", textLocale ?: JSONObject.NULL)
         put("extra_args", listToJson(extraArgs))
         put("dll_overrides", mapToJson(dllOverrides))
@@ -273,6 +279,7 @@ data class GameSettings(
             schemaVersion = obj.optInt("schema_version", PROFILE_SCHEMA_VERSION),
             executable = obj.optNullableString("executable"),
             workingDir = obj.optNullableString("working_dir"),
+            windowsVersion = obj.optNullableString("windows_version"),
             textLocale = obj.optNullableString("text_locale"),
             extraArgs = obj.optStringList("extra_args"),
             dllOverrides = obj.optStringMap("dll_overrides"),
@@ -673,6 +680,8 @@ data class LaunchPlan(
     val liveControls: LiveControlsPlan = LiveControlsPlan(),
     val fontStampKey: String = "",
     val warnings: List<String> = emptyList(),
+    // Android report metadata. Rust LaunchPlan only carries the human-readable warning.
+    val missingRuntimeDlls: List<String> = emptyList(),
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("schema_version", schemaVersion)
@@ -695,6 +704,7 @@ data class LaunchPlan(
         put("live_controls", liveControls.toJson())
         put("font_stamp_key", fontStampKey)
         put("warnings", listToJson(warnings))
+        if (missingRuntimeDlls.isNotEmpty()) put("missing_runtime_dlls", listToJson(missingRuntimeDlls))
     }
 
     companion object {
@@ -757,6 +767,7 @@ data class LaunchPlan(
                     ?: LiveControlsPlan(),
                 fontStampKey = obj.optStringOrDefault("font_stamp_key", ""),
                 warnings = obj.optStringList("warnings"),
+                missingRuntimeDlls = obj.optStringList("missing_runtime_dlls"),
             )
         }
 
@@ -895,7 +906,24 @@ data class LiveSettingsPatch(
     }
 }
 
+data class SessionDiagnostics(
+    val missingRuntimeDlls: List<String> = emptyList(),
+    val presenterDiagnostic: JSONObject? = null,
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("missing_runtime_dlls", listToJson(missingRuntimeDlls))
+        .put("presenter_diagnostic", presenterDiagnostic ?: JSONObject.NULL)
+
+    companion object {
+        fun fromJson(obj: JSONObject) = SessionDiagnostics(
+            obj.optStringList("missing_runtime_dlls"),
+            obj.optJSONObject("presenter_diagnostic"),
+        )
+    }
+}
+
 sealed class GameState {
+    open val diagnostics: SessionDiagnostics? get() = null
     object Idle : GameState()
     data class Preparing(val message: String) : GameState()
     data class Running(
@@ -910,11 +938,13 @@ sealed class GameState {
         val abnormal: Boolean,
         val summary: String,
         val logDir: File?,
+        override val diagnostics: SessionDiagnostics? = null,
     ) : GameState()
     data class Failed(
         val title: String,
         val error: String,
         val logDir: File?,
+        override val diagnostics: SessionDiagnostics? = null,
     ) : GameState()
 
     fun toJson(): JSONObject = when (this) {
@@ -927,5 +957,5 @@ sealed class GameState {
             .put("summary", summary).put("log_dir", logDir?.path ?: JSONObject.NULL)
         is Failed -> JSONObject().put("type", "failed").put("title", title)
             .put("error", error).put("log_dir", logDir?.path ?: JSONObject.NULL)
-    }
+    }.apply { diagnostics?.let { put("diagnostics", it.toJson()) } }
 }

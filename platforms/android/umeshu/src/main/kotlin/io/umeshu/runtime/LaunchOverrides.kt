@@ -17,10 +17,12 @@ data class LaunchOverrides(
     val fastForwardMode: FastForwardMode? = null,
     val frameRateCap: Int? = null,
     val upscaler: UpscalerMode? = null,
+    val windowsVersion: String? = null,
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("schema_version", schemaVersion)
         .put("prefix_id", prefixId ?: JSONObject.NULL)
+        .apply { windowsVersion?.let { put("windows_version", it) } }
         .put("extra_args", JSONArray(extraArgs))
         .put("env_overrides", JSONObject(envOverrides))
         .put("dll_overrides", JSONObject(dllOverrides))
@@ -44,7 +46,7 @@ data class LaunchOverrides(
         }
         val ok = obj.optJSONObject("ok")
             ?: error("Malformed launch overrides response from native planner")
-        return LaunchPlan.fromJson(ok)
+        return LaunchPlan.fromJson(ok).copy(missingRuntimeDlls = plan.missingRuntimeDlls)
     }
 
     companion object {
@@ -53,6 +55,7 @@ data class LaunchOverrides(
             return LaunchOverrides(
                 schemaVersion = obj.optInt("schema_version", LAUNCH_SCHEMA_VERSION),
                 prefixId = obj.optNullableString("prefix_id"),
+                windowsVersion = obj.optNullableString("windows_version"),
                 extraArgs = obj.optStringList("extra_args"),
                 envOverrides = obj.optStringMap("env_overrides"),
                 dllOverrides = obj.optStringMap("dll_overrides"),

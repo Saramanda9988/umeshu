@@ -16,6 +16,7 @@
 #include <cerrno>
 #include <cstring>
 #include <exception>
+#include <utility>
 #include <vector>
 
 namespace umeshu_host {
@@ -27,20 +28,28 @@ constexpr auto kSyncFd = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
 constexpr auto kGeneral = VK_IMAGE_LAYOUT_GENERAL;
 using Rect = umeshu_display_rect;
 
-struct PresenterError : std::exception {};
+bool oom(VkResult result) {
+    return result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY;
+}
+
+void log_error(const PresenterDiagnostic &d) {
+    __android_log_print(ANDROID_LOG_WARN, "umeshu_host",
+        "presenter phase=%s error_kind=%s vk_result=%d errno=%d recovered=%d message=%s",
+        d.phase, d.error_kind, d.vk_result, d.sys_errno, d.recovered, d.message);
+}
+
+struct PresenterError : std::exception {
+    PresenterDiagnostic diagnostic;
+    explicit PresenterError(PresenterDiagnostic d) : diagnostic(d) {}
+};
+
 void require(bool ok, const char *operation) {
-    if (!ok) {
-        __android_log_print(ANDROID_LOG_WARN, "umeshu_host", "Vulkan presenter disabled: %s", operation);
-        throw PresenterError{};
-    }
+    if (!ok) throw PresenterError({operation, "unsupported", 0, 0, "Presenter requirement failed"});
 }
 
 void check(VkResult result, const char *operation) {
-    if (result != VK_SUCCESS) {
-        __android_log_print(ANDROID_LOG_WARN, "umeshu_host", "Vulkan presenter: %s failed (%d)",
-                            operation, int(result));
-        throw PresenterError{};
-    }
+    if (result != VK_SUCCESS)
+        throw PresenterError({operation, oom(result) ? "oom" : "vulkan", int(result), 0, "Vulkan call failed"});
 }
 
 template<class T>
@@ -53,7 +62,7 @@ T info(VkStructureType type) {
 #define DEVICE_FUNCTIONS(X) \
     X(DestroyDevice) X(DeviceWaitIdle) X(GetDeviceQueue) X(QueueWaitIdle) X(QueueSubmit) \
     X(GetAndroidHardwareBufferPropertiesANDROID) X(CreateImage) X(DestroyImage) \
-    X(BindImageMemory) X(FreeMemory) X(CreateImageView) X(DestroyImageView) \
+    X(BindImageMemory) X(AllocateMemory) X(CmdCopyImage) X(FreeMemory) X(CreateImageView) X(DestroyImageView) \
     X(CreateBuffer) X(DestroyBuffer) X(GetBufferMemoryRequirements) X(BindBufferMemory) \
     X(MapMemory) X(UnmapMemory) \
     X(CreateCommandPool) X(DestroyCommandPool) X(ResetCommandPool) X(AllocateCommandBuffers) \
@@ -104,6 +113,31 @@ struct HostVulkanPresenter::Impl {
     PFN_vkDestroyInstance destroy_instance = nullptr;
     VkDevice device{};
     DeviceFunctions vk;
+    PresenterDiagnostic &diagnostic;
+    explicit Impl(PresenterDiagnostic &last) : diagnostic(last) {}
+    PFN_vkGetDeviceProcAddr gdpa = nullptr;
+    bool ubwc_supported_ = false, dedup = true, video_hint = false, single_pass = false;
+    bool staging_active = false, inputs_pinned = false;
+    uint32_t gpu_slot = 0;
+    VkResult allocation_result = VK_SUCCESS;
+    VkImage planned_dst{};
+    // VkDisplayCore accepts a device dispatch resolver. Scope these two Android
+    // adapters to synchronous core calls, including retained redraws on the UI thread.
+    inline static thread_local Impl *active = nullptr;
+    struct Scope {
+        Impl *previous;
+        explicit Scope(Impl *self) : previous(std::exchange(active, self)) {}
+        ~Scope() { active = previous; }
+    };
+    static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL resolve(VkDevice, const char *);
+    static VKAPI_ATTR VkResult VKAPI_CALL allocate(VkDevice, const VkMemoryAllocateInfo *,
+                                                  const VkAllocationCallbacks *, VkDeviceMemory *);
+    static VKAPI_ATTR void VKAPI_CALL copy(VkCommandBuffer, VkImage, VkImageLayout, VkImage,
+                                            VkImageLayout, uint32_t, const VkImageCopy *);
+    VkResult reclaim();
+    void check_allocation(bool ok, const char *phase);
+    Output &prepare_output(uint32_t, bool &);
+    PresentOutcome publish(VkCommandBuffer, Output &, int);
     uint32_t input_generation = 0;
     VkQueue queue{};
     uint32_t family = 0;
@@ -130,7 +164,25 @@ struct HostVulkanPresenter::Impl {
     void free_inputs();
     void free_staging();
     void stage_rgba(const uint8_t *, uint32_t, const Rect &);
+    template<class F> void for_input_regions(const umeshu_display_decision &p, F apply) {
+        // Split input transfers only when disjoint output damage is available.
+        // Undo the configured integer scale, retaining the planner's filter halo.
+        Rect rects[UMESHU_DISPLAY_MAX_DAMAGE_RECTS];
+        if (p.action == UMESHU_DISPLAY_ACTION_INCREMENTAL && p.scale_factor) {
+            const auto count = core.plan_output_rects(false, rects, std::size(rects));
+            if (count > 1 && count <= std::size(rects)) {
+                for (size_t i = 0; i < count; ++i) {
+                    const auto &r = rects[i];
+                    const auto k = p.scale_factor;
+                    apply(Rect{r.x / k, r.y / k, r.width / k, r.height / k});
+                }
+                return;
+            }
+        }
+        apply(p.input_damage);
+    }
     void create_image(Image &, uint32_t, uint32_t, VkImageUsageFlags, AHardwareBuffer *);
+    AHardwareBuffer *allocate_ahb(const AHardwareBuffer_Desc &);
     void allocate_output(Image &);
     void configure(uint32_t, uint32_t);
     Image &import_input(uint32_t, uint32_t, AHardwareBuffer *);
@@ -177,6 +229,7 @@ void HostVulkanPresenter::Impl::init() {
     const auto gpu = devices.front();
     VkPhysicalDeviceProperties properties{};
     GetPhysicalDeviceProperties(gpu, &properties);
+    ubwc_supported_ = properties.vendorID == 0x5143 || std::strstr(properties.deviceName, "Adreno");
     require(properties.apiVersion >= VK_API_VERSION_1_1, "Vulkan 1.1 required");
     VkPhysicalDeviceMemoryProperties memory_properties{};
     GetPhysicalDeviceMemoryProperties(gpu, &memory_properties);
@@ -264,8 +317,80 @@ void HostVulkanPresenter::Impl::init() {
     check(vk.AllocateCommandBuffers(device, &cb, cmds), "command buffer");
     auto fc = info<VkFenceCreateInfo>(VK_STRUCTURE_TYPE_FENCE_CREATE_INFO);
     check(vk.CreateFence(device, &fc, nullptr, &fence), "fence");
-    require(core.init(device, GetDeviceProcAddr, memory_properties, properties.limits, kPoolSize),
+    gdpa = GetDeviceProcAddr;
+    single_pass = gdpa(device, "vkCmdFillBuffer") != nullptr;
+    require(core.init(device, resolve, memory_properties, properties.limits, kPoolSize),
             "initialize Vulkan display core");
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL HostVulkanPresenter::Impl::resolve(VkDevice device, const char *name) {
+    if (!std::strcmp(name, "vkAllocateMemory")) return reinterpret_cast<PFN_vkVoidFunction>(allocate);
+    if (!std::strcmp(name, "vkCmdCopyImage")) return reinterpret_cast<PFN_vkVoidFunction>(copy);
+    return active->gdpa(device, name);
+}
+
+VkResult HostVulkanPresenter::Impl::reclaim() {
+    const auto result = vk.DeviceWaitIdle(device);
+    if (result != VK_SUCCESS) return result;
+    in_flight = false;
+    // A recorded upload still references staging. A partially allocated staging
+    // buffer (size zero) belongs to the allocation currently being retried.
+    if (!staging_active && rgba_staging_buf_.size) free_staging();
+    if (snapshot.ahb) destroy(snapshot);
+    if (!inputs_pinned) {
+        // Only fully imported inputs are cache entries. Never destroy an image
+        // partway through its own import or a pending compositor output slot.
+        for (auto &input : inputs) if (input.ahb) destroy(input);
+        core.invalidate();
+    }
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL HostVulkanPresenter::Impl::allocate(VkDevice device,
+        const VkMemoryAllocateInfo *info, const VkAllocationCallbacks *callbacks, VkDeviceMemory *memory) {
+    auto &self = *active;
+    auto result = self.vk.AllocateMemory(device, info, callbacks, memory);
+    if (oom(result)) {
+        PresenterDiagnostic d{"vkAllocateMemory", "oom", int(result), 0, "Retry after device idle"};
+        auto idle = self.reclaim();
+        result = idle == VK_SUCCESS ? self.vk.AllocateMemory(device, info, callbacks, memory) : idle;
+        d.recovered = result == VK_SUCCESS;
+        self.diagnostic = d;
+        log_error(d);
+    }
+    // The portable allocator returns bool, retain the actual driver result here.
+    self.allocation_result = result;
+    return result;
+}
+
+void HostVulkanPresenter::Impl::check_allocation(bool ok, const char *phase) {
+    if (!ok && allocation_result != VK_SUCCESS) throw PresenterError({phase, oom(allocation_result) ? "oom" : "vulkan",
+        int(allocation_result), 0, "vkAllocateMemory failed"});
+    require(ok, phase);
+}
+
+// The portable core emits one bounding copy from its private retained canvas.
+// Substitute the planner's slot history only for this exact destination. Preserve
+// full copies for replacement buffers and overlay borders outside the plan.
+VKAPI_ATTR void VKAPI_CALL HostVulkanPresenter::Impl::copy(VkCommandBuffer cmd, VkImage src,
+        VkImageLayout sl, VkImage dst, VkImageLayout dl, uint32_t count, const VkImageCopy *regions) {
+    auto &self = *active;
+    Rect rects[UMESHU_DISPLAY_MAX_DAMAGE_RECTS];
+    VkImageCopy copies[UMESHU_DISPLAY_MAX_DAMAGE_RECTS];
+    if (dst == self.planned_dst && count == 1) {
+        const auto n = self.core.plan_output_rects(true, rects, std::size(rects));
+        if (n > 1 && n <= std::size(rects)) {
+            for (size_t i = 0; i < n; ++i) {
+                const auto &r = rects[i];
+                copies[i] = regions[0];
+                copies[i].srcOffset = copies[i].dstOffset = {int32_t(r.x), int32_t(r.y), 0};
+                copies[i].extent = {r.width, r.height, 1};
+            }
+            regions = copies;
+            count = uint32_t(n);
+        }
+    }
+    self.vk.CmdCopyImage(cmd, src, sl, dst, dl, count, regions);
 }
 
 void HostVulkanPresenter::Impl::destroy(Image &i) {
@@ -302,7 +427,7 @@ void HostVulkanPresenter::Impl::stage_rgba(const uint8_t *pixels, uint32_t strid
         VkMemoryRequirements req{};
         vk.GetBufferMemoryRequirements(device, b.buffer, &req);
         constexpr auto flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        require(core.allocate_memory(b.memory, req.size, req.memoryTypeBits, flags), "RGBA staging memory");
+        check_allocation(core.allocate_memory(b.memory, req.size, req.memoryTypeBits, flags), "RGBA staging memory");
         check(vk.BindBufferMemory(device, b.buffer, b.memory, 0), "bind RGBA staging memory");
         check(vk.MapMemory(device, b.memory, 0, size, 0, &b.mapped), "map RGBA staging memory");
         b.size = size;
@@ -310,7 +435,7 @@ void HostVulkanPresenter::Impl::stage_rgba(const uint8_t *pixels, uint32_t strid
     const auto row_bytes = size_t(r.width) * 4;
     for (uint32_t y = 0; y < r.height; ++y) {
         const auto *src = pixels + (size_t(r.y + y) * stride + r.x) * 4;
-        std::memcpy(static_cast<uint8_t *>(b.mapped) + y * row_bytes, src, row_bytes);
+        std::memcpy(static_cast<uint8_t *>(b.mapped) + (size_t(r.y + y) * core.width() + r.x) * 4, src, row_bytes);
     }
 }
 
@@ -351,13 +476,15 @@ void HostVulkanPresenter::Impl::create_image(Image &i, uint32_t w, uint32_t h,
     ci.samples = VK_SAMPLE_COUNT_1_BIT;
     ci.tiling = VK_IMAGE_TILING_OPTIMAL;
     ci.usage = usage;
-    check(vk.CreateImage(device, &ci, nullptr, &i.image), "vkCreateImage");
+    VkImage handle{};
+    check(vk.CreateImage(device, &ci, nullptr, &handle), "vkCreateImage");
+    i.image = handle;
     auto fmt = info<VkAndroidHardwareBufferFormatPropertiesANDROID>(
         VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_FORMAT_PROPERTIES_ANDROID);
     auto props = info<VkAndroidHardwareBufferPropertiesANDROID>(
         VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID);
     props.pNext = &fmt;
-    check(vk.GetAndroidHardwareBufferPropertiesANDROID(device, ahb, &props), "AHB properties");
+    check(vk.GetAndroidHardwareBufferPropertiesANDROID(device, ahb, &props), "vkGetAndroidHardwareBufferPropertiesANDROID");
     require(fmt.format == kRgba && props.allocationSize && props.memoryTypeBits, "unsupported AHB");
     auto dedicated = info<VkMemoryDedicatedAllocateInfo>(VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO);
     dedicated.image = i.image;
@@ -367,7 +494,7 @@ void HostVulkanPresenter::Impl::create_image(Image &i, uint32_t w, uint32_t h,
     import.buffer = ahb;
     // For AHB images the allocation size and memory types come from the AHB,
     // and vkGetImageMemoryRequirements is invalid before binding.
-    require(core.allocate_memory(i.memory, props.allocationSize, props.memoryTypeBits, 0, &import),
+    check_allocation(core.allocate_memory(i.memory, props.allocationSize, props.memoryTypeBits, 0, &import),
             "import AHB memory");
     AHardwareBuffer_acquire(ahb);
     i.ahb = ahb;
@@ -378,7 +505,26 @@ void HostVulkanPresenter::Impl::create_image(Image &i, uint32_t w, uint32_t h,
     view.viewType = VK_IMAGE_VIEW_TYPE_2D;
     view.format = kRgba;
     view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    check(vk.CreateImageView(device, &view, nullptr, &i.view), "vkCreateImageView");
+    VkImageView image_view{};
+    check(vk.CreateImageView(device, &view, nullptr, &image_view), "vkCreateImageView");
+    i.view = image_view;
+}
+
+AHardwareBuffer *HostVulkanPresenter::Impl::allocate_ahb(const AHardwareBuffer_Desc &desc) {
+    AHardwareBuffer *ahb = nullptr;
+    int rc = AHardwareBuffer_allocate(&desc, &ahb);
+    if (rc == ENOMEM || rc == -ENOMEM) {
+        PresenterDiagnostic d{"AHardwareBuffer_allocate", "oom", 0, rc, "Retry after device idle"};
+        check(reclaim(), "vkDeviceWaitIdle");
+        rc = AHardwareBuffer_allocate(&desc, &ahb);
+        d.recovered = !rc && ahb;
+        diagnostic = d;
+        log_error(d);
+    }
+    if (rc || !ahb)
+        throw PresenterError({"AHardwareBuffer_allocate", (rc == ENOMEM || rc == -ENOMEM) ? "oom" : "ahb",
+                              0, rc, "Output buffer allocation failed"});
+    return ahb;
 }
 
 void HostVulkanPresenter::Impl::allocate_output(Image &image) {
@@ -389,13 +535,32 @@ void HostVulkanPresenter::Impl::allocate_output(Image &image) {
     desc.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
     desc.usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER |
                  AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
-    AHardwareBuffer *ahb = nullptr;
-    require(AHardwareBuffer_allocate(&desc, &ahb) == 0 && ahb, "allocate output AHB");
-    std::unique_ptr<AHardwareBuffer, decltype(&AHardwareBuffer_release)> owned(ahb, AHardwareBuffer_release);
-    create_image(image, desc.width, desc.height, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_STORAGE_BIT, ahb);
+    const bool requested_ubwc = ubwc_supported_;
+    if (ubwc_supported_) desc.usage |= AHARDWAREBUFFER_USAGE_VENDOR_0;
+    for (;;) {
+        try {
+            auto *ahb = allocate_ahb(desc);
+            std::unique_ptr<AHardwareBuffer, decltype(&AHardwareBuffer_release)> owned(ahb, AHardwareBuffer_release);
+            create_image(image, desc.width, desc.height,
+                         VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_STORAGE_BIT, ahb);
+            if (requested_ubwc && !ubwc_supported_) diagnostic.recovered = true;
+            return;
+        } catch (const PresenterError &e) {
+            destroy(image);
+            if (!ubwc_supported_) throw;
+            ubwc_supported_ = false;
+            desc.usage &= ~uint64_t(AHARDWAREBUFFER_USAGE_VENDOR_0);
+            diagnostic = e.diagnostic;
+            diagnostic.message = "Adreno UBWC failed, retrying without VENDOR_0";
+            log_error(diagnostic);
+            allocation_result = VK_SUCCESS;
+        }
+    }
 }
 
 void HostVulkanPresenter::Impl::configure(uint32_t w, uint32_t h) {
+    inputs_pinned = staging_active = false;
+    allocation_result = VK_SUCCESS;
     wait(); // Protect the command buffer, descriptor sets and persistent mapped header.
     // Reset the transient pool once per frame without releasing driver-retained
     // memory, avoiding per-submit command buffer realloc churn.
@@ -403,7 +568,8 @@ void HostVulkanPresenter::Impl::configure(uint32_t w, uint32_t h) {
     if (w != core.width() || h != core.height() || core.outputs_need_recreate())
         check(vk.QueueWaitIdle(queue), "wait before reconfiguration");
     bool resized = false, rebuilt = false;
-    require(core.configure(w, h, &resized, &rebuilt), "configure Vulkan display core");
+    check_allocation(core.configure(w, h, &resized, &rebuilt), "configure Vulkan display core");
+    if (rebuilt && video_hint) core.set_video_hint(true);
     if (resized) free_inputs();
     if (rebuilt) {
         free_outputs();
@@ -517,7 +683,51 @@ void HostVulkanPresenter::Impl::transition(VkCommandBuffer cb, Image &i, VkImage
     i.layout = layout;
 }
 
+Output &HostVulkanPresenter::Impl::prepare_output(uint32_t index, bool &replaced) {
+    require(index < kPoolSize, "invalid output slot");
+    auto &output = output_pool_[index];
+    replaced = output.release && output.release->fd.load() == OutputRelease::pending;
+    if (replaced) {
+        // The compositor owns a reference to the old AHB. Never overwrite it.
+        destroy(output.image);
+        output = {};
+        allocate_output(output.image);
+    }
+    return output;
+}
+
+PresentOutcome HostVulkanPresenter::Impl::publish(VkCommandBuffer cmd, Output &output, int fd) {
+    PresentOutcome result;
+    result.release = std::make_shared<OutputRelease>();
+    result.release_fence_fd = submit(cmd, fd, true, false, output.release ? output.release->fd.load() : -1);
+    output.release = result.release;
+    result.action = PresentAction::PresentOutputAhb;
+    result.output_ahb = output.image.ahb;
+    result.output_w = core.out_width();
+    result.output_h = core.out_height();
+    return result;
+}
+
 PresentOutcome HostVulkanPresenter::Impl::frame(Image *current, int fd) {
+    inputs_pinned = true;
+    if (current && single_pass && !dedup && core.upscaler_mode() && !core.damage_overlay()) {
+        bool replaced;
+        auto &output = prepare_output(gpu_slot, replaced);
+        gpu_slot = (gpu_slot + 1) % kPoolSize;
+        auto &dst = output.image;
+        const auto cmd = cmds[0];
+        begin(cmd);
+        constexpr auto reads = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+        transition(cmd, *current, kGeneral, 0, reads, VK_QUEUE_FAMILY_FOREIGN_EXT, family);
+        transition(cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                   VK_QUEUE_FAMILY_FOREIGN_EXT, family);
+        require(core.recordDiffAndUpscaleSinglePass(cmd, current->image, current->view,
+                dst.image, dst.view, dst.layout), "recordDiffAndUpscaleSinglePass");
+        transition(cmd, dst, kGeneral, VK_ACCESS_TRANSFER_WRITE_BIT, 0, family, VK_QUEUE_FAMILY_FOREIGN_EXT);
+        transition(cmd, *current, kGeneral, reads, 0, family, VK_QUEUE_FAMILY_FOREIGN_EXT);
+        // GPU-only dispatch copies the complete retained canvas without CPU damage readback.
+        return publish(cmd, output, fd);
+    }
     core.reset_diff_state();
     const bool ran_diff = current && core.can_run_diff();
     if (ran_diff) {
@@ -547,31 +757,31 @@ PresentOutcome HostVulkanPresenter::Impl::render(umeshu_display_decision p, Imag
     begin(cmd_work);
     const bool update = current && p.input_damage.width && p.input_damage.height;
     if (upload) {
-        core.record_upload_prev_input(cmd_work, rgba_staging_buf_.buffer, 0, p.input_damage.width, p.input_damage);
+        for_input_regions(p, [&](const Rect &r) {
+            const auto offset = (VkDeviceSize(r.y) * core.width() + r.x) * 4;
+            core.record_upload_prev_input(cmd_work, rgba_staging_buf_.buffer, offset, core.width(), r);
+        });
     } else if (update) {
         transition(cmd_work, *current, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0, VK_ACCESS_TRANSFER_READ_BIT,
                    VK_QUEUE_FAMILY_FOREIGN_EXT, family);
-        core.record_update_prev_input(cmd_work, current->image, current->layout, p.input_damage);
+        for_input_regions(p, [&](const Rect &r) {
+            core.record_update_prev_input(cmd_work, current->image, current->layout, r);
+        });
     }
 
     Output *output = nullptr;
     if (core.needs_output_pool()) {
-        require(p.output_slot < kPoolSize, "invalid output slot");
-        output = &output_pool_[p.output_slot];
-        // A late compositor callback owns the old release object. Replace
-        // the slot instead of overwriting a buffer still being displayed.
-        if (output->release && output->release->fd.load() == OutputRelease::pending) {
-            destroy(output->image);
-            *output = {};
-            allocate_output(output->image);
-            p.output_copy_rect = {0, 0, core.out_width(), core.out_height()};
-        }
+        bool replaced;
+        output = &prepare_output(p.output_slot, replaced);
+        if (replaced) p.output_copy_rect = {0, 0, core.out_width(), core.out_height()};
+        if (!replaced && !core.damage_overlay()) planned_dst = output->image.image;
         auto &dst = output->image;
         transition(cmd_work, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
                    VK_QUEUE_FAMILY_FOREIGN_EXT, family);
         core.record_render_to_output(cmd_work, current ? current->image : VK_NULL_HANDLE,
                                      current ? current->layout : VK_IMAGE_LAYOUT_UNDEFINED,
                                      dst.image, dst.view, dst.layout, p, output->overlay, !current && !upload);
+        planned_dst = VK_NULL_HANDLE;
         transition(cmd_work, dst, kGeneral, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, 0,
                    family, VK_QUEUE_FAMILY_FOREIGN_EXT);
     }
@@ -580,15 +790,7 @@ PresentOutcome HostVulkanPresenter::Impl::render(umeshu_display_decision p, Imag
                    family, VK_QUEUE_FAMILY_FOREIGN_EXT);
 
     if (output) {
-        result.release = std::make_shared<OutputRelease>();
-        result.release_fence_fd = submit(cmd_work, fd, true, false,
-                                         output->release ? output->release->fd.load() : -1);
-        output->release = result.release;
-        result.action = PresentAction::PresentOutputAhb;
-        result.output_ahb = output->image.ahb;
-        result.output_w = core.out_width();
-        result.output_h = core.out_height();
-        result.damage_rect = p.output_damage_rect;
+        result = publish(cmd_work, *output, fd);
     } else if (!current) {
         // The game may have recycled every input slot while paused. Publish
         // an independent 1x copy without retaining a four-buffer Off pool.
@@ -603,31 +805,45 @@ PresentOutcome HostVulkanPresenter::Impl::render(umeshu_display_decision p, Imag
         result.output_ahb = snapshot.ahb;
         result.output_w = core.width();
         result.output_h = core.height();
-        result.damage_rect = p.input_damage;
     } else {
-        // PresentOriginal only reads the input AHB to update prev_input_image_.
-        // When the producer fence has already been waited on (fd < 0), skip
-        // exporting a release SYNC_FD so SurfaceFlinger can composite immediately;
-        // configure() still waits on the host fence before the next frame.
-        const bool need_export = fd >= 0;
-        result.release_fence_fd = submit(cmd_work, fd, need_export, false);
+        // The ownership transfer back to the compositor must also complete
+        // when the first submission has consumed the producer fence.
+        result.release_fence_fd = submit(cmd_work, fd, true, false);
         result.action = PresentAction::PresentOriginal;
-        result.damage_rect = p.input_damage;
+    }
+    if (core.damage_overlay()) {
+        result.damage[0] = p.output_damage_rect;
+        result.damage_count = 1;
+    } else {
+        result.damage_count = core.plan_output_rects(false, result.damage.data(), result.damage.size());
     }
     return result;
 }
 
 HostVulkanPresenter::HostVulkanPresenter() {
     try {
-        impl_ = std::make_unique<Impl>();
+        impl_ = std::make_unique<Impl>(last_error_);
+        Impl::Scope scope(impl_.get());
         impl_->init();
         available_ = true;
-    } catch (const std::exception &) {
-        reset();
+    } catch (const std::exception &error) {
+        fail(error);
     }
 }
 
 HostVulkanPresenter::~HostVulkanPresenter() = default;
+
+void HostVulkanPresenter::fail(const std::exception &error) {
+    if (dynamic_cast<const std::bad_alloc *>(&error)) {
+        last_error_ = {"presenter", "oom", 0, ENOMEM, "Host allocation failed"};
+    } else if (const auto *failure = dynamic_cast<const PresenterError *>(&error)) {
+        last_error_ = failure->diagnostic;
+    } else {
+        last_error_ = {"display_core", "exception", 0, 0, "Vulkan display recording failed"};
+    }
+    log_error(last_error_);
+    reset();
+}
 
 void HostVulkanPresenter::reset() {
     available_ = false;
@@ -656,20 +872,46 @@ void HostVulkanPresenter::set_damage_overlay(bool enabled) {
 }
 
 void HostVulkanPresenter::set_dedup_enabled(bool enabled) {
-    if (impl_) impl_->core.set_dedup_enabled(enabled);
+    if (impl_ && impl_->dedup != enabled) {
+        impl_->dedup = enabled;
+        impl_->core.set_dedup_enabled(enabled);
+        impl_->core.invalidate();
+    }
+}
+
+AHardwareBuffer *HostVulkanPresenter::allocate_popup(const AHardwareBuffer_Desc &desc) {
+    if (!impl_) return nullptr;
+    // A popup can arrive between submissions. Reclaim only after the previous
+    // submission is idle, and leave the retained main canvas intact.
+    impl_->inputs_pinned = impl_->staging_active = false;
+    try {
+        return impl_->allocate_ahb(desc);
+    } catch (const PresenterError &error) {
+        last_error_ = error.diagnostic;
+        log_error(last_error_);
+        return nullptr;
+    }
+}
+
+void HostVulkanPresenter::set_video_hint(bool active) {
+    if (impl_ && impl_->video_hint != active) {
+        impl_->video_hint = active;
+        impl_->core.set_video_hint(active);
+    }
 }
 
 PresentOutcome HostVulkanPresenter::process_frame(uint32_t slot_index, uint32_t generation,
         AHardwareBuffer *ahb, uint32_t width, uint32_t height, int acquire_fence_fd) {
     if (!available_) return {};
     try {
+        Impl::Scope scope(impl_.get());
         impl_->configure(width, height);
         auto &input = impl_->import_input(slot_index, generation, ahb);
         auto result = impl_->frame(&input, acquire_fence_fd);
         if (acquire_fence_fd >= 0) close(acquire_fence_fd);
         return result;
-    } catch (const std::exception &) {
-        reset();
+    } catch (const std::exception &error) {
+        fail(error);
     }
     return {};
 }
@@ -680,14 +922,16 @@ PresentOutcome HostVulkanPresenter::process_rgba_frame(const uint8_t *rgba_pixel
     try {
         require(rgba_pixels && width && height && stride_pixels >= width &&
                 stride_pixels <= SIZE_MAX / 4 / height, "invalid RGBA frame");
+        Impl::Scope scope(impl_.get());
         impl_->configure(width, height);
+        impl_->inputs_pinned = impl_->staging_active = true;
         auto p = impl_->core.plan_from_dirty_rects(dirty_rects, dirty_count);
         if (p.action == UMESHU_DISPLAY_ACTION_FULL_FRAME) p.input_damage = {0, 0, width, height};
         if (p.action != UMESHU_DISPLAY_ACTION_SKIP)
-            impl_->stage_rgba(rgba_pixels, stride_pixels, p.input_damage);
+            impl_->for_input_regions(p, [&](const Rect &r) { impl_->stage_rgba(rgba_pixels, stride_pixels, r); });
         return impl_->render(p, nullptr, -1, true);
-    } catch (const std::exception &) {
-        reset();
+    } catch (const std::exception &error) {
+        fail(error);
         return {};
     }
 }
@@ -696,10 +940,11 @@ PresentOutcome HostVulkanPresenter::reprocess_retained_frame() {
     if (!has_retained_input()) return {};
     try {
         invalidate();
+        Impl::Scope scope(impl_.get());
         impl_->configure(impl_->core.width(), impl_->core.height());
         return impl_->frame(nullptr, -1);
-    } catch (const std::exception &) {
-        reset();
+    } catch (const std::exception &error) {
+        fail(error);
     }
     return {};
 }

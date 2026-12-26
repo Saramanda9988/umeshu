@@ -21,6 +21,9 @@ object UmeshuHostBridge {
     external fun nativeAttachHostSurface(handle: Long, surface: Surface, generation: Int, viewW: Int, viewH: Int, producer: Int, flags: Int): Int
     external fun nativeDetachHostSurface(handle: Long, generation: Int, reason: Int): Int
     external fun nativeGetHostSnapshot(handle: Long, outStats: LongArray): Boolean
+    external fun nativeSetVideoHint(handle: Long, active: Boolean): Boolean
+    external fun nativeGetPresenterDiagnostic(handle: Long): String?
+    external fun nativeGetRenderTiming(handle: Long, generation: Int, outTiming: LongArray): Boolean
     external fun nativeGetPresenterStats(handle: Long, outStats: LongArray): Boolean
     external fun nativeSendSurfaceDelivered(handle: Long, generation: Int, width: Int, height: Int, producer: Int, deliveryMode: Int, flags: Int): Int
     external fun nativeSendSurfaceRelease(handle: Long, generation: Int, reason: Int): Int

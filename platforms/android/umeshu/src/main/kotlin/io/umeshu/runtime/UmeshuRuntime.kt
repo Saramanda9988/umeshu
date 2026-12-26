@@ -106,7 +106,7 @@ class DefaultUmeshuRuntime @JvmOverloads constructor(
         }
         val ok = obj.optJSONObject("ok")
             ?: error("Malformed launch plan response from native planner")
-        LaunchPlan.fromJson(ok)
+        LaunchPlan.fromJson(ok).copy(missingRuntimeDlls = facts.missingRuntimeDlls)
     }
 
     override fun validatePlan(plan: LaunchPlan): Result<Unit> = runCatching {
