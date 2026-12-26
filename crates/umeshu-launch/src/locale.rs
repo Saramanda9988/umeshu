@@ -23,13 +23,36 @@ pub fn apply_locale_env(locale: TextLocale, env: &mut BTreeMap<String, String>) 
 /// 按生效区域写入 `TimeZoneInformation` 注册表项（参考 Hitode PR #440）。
 ///
 /// `TextLocale::Utf8` 不覆盖时区，保留宿主/prefix 默认行为。
-pub(crate) fn plan_timezone_registry(locale: TextLocale, out: &mut Vec<RegistryEntry>) {
-    let (tz_name, bias_minutes) = match locale {
-        TextLocale::JapaneseShiftJis => ("Tokyo Standard Time", -540i32),
-        TextLocale::SimplifiedChineseGbk => ("China Standard Time", -480i32),
-        TextLocale::TraditionalChineseBig5 => ("Taipei Standard Time", -480i32),
+pub(crate) fn plan_locale_registry(locale: TextLocale, out: &mut Vec<RegistryEntry>) {
+    let (tz_name, bias_minutes, lcid, tag, nation) = match locale {
+        TextLocale::JapaneseShiftJis => {
+            ("Tokyo Standard Time", -540i32, "00000411", "ja-JP", "122")
+        }
+        TextLocale::SimplifiedChineseGbk => {
+            ("China Standard Time", -480i32, "00000804", "zh-CN", "45")
+        }
+        TextLocale::TraditionalChineseBig5 => {
+            ("Taipei Standard Time", -480i32, "00000404", "zh-TW", "237")
+        }
         TextLocale::Utf8 => return,
     };
+    let international = r"HKEY_CURRENT_USER\Control Panel\International";
+    for (path, name, value) in [
+        (international, "Locale", lcid),
+        (international, "LocaleName", tag),
+        (
+            r"HKEY_CURRENT_USER\Control Panel\International\Geo",
+            "Nation",
+            nation,
+        ),
+        (r"HKEY_CURRENT_USER\Keyboard Layout\Preload", "1", lcid),
+    ] {
+        out.push(RegistryEntry {
+            path: path.into(),
+            name: name.into(),
+            value: RegistryValue::String(value.into()),
+        });
+    }
     let bias = bias_minutes as u32;
 
     for (name, value) in [
@@ -45,6 +68,26 @@ pub(crate) fn plan_timezone_registry(locale: TextLocale, out: &mut Vec<RegistryE
             path: TIMEZONE_INFO_REG_PATH.to_string(),
             name: name.to_string(),
             value,
+        });
+    }
+}
+
+/// Wine's per-prefix Windows version selector.
+pub(crate) const WINE_KEY: &str = r"HKEY_CURRENT_USER\Software\Wine";
+
+/// Supported user-facing Windows version settings.
+pub(crate) const WINDOWS_VERSIONS: &[&str] = &["auto", "win10", "win81", "win7", "winxp", "win98"];
+
+/// Replace the planned Wine version setting, including an explicit automatic selection.
+pub(crate) fn set_windows_version(out: &mut Vec<RegistryEntry>, version: &str) {
+    out.retain(|r| {
+        !(r.path.eq_ignore_ascii_case(WINE_KEY) && r.name.eq_ignore_ascii_case("Version"))
+    });
+    if version != "auto" {
+        out.push(RegistryEntry {
+            path: WINE_KEY.into(),
+            name: "Version".into(),
+            value: RegistryValue::String(version.into()),
         });
     }
 }

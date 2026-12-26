@@ -4,6 +4,7 @@ use crate::types::{
     BundledConfigs, EngineKind, ExecutableArch, ExecutableCandidate, GameFacts, GraphicsPath,
     PROFILE_SCHEMA_VERSION, ProfileError, ScannedEntry, TextLocale,
 };
+use std::collections::HashSet;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -22,6 +23,11 @@ const EXCLUDED_EXE_KEYWORDS: &[&str] = &[
     "unitycrashhandler",
     "vcredist",
     "dxsetup",
+];
+
+/// Common non-builtin runtime imports that merit a launch diagnostic.
+const RUNTIME_DLLS: &[&str] = &[
+    "mfc42.dll", "mfc42u.dll", "mfc140.dll", "mfc140u.dll", "mscoree.dll",
 ];
 
 /// 游戏目录随包字体扩展名。
@@ -63,10 +69,10 @@ struct PeSection {
     raw_size: u32,
 }
 
-/// 解析后的 PE 导入目录位置与节区表。
-struct PeImportLayout {
-    import_rva: u32,
-    import_size: u32,
+/// PE 数据目录的位置与节区表。
+struct PeDirectoryLayout {
+    directory_rva: u32,
+    directory_size: u32,
     sections: Vec<PeSection>,
     size_of_headers: u32,
 }
@@ -76,7 +82,7 @@ const MAX_IMPORT_DESCRIPTORS: usize = 512;
 const MAX_IMPORT_DLL_NAME_LEN: usize = 256;
 const PE_HEADER_READ_LIMIT: usize = 64 * 1024;
 
-fn parse_pe_import_layout(header_bytes: &[u8]) -> Option<PeImportLayout> {
+fn parse_pe_directory(header_bytes: &[u8], index: usize) -> Option<PeDirectoryLayout> {
     if header_bytes.len() < 0x40 || &header_bytes[0..2] != b"MZ" {
         return None;
     }
@@ -106,7 +112,7 @@ fn parse_pe_import_layout(header_bytes: &[u8]) -> Option<PeImportLayout> {
         _ => return None,
     };
 
-    if opt_size < data_dir_rel.checked_add(16)? {
+    if opt_size < data_dir_rel.checked_add(8 * (index + 1))? {
         return None;
     }
     let size_of_headers = if opt_size >= 64 {
@@ -123,19 +129,25 @@ fn parse_pe_import_layout(header_bytes: &[u8]) -> Option<PeImportLayout> {
             .try_into()
             .ok()?,
     );
-    if num_rva_and_sizes < 2 {
+    if num_rva_and_sizes as usize <= index {
         return None;
     }
 
-    // IMAGE_DIRECTORY_ENTRY_IMPORT is index 1 (8 bytes offset inside DataDirectory[]).
-    let imp_dir = opt_offset.checked_add(data_dir_rel)?.checked_add(8)?;
-    let imp_dir_end = imp_dir.checked_add(8)?;
-    if imp_dir_end > header_bytes.len() {
+    let dir_offset = opt_offset
+        .checked_add(data_dir_rel)?
+        .checked_add(index * 8)?;
+    let dir_offset_end = dir_offset.checked_add(8)?;
+    if dir_offset_end > header_bytes.len() {
         return None;
     }
-    let import_rva = u32::from_le_bytes(header_bytes[imp_dir..imp_dir + 4].try_into().ok()?);
-    let import_size = u32::from_le_bytes(header_bytes[imp_dir + 4..imp_dir + 8].try_into().ok()?);
-    if import_rva == 0 {
+    let directory_rva =
+        u32::from_le_bytes(header_bytes[dir_offset..dir_offset + 4].try_into().ok()?);
+    let directory_size = u32::from_le_bytes(
+        header_bytes[dir_offset + 4..dir_offset + 8]
+            .try_into()
+            .ok()?,
+    );
+    if directory_rva == 0 {
         return None;
     }
 
@@ -159,15 +171,15 @@ fn parse_pe_import_layout(header_bytes: &[u8]) -> Option<PeImportLayout> {
         });
     }
 
-    Some(PeImportLayout {
-        import_rva,
-        import_size,
+    Some(PeDirectoryLayout {
+        directory_rva,
+        directory_size,
         sections,
         size_of_headers,
     })
 }
 
-impl PeImportLayout {
+impl PeDirectoryLayout {
     fn rva_to_offset(&self, rva: u32) -> Option<u64> {
         for sec in &self.sections {
             let span = sec.virtual_size.max(sec.raw_size);
@@ -185,15 +197,15 @@ impl PeImportLayout {
     }
 }
 
-fn parse_import_dlls_with_reader<F>(layout: &PeImportLayout, mut read_at: F) -> Vec<String>
+fn parse_import_dlls_with_reader<F>(layout: &PeDirectoryLayout, mut read_at: F) -> Vec<String>
 where
     F: FnMut(u64, &mut [u8]) -> Option<usize>,
 {
-    let Some(base_off) = layout.rva_to_offset(layout.import_rva) else {
+    let Some(base_off) = layout.rva_to_offset(layout.directory_rva) else {
         return Vec::new();
     };
-    let max_by_size = if layout.import_size >= 20 {
-        (layout.import_size as usize / 20).min(MAX_IMPORT_DESCRIPTORS)
+    let max_by_size = if layout.directory_size >= 20 {
+        (layout.directory_size as usize / 20).min(MAX_IMPORT_DESCRIPTORS)
     } else {
         MAX_IMPORT_DESCRIPTORS
     };
@@ -247,7 +259,7 @@ where
 #[must_use]
 pub fn parse_pe_import_dlls(bytes: &[u8]) -> Vec<String> {
     let header_len = bytes.len().min(PE_HEADER_READ_LIMIT);
-    let Some(layout) = parse_pe_import_layout(&bytes[..header_len]) else {
+    let Some(layout) = parse_pe_directory(&bytes[..header_len], 1) else {
         return Vec::new();
     };
     parse_import_dlls_with_reader(&layout, |offset, buf| {
@@ -309,6 +321,13 @@ pub(crate) const fn recommended_graphics_for(
 
 /// 基于扫描摘要推导只读游戏事实 [`GameFacts`]（纯函数，无文件系统副作用）。
 pub fn build_facts_from_entries(entries: &[ScannedEntry]) -> Result<GameFacts, ProfileError> {
+    build_facts(entries, |_| None)
+}
+
+fn build_facts(
+    entries: &[ScannedEntry],
+    locale_fallback: impl FnOnce(&str) -> Option<TextLocale>,
+) -> Result<GameFacts, ProfileError> {
     let lower_names: Vec<String> = entries
         .iter()
         .map(|e| e.rel_path.to_ascii_lowercase())
@@ -347,7 +366,7 @@ pub fn build_facts_from_entries(entries: &[ScannedEntry]) -> Result<GameFacts, P
     let primary_executable = primary.rel_path.clone();
     let arch = primary.arch.unwrap_or(ExecutableArch::X86);
 
-    let detected_locale = detect_locale(engine, &primary_executable, &lower_names);
+    let detected_locale = detect_locale(engine, &primary_executable, &lower_names, locale_fallback);
     let has_ddraw_ini = lower_names.iter().any(|p| p == "ddraw.ini");
     let recommended_graphics = if engine == EngineKind::GenericWindows && has_ddraw_ini {
         GraphicsPath::CncDdraw
@@ -409,10 +428,16 @@ pub fn build_facts_from_entries(entries: &[ScannedEntry]) -> Result<GameFacts, P
         bundled_fonts,
         bundled_configs,
         disc_images,
+        missing_runtime_dlls: Vec::new(),
     })
 }
 
-fn detect_locale(engine: EngineKind, primary_executable: &str, lower_names: &[String]) -> TextLocale {
+fn detect_locale(
+    engine: EngineKind,
+    primary_executable: &str,
+    lower_names: &[String],
+    fallback: impl FnOnce(&str) -> Option<TextLocale>,
+) -> TextLocale {
     if matches!(engine, EngineKind::UnityIl2Cpp | EngineKind::UnityMono) {
         return TextLocale::Utf8;
     }
@@ -457,7 +482,7 @@ fn detect_locale(engine: EngineKind, primary_executable: &str, lower_names: &[St
         return TextLocale::SimplifiedChineseGbk;
     }
 
-    TextLocale::JapaneseShiftJis
+    fallback(primary_executable).unwrap_or(TextLocale::JapaneseShiftJis)
 }
 
 /// CJK 统一表意文字区间边界（共 20,992 个码位 = 328 × 64 位）。
@@ -592,10 +617,19 @@ fn has_simplified_chinese_cue(text: &str) -> bool {
 
 fn rank_executables(entries: &[ScannedEntry]) -> Result<Vec<ExecutableCandidate>, ProfileError> {
     let mut normal = Vec::new();
+    let mut scripts = Vec::new();
     let mut fallback_excluded = Vec::new();
 
     for entry in entries {
         let lower = entry.rel_path.to_ascii_lowercase();
+        if lower.ends_with(".bat") {
+            scripts.push(ExecutableCandidate {
+                rel_path: entry.rel_path.clone(),
+                arch: None,
+                score: -1,
+            });
+            continue;
+        }
         if !lower.ends_with(".exe") {
             continue;
         }
@@ -619,6 +653,7 @@ fn rank_executables(entries: &[ScannedEntry]) -> Result<Vec<ExecutableCandidate>
     } else {
         normal
     };
+    candidates.extend(scripts);
     if candidates.is_empty() {
         return Err(ProfileError::NoExecutableFound);
     }
@@ -657,29 +692,93 @@ fn score_executable(entry: &ScannedEntry, file_name_lower: &str) -> i32 {
 pub fn detect_facts(game_dir: &Path) -> Result<GameFacts, ProfileError> {
     let mut scanned = Vec::new();
     scan_dir_bounded(game_dir, game_dir, 0, 2, &mut scanned)?;
-    let mut facts = build_facts_from_entries(&scanned)?;
-
-    let primary_path = game_dir.join(&facts.primary_executable);
-    let import_dlls = read_pe_import_dlls(&primary_path);
-    if prefers_opengl_vulkan(&import_dlls) {
-        facts.recommended_graphics = GraphicsPath::OpenGlVulkan;
-    } else if !imports_any_graphics_api(&import_dlls) {
-        // 入口程序可能是薄启动器（例如 64 位汉化启动器），本身不导入图形 API；
-        // 检查同级根目录的伴随候选主程序以识别真实的 OpenGL / DirectDraw 游戏。
-        let companion_imports: Vec<Vec<String>> = facts
-            .executables
-            .iter()
-            .skip(1)
-            .filter(|c| !c.rel_path.contains('/'))
-            .map(|c| read_pe_import_dlls(&game_dir.join(&c.rel_path)))
-            .collect();
-        if companion_imports.iter().any(|imp| prefers_opengl_vulkan(imp)) {
-            facts.recommended_graphics = GraphicsPath::OpenGlVulkan;
-        } else if facts.engine == EngineKind::GenericWindows
-            && companion_imports.iter().any(|imp| prefers_ddraw_only(imp))
+    let mut facts = build_facts(&scanned, |primary| {
+        let dir_name = game_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if has_traditional_chinese_cue(&dir_name) {
+            Some(TextLocale::TraditionalChineseBig5)
+        } else if has_simplified_chinese_cue(&dir_name)
+            || has_gbk_only_hanzi_without_kana(&dir_name)
         {
-            facts.recommended_graphics = GraphicsPath::CncDdraw;
+            Some(TextLocale::SimplifiedChineseGbk)
+        } else {
+            version_resource::read_locale(&game_dir.join(primary))
         }
+    })?;
+    let inspect_d2d = matches!(
+        facts.engine,
+        EngineKind::Kirikiri | EngineKind::GenericWindows
+    );
+    let mut d2d = false;
+    let mut primary_imports = Vec::new();
+    let mut companion_gl = false;
+    let mut companion_ddraw = false;
+    let mut d3d = false;
+    let bundled_runtimes: HashSet<_> = scanned
+        .iter()
+        .map(|e| e.rel_path.to_ascii_lowercase())
+        .filter(|p| RUNTIME_DLLS.contains(&p.rsplit('/').next().unwrap_or(p)))
+        .collect();
+    let candidates: HashSet<_> = facts
+        .executables
+        .iter()
+        .filter(|c| !c.rel_path.contains('/') || c.rel_path == facts.primary_executable)
+        .map(|c| c.rel_path.as_str())
+        .collect();
+    for entry in &scanned {
+        let path = Path::new(&entry.rel_path);
+        let candidate = candidates.contains(entry.rel_path.as_str());
+        if inspect_d2d
+            && path
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("drawdeviced2d.dll"))
+        {
+            d2d = true;
+        }
+        if !candidate && (!inspect_d2d || d2d) {
+            continue;
+        }
+        let imports = read_pe_import_dlls(&game_dir.join(path));
+        d2d |= imports.iter().any(|dll| dll == "d2d1.dll");
+        if candidate {
+            for dll in &imports {
+                if RUNTIME_DLLS.contains(&dll.as_str())
+                    && !bundled_runtimes.contains(dll)
+                    && !path.parent().is_some_and(|parent| {
+                        let local = parent.join(dll).to_string_lossy().to_ascii_lowercase();
+                        bundled_runtimes.contains(&local)
+                    })
+                {
+                    facts.missing_runtime_dlls.push(dll.clone());
+                }
+            }
+            d3d |= imports_d3d_or_dxgi(&imports);
+            if entry.rel_path == facts.primary_executable {
+                primary_imports = imports;
+            } else {
+                companion_gl |= prefers_opengl_vulkan(&imports);
+                companion_ddraw |= prefers_ddraw_only(&imports);
+            }
+        }
+    }
+    facts.missing_runtime_dlls.sort();
+    facts.missing_runtime_dlls.dedup();
+    let thin_launcher = !imports_any_graphics_api(&primary_imports);
+    if (inspect_d2d && d2d)
+        || (facts.engine == EngineKind::GenericWindows
+            && !facts.bundled_configs.has_ddraw_ini
+            && d3d)
+    {
+        facts.recommended_graphics = GraphicsPath::DxvkVulkan;
+    } else if prefers_opengl_vulkan(&primary_imports) || (thin_launcher && companion_gl) {
+        facts.recommended_graphics = GraphicsPath::OpenGlVulkan;
+    } else if facts.engine == EngineKind::GenericWindows
+        && (prefers_ddraw_only(&primary_imports) || (thin_launcher && companion_ddraw))
+    {
+        facts.recommended_graphics = GraphicsPath::CncDdraw;
     }
 
     if facts.bundled_configs.has_ddraw_ini
@@ -746,15 +845,43 @@ fn read_exe_arch(path: &Path) -> Option<ExecutableArch> {
     parse_pe_arch(&buf[..n])
 }
 
+// Fetch only the DOS, COFF, optional and section headers, even when a game
+// embeds large archives or places its resource tree far from the PE header.
+fn read_pe_directory(file: &mut fs::File, index: usize) -> Option<PeDirectoryLayout> {
+    let mut dos = [0; 64];
+    file.read_exact(&mut dos).ok()?;
+    if &dos[..2] != b"MZ" {
+        return None;
+    }
+    let offset = u32::from_le_bytes(dos[60..64].try_into().ok()?) as usize;
+    if !(dos.len()..=PE_HEADER_READ_LIMIT - 24).contains(&offset) {
+        return None;
+    }
+    file.seek(SeekFrom::Start(offset as u64)).ok()?;
+    let mut coff = [0; 24];
+    file.read_exact(&mut coff).ok()?;
+    if &coff[..4] != b"PE\0\0" {
+        return None;
+    }
+    let sections = usize::from(u16::from_le_bytes([coff[6], coff[7]])).min(MAX_PE_SECTIONS);
+    let optional_size = usize::from(u16::from_le_bytes([coff[20], coff[21]]));
+    let optional = offset + coff.len();
+    let end = optional + optional_size + sections * 40;
+    if end > PE_HEADER_READ_LIMIT {
+        return None;
+    }
+    let mut header = vec![0; end];
+    header[..dos.len()].copy_from_slice(&dos);
+    header[offset..optional].copy_from_slice(&coff);
+    file.read_exact(&mut header[optional..]).ok()?;
+    parse_pe_directory(&header, index)
+}
+
 fn read_pe_import_dlls(path: &Path) -> Vec<String> {
     let Ok(mut file) = fs::File::open(path) else {
         return Vec::new();
     };
-    let mut header = vec![0u8; PE_HEADER_READ_LIMIT];
-    let Ok(n) = file.read(&mut header) else {
-        return Vec::new();
-    };
-    let Some(layout) = parse_pe_import_layout(&header[..n]) else {
+    let Some(layout) = read_pe_directory(&mut file, 1) else {
         return Vec::new();
     };
     parse_import_dlls_with_reader(&layout, |offset, buf| {
@@ -770,3 +897,6 @@ fn read_pe_import_dlls(path: &Path) -> Vec<String> {
         Some(total)
     })
 }
+
+#[path = "version_resource.rs"]
+mod version_resource;

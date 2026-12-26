@@ -20,7 +20,7 @@ const DXVK_NATIVE_OPTIONAL_DLLS: &[&str] = &[
     "d3d9.dll",
     "d3d8.dll",
 ];
-const DXVK_OPTIONAL_DLLS: &[&str] = &["d3d10core.dll"];
+const DXVK_OPTIONAL_DLLS: &[&str] = &["d3d10core.dll", "d3d8.dll", "d3d10.dll", "d3d10_1.dll"];
 
 /// 生成 DXVK Vulkan 通路的 DLL 暂存、环境变量、`dxvk.conf` 与 Turnip 控制计划。
 pub(crate) fn plan_dxvk(
@@ -71,7 +71,12 @@ pub(crate) fn plan_dxvk(
         ));
     }
 
-    if arch == ExecutableArch::X86 && use_x86_native {
+    if has_x86_dxvk || has_x64_dxvk {
+        let mode = if arch == ExecutableArch::X86 && use_x86_native {
+            "n"
+        } else {
+            "n,b"
+        };
         for dll in [
             "d3d8",
             "d3d9",
@@ -81,25 +86,7 @@ pub(crate) fn plan_dxvk(
             "d3d11",
             "dxgi",
         ] {
-            backend_dll_overrides.push((dll.to_string(), "n".to_string()));
-        }
-    } else if use_x86_native {
-        // 入口为 x64（例如 64 位汉化启动器）但 syswow64 已部署 32 位原生 DXVK 代理时，
-        // 使用 n,b 兼顾 64 位进程回退 Wine builtin 与 32 位子游戏加载原生代理。
-        for dll in [
-            "d3d8",
-            "d3d9",
-            "d3d10core",
-            "d3d10",
-            "d3d10_1",
-            "d3d11",
-            "dxgi",
-        ] {
-            backend_dll_overrides.push((dll.to_string(), "n,b".to_string()));
-        }
-    } else if has_x86_dxvk || has_x64_dxvk {
-        for dll in ["d3d9", "d3d11", "dxgi", "d3d10core"] {
-            backend_dll_overrides.push((dll.to_string(), "n,b".to_string()));
+            backend_dll_overrides.push((dll.to_string(), mode.to_string()));
         }
     }
 

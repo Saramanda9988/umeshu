@@ -503,6 +503,7 @@ mod tests {
                 proxy_dlls: vec![],
                 bundled_fonts: vec![],
                 bundled_configs: BundledConfigs::default(),
+                missing_runtime_dlls: Vec::new(),
                 disc_images: vec![],
             },
             settings: GameSettings::default(),
@@ -642,6 +643,163 @@ mod tests {
         let mixed_facts = detect_facts(&dir).unwrap();
         assert_eq!(mixed_facts.recommended_graphics, GraphicsPath::DxvkVulkan);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runtime_imports_are_deduplicated_and_ignore_bundled_dlls() {
+        let dir = temp_test_dir("runtime");
+        let imports = [
+            "MFC42.DLL",
+            "mfc42u.dll",
+            "mfc140.dll",
+            "MFC140U.DLL",
+            "mscoree.dll",
+        ];
+        for exe in ["Launcher.exe", "Game.exe"] {
+            fs::write(
+                dir.join(exe),
+                build_synthetic_pe_with_imports(false, &imports),
+            )
+            .unwrap();
+        }
+        fs::write(dir.join("mFc42.Dll"), b"bundled").unwrap();
+        let facts = detect_facts(&dir).unwrap();
+        assert_eq!(
+            facts.missing_runtime_dlls,
+            ["mfc140.dll", "mfc140u.dll", "mfc42u.dll", "mscoree.dll"]
+        );
+        let mut old = serde_json::to_value(&facts).unwrap();
+        old.as_object_mut().unwrap().remove("missing_runtime_dlls");
+        let old: GameFacts = serde_json::from_value(old).unwrap();
+        assert!(old.missing_runtime_dlls.is_empty());
+        assert!(
+            serde_json::to_value(old)
+                .unwrap()
+                .get("missing_runtime_dlls")
+                .is_none()
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn version_block(name: &str, value: &[u8], children: &[u8]) -> Vec<u8> {
+        let mut block = vec![0; 6];
+        block[2..4].copy_from_slice(&(value.len() as u16).to_le_bytes());
+        block.extend(name.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+        block.resize(block.len().next_multiple_of(4), 0);
+        block.extend_from_slice(value);
+        block.extend_from_slice(children);
+        let len = block.len() as u16;
+        block[..2].copy_from_slice(&len.to_le_bytes());
+        block
+    }
+
+    #[test]
+    fn version_translation_is_a_bounded_fallback_after_filename_cues() {
+        let dir = temp_test_dir("version");
+        let exe = dir.join("Game.exe");
+        for (lang, expected) in [
+            (0x0804u16, TextLocale::SimplifiedChineseGbk),
+            (0x0404, TextLocale::TraditionalChineseBig5),
+            (0x0c04, TextLocale::TraditionalChineseBig5),
+            (0x0411, TextLocale::JapaneseShiftJis),
+        ] {
+            let mut pe = build_synthetic_pe_with_imports(false, &[]);
+            let data_dir = 0x98 + 96;
+            pe[data_dir + 8..data_dir + 16].fill(0); // No import table is required.
+            pe[data_dir + 16..data_dir + 20].copy_from_slice(&0x1000u32.to_le_bytes());
+            pe[data_dir + 20..data_dir + 24].copy_from_slice(&0x600u32.to_le_bytes());
+            for (offset, id, child) in [
+                (0usize, 16u32, 0x80000020u32),
+                (32, 1, 0x80000040),
+                (64, 1, 96),
+            ] {
+                let base = 0x200 + offset;
+                pe[base + 14] = 1;
+                pe[base + 16..base + 20].copy_from_slice(&id.to_le_bytes());
+                pe[base + 20..base + 24].copy_from_slice(&child.to_le_bytes());
+            }
+            let translation = version_block(
+                "Translation",
+                &[lang as u8, (lang >> 8) as u8, 0xb0, 4],
+                &[],
+            );
+            let var = version_block("VarFileInfo", &[], &translation);
+            let root = version_block("VS_VERSION_INFO", &[0; 52], &var);
+            pe[0x260..0x264].copy_from_slice(&0x1100u32.to_le_bytes());
+            pe[0x264..0x268].copy_from_slice(&(root.len() as u32).to_le_bytes());
+            pe[0x300..0x300 + root.len()].copy_from_slice(&root);
+            fs::write(&exe, &pe).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&exe)
+                .unwrap()
+                .set_len(2 << 30)
+                .unwrap();
+            assert_eq!(detect_facts(&dir).unwrap().detected_locale, expected);
+        }
+        fs::write(dir.join("patch_cht.xp3"), b"").unwrap();
+        assert_eq!(
+            detect_facts(&dir).unwrap().detected_locale,
+            TextLocale::TraditionalChineseBig5
+        );
+        fs::write(dir.join("UnityPlayer.dll"), b"").unwrap();
+        assert_eq!(
+            detect_facts(&dir).unwrap().detected_locale,
+            TextLocale::Utf8
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn detects_d3d_companions_d2d_plugins_and_batch_fallback() {
+        let dir = temp_test_dir("dxvk");
+        fs::write(dir.join("Start.BAT"), b"@echo off").unwrap();
+        let batch = detect_facts(&dir).unwrap();
+        assert_eq!(batch.primary_executable, "Start.BAT");
+        assert_eq!(batch.executables[0].arch, None);
+        fs::write(dir.join("Launcher_chs.exe"), fake_pe_header(0x14c)).unwrap();
+        for dll in [
+            "d3d8.dll",
+            "D3D9.dll",
+            "d3d10_1.dll",
+            "d3d11.dll",
+            "dxgi.dll",
+        ] {
+            fs::write(
+                dir.join("Game.exe"),
+                build_synthetic_pe_with_imports(false, &[dll]),
+            )
+            .unwrap();
+            let facts = detect_facts(&dir).unwrap();
+            assert_eq!(facts.primary_executable, "Launcher_chs.exe");
+            assert_eq!(facts.executables.last().unwrap().rel_path, "Start.BAT");
+            assert_eq!(facts.recommended_graphics, GraphicsPath::DxvkVulkan);
+        }
+        fs::write(dir.join("ddraw.ini"), b"").unwrap();
+        assert_eq!(
+            detect_facts(&dir).unwrap().recommended_graphics,
+            GraphicsPath::CncDdraw
+        );
+        fs::write(dir.join("data.xp3"), b"").unwrap();
+        let plugin = dir.join("plugin/render");
+        fs::create_dir_all(&plugin).unwrap();
+        let marker = plugin.join("DrawDeviceD2D.DLL");
+        fs::write(&marker, b"").unwrap();
+        assert_eq!(
+            detect_facts(&dir).unwrap().recommended_graphics,
+            GraphicsPath::DxvkVulkan
+        );
+        fs::remove_file(marker).unwrap();
+        fs::write(
+            plugin.join("renderer.tpm"),
+            build_synthetic_pe_with_imports(false, &["D2D1.dll"]),
+        )
+        .unwrap();
+        assert_eq!(
+            detect_facts(&dir).unwrap().recommended_graphics,
+            GraphicsPath::DxvkVulkan
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -77,15 +77,20 @@ const UI_ALIASES: &[&str] = &[
     "Segoe UI",
     "System",
     "Fixedsys",
+    "Gulim",
+    "Batang",
 ];
+
+const LATIN_ALIASES: &[&str] = &["Courier New", "Times New Roman", "Verdana"];
 
 const EXTRA_LINK_ALIASES: &[&str] = &["Roboto", "DejaVu Sans", "Liberation Sans"];
 
 /// 字体与 Wine 驱动规划输出。
 pub(crate) struct FontPlanOutput {
+    /// Font assets to install.
     pub stage_files: Vec<StageFile>,
+    /// Font and driver configuration.
     pub registry: Vec<RegistryEntry>,
-    pub font_stamp_key: String,
 }
 
 /// 根据游戏随包字体、系统字体、区域编码和用户字体/音频设置生成暂存与注册表条目。
@@ -99,7 +104,7 @@ pub(crate) fn plan_fonts_and_drivers(
     let mut registry = Vec::new();
 
     // 1. 随包游戏字体暂存到 drive_c/windows/Fonts/umeshu_game_<idx>_<stem>.<ext>
-    stage_bundled_fonts(&facts.bundled_fonts, &mut stage_files);
+    stage_bundled_fonts(&facts.bundled_fonts, &mut stage_files, &mut registry);
 
     // 2. 系统 CJK / Latin 字体选择与注册表 FontSubstitutes / FontLink
     let (cjk, latin) = select_system_fonts(&caps.system_fonts);
@@ -162,6 +167,46 @@ pub(crate) fn plan_fonts_and_drivers(
             upsert_pair(&mut substitutions, alias, &tc_family);
         }
 
+        let latin_family = latin
+            .map(|f| pick_family(f, &[]))
+            .unwrap_or_else(|| ui_family.clone());
+        for alias in LATIN_ALIASES {
+            upsert_pair(&mut substitutions, alias, &latin_family);
+        }
+        let is_mono = |name: &str| name.to_ascii_lowercase().contains("mono");
+        if let Some(font) = caps.system_fonts.iter().find(|f| {
+            !f.is_latin_fallback
+                && (is_mono(&f.file_name) || f.families.iter().any(|name| is_mono(name)))
+        }) {
+            if font.path != cjk_font.path && latin.is_none_or(|f| f.path != font.path) {
+                stage_files.push(StageFile {
+                    asset_id: format!("system_font:{}", font.path),
+                    target_in_prefix: format!(
+                        "drive_c/windows/Fonts/umeshu_mono.{}",
+                        font_extension(&font.file_name)
+                    ),
+                    mode: StageMode::SymlinkOrCopy,
+                    optional: true,
+                });
+            }
+            for (region, aliases) in [
+                ("SC", &["SimSun", "NSimSun"][..]),
+                ("JP", &["MS Gothic", "MS Mincho"]),
+                ("TC", &["MingLiU"]),
+            ] {
+                let family = font
+                    .families
+                    .iter()
+                    .find(|name| is_mono(name) && name.ends_with(region))
+                    .or_else(|| font.families.iter().find(|name| is_mono(name)))
+                    .cloned()
+                    .unwrap_or_else(|| pick_family(font, &[]));
+                for alias in aliases {
+                    upsert_pair(&mut substitutions, alias, &family);
+                }
+            }
+        }
+
         // 应用用户自定义 font_map 覆盖（跳过 "auto" 或空白值）
         apply_user_font_map(&settings.font_map, &mut substitutions);
 
@@ -192,33 +237,31 @@ pub(crate) fn plan_fonts_and_drivers(
             &dedup_families(&[&tc_family, &sc_family, &jp_family]),
         );
 
-        for alias in UI_ALIASES.iter().chain(EXTRA_LINK_ALIASES.iter()) {
-            registry.push(RegistryEntry {
-                path: FONT_LINK_PATH.to_string(),
-                name: (*alias).to_string(),
-                value: RegistryValue::MultiSz(default_links.clone()),
-            });
+        let mut linked = HashSet::new();
+        let mut link = |name: &str, links: &[String]| {
+            if linked.insert(name.to_lowercase()) {
+                registry.push(RegistryEntry {
+                    path: FONT_LINK_PATH.into(),
+                    name: name.into(),
+                    value: RegistryValue::MultiSz(links.to_vec()),
+                });
+            }
+        };
+        for (alias, target) in &substitutions {
+            let links = if JP_ALIASES.contains(&alias.as_str()) {
+                &jp_links
+            } else if SC_ALIASES.contains(&alias.as_str()) {
+                &sc_links
+            } else if TC_ALIASES.contains(&alias.as_str()) {
+                &tc_links
+            } else {
+                &default_links
+            };
+            link(alias, links);
+            link(target, links);
         }
-        for alias in JP_ALIASES {
-            registry.push(RegistryEntry {
-                path: FONT_LINK_PATH.to_string(),
-                name: (*alias).to_string(),
-                value: RegistryValue::MultiSz(jp_links.clone()),
-            });
-        }
-        for alias in SC_ALIASES {
-            registry.push(RegistryEntry {
-                path: FONT_LINK_PATH.to_string(),
-                name: (*alias).to_string(),
-                value: RegistryValue::MultiSz(sc_links.clone()),
-            });
-        }
-        for alias in TC_ALIASES {
-            registry.push(RegistryEntry {
-                path: FONT_LINK_PATH.to_string(),
-                name: (*alias).to_string(),
-                value: RegistryValue::MultiSz(tc_links.clone()),
-            });
+        for alias in EXTRA_LINK_ALIASES {
+            link(alias, &default_links);
         }
     } else if !settings.font_map.is_empty() {
         apply_user_font_map(&settings.font_map, &mut substitutions);
@@ -233,7 +276,7 @@ pub(crate) fn plan_fonts_and_drivers(
 
     // 2b. FontAssoc\Associated Charset 与 TimeZoneInformation（不依赖系统 CJK 字体探测）
     plan_font_assoc_charset(locale, &mut registry);
-    crate::locale::plan_timezone_registry(locale, &mut registry);
+    crate::locale::plan_locale_registry(locale, &mut registry);
 
     // 3. 字形平滑设置
     match settings.font_smoothing {
@@ -296,29 +339,16 @@ pub(crate) fn plan_fonts_and_drivers(
     // 保留 FONT_REG_ROOT 引用说明用于自检
     debug_assert!(FONT_SUBSTITUTES_PATH.starts_with(FONT_REG_ROOT));
 
-    let font_stamp_key = build_font_stamp_key(
-        caps.platform,
-        locale,
-        cjk.map(|f| f.path.as_str()),
-        latin.map(|f| f.path.as_str()),
-        settings.font_smoothing,
-        settings.audio_driver,
-        &settings.font_map,
-    );
-
     FontPlanOutput {
         stage_files,
         registry,
-        font_stamp_key,
     }
 }
 
 fn plan_font_assoc_charset(locale: TextLocale, out: &mut Vec<RegistryEntry>) {
     let (ansi, oem) = match locale {
         TextLocale::SimplifiedChineseGbk | TextLocale::TraditionalChineseBig5 => ("YES", "YES"),
-        TextLocale::JapaneseShiftJis => ("NO", "NO"),
-        // UTF-8 游戏（如 Unity / 现代应用）走 Unicode 路径，不强行写入 DBCS 字体关联。
-        TextLocale::Utf8 => return,
+        TextLocale::JapaneseShiftJis | TextLocale::Utf8 => ("NO", "NO"),
     };
 
     for (name, val) in [("ANSI(00)", ansi), ("OEM(FF)", oem), ("SYMBOL(02)", "NO")] {
@@ -330,7 +360,11 @@ fn plan_font_assoc_charset(locale: TextLocale, out: &mut Vec<RegistryEntry>) {
     }
 }
 
-fn stage_bundled_fonts(bundled_fonts: &[String], out: &mut Vec<StageFile>) {
+fn stage_bundled_fonts(
+    bundled_fonts: &[String],
+    out: &mut Vec<StageFile>,
+    registry: &mut Vec<RegistryEntry>,
+) {
     let mut seen_names = HashSet::new();
     let mut index = 0usize;
     for rel_path in bundled_fonts {
@@ -345,6 +379,11 @@ fn stage_bundled_fonts(bundled_fonts: &[String], out: &mut Vec<StageFile>) {
         let sanitized = sanitize_font_stem(raw_stem);
         let target_name = format!("umeshu_game_{index}_{sanitized}.{raw_ext}");
         index += 1;
+        registry.push(RegistryEntry {
+            path: format!(r"{FONT_REG_ROOT}\Fonts"),
+            name: format!("{target_name} (TrueType)"),
+            value: RegistryValue::String(target_name.clone()),
+        });
         out.push(StageFile {
             asset_id: format!("game_font:{rel_path}"),
             target_in_prefix: format!("drive_c/windows/Fonts/{target_name}"),
@@ -475,45 +514,17 @@ fn format_link_entries(file_name: &str, families: &[&str]) -> Vec<String> {
         .collect()
 }
 
-fn build_font_stamp_key(
-    platform: Platform,
-    locale: TextLocale,
-    cjk_path: Option<&str>,
-    latin_path: Option<&str>,
-    smoothing: FontSmoothing,
-    audio: AudioDriver,
-    font_map: &BTreeMap<String, String>,
-) -> String {
-    let platform_str = match platform {
-        Platform::Android => "android",
-        Platform::Macos => "macos",
-    };
-    let smooth_str = match smoothing {
-        FontSmoothing::Game => "game",
-        FontSmoothing::On => "on",
-        FontSmoothing::Off => "off",
-    };
-    let audio_str = match audio {
-        AudioDriver::Auto => "auto",
-        AudioDriver::AAudio => "aaudio",
-        AudioDriver::Disabled => "disabled",
-    };
-    let mut key = format!(
-        "v4|platform={platform_str}|locale={}|cjk={}|latin={}|smooth={smooth_str}|audio={audio_str}",
-        locale.as_str(),
-        cjk_path.unwrap_or("none"),
-        latin_path.unwrap_or("none"),
-    );
-    if !font_map.is_empty() {
-        key.push_str("|map=");
-        for (idx, (alias, target)) in font_map.iter().enumerate() {
-            if idx > 0 {
-                key.push(',');
-            }
-            key.push_str(alias);
-            key.push('=');
-            key.push_str(target);
-        }
+/// Identify installed font sources and the registry values used by this plan.
+pub(crate) fn stamp_key(stages: &[StageFile], registry: &[RegistryEntry]) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    registry.hash(&mut hash);
+    for stage in stages
+        .iter()
+        .filter(|s| s.asset_id.starts_with("game_font:") || s.asset_id.starts_with("system_font:"))
+    {
+        stage.asset_id.hash(&mut hash);
+        stage.target_in_prefix.hash(&mut hash);
     }
-    key
+    format!("v5|{:016x}", hash.finish())
 }

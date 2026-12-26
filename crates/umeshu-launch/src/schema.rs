@@ -108,6 +108,16 @@ pub fn settings_schema() -> SettingsSchema {
                 description: "Game-relative executable path overriding the detected primary executable.".to_string(),
             },
             SettingFieldSchema {
+                key: "windows_version".into(),
+                group: SettingGroup::Runtime,
+                label: "Windows Version".into(),
+                field_type: SettingFieldType::Enum,
+                options: crate::locale::WINDOWS_VERSIONS.iter().map(|v| opt(v, v)).collect(),
+                default_value: Value::Null,
+                requires_restart: true,
+                description: "Windows version reported by Wine. Auto uses the prefix default.".into(),
+            },
+            SettingFieldSchema {
                 key: "working_dir".to_string(),
                 group: SettingGroup::Runtime,
                 label: "Working Directory".to_string(),

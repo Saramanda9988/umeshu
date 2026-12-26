@@ -15,7 +15,28 @@ pub fn validate_plan(plan: &LaunchPlan) -> Result<(), LaunchError> {
     }
 
     validate_prefix_id(&plan.prefix_id)?;
+    // Both PE applications and batch scripts use the same game-relative boundary.
     validate_relative_path("executable", &plan.executable, false)?;
+    if let Some(disc) = &plan.disc_image {
+        if !disc.to_ascii_lowercase().ends_with(".iso") || disc.contains('\0') {
+            return Err(LaunchError::InvalidArgument(
+                "disc_image must name an ISO file".into(),
+            ));
+        }
+        if !std::path::Path::new(disc).is_absolute() {
+            validate_relative_path("disc_image", disc, false)?;
+        }
+    }
+    for entry in &plan.registry {
+        if entry.path.eq_ignore_ascii_case(crate::locale::WINE_KEY)
+            && entry.name.eq_ignore_ascii_case("Version")
+            && !matches!(&entry.value, crate::RegistryValue::String(version) if version != "auto" && crate::locale::WINDOWS_VERSIONS.contains(&version.as_str()))
+        {
+            return Err(LaunchError::InvalidArgument(
+                "unsupported Wine Windows version".into(),
+            ));
+        }
+    }
     validate_relative_path("working_dir", &plan.working_dir, true)?;
 
     if plan.display.virtual_width == 0 || plan.display.virtual_height == 0 {

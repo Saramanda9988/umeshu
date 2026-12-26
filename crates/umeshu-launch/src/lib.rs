@@ -225,7 +225,7 @@ pub struct WriteFile {
 }
 
 /// Windows 注册表值类型。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum RegistryValue {
     /// `REG_SZ` 字符串值。
@@ -237,7 +237,7 @@ pub enum RegistryValue {
 }
 
 /// 需要导入到 Wine 注册表的单个键值声明。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RegistryEntry {
     /// 注册表项完整路径（例如 `HKEY_CURRENT_USER\Software\Wine\Drivers`）。
     pub path: String,
@@ -307,6 +307,9 @@ pub struct LaunchPlan {
     pub arch: ExecutableArch,
     /// 最终选定的图形呈现通路。
     pub graphics: GraphicsPath,
+    /// Desktop CD-ROM image selected for drive D, relative to the game or absolute.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disc_image: Option<String>,
     /// 相对游戏根目录的目标主程序路径。
     pub executable: String,
     /// 相对游戏根目录的工作目录路径（根目录为 `"."`）。
@@ -461,6 +464,27 @@ pub fn plan(
     let mut write_files = Vec::new();
     let mut warnings = Vec::new();
 
+    if !facts.missing_runtime_dlls.is_empty() {
+        let mut runtimes = Vec::new();
+        for (prefix, runtime) in [
+            ("mfc42", "MFC42 (Visual C++ 6.0)"),
+            ("mfc140", "MFC140 (Visual C++ 2015–2022 Redistributable)"),
+            (
+                "mscoree",
+                ".NET CLR (enable mscoree and install the required .NET Framework)",
+            ),
+        ] {
+            if facts
+                .missing_runtime_dlls
+                .iter()
+                .any(|dll| dll.starts_with(prefix))
+            {
+                runtimes.push(runtime);
+            }
+        }
+        warnings.push(format!("Game imports {}. If startup fails, install the matching runtime in this prefix: {}. A protected launcher may also require its original runtime.", facts.missing_runtime_dlls.join(", "), runtimes.join(", ")));
+    }
+
     // 1. 区域与代码页环境变量
     locale::apply_locale_env(effective_locale, &mut env);
 
@@ -522,7 +546,11 @@ pub fn plan(
     env.insert("WINEDLLOVERRIDES".to_string(), winedlloverrides);
 
     // 6. 字体与 Wine 驱动注册表规划
-    let font_plan = fonts::plan_fonts_and_drivers(facts, settings, caps, effective_locale);
+    let mut font_plan = fonts::plan_fonts_and_drivers(facts, settings, caps, effective_locale);
+    if let Some(version) = &settings.windows_version {
+        locale::set_windows_version(&mut font_plan.registry, version);
+    }
+    let font_stamp_key = fonts::stamp_key(&font_plan.stage_files, &font_plan.registry);
     stage_files.extend(font_plan.stage_files);
 
     // 7. 组装命令行参数（Unity 专用参数 + 用户附加参数）
@@ -549,6 +577,14 @@ pub fn plan(
         prefix_id,
         arch,
         graphics: graphics_path,
+        disc_image: (if settings.disc_images.is_empty() {
+            &facts.disc_images
+        } else {
+            &settings.disc_images
+        })
+        .iter()
+        .find(|p| p.to_ascii_lowercase().ends_with(".iso"))
+        .cloned(),
         executable,
         working_dir,
         args,
@@ -563,7 +599,7 @@ pub fn plan(
         surface_backend: gfx.surface_backend,
         use_turnip: gfx.use_turnip,
         live_controls: gfx.live_controls,
-        font_stamp_key: font_plan.font_stamp_key,
+        font_stamp_key,
         warnings,
     };
 
@@ -881,6 +917,7 @@ mod tests {
             proxy_dlls: vec!["version".to_string()],
             bundled_fonts: vec!["fonts/My Custom Font.ttf".to_string()],
             bundled_configs: BundledConfigs::default(),
+            missing_runtime_dlls: Vec::new(),
             disc_images: vec![],
         }
     }
@@ -1263,7 +1300,7 @@ mod tests {
                     && r.value == RegistryValue::String("android".to_string())
             }));
             assert!(
-                p.font_stamp_key.starts_with("v4|"),
+                p.font_stamp_key.starts_with("v5|"),
                 "expected bumped font_stamp_key version, got {}",
                 p.font_stamp_key
             );
@@ -1300,7 +1337,7 @@ mod tests {
                 Some(("YES", "YES", "NO")),
                 Some(("Taipei Standard Time", (-480i32) as u32)),
             ),
-            (TextLocale::Utf8, None, None),
+            (TextLocale::Utf8, Some(("NO", "NO", "NO")), None),
         ] {
             let settings = GameSettings {
                 text_locale: Some(locale),
@@ -1366,6 +1403,194 @@ mod tests {
                     "Utf8 should not override TimeZoneInformation"
                 ),
             }
+        }
+    }
+
+    #[test]
+    fn plans_locale_keyboard_geo_and_validates_windows_versions() {
+        let facts = base_facts(
+            EngineKind::GenericWindows,
+            ExecutableArch::X86,
+            GraphicsPath::DxvkVulkan,
+        );
+        let caps = android_caps();
+        for (locale, lcid, name, nation) in [
+            (TextLocale::JapaneseShiftJis, "00000411", "ja-JP", "122"),
+            (TextLocale::SimplifiedChineseGbk, "00000804", "zh-CN", "45"),
+            (
+                TextLocale::TraditionalChineseBig5,
+                "00000404",
+                "zh-TW",
+                "237",
+            ),
+        ] {
+            let settings = GameSettings {
+                text_locale: Some(locale),
+                windows_version: Some("win7".into()),
+                ..Default::default()
+            };
+            let p = plan(&facts, &settings, &caps).unwrap();
+            for (path, key, value) in [
+                (r"Control Panel\International", "Locale", lcid),
+                (r"Control Panel\International", "LocaleName", name),
+                (r"International\Geo", "Nation", nation),
+                (r"Keyboard Layout\Preload", "1", lcid),
+                (r"Software\Wine", "Version", "win7"),
+            ] {
+                assert!(p.registry.iter().any(|e| e.path.ends_with(path)
+                    && e.name == key
+                    && e.value == RegistryValue::String(value.into())));
+            }
+            for version in locale::WINDOWS_VERSIONS {
+                let updated = apply_overrides(
+                    p.clone(),
+                    &LaunchOverrides {
+                        windows_version: Some((*version).into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let entry = updated
+                    .registry
+                    .iter()
+                    .find(|e| e.path == locale::WINE_KEY && e.name == "Version");
+                if *version == "auto" {
+                    assert!(entry.is_none());
+                } else {
+                    assert_eq!(
+                        entry.unwrap().value,
+                        RegistryValue::String((*version).into())
+                    );
+                }
+                assert_eq!(
+                    p.font_stamp_key == updated.font_stamp_key,
+                    *version == "win7"
+                );
+            }
+            assert!(
+                apply_overrides(
+                    p,
+                    &LaunchOverrides {
+                        windows_version: Some("win2".into()),
+                        ..Default::default()
+                    }
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            plan(
+                &facts,
+                &GameSettings {
+                    windows_version: Some("win2".into()),
+                    ..Default::default()
+                },
+                &caps
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn registers_bundled_fonts_mono_aliases_and_substitution_targets() {
+        let mut facts = base_facts(
+            EngineKind::GenericWindows,
+            ExecutableArch::X86,
+            GraphicsPath::DxvkVulkan,
+        );
+        facts.bundled_fonts = vec!["fonts/Novel.ttf".into()];
+        let mut caps = android_caps();
+        caps.system_fonts.push(SystemFontInfo {
+            path: "/system/fonts/mono.ttc".into(),
+            file_name: "mono.ttc".into(),
+            families: vec![
+                "Noto Sans Mono CJK JP".into(),
+                "Noto Sans Mono CJK SC".into(),
+                "Noto Sans Mono CJK TC".into(),
+            ],
+            is_latin_fallback: false,
+        });
+        let p = plan(&facts, &Default::default(), &caps).unwrap();
+        assert!(
+            p.registry
+                .iter()
+                .any(|e| e.path.ends_with(r"CurrentVersion\Fonts")
+                    && e.value == RegistryValue::String("umeshu_game_0_Novel.ttf".into()))
+        );
+        for alias in [
+            "SimSun",
+            "NSimSun",
+            "MS Gothic",
+            "MS Mincho",
+            "MingLiU",
+            "Courier New",
+            "Times New Roman",
+            "Verdana",
+            "Gulim",
+            "Batang",
+        ] {
+            let RegistryValue::String(target) = &p
+                .registry
+                .iter()
+                .find(|e| e.path.ends_with("FontSubstitutes") && e.name == alias)
+                .unwrap()
+                .value
+            else {
+                panic!("missing substitution");
+            };
+            if ["SimSun", "NSimSun", "MS Gothic", "MS Mincho", "MingLiU"].contains(&alias) {
+                assert!(target.contains("Mono"));
+            }
+            assert!(
+                p.registry
+                    .iter()
+                    .any(|e| e.path.ends_with("SystemLink") && &e.name == target)
+            );
+        }
+        assert!(
+            p.stage_files
+                .iter()
+                .any(|f| f.asset_id == "system_font:/system/fonts/mono.ttc")
+        );
+        facts.bundled_fonts.clear();
+        assert_ne!(
+            plan(&facts, &Default::default(), &caps)
+                .unwrap()
+                .font_stamp_key,
+            p.font_stamp_key
+        );
+    }
+
+    #[test]
+    fn plans_batch_entry_optional_dxvk_modules_and_runtime_advice() {
+        let mut facts = base_facts(
+            EngineKind::GenericWindows,
+            ExecutableArch::X86,
+            GraphicsPath::DxvkVulkan,
+        );
+        facts.missing_runtime_dlls = ["mfc42u.dll", "mfc140.dll", "mscoree.dll"]
+            .map(String::from)
+            .into();
+        facts.disc_images = vec!["disc.cue".into(), "disc.ISO".into()];
+        let mut caps = macos_caps();
+        caps.available_components.dxvk_x86 = true;
+        let settings = GameSettings {
+            executable: Some("Start.Bat".into()),
+            ..Default::default()
+        };
+        let p = plan(&facts, &settings, &caps).unwrap();
+        assert_eq!(p.executable, "Start.Bat");
+        assert_eq!(p.disc_image.as_deref(), Some("disc.ISO"));
+        for dll in ["d3d8", "d3d10", "d3d10_1"] {
+            assert!(p.env["WINEDLLOVERRIDES"].contains(&format!("{dll}=n,b")));
+            assert!(
+                p.stage_files
+                    .iter()
+                    .any(|s| s.asset_id == format!("dxvk/x32/{dll}.dll") && s.optional)
+            );
+        }
+        for hint in ["MFC42", "MFC140", ".NET CLR"] {
+            assert!(p.warnings.iter().any(|w| w.contains(hint)));
         }
     }
 
@@ -2068,6 +2293,7 @@ mod tests {
             proxy_dlls: vec!["version".to_string()],
             bundled_fonts: vec![],
             bundled_configs: BundledConfigs::default(),
+            missing_runtime_dlls: Vec::new(),
             disc_images: vec![],
         };
 

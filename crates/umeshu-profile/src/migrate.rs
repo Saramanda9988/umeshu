@@ -220,6 +220,7 @@ fn migrate_legacy_struct(legacy: LegacyLaunchProfile) -> Result<MigratedProfile,
         proxy_dlls,
         bundled_fonts: Vec::new(),
         bundled_configs: BundledConfigs::default(),
+        missing_runtime_dlls: Vec::new(),
         disc_images: Vec::new(),
     };
 

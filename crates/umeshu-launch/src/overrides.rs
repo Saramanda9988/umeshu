@@ -11,6 +11,9 @@ use umeshu_profile::{FastForwardMode, ScalingMode, TouchMode, UpscalerMode};
 pub struct LaunchOverrides {
     /// 覆盖项格式版本号，固定为 [`LAUNCH_SCHEMA_VERSION`]。
     pub schema_version: u32,
+    /// Wine 对游戏报告的 Windows 版本。
+    #[serde(default)]
+    pub windows_version: Option<String>,
     /// 覆盖目标 Wine prefix 标识。
     pub prefix_id: Option<String>,
     /// 追加到命令行末尾的额外启动参数。
@@ -41,6 +44,7 @@ impl Default for LaunchOverrides {
     fn default() -> Self {
         Self {
             schema_version: LAUNCH_SCHEMA_VERSION,
+            windows_version: None,
             prefix_id: None,
             extra_args: Vec::new(),
             env_overrides: BTreeMap::new(),
@@ -67,6 +71,10 @@ pub fn apply_overrides(
             component: "launch_overrides",
             version: overrides.schema_version,
         });
+    }
+    if let Some(version) = &overrides.windows_version {
+        crate::locale::set_windows_version(&mut plan.registry, version);
+        plan.font_stamp_key = crate::fonts::stamp_key(&plan.stage_files, &plan.registry);
     }
     if let Some(id) = &overrides.prefix_id {
         plan.prefix_id.clone_from(id);
@@ -195,6 +203,7 @@ mod tests {
             proxy_dlls: vec![],
             bundled_fonts: vec![],
             bundled_configs: BundledConfigs::default(),
+            missing_runtime_dlls: Vec::new(),
             disc_images: vec![],
         };
         let caps = DeviceCaps {

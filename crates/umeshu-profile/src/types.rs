@@ -361,6 +361,9 @@ pub struct GameFacts {
     /// 游戏目录自带的图形配置文件状态与内容。
     #[serde(default)]
     pub bundled_configs: BundledConfigs,
+    /// 主程序或伴随程序静态导入且游戏未随附的 MFC 或 CLR 模块。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_runtime_dlls: Vec<String>,
     /// 扫描深度 2 以内发现的光盘镜像相对路径（`.iso` / `.cue` / `.mdf` / `.mds` / `.img`）。
     #[serde(default)]
     pub disc_images: Vec<String>,
@@ -378,6 +381,9 @@ pub struct GameSettings {
     pub executable: Option<String>,
     /// 覆盖工作目录（相对游戏根目录）；`None` 表示游戏根目录 `"."`。
     pub working_dir: Option<String>,
+    /// Wine 对游戏报告的 Windows 版本，缺省时采用 prefix 默认值。
+    #[serde(default)]
+    pub windows_version: Option<String>,
     /// 覆盖文本区域与代码页；`None` 表示使用 [`GameFacts::detected_locale`]。
     pub text_locale: Option<TextLocale>,
     /// 传递给游戏主程序的附加命令行参数。
@@ -438,6 +444,7 @@ impl Default for GameSettings {
             executable: None,
             working_dir: None,
             text_locale: None,
+            windows_version: None,
             extra_args: Vec::new(),
             dll_overrides: BTreeMap::new(),
             env_overrides: BTreeMap::new(),
