@@ -54,6 +54,8 @@ T info(VkStructureType type) {
     X(DestroyDevice) X(DeviceWaitIdle) X(GetDeviceQueue) X(QueueWaitIdle) X(QueueSubmit) \
     X(GetAndroidHardwareBufferPropertiesANDROID) X(CreateImage) X(DestroyImage) \
     X(BindImageMemory) X(FreeMemory) X(CreateImageView) X(DestroyImageView) \
+    X(CreateBuffer) X(DestroyBuffer) X(GetBufferMemoryRequirements) X(BindBufferMemory) \
+    X(MapMemory) X(UnmapMemory) \
     X(CreateCommandPool) X(DestroyCommandPool) X(AllocateCommandBuffers) \
     X(ResetCommandBuffer) X(BeginCommandBuffer) X(EndCommandBuffer) X(CmdPipelineBarrier) \
     X(CreateFence) X(DestroyFence) X(WaitForFences) \
@@ -113,6 +115,12 @@ struct HostVulkanPresenter::Impl {
 
     Image inputs[UMESHU_MAX_SWAPCHAIN_SLOTS]{};
     Output output_pool_[kPoolSize]{};
+    struct {
+        VkBuffer buffer{};
+        VkDeviceMemory memory{};
+        VkDeviceSize size = 0;
+        void *mapped = nullptr;
+    } rgba_staging_buf_;
     Image snapshot; // One-shot 1x presentation when switching back to Off.
 
     ~Impl();
@@ -120,6 +128,8 @@ struct HostVulkanPresenter::Impl {
     void destroy(Image &);
     void free_outputs();
     void free_inputs();
+    void free_staging();
+    void stage_rgba(const uint8_t *, uint32_t, const Rect &);
     void create_image(Image &, uint32_t, uint32_t, VkImageUsageFlags, AHardwareBuffer *);
     void allocate_output(Image &);
     void configure(uint32_t, uint32_t);
@@ -131,6 +141,7 @@ struct HostVulkanPresenter::Impl {
     void transition(Image &, VkImageLayout, VkAccessFlags, VkAccessFlags,
                     uint32_t src, uint32_t dst);
     PresentOutcome frame(Image *, int);
+    PresentOutcome render(umeshu_display_decision, Image *, int, bool upload);
 };
 
 void HostVulkanPresenter::Impl::init() {
@@ -267,6 +278,40 @@ void HostVulkanPresenter::Impl::destroy(Image &i) {
 
 void HostVulkanPresenter::Impl::free_inputs() {
     for (auto &i : inputs) destroy(i);
+    free_staging();
+}
+
+void HostVulkanPresenter::Impl::free_staging() {
+    auto &b = rgba_staging_buf_;
+    if (b.mapped) vk.UnmapMemory(device, b.memory);
+    if (b.buffer) vk.DestroyBuffer(device, b.buffer, nullptr);
+    if (b.memory) vk.FreeMemory(device, b.memory, nullptr);
+    b = {};
+}
+
+void HostVulkanPresenter::Impl::stage_rgba(const uint8_t *pixels, uint32_t stride, const Rect &r) {
+    if (!r.width || !r.height) return;
+    auto &b = rgba_staging_buf_;
+    const VkDeviceSize size = VkDeviceSize(core.width()) * core.height() * 4;
+    if (b.size < size) {
+        free_staging();
+        auto ci = info<VkBufferCreateInfo>(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
+        ci.size = size;
+        ci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        check(vk.CreateBuffer(device, &ci, nullptr, &b.buffer), "create RGBA staging buffer");
+        VkMemoryRequirements req{};
+        vk.GetBufferMemoryRequirements(device, b.buffer, &req);
+        constexpr auto flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        require(core.allocate_memory(b.memory, req.size, req.memoryTypeBits, flags), "RGBA staging memory");
+        check(vk.BindBufferMemory(device, b.buffer, b.memory, 0), "bind RGBA staging memory");
+        check(vk.MapMemory(device, b.memory, 0, size, 0, &b.mapped), "map RGBA staging memory");
+        b.size = size;
+    }
+    const auto row_bytes = size_t(r.width) * 4;
+    for (uint32_t y = 0; y < r.height; ++y) {
+        const auto *src = pixels + (size_t(r.y + y) * stride + r.x) * 4;
+        std::memcpy(static_cast<uint8_t *>(b.mapped) + y * row_bytes, src, row_bytes);
+    }
 }
 
 void HostVulkanPresenter::Impl::free_outputs() {
@@ -476,7 +521,11 @@ PresentOutcome HostVulkanPresenter::Impl::frame(Image *current, int fd) {
         submit(fd, false);
         fd = -1;
     }
-    auto p = core.plan_from_diff(ran_diff);
+    return render(core.plan_from_diff(ran_diff), current, fd, false);
+}
+
+PresentOutcome HostVulkanPresenter::Impl::render(umeshu_display_decision p, Image *current, int fd,
+                                                 bool upload) {
     PresentOutcome result;
     if (p.action == UMESHU_DISPLAY_ACTION_SKIP) {
         result.action = PresentAction::Skip;
@@ -485,7 +534,9 @@ PresentOutcome HostVulkanPresenter::Impl::frame(Image *current, int fd) {
     if (snapshot.ahb) destroy(snapshot);
     begin();
     const bool update = current && p.input_damage.width && p.input_damage.height;
-    if (update) {
+    if (upload) {
+        core.record_upload_prev_input(cmd, rgba_staging_buf_.buffer, 0, p.input_damage.width, p.input_damage);
+    } else if (update) {
         transition(*current, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0, VK_ACCESS_TRANSFER_READ_BIT,
                    VK_QUEUE_FAMILY_FOREIGN_EXT, family);
         core.record_update_prev_input(cmd, current->image, current->layout, p.input_damage);
@@ -508,7 +559,7 @@ PresentOutcome HostVulkanPresenter::Impl::frame(Image *current, int fd) {
                    VK_QUEUE_FAMILY_FOREIGN_EXT, family);
         core.record_render_to_output(cmd, current ? current->image : VK_NULL_HANDLE,
                                      current ? current->layout : VK_IMAGE_LAYOUT_UNDEFINED,
-                                     dst.image, dst.view, dst.layout, p, output->overlay, !current);
+                                     dst.image, dst.view, dst.layout, p, output->overlay, !current && !upload);
         transition(dst, kGeneral, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, 0,
                    family, VK_QUEUE_FAMILY_FOREIGN_EXT);
     }
@@ -601,6 +652,24 @@ PresentOutcome HostVulkanPresenter::process_frame(uint32_t slot_index, uint32_t 
         reset();
     }
     return {};
+}
+
+PresentOutcome HostVulkanPresenter::process_rgba_frame(const uint8_t *rgba_pixels, uint32_t width,
+        uint32_t height, uint32_t stride_pixels, const Rect *dirty_rects, uint32_t dirty_count) {
+    if (!available_ || !impl_->core.needs_output_pool()) return {};
+    try {
+        require(rgba_pixels && width && height && stride_pixels >= width &&
+                stride_pixels <= SIZE_MAX / 4 / height, "invalid RGBA frame");
+        impl_->configure(width, height);
+        auto p = impl_->core.plan_from_dirty_rects(dirty_rects, dirty_count);
+        if (p.action == UMESHU_DISPLAY_ACTION_FULL_FRAME) p.input_damage = {0, 0, width, height};
+        if (p.action != UMESHU_DISPLAY_ACTION_SKIP)
+            impl_->stage_rgba(rgba_pixels, stride_pixels, p.input_damage);
+        return impl_->render(p, nullptr, -1, true);
+    } catch (const std::exception &) {
+        reset();
+        return {};
+    }
 }
 
 PresentOutcome HostVulkanPresenter::reprocess_retained_frame() {

@@ -44,6 +44,9 @@ public:
     // Consumes acquire_fence_fd on every outcome except FallbackPassthrough.
     PresentOutcome process_frame(uint32_t slot_index, uint32_t generation, AHardwareBuffer *ahb,
                                  uint32_t width, uint32_t height, int acquire_fence_fd);
+    PresentOutcome process_rgba_frame(const uint8_t *rgba_pixels, uint32_t width, uint32_t height,
+                                      uint32_t stride_pixels, const umeshu_display_rect *dirty_rects,
+                                      uint32_t dirty_count);
     PresentOutcome reprocess_retained_frame();
 
 private:

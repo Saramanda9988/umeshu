@@ -177,6 +177,9 @@ T info(VkStructureType type) {
 struct DeviceFunctions {
 #define DECLARE(name) PFN_vk##name name = nullptr;
     DEVICE_FUNCTIONS(DECLARE)
+#ifdef VK_VERSION_1_0
+    DECLARE(CmdCopyBufferToImage)
+#endif
 #undef DECLARE
 };
 
@@ -248,6 +251,18 @@ struct VkDisplayCore::Impl {
     void copy(VkCommandBuffer, VkImage, VkImageLayout, VkImage, VkImageLayout, Rect);
     void dispatch(VkCommandBuffer, const Pipeline &, std::initializer_list<Binding>, const void *,
                   uint32_t, uint32_t);
+    template<class Copy>
+    void update_input(VkCommandBuffer cmd, Copy copy_region) {
+        auto &prev = prev_input_image_;
+        transition(cmd, prev, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        copy_region(prev);
+        transition(cmd, prev, kGeneral, VK_ACCESS_TRANSFER_WRITE_BIT,
+                   VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
+        prev_input_valid_ = true;
+        // Off without an overlay presents the original and has no render pass.
+        if (!upscaler_mode_ && !damage_overlay_) force_full = false;
+    }
     void upscale(VkCommandBuffer, const Decision &);
     void invalidate(bool discard) {
         tracker.invalidate();
@@ -284,6 +299,10 @@ void VkDisplayCore::Impl::init(PFN_vkGetDeviceProcAddr gdpa) {
     DEVICE_FUNCTIONS(LOAD)
 #undef LOAD
 #undef DEVICE_FUNCTIONS
+#ifdef VK_VERSION_1_0
+    // Image-only clients can run without the staging upload entry point.
+    vk.CmdCopyBufferToImage = reinterpret_cast<PFN_vkCmdCopyBufferToImage>(gdpa(device, "vkCmdCopyBufferToImage"));
+#endif
     auto sc = info<VkSamplerCreateInfo>(VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO);
     sc.magFilter = sc.minFilter = VK_FILTER_NEAREST;
     sc.addressModeU = sc.addressModeV = sc.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -642,19 +661,69 @@ Decision VkDisplayCore::plan_from_diff(bool ran_diff) {
     return s.tracker.plan(header);
 }
 
+Decision VkDisplayCore::plan_from_dirty_rects(const Rect *rects, uint32_t rect_count) {
+    auto &s = *impl_;
+    reset_diff_state();
+    auto &state = s.diff_state_buf_;
+    DiffHeader header{};
+    std::memcpy(&header, state.mapped, sizeof(header));
+    auto *bitmap = reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(state.mapped) + sizeof(header));
+    if (!can_run_diff() || !rect_count || !rects) {
+        // Full dispatch uses force_all, so no per-tile stores are necessary.
+        header = {s.tiles_x * s.tiles_y, 0, 0, s.tiles_x - 1, s.tiles_y - 1, 0, {}};
+    } else {
+        for (uint32_t i = 0; i < rect_count; ++i) {
+            const auto &r = rects[i];
+            if (!r.width || !r.height || r.x >= s.width || r.y >= s.height) continue;
+            const auto left = r.x / kTile, top = r.y / kTile;
+            const auto right = groups(r.x + std::min(r.width, s.width - r.x));
+            const auto bottom = groups(r.y + std::min(r.height, s.height - r.y));
+            header.bbox_min_tx = std::min(header.bbox_min_tx, left);
+            header.bbox_min_ty = std::min(header.bbox_min_ty, top);
+            header.bbox_max_tx = std::max(header.bbox_max_tx, right - 1);
+            header.bbox_max_ty = std::max(header.bbox_max_ty, bottom - 1);
+            for (auto y = top; y < bottom; ++y) {
+                for (auto x = left; x < right; ++x) {
+                    const uint32_t index = y * s.tiles_x + x, bit = 1u << (index % 32);
+                    auto &word = bitmap[index / 32];
+                    if (!(word & bit)) ++header.dirty_tile_count;
+                    word |= bit;
+                }
+            }
+        }
+    }
+    std::memcpy(state.mapped, &header, sizeof(header));
+    return s.tracker.plan(header);
+}
+
+void VkDisplayCore::record_upload_prev_input(VkCommandBuffer cmd, VkBuffer staging_buf,
+        VkDeviceSize staging_offset, uint32_t buffer_row_length, const Rect &rect) {
+#ifdef VK_VERSION_1_0
+    if (!rect.width || !rect.height) return;
+    auto &s = *impl_;
+    require(s.vk.CmdCopyBufferToImage, "vkCmdCopyBufferToImage");
+    VkBufferImageCopy region{};
+    region.bufferOffset = staging_offset;
+    region.bufferRowLength = buffer_row_length;
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageOffset = {int32_t(rect.x), int32_t(rect.y), 0};
+    region.imageExtent = {rect.width, rect.height, 1};
+    s.update_input(cmd, [&](const Image &prev) {
+        s.vk.CmdCopyBufferToImage(cmd, staging_buf, prev.image, prev.layout, 1, &region);
+    });
+#else
+    (void)cmd; (void)staging_buf; (void)staging_offset; (void)buffer_row_length; (void)rect;
+    throw std::runtime_error("Vulkan upload unavailable");
+#endif
+}
+
 void VkDisplayCore::record_update_prev_input(VkCommandBuffer cmd, VkImage current_img,
                                              VkImageLayout current_layout, const Rect &rect) {
     if (!rect.width || !rect.height) return;
     auto &s = *impl_;
-    auto &prev = s.prev_input_image_;
-    s.transition(cmd, prev, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                 VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-    s.copy(cmd, current_img, current_layout, prev.image, prev.layout, rect);
-    s.transition(cmd, prev, kGeneral, VK_ACCESS_TRANSFER_WRITE_BIT,
-                 VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
-    s.prev_input_valid_ = true;
-    // Off without an overlay presents the original and has no render pass.
-    if (!needs_output_pool()) s.force_full = false;
+    s.update_input(cmd, [&](const Image &prev) {
+        s.copy(cmd, current_img, current_layout, prev.image, prev.layout, rect);
+    });
 }
 
 void VkDisplayCore::record_copy_retained_input(VkCommandBuffer cmd, VkImage dst_img, VkImageLayout dst_layout) {
@@ -707,9 +776,9 @@ void VkDisplayCore::record_render_to_output(VkCommandBuffer cmd, VkImage current
         const auto &prev = s.prev_input_image_;
         s.transition(cmd, canvas, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
                      VK_ACCESS_TRANSFER_WRITE_BIT);
-        s.copy(cmd, is_retained_reprocess ? prev.image : current_img,
-               is_retained_reprocess ? prev.layout : current_layout, canvas.image, canvas.layout,
-               decision.input_damage);
+        const bool retained = is_retained_reprocess || !current_img;
+        s.copy(cmd, retained ? prev.image : current_img, retained ? prev.layout : current_layout,
+               canvas.image, canvas.layout, decision.input_damage);
         s.transition(cmd, canvas, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
                      VK_ACCESS_TRANSFER_READ_BIT);
     }

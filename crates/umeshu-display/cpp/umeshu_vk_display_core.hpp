@@ -54,9 +54,15 @@ public:
     void record_tile_diff(VkCommandBuffer cmd, VkImageView current_view);
     umeshu_display_decision plan_from_diff(bool ran_diff);
 
+    // Alternative to reset/diff/plan for complete CPU frames with explicit
+    // damage. Zero rectangles means the entire frame may have changed.
+    umeshu_display_decision plan_from_dirty_rects(const umeshu_display_rect *rects, uint32_t rect_count);
+    void record_upload_prev_input(VkCommandBuffer cmd, VkBuffer staging_buf, VkDeviceSize staging_offset,
+                                  uint32_t buffer_row_length, const umeshu_display_rect &rect);
+
     // On skipped frames, omit the remaining commands. Otherwise update the
     // retained input before rendering. Invalidate with discard_input on failure.
-    // Source images must be transfer-readable. A retained reprocess may pass
+    // Source images must be transfer-readable. Uploads and retained reprocessing may pass
     // a null current image. Outputs must be acquired for transfer writes.
     void record_update_prev_input(VkCommandBuffer cmd, VkImage current_img,
                                   VkImageLayout current_layout, const umeshu_display_rect &rect);

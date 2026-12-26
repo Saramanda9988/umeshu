@@ -72,8 +72,14 @@ struct PendingPresent {
             frame.width != f.width || frame.height != f.height) {
             clear();
             active = true;
+            frame = f;
+            frame.dirty_count = 0;
         }
-        frame = f;
+        // The newest slot holds the complete image, including all earlier damage.
+        frame.window_id = f.window_id;
+        frame.frame_digest = f.frame_digest;
+        frame.slot_index = f.slot_index;
+        frame.backend = f.backend;
         if (full_dirty) return;
         if (!f.dirty_count || f.dirty_count > UMESHU_MAX_DIRTY_RECTS) {
             full_dirty = true;
@@ -86,6 +92,9 @@ struct PendingPresent {
                 full_dirty = true;
                 return;
             }
+            // Keep disjoint tiles separate until the protocol array fills.
+            if (frame.dirty_count < UMESHU_MAX_DIRTY_RECTS) frame.dirty_rects[frame.dirty_count] = d;
+            ++frame.dirty_count;
             dirty.left = std::min(dirty.left, int32_t(d.x));
             dirty.top = std::min(dirty.top, int32_t(d.y));
             dirty.right = std::max(dirty.right, int32_t(d.x + d.width));
@@ -96,9 +105,8 @@ struct PendingPresent {
     umeshu_frame_present_payload finalized() const {
         umeshu_frame_present_payload out = frame;
         if (full_dirty || dirty.left >= dirty.right || dirty.top >= dirty.bottom) {
-            out.dirty_count = 1;
-            out.dirty_rects[0] = {0, 0, out.width, out.height};
-        } else {
+            out.dirty_count = 0;
+        } else if (out.dirty_count > UMESHU_MAX_DIRTY_RECTS) {
             out.dirty_count = 1;
             out.dirty_rects[0] = {uint32_t(dirty.left), uint32_t(dirty.top),
                                   uint32_t(dirty.right - dirty.left), uint32_t(dirty.bottom - dirty.top)};
@@ -142,6 +150,7 @@ struct Session {
     bool vk_dedup_enabled = true;
     int32_t vk_src_w = 0, vk_src_h = 0;
     bool vk_visible = false;
+    bool vk_swapchain_active = false; // The child layer can also display filtered GDI frames.
     bool vk_geom_dirty = true;
     uint32_t surface_gen = 0, surface_producer = 0, surface_flags = 0;
     jint view_w = 0, view_h = 0, width = 0, height = 0;
@@ -325,6 +334,7 @@ void release_vk_surface(Session &s) {
         s.vk_current_ahb = nullptr;
     }
     s.vk_visible = false;
+    s.vk_swapchain_active = false;
     s.vk_geom_dirty = true;
 }
 
@@ -477,32 +487,6 @@ void clear_host_window_black(ANativeWindow *win) {
     ANativeWindow_unlockAndPost(win);
 }
 
-void present_shared_frame(Session &s, const Peer::Slot &slot, const umeshu_frame_present_payload &f) {
-    if (!slot.mapping || slot.fd < 0 || slot.generation != f.generation ||
-        slot.width != f.width || slot.height != f.height ||
-        slot.ahb_format != WINDOW_FORMAT_RGBA_8888) return;
-    std::lock_guard lock(s.render_mutex);
-    if (!s.host_window || !s.surface_active || s.surface_gen != f.generation) return;
-    // Once a Vulkan AHB swapchain is actively presenting on this surface generation,
-    // ignore background Wine GDI repaints so they never hide vk_surface and flash black.
-    if (s.vk_surface && s.vk_visible) return;
-    ARect area{};
-    bool partial = frame_damage(s, f, area);
-    ANativeWindow_Buffer buf{};
-    if (ANativeWindow_lock(s.host_window, &buf, partial ? &area : nullptr) != 0) return;
-    if (!partial) area = {0, 0, buf.width, buf.height};
-    bool valid = buf.bits && buf.format == WINDOW_FORMAT_RGBA_8888 && buf.stride >= buf.width &&
-        buf.width == s.buf_w && buf.height == s.buf_h &&
-        area.left >= 0 && area.top >= 0 && area.right <= buf.width && area.bottom <= buf.height &&
-        area.left < area.right && area.top < area.bottom && s.buf_vp[2] > 0 && s.buf_vp[3] > 0;
-    if (valid) blit(buf, s.buf_vp, slot, static_cast<const uint32_t *>(slot.mapping), area);
-    if (ANativeWindow_unlockAndPost(s.host_window) == 0 && valid) {
-        ++s.presented_frames;
-        s.stat_frames.store(s.presented_frames, std::memory_order_relaxed);
-        if (s.cleared_buffers && --s.cleared_buffers == 0) s.needs_full_clear = false;
-    }
-}
-
 // The callback may run after detach. It holds no Session pointer or render lock.
 struct PreviousOutput {
     ASurfaceControl *surface;
@@ -515,13 +499,13 @@ void output_released(void *context, ASurfaceTransactionStats *stats) {
     ASurfaceControl_release(previous->surface);
 }
 
-void submit_ahb(Session &s, AHardwareBuffer *ahb, int32_t w, int32_t h, int fence_fd,
+bool submit_ahb(Session &s, AHardwareBuffer *ahb, int32_t w, int32_t h, int fence_fd,
                 const umeshu_host::PresentOutcome &outcome, uint32_t slot_index) {
     ASurfaceTransaction *tx = ASurfaceTransaction_create();
     if (!tx) {
         if (fence_fd >= 0) close(fence_fd);
         if (s.vk_presenter) s.vk_presenter->invalidate(true);
-        return;
+        return false;
     }
     AHardwareBuffer_acquire(ahb);
     const bool configure_layer = !s.vk_visible || s.vk_geom_dirty || s.vk_src_w != w || s.vk_src_h != h;
@@ -567,6 +551,7 @@ void submit_ahb(Session &s, AHardwareBuffer *ahb, int32_t w, int32_t h, int fenc
     s.vk_geom_dirty = false;
     ++s.presented_frames;
     s.stat_frames.store(s.presented_frames, std::memory_order_relaxed);
+    return true;
 }
 
 void sync_presenter_settings(Session &s) {
@@ -580,10 +565,87 @@ void refresh_retained_frame(Session &s) {
     sync_presenter_settings(s);
     if (!s.vk_surface || !s.vk_visible || !s.vk_presenter->has_retained_input() ||
         s.vp_rect[2] <= 0 || s.vp_rect[3] <= 0) return;
+    // Off publishes a 1x snapshot. Leave it visible until the next GDI
+    // frame has actually been posted to the parent window.
     const auto result = s.vk_presenter->reprocess_retained_frame();
     refresh_presenter_stats(s);
     if (result.action == umeshu_host::PresentAction::PresentOutputAhb)
         submit_ahb(s, result.output_ahb, result.output_w, result.output_h, result.release_fence_fd, result, 0);
+}
+
+bool prepare_vk_surface(Session &s) {
+    if (!s.vk_surface) {
+        s.vk_surface = ASurfaceControl_createFromWindow(s.host_window, "umeshu-vk");
+        if (!s.vk_surface) {
+            __android_log_print(ANDROID_LOG_ERROR, "umeshu_host",
+                "ASurfaceControl_createFromWindow failed for AHB %dx%d", s.width, s.height);
+            return false;
+        }
+    }
+    if (!s.vk_presenter) {
+        s.vk_presenter.reset(new (std::nothrow) umeshu_host::HostVulkanPresenter());
+        if (s.vk_presenter) sync_presenter_settings(s);
+    }
+    if ((!s.vk_visible || s.needs_full_clear) && s.vk_presenter) s.vk_presenter->invalidate();
+    return true;
+}
+
+void clear_vk_background(Session &s) {
+    if (!s.vk_visible || s.needs_full_clear) {
+        clear_host_window_black(s.host_window);
+        s.needs_full_clear = false;
+        s.cleared_buffers = 0;
+    }
+}
+
+void present_shared_frame(Session &s, const Peer::Slot &slot, const umeshu_frame_present_payload &f) {
+    if (!slot.mapping || slot.fd < 0 || slot.generation != f.generation ||
+        slot.width != f.width || slot.height != f.height ||
+        slot.ahb_format != WINDOW_FORMAT_RGBA_8888) return;
+    std::lock_guard lock(s.render_mutex);
+    if (!s.host_window || !s.surface_active || s.surface_gen != f.generation) return;
+    if (s.vk_swapchain_active) return;
+    if ((s.vk_upscaler_mode != UMESHU_DISPLAY_UPSCALER_OFF || s.vk_damage_overlay) &&
+        s.vp_rect[2] > 0 && s.vp_rect[3] > 0 && (!s.vk_presenter || s.vk_presenter->available()) &&
+        prepare_vk_surface(s) && s.vk_presenter) {
+        umeshu_display_rect rects[UMESHU_MAX_DIRTY_RECTS];
+        const uint32_t count = f.dirty_count <= UMESHU_MAX_DIRTY_RECTS ? f.dirty_count : 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto &d = f.dirty_rects[i];
+            rects[i] = {d.x, d.y, d.width, d.height};
+        }
+        const auto result = s.vk_presenter->process_rgba_frame(static_cast<const uint8_t *>(slot.mapping),
+            f.width, f.height, slot.stride_pixels, rects, count);
+        refresh_presenter_stats(s);
+        if (result.action == umeshu_host::PresentAction::Skip) return;
+        if (result.action == umeshu_host::PresentAction::PresentOutputAhb) {
+            clear_vk_background(s);
+            if (submit_ahb(s, result.output_ahb, result.output_w, result.output_h, result.release_fence_fd,
+                           result, f.slot_index)) return;
+        }
+    }
+    // Off or failed GPU presentation: repaint the black parent before
+    // removing the child, even if the producer only dirtied a single tile.
+    if (s.vk_surface) {
+        s.needs_full_clear = true;
+        s.cleared_buffers = 4;
+    }
+    ARect area{};
+    bool partial = frame_damage(s, f, area);
+    ANativeWindow_Buffer buf{};
+    if (ANativeWindow_lock(s.host_window, &buf, partial ? &area : nullptr) != 0) return;
+    if (!partial) area = {0, 0, buf.width, buf.height};
+    bool valid = buf.bits && buf.format == WINDOW_FORMAT_RGBA_8888 && buf.stride >= buf.width &&
+        buf.width == s.buf_w && buf.height == s.buf_h &&
+        area.left >= 0 && area.top >= 0 && area.right <= buf.width && area.bottom <= buf.height &&
+        area.left < area.right && area.top < area.bottom && s.buf_vp[2] > 0 && s.buf_vp[3] > 0;
+    if (valid) blit(buf, s.buf_vp, slot, static_cast<const uint32_t *>(slot.mapping), area);
+    if (ANativeWindow_unlockAndPost(s.host_window) == 0 && valid) {
+        if (s.vk_surface) release_vk_surface(s);
+        ++s.presented_frames;
+        s.stat_frames.store(s.presented_frames, std::memory_order_relaxed);
+        if (s.cleared_buffers && --s.cleared_buffers == 0) s.needs_full_clear = false;
+    }
 }
 
 void present_ahb_frame(Session &s, const Peer::Slot &slot, const umeshu_frame_present_payload &f, int acquire_fence_fd) {
@@ -597,24 +659,12 @@ void present_ahb_frame(Session &s, const Peer::Slot &slot, const umeshu_frame_pr
     std::lock_guard lock(s.render_mutex);
     if (!s.host_window || !s.surface_active || s.surface_gen != f.generation) return;
     if (s.vp_rect[2] <= 0 || s.vp_rect[3] <= 0) return;
-    if (!s.vk_surface) {
-        s.vk_surface = ASurfaceControl_createFromWindow(s.host_window, "umeshu-vk");
-        if (!s.vk_surface) {
-            __android_log_print(ANDROID_LOG_ERROR, "umeshu_host",
-                "ASurfaceControl_createFromWindow failed for AHB %ux%u", slot.width, slot.height);
-            return;
-        }
+    if (!prepare_vk_surface(s)) return;
+    if (f.backend == UMESHU_BACKEND_VULKAN_SWAPCHAIN && !s.vk_swapchain_active) {
+        s.vk_swapchain_active = true;
+        if (s.vk_presenter) s.vk_presenter->invalidate(true);
     }
-    if (!s.vk_visible || s.needs_full_clear) {
-        if (s.vk_presenter) s.vk_presenter->invalidate();
-        clear_host_window_black(s.host_window);
-        s.needs_full_clear = false;
-        s.cleared_buffers = 0;
-    }
-    if (!s.vk_presenter) {
-        s.vk_presenter.reset(new (std::nothrow) umeshu_host::HostVulkanPresenter());
-        if (s.vk_presenter) sync_presenter_settings(s);
-    }
+    clear_vk_background(s);
     umeshu_host::PresentOutcome outcome;
     if (s.vk_presenter && s.vk_presenter->available()) {
         outcome = s.vk_presenter->process_frame(f.slot_index, f.generation, slot.ahb,
@@ -770,7 +820,7 @@ int handle_packet(Session &s, const std::shared_ptr<Peer> &peer, PendingPresent 
         {
             std::lock_guard lock(s.mutex);
             std::lock_guard render(s.render_mutex);
-            if (f.backend != UMESHU_BACKEND_VULKAN_SWAPCHAIN && s.vk_surface && s.vk_visible &&
+            if (f.backend != UMESHU_BACKEND_VULKAN_SWAPCHAIN && s.vk_swapchain_active &&
                 s.surface_gen == f.generation) {
                 ready = false;
             } else if (s.surface_active && s.surface_gen == f.generation) {
