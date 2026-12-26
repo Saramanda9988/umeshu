@@ -7,10 +7,12 @@ use umeshu_profile::{ExecutableArch, GameFacts, GameSettings, WindowMode};
 
 /// 生成 `cnc-ddraw` 通路的暂存、配置与 DLL 覆盖计划。
 ///
-/// 所有生成的 `ddraw.ini` 仅写入 prefix 内（`umeshu-overrides/ddraw.ini` 与 x86 时的
+/// 所有生成的 `ddraw.ini` 仅写入 prefix 内（`umeshu-overrides/ddraw.ini` 与
 /// `drive_c/windows/syswow64/ddraw.ini`），绝不回写或修改游戏目录。
+/// 即使入口程序是 x64（如 64 位汉化启动器），也会将 32 位 `cnc-ddraw` 与配置部署到
+/// `syswow64`，确保后续拉起的 32 位 DirectDraw 游戏进程正常生效。
 pub(crate) fn plan_cnc_ddraw(
-    arch: ExecutableArch,
+    _arch: ExecutableArch,
     facts: &GameFacts,
     settings: &GameSettings,
     caps: &DeviceCaps,
@@ -27,14 +29,12 @@ pub(crate) fn plan_cnc_ddraw(
             mode: StageMode::Copy,
             optional: false,
         });
-        if arch == ExecutableArch::X86 {
-            stage_files.push(StageFile {
-                asset_id: "cnc-ddraw/ddraw.dll".to_string(),
-                target_in_prefix: "drive_c/windows/syswow64/ddraw.dll".to_string(),
-                mode: StageMode::Copy,
-                optional: false,
-            });
-        }
+        stage_files.push(StageFile {
+            asset_id: "cnc-ddraw/ddraw.dll".to_string(),
+            target_in_prefix: "drive_c/windows/syswow64/ddraw.dll".to_string(),
+            mode: StageMode::Copy,
+            optional: false,
+        });
         backend_dll_overrides.push(("ddraw".to_string(), "n,b".to_string()));
     } else {
         warnings.push(
@@ -48,13 +48,11 @@ pub(crate) fn plan_cnc_ddraw(
         contents: ini_content.clone(),
         overwrite: true,
     });
-    if arch == ExecutableArch::X86 {
-        write_files.push(WriteFile {
-            target_in_prefix: "drive_c/windows/syswow64/ddraw.ini".to_string(),
-            contents: ini_content,
-            overwrite: true,
-        });
-    }
+    write_files.push(WriteFile {
+        target_in_prefix: "drive_c/windows/syswow64/ddraw.ini".to_string(),
+        contents: ini_content,
+        overwrite: true,
+    });
 
     GraphicsPlanOutput {
         surface_backend: SurfaceBackendKind::Cpu,

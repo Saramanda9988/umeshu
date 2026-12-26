@@ -476,6 +476,7 @@ pub fn plan(
     // 3. ARM64 宿主的 FEX 翻译器与环境变量
     if caps.host_arch == HostArch::Aarch64 {
         apply_arm64_fex(
+            facts,
             settings,
             caps,
             arch,
@@ -584,6 +585,7 @@ fn resolve_arch(facts: &GameFacts, settings: &GameSettings) -> ExecutableArch {
 }
 
 fn apply_arm64_fex(
+    facts: &GameFacts,
     settings: &GameSettings,
     caps: &DeviceCaps,
     arch: ExecutableArch,
@@ -591,6 +593,12 @@ fn apply_arm64_fex(
     stage_files: &mut Vec<StageFile>,
     warnings: &mut Vec<String>,
 ) {
+    let has_x86_guest = arch == ExecutableArch::X86
+        || facts
+            .executables
+            .iter()
+            .any(|candidate| candidate.arch == Some(ExecutableArch::X86));
+
     // 即使 2D 视觉小说在 Wine 中也存在主线程、加载线程、音频混音与 DXVK 多线程争抢 32 位 heap.cs；
     // 关闭 TSO 会导致 ARM64 弱内存序下 RtlWaitOnAddress 丢唤醒，因此 Auto 默认开启 TSO，
     // 同时配合 ARMv8.3+ 半屏障 TSO 与关闭向量/memcpy TSO、开启 Multiblock 兼顾图像解码性能。
@@ -617,7 +625,7 @@ fn apply_arm64_fex(
             env.insert("FEX_X87REDUCEDPRECISION".to_string(), "0".to_string());
         }
         TriState::Auto => {
-            if arch == ExecutableArch::X86 {
+            if has_x86_guest {
                 env.insert("FEX_X87REDUCEDPRECISION".to_string(), "1".to_string());
             }
         }
@@ -630,7 +638,7 @@ fn apply_arm64_fex(
             mode: StageMode::Copy,
             optional: arch != ExecutableArch::X86,
         });
-    } else if arch == ExecutableArch::X86 {
+    } else if has_x86_guest {
         warnings.push("FEX WoW64 translator (libwow64fex.dll) is not staged".to_string());
     }
 
@@ -2032,6 +2040,88 @@ mod tests {
                 .any(|w| w.contains("/dev/kgsl-3d0")),
             "{:?}",
             p_mali_forced.warnings
+        );
+    }
+
+    #[test]
+    fn mixed_arch_x64_launcher_still_stages_x86_cnc_ddraw_dxvk_and_fex_x87() {
+        // 典型混合位宽汉化包：x64 启动器 + x86 游戏本体
+        let mixed_ddraw_facts = GameFacts {
+            schema_version: PROFILE_SCHEMA_VERSION,
+            primary_executable: "Launcher_chs.exe".to_string(),
+            executables: vec![
+                ExecutableCandidate {
+                    rel_path: "Launcher_chs.exe".to_string(),
+                    arch: Some(ExecutableArch::X64),
+                    score: 90,
+                },
+                ExecutableCandidate {
+                    rel_path: "Game.exe".to_string(),
+                    arch: Some(ExecutableArch::X86),
+                    score: 60,
+                },
+            ],
+            arch: ExecutableArch::X64,
+            engine: EngineKind::Kirikiri,
+            detected_locale: TextLocale::SimplifiedChineseGbk,
+            recommended_graphics: GraphicsPath::CncDdraw,
+            proxy_dlls: vec!["version".to_string()],
+            bundled_fonts: vec![],
+            bundled_configs: BundledConfigs::default(),
+            disc_images: vec![],
+        };
+
+        let p_ddraw = plan(&mixed_ddraw_facts, &GameSettings::default(), &android_caps()).unwrap();
+        assert_eq!(p_ddraw.arch, ExecutableArch::X64);
+        assert_eq!(p_ddraw.graphics, GraphicsPath::CncDdraw);
+        assert!(p_ddraw.stage_files.iter().any(|s| {
+            s.asset_id == "cnc-ddraw/ddraw.dll"
+                && s.target_in_prefix == "drive_c/windows/syswow64/ddraw.dll"
+        }));
+        assert!(p_ddraw.write_files.iter().any(|w| {
+            w.target_in_prefix == "drive_c/windows/syswow64/ddraw.ini"
+        }));
+        assert_eq!(
+            p_ddraw.env.get("FEX_X87REDUCEDPRECISION").map(String::as_str),
+            Some("1")
+        );
+
+        // x64 启动器 + Android ARM64 原生 x86 DXVK（即使未暂存 x64 DXVK 也不应丢失 32 位代理覆盖）
+        let mut mixed_dxvk_facts = mixed_ddraw_facts;
+        mixed_dxvk_facts.recommended_graphics = GraphicsPath::DxvkVulkan;
+        let mut caps = android_caps();
+        caps.available_components.dxvk_x86_native = true;
+        caps.available_components.dxvk_x64 = false;
+
+        let p_dxvk = plan(&mixed_dxvk_facts, &GameSettings::default(), &caps).unwrap();
+        assert_eq!(
+            p_dxvk.env.get("DXVK_WSI_DRIVER").map(String::as_str),
+            Some("Umeshu")
+        );
+        assert!(p_dxvk.stage_files.iter().any(|s| {
+            s.asset_id == "dxvk/x32-native/d3d11.dll"
+                && s.target_in_prefix == "drive_c/windows/syswow64/d3d11.dll"
+        }));
+        let overrides = p_dxvk.env.get("WINEDLLOVERRIDES").unwrap();
+        for dll in [
+            "d3d8",
+            "d3d9",
+            "d3d10core",
+            "d3d10",
+            "d3d10_1",
+            "d3d11",
+            "dxgi",
+        ] {
+            assert!(
+                overrides.split(';').any(|entry| entry == format!("{dll}=n,b")),
+                "expected {dll}=n,b in WINEDLLOVERRIDES: {overrides}"
+            );
+        }
+        assert!(
+            p_dxvk
+                .warnings
+                .iter()
+                .any(|w| w.contains("DXVK X64 DLLs are not staged"))
         );
     }
 }

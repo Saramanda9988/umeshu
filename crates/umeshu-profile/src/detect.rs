@@ -259,6 +259,24 @@ pub fn parse_pe_import_dlls(bytes: &[u8]) -> Vec<String> {
     })
 }
 
+fn imports_d3d_or_dxgi(import_dlls: &[String]) -> bool {
+    import_dlls.iter().any(|d| {
+        matches!(d.as_str(), "d3d8.dll" | "d3d9.dll" | "d3d11.dll" | "dxgi.dll")
+            || (d.starts_with("d3d10") && d.ends_with(".dll"))
+    })
+}
+
+fn imports_any_graphics_api(import_dlls: &[String]) -> bool {
+    imports_d3d_or_dxgi(import_dlls)
+        || import_dlls
+            .iter()
+            .any(|d| matches!(d.as_str(), "opengl32.dll" | "ddraw.dll"))
+}
+
+fn prefers_ddraw_only(import_dlls: &[String]) -> bool {
+    import_dlls.iter().any(|d| d == "ddraw.dll") && !imports_d3d_or_dxgi(import_dlls)
+}
+
 /// 判断静态导入表是否直接导入 `opengl32.dll` 且未导入 Direct3D / DXGI / DirectDraw。
 #[must_use]
 pub fn prefers_opengl_vulkan(import_dlls: &[String]) -> bool {
@@ -266,12 +284,8 @@ pub fn prefers_opengl_vulkan(import_dlls: &[String]) -> bool {
     if !has_opengl {
         return false;
     }
-    let has_d3d_or_ddraw = import_dlls.iter().any(|d| {
-        matches!(
-            d.as_str(),
-            "d3d8.dll" | "d3d9.dll" | "d3d11.dll" | "dxgi.dll" | "ddraw.dll"
-        ) || d.starts_with("d3d10") && d.ends_with(".dll")
-    });
+    let has_d3d_or_ddraw =
+        imports_d3d_or_dxgi(import_dlls) || import_dlls.iter().any(|d| d == "ddraw.dll");
     !has_d3d_or_ddraw
 }
 
@@ -334,7 +348,12 @@ pub fn build_facts_from_entries(entries: &[ScannedEntry]) -> Result<GameFacts, P
     let arch = primary.arch.unwrap_or(ExecutableArch::X86);
 
     let detected_locale = detect_locale(engine, &primary_executable, &lower_names);
-    let recommended_graphics = recommended_graphics_for(engine, arch);
+    let has_ddraw_ini = lower_names.iter().any(|p| p == "ddraw.ini");
+    let recommended_graphics = if engine == EngineKind::GenericWindows && has_ddraw_ini {
+        GraphicsPath::CncDdraw
+    } else {
+        recommended_graphics_for(engine, arch)
+    };
 
     // 仅记录游戏根目录实际存在的代理 Hook DLL，不混入图形后端 DLL。
     let mut proxy_dlls = Vec::new();
@@ -362,7 +381,7 @@ pub fn build_facts_from_entries(entries: &[ScannedEntry]) -> Result<GameFacts, P
     bundled_fonts.dedup();
 
     let bundled_configs = BundledConfigs {
-        has_ddraw_ini: lower_names.iter().any(|p| p == "ddraw.ini"),
+        has_ddraw_ini,
         has_dxvk_conf: lower_names.iter().any(|p| p == "dxvk.conf"),
         ddraw_ini_content: None,
     };
@@ -644,6 +663,23 @@ pub fn detect_facts(game_dir: &Path) -> Result<GameFacts, ProfileError> {
     let import_dlls = read_pe_import_dlls(&primary_path);
     if prefers_opengl_vulkan(&import_dlls) {
         facts.recommended_graphics = GraphicsPath::OpenGlVulkan;
+    } else if !imports_any_graphics_api(&import_dlls) {
+        // 入口程序可能是薄启动器（例如 64 位汉化启动器），本身不导入图形 API；
+        // 检查同级根目录的伴随候选主程序以识别真实的 OpenGL / DirectDraw 游戏。
+        let companion_imports: Vec<Vec<String>> = facts
+            .executables
+            .iter()
+            .skip(1)
+            .filter(|c| !c.rel_path.contains('/'))
+            .map(|c| read_pe_import_dlls(&game_dir.join(&c.rel_path)))
+            .collect();
+        if companion_imports.iter().any(|imp| prefers_opengl_vulkan(imp)) {
+            facts.recommended_graphics = GraphicsPath::OpenGlVulkan;
+        } else if facts.engine == EngineKind::GenericWindows
+            && companion_imports.iter().any(|imp| prefers_ddraw_only(imp))
+        {
+            facts.recommended_graphics = GraphicsPath::CncDdraw;
+        }
     }
 
     if facts.bundled_configs.has_ddraw_ini

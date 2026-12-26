@@ -57,34 +57,50 @@ pub(crate) fn plan_dxvk(
         );
     }
 
+    let has_x86_dxvk = use_x86_native || caps.available_components.dxvk_x86;
+    let has_x64_dxvk = x64_variant.1;
     let target_dxvk_available = match arch {
-        ExecutableArch::X86 => use_x86_native || caps.available_components.dxvk_x86,
-        ExecutableArch::X64 => x64_variant.1,
+        ExecutableArch::X86 => has_x86_dxvk,
+        ExecutableArch::X64 => has_x64_dxvk,
     };
 
-    if target_dxvk_available {
-        if arch == ExecutableArch::X86 && use_x86_native {
-            for dll in [
-                "d3d8",
-                "d3d9",
-                "d3d10core",
-                "d3d10",
-                "d3d10_1",
-                "d3d11",
-                "dxgi",
-            ] {
-                backend_dll_overrides.push((dll.to_string(), "n".to_string()));
-            }
-        } else {
-            for dll in ["d3d9", "d3d11", "dxgi", "d3d10core"] {
-                backend_dll_overrides.push((dll.to_string(), "n,b".to_string()));
-            }
-        }
-    } else {
+    if !target_dxvk_available {
         warnings.push(format!(
             "DXVK {:?} DLLs are not staged; Wine builtin Direct3D will be used",
             arch
         ));
+    }
+
+    if arch == ExecutableArch::X86 && use_x86_native {
+        for dll in [
+            "d3d8",
+            "d3d9",
+            "d3d10core",
+            "d3d10",
+            "d3d10_1",
+            "d3d11",
+            "dxgi",
+        ] {
+            backend_dll_overrides.push((dll.to_string(), "n".to_string()));
+        }
+    } else if use_x86_native {
+        // 入口为 x64（例如 64 位汉化启动器）但 syswow64 已部署 32 位原生 DXVK 代理时，
+        // 使用 n,b 兼顾 64 位进程回退 Wine builtin 与 32 位子游戏加载原生代理。
+        for dll in [
+            "d3d8",
+            "d3d9",
+            "d3d10core",
+            "d3d10",
+            "d3d10_1",
+            "d3d11",
+            "dxgi",
+        ] {
+            backend_dll_overrides.push((dll.to_string(), "n,b".to_string()));
+        }
+    } else if has_x86_dxvk || has_x64_dxvk {
+        for dll in ["d3d9", "d3d11", "dxgi", "d3d10core"] {
+            backend_dll_overrides.push((dll.to_string(), "n,b".to_string()));
+        }
     }
 
     // DXVK 基础环境变量与 `dxvk.conf` 相对 prefix 路径

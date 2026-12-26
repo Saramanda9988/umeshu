@@ -643,4 +643,50 @@ mod tests {
         assert_eq!(mixed_facts.recommended_graphics, GraphicsPath::DxvkVulkan);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn mixed_arch_launcher_detects_companion_ddraw_and_opengl_games() {
+        let pe64_launcher = build_synthetic_pe_with_imports(true, &["KERNEL32.dll", "USER32.dll"]);
+        let pe32_ddraw = build_synthetic_pe_with_imports(false, &["KERNEL32.dll", "DDRAW.dll"]);
+        let pe32_gl = build_synthetic_pe_with_imports(false, &["KERNEL32.dll", "OPENGL32.dll"]);
+
+        // 1. x64 汉化启动器 + x86 DirectDraw 游戏（无 ddraw.ini）
+        let dir_ddraw = temp_test_dir("mixed-ddraw");
+        fs::write(dir_ddraw.join("Launcher_chs.exe"), &pe64_launcher).unwrap();
+        fs::write(dir_ddraw.join("Game.exe"), &pe32_ddraw).unwrap();
+        let facts_ddraw = detect_facts(&dir_ddraw).unwrap();
+        let _ = fs::remove_dir_all(&dir_ddraw);
+        assert_eq!(facts_ddraw.primary_executable, "Launcher_chs.exe");
+        assert_eq!(facts_ddraw.arch, ExecutableArch::X64);
+        assert_eq!(facts_ddraw.recommended_graphics, GraphicsPath::CncDdraw);
+
+        // 2. x64 启动器 + 随包 ddraw.ini
+        let facts_ini = build_facts_from_entries(&[
+            ScannedEntry {
+                rel_path: "Launcher_chs.exe".to_string(),
+                pe_arch: Some(ExecutableArch::X64),
+            },
+            ScannedEntry {
+                rel_path: "Game.exe".to_string(),
+                pe_arch: Some(ExecutableArch::X86),
+            },
+            ScannedEntry {
+                rel_path: "ddraw.ini".to_string(),
+                pe_arch: None,
+            },
+        ])
+        .unwrap();
+        assert_eq!(facts_ini.arch, ExecutableArch::X64);
+        assert_eq!(facts_ini.recommended_graphics, GraphicsPath::CncDdraw);
+
+        // 3. x64 汉化启动器 + x86 OpenGL 游戏
+        let dir_gl = temp_test_dir("mixed-gl");
+        fs::write(dir_gl.join("Launcher_chs.exe"), &pe64_launcher).unwrap();
+        fs::write(dir_gl.join("Game.exe"), &pe32_gl).unwrap();
+        let facts_gl = detect_facts(&dir_gl).unwrap();
+        let _ = fs::remove_dir_all(&dir_gl);
+        assert_eq!(facts_gl.primary_executable, "Launcher_chs.exe");
+        assert_eq!(facts_gl.arch, ExecutableArch::X64);
+        assert_eq!(facts_gl.recommended_graphics, GraphicsPath::OpenGlVulkan);
+    }
 }
