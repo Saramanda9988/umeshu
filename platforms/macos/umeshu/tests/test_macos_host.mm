@@ -205,6 +205,25 @@ static void socketTest(UmeshuMacHost *host, CALayer *layer, IOSurfaceRef surface
     assert(!umeshu_macos_host_send_input(host, UMESHU_INPUT_MOUSE_DOWN, 3, 5, UMESHU_MOUSE_LEFT, 0));
     auto input = receive<umeshu_input_event_payload>(fd, UMESHU_MSG_INPUT_EVENT);
     assert(input.x == 3 && input.y == 5 && input.window_id == 7 && input.code == UMESHU_MOUSE_LEFT);
+    // Simulate a second process (e.g. game window spawned by a resident launcher) taking and releasing focus.
+    sendPacket(pending, UMESHU_MSG_HANDSHAKE,
+               umeshu_handshake_payload{uint32_t(getpid()) + 1, UMESHU_ROLE_WINEANDROID_DRV});
+    assert(receive<umeshu_handshake_ack_payload>(pending, UMESHU_MSG_HANDSHAKE_ACK).display_width == 640);
+    assert(receive<umeshu_surface_delivered_payload>(pending, UMESHU_MSG_SURFACE_DELIVERED).surface_generation ==
+           gen);
+    sendPacket(pending, UMESHU_MSG_WINDOW_GEOMETRY,
+               umeshu_window_geometry_payload{9, 0, 0, 16, 16, UMESHU_WINDOW_VISIBLE_PRIMARY, 0});
+    usleep(20000);
+    assert(!umeshu_macos_host_send_input(host, UMESHU_INPUT_KEY_DOWN, 0, 0, 0x20, 0));
+    auto game_input = receive<umeshu_input_event_payload>(pending, UMESHU_MSG_INPUT_EVENT);
+    assert(game_input.window_id == 9 && game_input.code == 0x20);
+    // Destroying the secondary window must hand focus back even if the peer stays connected.
+    sendPacket(pending, UMESHU_MSG_WINDOW_GEOMETRY,
+               umeshu_window_geometry_payload{9, 0, 0, 0, 0, UMESHU_WINDOW_DESTROYED, 0});
+    usleep(20000);
+    assert(!umeshu_macos_host_send_input(host, UMESHU_INPUT_KEY_UP, 0, 0, 0x20, 0));
+    auto handback_input = receive<umeshu_input_event_payload>(fd, UMESHU_MSG_INPUT_EVENT);
+    assert(handback_input.window_id == 7 && handback_input.code == 0x20);
     assert(vk >= 0);
     assert(!umeshu_sock_handshake(vk, UMESHU_ROLE_VULKAN_WSI));
     assert(receive<umeshu_surface_delivered_payload>(vk, UMESHU_MSG_SURFACE_DELIVERED).surface_generation ==
@@ -219,7 +238,7 @@ static void socketTest(UmeshuMacHost *host, CALayer *layer, IOSurfaceRef surface
         assert(pixel(layer, 0, 0) == 0xffabcdef);
     }
     assert(!umeshu_macos_host_send_lifecycle(host, UMESHU_LIFECYCLE_REQUEST_SHUTDOWN, 42));
-    for (int client : {vk, fd})
+    for (int client : {pending, vk, fd})
         assert(receive<umeshu_lifecycle_cmd_payload>(client, UMESHU_MSG_LIFECYCLE_CMD).epoch == 42);
     umeshu_macos_host_stop_socket(host);
     for (int client : {pending, vk, fd})

@@ -160,6 +160,18 @@ struct HostServer {
         }
         case UMESHU_MSG_WINDOW_GEOMETRY: {
             auto g = p.read<umeshu_window_geometry_payload>();
+            if (g.state == UMESHU_WINDOW_DESTROYED) {
+                std::lock_guard lock(mutex);
+                if (activePid == p.pid && p.window == g.window_id) {
+                    activePid = 0;
+                    for (auto &other : peers) {
+                        if (other.get() != &p && other->pid && other->role != UMESHU_ROLE_VULKAN_WSI) {
+                            activePid = other->pid;
+                        }
+                    }
+                }
+                return true;
+            }
             if ((g.state == UMESHU_WINDOW_VISIBLE_PRIMARY || g.state == UMESHU_WINDOW_RESIZED) && g.width &&
                 g.height) {
                 activate(p, g.window_id);
@@ -232,7 +244,21 @@ struct HostServer {
                 } else if (fds[i].revents) drop = true;
                 if (drop || (!p.pid && umeshu_sock_now_ms() >= p.deadline)) {
                     std::lock_guard lock(mutex);
+                    const uint32_t droppedPid = p.pid;
                     peers.erase(peers.begin() + (i - 2));
+                    if (droppedPid && activePid == droppedPid) {
+                        const bool stillPresent = std::any_of(
+                            peers.begin(), peers.end(),
+                            [droppedPid](const auto &other) { return other->pid == droppedPid; });
+                        if (!stillPresent) {
+                            activePid = 0;
+                            for (auto &other : peers) {
+                                if (other->pid && other->role != UMESHU_ROLE_VULKAN_WSI) {
+                                    activePid = other->pid;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

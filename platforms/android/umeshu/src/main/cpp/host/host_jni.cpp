@@ -198,20 +198,23 @@ bool peer_accepts_input(const Peer &peer) {
 }
 
 // Called with s.mutex held. Never route input to presentation-only peers (e.g. VULKAN_WSI).
-std::shared_ptr<Peer> find_input_peer(const Session &s, uint32_t preferred_pid) {
+std::shared_ptr<Peer> find_input_peer(const Session &s, uint32_t preferred_pid,
+                                      const Peer *exclude = nullptr) {
     if (preferred_pid) {
         for (auto it = s.peers.rbegin(); it != s.peers.rend(); ++it) {
-            if (peer_accepts_input(**it) && (*it)->pid == preferred_pid) return *it;
+            if (it->get() != exclude && peer_accepts_input(**it) && (*it)->pid == preferred_pid) {
+                return *it;
+            }
         }
     }
-    if (s.primary_peer && peer_accepts_input(*s.primary_peer)) {
+    if (s.primary_peer && s.primary_peer.get() != exclude && peer_accepts_input(*s.primary_peer)) {
         return s.primary_peer;
     }
     for (auto it = s.peers.rbegin(); it != s.peers.rend(); ++it) {
-        if ((*it)->role == UMESHU_ROLE_WINEANDROID_DRV) return *it;
+        if (it->get() != exclude && (*it)->role == UMESHU_ROLE_WINEANDROID_DRV) return *it;
     }
     for (auto it = s.peers.rbegin(); it != s.peers.rend(); ++it) {
-        if ((*it)->role == UMESHU_ROLE_EXTERNAL_RENDERER) return *it;
+        if (it->get() != exclude && (*it)->role == UMESHU_ROLE_EXTERNAL_RENDERER) return *it;
     }
     return nullptr;
 }
@@ -797,7 +800,20 @@ int handle_packet(Session &s, const std::shared_ptr<Peer> &peer, PendingPresent 
     }
     case UMESHU_MSG_WINDOW_GEOMETRY: {
         auto g = read_payload<umeshu_window_geometry_payload>(*peer);
-        if (g.state != UMESHU_WINDOW_VISIBLE_PRIMARY || !g.width || !g.height) break;
+        if (g.state == UMESHU_WINDOW_DESTROYED) {
+            std::lock_guard lock(s.mutex);
+            std::lock_guard render(s.render_mutex);
+            if (s.primary_peer == peer) {
+                s.primary_peer = find_input_peer(s, 0, peer.get());
+            }
+            if (s.active_pid == peer->pid) {
+                s.active_pid = s.primary_peer ? s.primary_peer->pid : 0;
+                s.stat_pid.store(s.active_pid, std::memory_order_relaxed);
+            }
+            break;
+        }
+        if ((g.state != UMESHU_WINDOW_VISIBLE_PRIMARY && g.state != UMESHU_WINDOW_RESIZED) ||
+            !g.width || !g.height) break;
         std::lock_guard lock(s.mutex);
         std::lock_guard render(s.render_mutex);
         if (set_content_size(s, g.width, g.height)) {
@@ -912,8 +928,16 @@ void host_loop_main(Session &s) {
                 if (s.primary_peer == peer) s.primary_peer.reset();
                 s.peers.erase(std::remove(s.peers.begin(), s.peers.end(), peer), s.peers.end());
                 s.stat_peers.store(int64_t(s.peers.size()), std::memory_order_relaxed);
+                const bool has_vk_peer = std::any_of(
+                    s.peers.begin(), s.peers.end(),
+                    [](const auto &p) { return p->role == UMESHU_ROLE_VULKAN_WSI; });
                 {
                     std::lock_guard render(s.render_mutex);
+                    if (peer->role == UMESHU_ROLE_VULKAN_WSI && !has_vk_peer && s.vk_swapchain_active) {
+                        release_vk_surface(s);
+                        s.needs_full_clear = true;
+                        s.cleared_buffers = 4;
+                    }
                     if (!s.primary_peer) s.primary_peer = find_input_peer(s, s.active_pid);
                     if (s.active_pid == peer->pid) {
                         s.active_pid = s.primary_peer ? s.primary_peer->pid : 0;
