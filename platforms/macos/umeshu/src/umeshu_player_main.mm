@@ -13,7 +13,7 @@ static const char help[] = R"(Usage: umeshu-player [--game-dir DIR] [--exe PATH]
   --icon PATH             Dock icon
   --codepage auto|932|936|950|utf8
   --upscaler off|fsr1|anime4k_fast
-  --scaling fit|integer|stretch
+  --scaling fit|integer|stretch|fill
   --fps N                 0 or 15..120
   --damage-overlay        Highlight changing tiles
   --fast-forward-toggle   Click to toggle Ctrl instead of holding the button
@@ -27,7 +27,7 @@ static NSArray *filters() {
     return @[ @"off", @"fsr1", @"anime4k_fast" ];
 }
 static NSArray *scales() {
-    return @[ @"fit", @"integer", @"stretch" ];
+    return @[ @"fit", @"integer", @"stretch", @"fill" ];
 }
 static NSDictionary *locales() {
     return @{@"932" : @"ja_jp_sjis", @"936" : @"zh_cn_gbk", @"950" : @"zh_tw_big5", @"utf8" : @"utf8"};
@@ -263,9 +263,10 @@ static int selfTest() {
     for (NSInteger i = 0; i < 3; ++i) {
         [self item:@[ @"Off", @"FSR 1", @"Anime4K Fast" ][i] menu:_upscalers action:@selector(upscale:) key:@""]
             .tag = i;
-        [self item:@[ @"Fit", @"Integer", @"Stretch" ][i] menu:_scaling action:@selector(scale:) key:@""].tag =
-            i;
     }
+    for (NSString *name in scales())
+        [self item:name.capitalizedString menu:_scaling action:@selector(scale:) key:@""].tag =
+            [scales() indexOfObject:name];
     _dedupItem = [self item:@"Skip Unchanged Frames" menu:game action:@selector(deduplicate:) key:@"d"];
     _damageItem = [self item:@"Damage HUD" menu:game action:@selector(damage:) key:@"h"];
     [game addItem:NSMenuItem.separatorItem];

@@ -32,13 +32,17 @@ UMESHU_MAC_API void *umeshu_macos_host_create_view(UmeshuMacHost *host, double w
 /* The host retains this CALayer and controls its frame, filters and contents.
  * Attach, setters, mapping and stats return 1 on success, 0 for invalid arguments.
  * Viewport and pointer coordinates are in backing pixels from the top left.
- * out_rect4 is optional and receives x, y, width, height. */
+ * out_rect4 is optional and receives x, y, width, height. Fill (3) can
+ * return negative offsets and enables clipping on the containing layer. */
 UMESHU_MAC_API int32_t umeshu_macos_host_attach_layer(UmeshuMacHost *host, void *ca_layer);
 UMESHU_MAC_API int32_t umeshu_macos_host_set_view_size(UmeshuMacHost *host, uint32_t view_w_px,
     uint32_t view_h_px, double backing_scale, int32_t *out_rect4);
 UMESHU_MAC_API int32_t umeshu_macos_host_set_scaling_mode(UmeshuMacHost *host, uint32_t mode,
     int32_t *out_rect4);
 UMESHU_MAC_API int32_t umeshu_macos_host_set_upscaler_mode(UmeshuMacHost *host, uint32_t mode);
+/* HD playback may temporarily use bilinear 2x. The configured mode is preserved. */
+UMESHU_MAC_API int32_t umeshu_macos_host_set_video_hint(UmeshuMacHost *host, int32_t active);
+UMESHU_MAC_API uint32_t umeshu_macos_host_get_effective_upscaler(const UmeshuMacHost *host);
 UMESHU_MAC_API int32_t umeshu_macos_host_set_damage_overlay(UmeshuMacHost *host, int32_t enabled);
 UMESHU_MAC_API int32_t umeshu_macos_host_set_dedup_enabled(UmeshuMacHost *host, int32_t enabled);
 UMESHU_MAC_API int32_t umeshu_macos_host_map_pointer(const UmeshuMacHost *host, float view_x_px,

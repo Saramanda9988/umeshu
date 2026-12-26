@@ -1,5 +1,6 @@
 #import "umeshu_macos.h"
 #include <array>
+#include <algorithm>
 #import <QuartzCore/QuartzCore.h>
 #import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
@@ -33,6 +34,16 @@ static uint32_t pixel(CALayer *layer, unsigned x, unsigned y) {
 }
 
 static std::vector<uint32_t> snapshot(CALayer *layer, unsigned w, unsigned h) {
+    if (CFGetTypeID((__bridge CFTypeRef)layer.contents) == CGImageGetTypeID()) {
+        CGImageRef bitmap = (__bridge CGImageRef)layer.contents;
+        assert(CGImageGetWidth(bitmap) == w && CGImageGetHeight(bitmap) == h);
+        CFDataRef data = CGDataProviderCopyData(CGImageGetDataProvider(bitmap));
+        std::vector<uint32_t> result(w * h);
+        for (unsigned y = 0; y < h; ++y)
+            memcpy(result.data() + y * w, CFDataGetBytePtr(data) + y * CGImageGetBytesPerRow(bitmap), w * 4);
+        CFRelease(data);
+        return result;
+    }
     assert(CFGetTypeID((__bridge CFTypeRef)layer.contents) == IOSurfaceGetTypeID());
     IOSurfaceRef image = (__bridge IOSurfaceRef)layer.contents;
     assert(IOSurfaceGetWidth(image) == w && IOSurfaceGetHeight(image) == h);
@@ -50,6 +61,175 @@ static void assertNear(uint32_t actual, uint32_t expected) {
     // Allow for rounding of the intermediate texture and fused operations.
     for (unsigned shift = 0; shift < 32; shift += 8)
         assert(std::abs(int((actual >> shift) & 255) - int((expected >> shift) & 255)) <= 2);
+}
+
+static void fillTest() {
+    auto host = umeshu_macos_host_new(19, 13);
+    auto session = umeshu_host_session_new(19, 13);
+    auto view = (__bridge_transfer UmeshuMetalView *)umeshu_macos_host_create_view(host, 100, 51);
+    assert(view.isFlipped && view.layer.masksToBounds);
+    CALayer *child = view.layer.sublayers.firstObject;
+    assert(child);
+    int32_t r[4], ref[4];
+    assert(umeshu_macos_host_set_scaling_mode(host, 3, r));
+    assert(umeshu_host_session_set_scaling_mode(session, 3, nullptr) == 0);
+    for (NSSize size : {NSMakeSize(100, 51), NSMakeSize(51, 100)}) {
+        view.frameSize = size;
+        assert(umeshu_macos_host_set_view_size(host, size.width, size.height, 1, r));
+        assert(umeshu_host_session_set_view_size(session, size.width, size.height, ref));
+        assert(!memcmp(r, ref, sizeof(r)) && (r[0] < 0 || r[1] < 0));
+        CGFloat y = view.layer.geometryFlipped ? ref[1] : size.height - ref[1] - ref[3];
+        assert(CGRectEqualToRect(child.frame, CGRectMake(ref[0], y, ref[2], ref[3])));
+        for (float x : {-1.f, 0.f, 25.5f, 50.f, 99.f, 100.f})
+            for (float py : {-1.f, 0.f, 25.5f, 50.f, 99.f, 100.f}) {
+                int32_t a, b, cx, cy, tile;
+                int mapped = umeshu_host_session_map_touch(session, x, py, &cx, &cy, &tile);
+                assert(umeshu_macos_host_map_pointer(host, x, py, &a, &b) == mapped);
+                if (mapped) assert(a == cx && b == cy);
+            }
+    }
+    CALayer *container = [CALayer layer], *content = [CALayer layer];
+    container.frame = CGRectMake(0, 0, 50, 25.5);
+    [container addSublayer:content];
+    assert(umeshu_macos_host_attach_layer(host, (__bridge void *)content));
+    assert(umeshu_macos_host_set_view_size(host, 100, 51, 2, r));
+    assert(container.masksToBounds && CGRectEqualToRect(content.frame, CGRectMake(0, -4, 50, 34)));
+    container.geometryFlipped = YES;
+    assert(umeshu_macos_host_set_view_size(host, 100, 51, 2, r));
+    assert(CGRectEqualToRect(content.frame, CGRectMake(0, -4.5, 50, 34)));
+    umeshu_host_session_free(session);
+    umeshu_macos_host_free(host);
+}
+
+extern size_t testDamage(UmeshuMacHost *, bool, umeshu_display_rect *, uint32_t *);
+extern void testForceCpu(UmeshuMacHost *);
+
+static void cornerTest(uint32_t mode) {
+    constexpr unsigned w = 83, h = 45; // 11 columns, 66 tiles, no row padding.
+    auto host = umeshu_macos_host_new(w, h);
+    CALayer *layer = [CALayer layer];
+    assert(umeshu_macos_host_attach_layer(host, (__bridge void *)layer));
+    assert(umeshu_macos_host_set_upscaler_mode(host, mode));
+    std::vector<uint32_t> pixels(w * h, 0xff202020);
+    auto present = [&] {
+        return umeshu_macos_host_present_rgba(host, reinterpret_cast<uint8_t *>(pixels.data()),
+                                              w, h, w, nullptr, 0);
+    };
+    assert(present() == 1);
+    const unsigned scale = mode ? 2 : 1, side = mode ? 32 : 8;
+    const unsigned left = mode ? 144 : 80, top = mode ? 64 : 40;
+    for (unsigned i = 1; i <= 10; ++i) {
+        pixels.front() += 0x00080808;
+        pixels.back() += 0x00040404;
+        assert(present() == 1);
+        auto s = stats(host);
+        assert(s.incremental_frames == i && s.full_frames == 1 && s.last_dirty_tiles == 2 &&
+               s.last_total_tiles == 66 && s.metal_active == bool(MTLCreateSystemDefaultDevice()));
+        umeshu_display_rect regions[UMESHU_DISPLAY_MAX_DAMAGE_RECTS];
+        uint32_t groups = 0;
+        assert(testDamage(host, false, regions, &groups) == 2);
+        if (s.metal_active) assert(groups == (mode ? 8u : 2u));
+        if (regions[0].x) std::swap(regions[0], regions[1]);
+        assert(!regions[0].x && !regions[0].y && regions[0].width == side && regions[0].height == side);
+        assert(regions[1].x == left && regions[1].y == top &&
+               regions[1].width == scale * w - left && regions[1].height == scale * h - top);
+        assert(testDamage(host, true, regions, nullptr) == (i < 4 ? 1u : 2u));
+        auto image = snapshot(layer, scale * w, scale * h);
+        if (!mode) assert(image == pixels);
+        assert(image.front() == pixels.front() && image.back() == pixels.back());
+        assert(image[image.size()/2] == 0xff202020);
+    }
+    auto incremental = snapshot(layer, scale * w, scale * h);
+    assert(umeshu_macos_host_set_damage_overlay(host, 1) && present() == 1);
+    pixels.front()++;
+    pixels.back()++;
+    assert(present() == 1);
+    assert(pixel(layer, 0, 0) == 0xffff0000 && pixel(layer, scale*w-1, scale*h-1) == 0xffff0000);
+    assert(pixel(layer, scale*40, scale*24) == 0xff202020);
+    pixels.front()--;
+    pixels.back()--;
+    assert(umeshu_macos_host_set_damage_overlay(host, 0) && present() == 1);
+    assert(snapshot(layer, scale * w, scale * h) == incremental);
+    if (!mode) {
+        // Nine separated tiles force the planner to merge a pair. The HUD
+        // must leave the gap between the two original tiles untouched.
+        assert(umeshu_macos_host_set_damage_overlay(host, 1) && present() == 1);
+        for (unsigned y : {0u, 16u, 32u})
+            for (unsigned x : {0u, 32u, 64u}) pixels[y*w+x]++;
+        assert(present() == 1);
+        umeshu_display_rect regions[UMESHU_DISPLAY_MAX_DAMAGE_RECTS];
+        uint32_t groups = 0;
+        assert(testDamage(host, false, regions, &groups) == UMESHU_DISPLAY_MAX_DAMAGE_RECTS);
+        if (stats(host).metal_active) assert(groups == 9);
+        auto image = snapshot(layer, w, h);
+        for (unsigned y = 0; y < h; y += 8)
+            for (unsigned x = 0; x < w; x += 8)
+                assert((image[y*w+x] == 0xffff0000) == (y%16 == 0 && x%32 == 0));
+    }
+    umeshu_macos_host_free(host);
+}
+
+static void videoTest(bool cpu) {
+    constexpr unsigned w = 1280, h = 17;
+    auto host = umeshu_macos_host_new(w, h);
+    if (cpu) testForceCpu(host);
+    CALayer *layer = [CALayer layer];
+    assert(umeshu_macos_host_attach_layer(host, (__bridge void *)layer));
+    auto filter = [&] { return umeshu_macos_host_get_effective_upscaler(host); };
+    std::vector<uint32_t> pixels(w*h, 0xff000000);
+    auto present = [&] {
+        return umeshu_macos_host_present_rgba(host, reinterpret_cast<uint8_t *>(pixels.data()),
+                                              w, h, w, nullptr, 0);
+    };
+    auto checkBilinear = [&] {
+        auto output = snapshot(layer, 2*w, 2*h);
+        // Independent reference, including the outer half-pixels.
+        for (int y = 0; y < int(2*h); ++y)
+            for (int x = 0; x < int(2*w); ++x) {
+                auto sample = [&](int i, int j, unsigned shift) {
+                    auto p = pixels[std::clamp(j, 0, int(h)-1)*w + std::clamp(i, 0, int(w)-1)];
+                    unsigned channel = shift == 0 ? 16 : shift == 16 ? 0 : shift;
+                    return (p >> channel) & 255;
+                };
+                unsigned expected = 0;
+                for (unsigned shift = 0; shift < 32; shift += 8) {
+                    int i = x/2, j = y/2, u = i + (x%2 ? 1 : -1), v = j + (y%2 ? 1 : -1);
+                    unsigned sum = 9*sample(i,j,shift) + 3*sample(u,j,shift) +
+                                   3*sample(i,v,shift) + sample(u,v,shift);
+                    expected |= ((sum + 8)/16) << shift;
+                }
+                assert(output[y*2*w+x] == expected);
+            }
+    };
+    for (unsigned i = 0; i < pixels.size(); ++i) pixels[i] |= (i*0x3791ab) & 0xffffff;
+    for (auto mode : {UMESHU_DISPLAY_UPSCALER_FSR1, UMESHU_DISPLAY_UPSCALER_ANIME4K_FAST}) {
+        assert(umeshu_macos_host_set_upscaler_mode(host, mode));
+        if (!stats(host).presented_frames) assert(present() == 1);
+        auto original = snapshot(layer, 2*w, 2*h);
+        assert(filter() == mode && umeshu_macos_host_set_video_hint(host, 1));
+        assert(filter() == UMESHU_DISPLAY_UPSCALER_BILINEAR && present() == 1);
+        checkBilinear();
+        assert(snapshot(layer, 2*w, 2*h) != original);
+        pixels[w*8+7] ^= 0xff;
+        assert(present() == 1);
+        checkBilinear();
+        assert(snapshot(layer, 2*w, 2*h) != original);
+        pixels[w*8+7] ^= 0xff;
+        assert(umeshu_macos_host_set_video_hint(host, 0) && filter() == mode && present() == 1);
+        assert(snapshot(layer, 2*w, 2*h) == original);
+    }
+    for (int i = 0; i < 3; ++i) {
+        for (auto &p : pixels) p ^= 0xffffff;
+        assert(present() == 1);
+    }
+    assert(filter() == UMESHU_DISPLAY_UPSCALER_BILINEAR);
+    checkBilinear();
+    for (int i = 0; i < 5; ++i) assert(!present());
+    assert(present() == 1 && filter() == UMESHU_DISPLAY_UPSCALER_ANIME4K_FAST);
+    assert(umeshu_macos_host_set_upscaler_mode(host, 0));
+    assert(umeshu_macos_host_set_video_hint(host, 1) && !filter());
+    assert(stats(host).metal_active == (!cpu && bool(MTLCreateSystemDefaultDevice())));
+    umeshu_macos_host_free(host);
 }
 
 static void upscalerTest() {
@@ -102,9 +282,9 @@ static void upscalerTest() {
     assert(pixel(layer, 16, 16) == 0xff302010);
     assert(umeshu_macos_host_set_upscaler_mode(host, UMESHU_DISPLAY_UPSCALER_OFF));
     assert(snapshot(layer, w, h).back() == 0xffdd9955 && !present());
-    assert(stats(host).metal_active);
+    assert(stats(host).metal_active == bool(MTLCreateSystemDefaultDevice()));
     umeshu_macos_host_free(host);
-    puts("Metal RGBA upscaling and retained mode changes passed");
+    puts("RGBA upscaling and retained mode changes passed");
 }
 
 template <class T> static T receive(int fd, uint16_t kind) {
@@ -145,6 +325,8 @@ static void waitFrame(UmeshuMacHost *host, uint64_t expected) {
     assert(stats(host).presented_frames == expected);
 }
 
+extern uint64_t testSocketEvents(UmeshuMacHost *);
+
 static void socketTest(UmeshuMacHost *host, CALayer *layer, IOSurfaceRef surface) {
     char dir[] = "/tmp/umeshu-host.XXXXXX";
     assert(mkdtemp(dir));
@@ -178,8 +360,21 @@ static void socketTest(UmeshuMacHost *host, CALayer *layer, IOSurfaceRef surface
     auto delivery = receive<umeshu_surface_delivered_payload>(fd, UMESHU_MSG_SURFACE_DELIVERED);
     uint32_t gen = delivery.surface_generation;
     assert(gen && delivery.delivery_mode == UMESHU_DELIVERY_SHARED_AHB_FALLBACK);
-    sendPacket(fd, UMESHU_MSG_WINDOW_GEOMETRY,
-               umeshu_window_geometry_payload{7, 0, 0, 16, 16, UMESHU_WINDOW_VISIBLE_PRIMARY, 0});
+    // Wait for the worker to consume each geometry or disconnect, including
+    // packets preceding it on the same stream. No sleeps to guess ordering.
+    uint64_t events = 0;
+    auto waitEvent = [&] {
+        ++events;
+        auto deadline = umeshu_sock_deadline(3000);
+        while (testSocketEvents(host) < events && umeshu_sock_now_ms() < deadline) usleep(1000);
+        assert(testSocketEvents(host) == events);
+    };
+    auto geometry = [&](int client, umeshu_window_geometry_payload g) {
+        sendPacket(client, UMESHU_MSG_WINDOW_GEOMETRY, g);
+        waitEvent();
+    };
+    umeshu_window_geometry_payload mainWindow{7, 0, 0, 16, 16, UMESHU_WINDOW_VISIBLE_PRIMARY, 0};
+    geometry(fd, mainWindow);
     char file[] = "/tmp/umeshu-map.XXXXXX";
     int buffer = mkstemp(file);
     assert(buffer >= 0 && !unlink(file));
@@ -211,19 +406,45 @@ static void socketTest(UmeshuMacHost *host, CALayer *layer, IOSurfaceRef surface
     assert(receive<umeshu_handshake_ack_payload>(pending, UMESHU_MSG_HANDSHAKE_ACK).display_width == 640);
     assert(receive<umeshu_surface_delivered_payload>(pending, UMESHU_MSG_SURFACE_DELIVERED).surface_generation ==
            gen);
-    sendPacket(pending, UMESHU_MSG_WINDOW_GEOMETRY,
-               umeshu_window_geometry_payload{9, 0, 0, 16, 16, UMESHU_WINDOW_VISIBLE_PRIMARY, 0});
-    usleep(20000);
+    geometry(pending, umeshu_window_geometry_payload{9, 0, 0, 16, 16, UMESHU_WINDOW_VISIBLE_PRIMARY, 0});
     assert(!umeshu_macos_host_send_input(host, UMESHU_INPUT_KEY_DOWN, 0, 0, 0x20, 0));
     auto game_input = receive<umeshu_input_event_payload>(pending, UMESHU_MSG_INPUT_EVENT);
     assert(game_input.window_id == 9 && game_input.code == 0x20);
     // Destroying the secondary window must hand focus back even if the peer stays connected.
-    sendPacket(pending, UMESHU_MSG_WINDOW_GEOMETRY,
-               umeshu_window_geometry_payload{9, 0, 0, 0, 0, UMESHU_WINDOW_DESTROYED, 0});
-    usleep(20000);
+    geometry(pending, umeshu_window_geometry_payload{9, 0, 0, 0, 0, UMESHU_WINDOW_DESTROYED, 0});
     assert(!umeshu_macos_host_send_input(host, UMESHU_INPUT_KEY_UP, 0, 0, 0x20, 0));
     auto handback_input = receive<umeshu_input_event_payload>(fd, UMESHU_MSG_INPUT_EVENT);
     assert(handback_input.window_id == 7 && handback_input.code == 0x20);
+    auto expectInput = [&](int peer, uint64_t window, uint8_t kind, int x, int y) {
+        assert(!umeshu_macos_host_send_input(host, kind, x, y, 0x41, -1));
+        auto event = receive<umeshu_input_event_payload>(peer, UMESHU_MSG_INPUT_EVENT);
+        assert(event.window_id == window && event.kind == kind && event.x == x && event.y == y &&
+               event.value == -1 && event.code == 0x41);
+    };
+    umeshu_window_geometry_payload popup{11, 2, 3, 5, 6, UMESHU_WINDOW_VISIBLE_POPUP, 0};
+    geometry(pending, popup);
+    expectInput(pending, 11, UMESHU_INPUT_POINTER_MOVE, 2, 3);
+    expectInput(fd, 7, UMESHU_INPUT_MOUSE_WHEEL, 7, 3);
+    expectInput(fd, 7, UMESHU_INPUT_KEY_DOWN, 2, 3);
+    mainWindow.reserved = UMESHU_WINDOW_FLAG_DISABLED;
+    geometry(fd, mainWindow);
+    expectInput(pending, 11, UMESHU_INPUT_MOUSE_DOWN, 14, 15);
+    expectInput(pending, 11, UMESHU_INPUT_UNICODE_CHAR, 0, 0);
+    mainWindow.reserved = 0;
+    geometry(fd, mainWindow);
+    popup.state = UMESHU_WINDOW_RESIZED;
+    popup.reserved = UMESHU_WINDOW_FLAG_POPUP | UMESHU_WINDOW_FLAG_MODAL;
+    geometry(pending, popup);
+    assert(stats(host).content_width == 16 && stats(host).content_height == 16);
+    expectInput(pending, 11, UMESHU_INPUT_MOUSE_UP, -1, -2);
+    expectInput(pending, 11, UMESHU_INPUT_KEY_UP, 0, 0);
+    geometry(pending, {11, 0, 0, 0, 0, UMESHU_WINDOW_DESTROYED, 0});
+    expectInput(fd, 7, UMESHU_INPUT_MOUSE_DOWN, 4, 4);
+    // A popup can also share the primary's connection.
+    geometry(fd, popup);
+    expectInput(fd, 11, UMESHU_INPUT_KEY_DOWN, 0, 0);
+    geometry(fd, {11, 0, 0, 0, 0, UMESHU_WINDOW_DESTROYED, UMESHU_WINDOW_FLAG_POPUP});
+    expectInput(fd, 7, UMESHU_INPUT_KEY_UP, 0, 0);
     assert(vk >= 0);
     assert(!umeshu_sock_handshake(vk, UMESHU_ROLE_VULKAN_WSI));
     assert(receive<umeshu_surface_delivered_payload>(vk, UMESHU_MSG_SURFACE_DELIVERED).surface_generation ==
@@ -231,17 +452,57 @@ static void socketTest(UmeshuMacHost *host, CALayer *layer, IOSurfaceRef surface
     if (surface) {
         sendPacket(vk, UMESHU_MSG_BUFFER_REGISTER,
                    umeshu_buffer_register_payload{7, 1, gen, 16, 16, IOSurfaceGetID(surface), 0x494F5346u});
-        frame.slot_index = 1;
-        frame.backend = UMESHU_BACKEND_VULKAN_SWAPCHAIN;
-        sendPacket(vk, UMESHU_MSG_FRAME_PRESENT, frame);
+        auto vkFrame = frame;
+        vkFrame.slot_index = 1;
+        vkFrame.backend = UMESHU_BACKEND_VULKAN_SWAPCHAIN;
+        sendPacket(vk, UMESHU_MSG_FRAME_PRESENT, vkFrame);
         waitFrame(host, ++n);
         assert(pixel(layer, 0, 0) == 0xffabcdef);
     }
+    // Also exercise the Vulkan handoff without an IOSurface service.
+    if (!surface) {
+        char file2[] = "/tmp/umeshu-vk.XXXXXX";
+        int memory = mkstemp(file2);
+        assert(memory >= 0 && !unlink(file2));
+        pixels[0] = 0xffefcdab;
+        assert(write(memory, pixels, sizeof(pixels)) == sizeof(pixels));
+        registerFd(vk, memory, {7, 0, gen, 16, 16, 16, 1});
+        close(memory);
+        auto vkFrame = frame;
+        vkFrame.backend = UMESHU_BACKEND_VULKAN_SWAPCHAIN;
+        sendPacket(vk, UMESHU_MSG_FRAME_PRESENT, vkFrame);
+        waitFrame(host, ++n);
+    }
+    sendPacket(fd, UMESHU_MSG_FRAME_PRESENT, frame);
+    geometry(fd, mainWindow);
+    assert(stats(host).presented_frames == n && pixel(layer, 0, 0) == 0xffabcdef);
+    mainWindow.reserved = UMESHU_WINDOW_FLAG_SWAPCHAIN_INACTIVE;
+    geometry(fd, mainWindow);
+    sendPacket(fd, UMESHU_MSG_FRAME_PRESENT, frame);
+    waitFrame(host, ++n);
+    assert(pixel(layer, 0, 0) == 0xff332211);
+    mainWindow.reserved = 0;
+    skipped = stats(host).deduplicated_frames;
+    sendPacket(fd, UMESHU_MSG_PRODUCER_SWITCH,
+               umeshu_producer_switch_payload{7, gen, UMESHU_BACKEND_VULKAN_SWAPCHAIN, 0, 0});
+    sendPacket(fd, UMESHU_MSG_FRAME_PRESENT, frame);
+    geometry(fd, mainWindow);
+    assert(stats(host).deduplicated_frames == skipped);
+    sendPacket(fd, UMESHU_MSG_PRODUCER_SWITCH,
+               umeshu_producer_switch_payload{7, gen, UMESHU_BACKEND_GDI_SURFACE, 0, 0});
+    sendPacket(fd, UMESHU_MSG_FRAME_PRESENT, frame);
+    geometry(fd, mainWindow);
+    assert(stats(host).deduplicated_frames == skipped + 1);
+    geometry(pending, popup);
+    expectInput(pending, 11, UMESHU_INPUT_KEY_UP, 0, 0);
+    close(pending);
+    waitEvent();
+    expectInput(fd, 7, UMESHU_INPUT_KEY_UP, 0, 0);
     assert(!umeshu_macos_host_send_lifecycle(host, UMESHU_LIFECYCLE_REQUEST_SHUTDOWN, 42));
-    for (int client : {pending, vk, fd})
+    for (int client : {vk, fd})
         assert(receive<umeshu_lifecycle_cmd_payload>(client, UMESHU_MSG_LIFECYCLE_CMD).epoch == 42);
     umeshu_macos_host_stop_socket(host);
-    for (int client : {pending, vk, fd})
+    for (int client : {vk, fd})
         close(client);
     if (!status) assert(!umeshu_macos_host_start_socket(host, path, 640, 480, 60000));
     umeshu_macos_host_free(host);
@@ -251,6 +512,11 @@ static void socketTest(UmeshuMacHost *host, CALayer *layer, IOSurfaceRef surface
 
 int main() {
     @autoreleasepool {
+        fillTest();
+        cornerTest(UMESHU_DISPLAY_UPSCALER_OFF);
+        cornerTest(UMESHU_DISPLAY_UPSCALER_ANIME4K_FAST);
+        videoTest(false);
+        if (MTLCreateSystemDefaultDevice()) videoTest(true);
         assert(!umeshu_macos_host_new(0, 13));
         auto host = umeshu_macos_host_new(19, 13);
         CALayer *layer = [CALayer layer];
@@ -264,7 +530,10 @@ int main() {
         assert(umeshu_macos_host_set_scaling_mode(host, 1, r) && r[2] == 57 && r[3] == 39);
         assert([layer.magnificationFilter isEqual:kCAFilterNearest]);
         assert(umeshu_macos_host_set_scaling_mode(host, 2, r) && r[2] == 100 && r[3] == 51);
-        assert(!umeshu_macos_host_set_scaling_mode(host, 3, r));
+        assert(umeshu_macos_host_set_scaling_mode(host, 3, r));
+        assert(r[0] == 0 && r[1] == -9 && r[2] == 100 && r[3] == 68);
+        assert(CGRectEqualToRect(layer.frame, CGRectMake(0, -4.5, 50, 34)));
+        assert(!umeshu_macos_host_set_scaling_mode(host, 4, r));
         assert(!umeshu_macos_host_set_upscaler_mode(host, 9));
         std::vector<uint32_t> data(22 * 13, 0xff102030);
         const auto bytes = reinterpret_cast<const uint8_t *>(data.data());
@@ -299,14 +568,8 @@ int main() {
         assert(present() == 1 && pixel(layer, 0, 0) == 0xff312010);
         assert(umeshu_macos_host_set_dedup_enabled(host, 0) && present() == 1);
         assert(umeshu_macos_host_set_dedup_enabled(host, 1) && !present());
-        if (MTLCreateSystemDefaultDevice()) {
-            upscalerTest();
-        } else {
-            fprintf(stderr, "SKIP Metal upscaling: no Metal device available\n");
-            assert(umeshu_macos_host_set_upscaler_mode(host, UMESHU_DISPLAY_UPSCALER_FSR1));
-            assert(present() == 1 && pixel(layer, 0, 0) == 0xff312010);
-            assert(umeshu_macos_host_set_upscaler_mode(host, UMESHU_DISPLAY_UPSCALER_OFF));
-        }
+        upscalerTest();
+        if (!MTLCreateSystemDefaultDevice()) fprintf(stderr, "Testing software filters: no Metal device available\n");
         NSDictionary *props32 = @{
             (__bridge id)kIOSurfaceWidth : @32,
             (__bridge id)kIOSurfaceHeight : @32,

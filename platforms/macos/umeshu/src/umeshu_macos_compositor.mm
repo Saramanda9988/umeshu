@@ -1,4 +1,5 @@
 #include "umeshu_macos.h"
+#include "umeshu_macos_cpu.hpp"
 #import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
@@ -25,7 +26,7 @@ constexpr char shaders[] = R"MSL(
 using namespace metal;
 kernel void tile_diff_8x8(texture2d<float, access::read> src [[texture(0)]],
                           texture2d<float, access::read> prev [[texture(1)]],
-                          device uchar *mask [[buffer(0)]],
+                          device atomic_uint *mask [[buffer(0)]],
                           uint2 t [[thread_position_in_grid]]) {
     uint2 size(src.get_width(), src.get_height());
     uint2 end = min(size, (t+1u)*8u);
@@ -33,7 +34,30 @@ kernel void tile_diff_8x8(texture2d<float, access::read> src [[texture(0)]],
     for (uint y=t.y*8; y<end.y && !dirty; y++)
         for (uint x=t.x*8; x<end.x; x++)
             if (any(src.read(uint2(x,y)) != prev.read(uint2(x,y)))) { dirty=true; break; }
-    mask[t.y*((size.x+7)/8)+t.x] = uchar(dirty);
+    uint bit = t.y*((size.x+7)/8)+t.x;
+    if (dirty) atomic_fetch_or_explicit(mask + bit/32, 1u << (bit%32), memory_order_relaxed);
+}
+
+// Each disjoint damage rectangle owns its destination tiles. Gather from
+// the immutable bitmap so neighbouring changes never append duplicates.
+kernel void expand_tiles(device const uint *mask [[buffer(0)]],
+                         device uint *tiles [[buffer(1)]],
+                         device atomic_uint *groups [[buffer(2)]],
+                         constant uint4 &grid [[buffer(3)]],
+                         constant uint &radius [[buffer(4)]],
+                         uint2 localPos [[thread_position_in_grid]]) {
+    uint2 t = grid.xy + localPos;
+    uint2 start = t - min(t, uint2(radius));
+    uint2 end = min(t + radius + 1u, grid.zw);
+    for (uint y = start.y; y < end.y; ++y)
+        for (uint x = start.x; x < end.x; ++x) {
+            uint bit = y * grid.z + x;
+            if (mask[bit/32] & (1u << (bit%32))) {
+                uint index = atomic_fetch_add_explicit(groups, 1u, memory_order_relaxed);
+                tiles[index] = t.y * grid.z + t.x;
+                return;
+            }
+        }
 }
 
 using Source = texture2d<float, access::read>;
@@ -278,36 +302,67 @@ kernel void anime4k_fast_upscale_2x(Source src [[texture(0)]],
     dst.write(upscale(src, grad, int2(q)), q);
 }
 
-kernel void present_copy_overlay(Source src [[texture(0)]],
+kernel void snapshot_tiles(Source src [[texture(0)]],
         texture2d<float, access::write> dst [[texture(1)]],
-        device const uchar *mask [[buffer(0)]], constant uint4 &args [[buffer(1)]],
-        uint2 localPos [[thread_position_in_grid]]) {
-    uint2 p = localPos + args.xy;
-    float4 c = src.read(p);
-    uint side = args.z;
-    if (side) {
-        uint2 edge = p % side;
-        if (mask[(p.y / side) * args.w + p.x / side] &&
-            (any(edge == 0u) || any(edge == side - 1) || p.x + 1 == src.get_width() ||
-             p.y + 1 == src.get_height()))
-            c = float4(1, 0, 0, 1);
-    }
-    dst.write(c, p);
+        device const uint *tiles [[buffer(0)]], constant uint &cols [[buffer(1)]],
+        uint2 group [[threadgroup_position_in_grid]], uint2 tid [[thread_position_in_threadgroup]]) {
+    uint2 q = tileOrigin(group, tiles, cols) * 8u + tid;
+    if (q.x < dst.get_width() && q.y < dst.get_height()) dst.write(src.read(q), q);
+}
+
+kernel void bilinear_2x(Source src [[texture(0)]],
+        texture2d<float, access::write> dst [[texture(1)]],
+        device const uint *tiles [[buffer(0)]], constant uint &cols [[buffer(1)]],
+        uint2 group [[threadgroup_position_in_grid]], uint2 tid [[thread_position_in_threadgroup]]) {
+    uint2 q = tileOrigin(group, tiles, cols) * 16u + tid;
+    if (q.x >= dst.get_width() || q.y >= dst.get_height()) return;
+    // Pixel centres lie a quarter texel from the nearest input. Round
+    // once, in byte space, including half-way cases and alpha.
+    int2 p = int2(q / 2u);
+    int2 d = int2(q % 2u) * 2 - 1;
+    float4 sum = 9.0f * readEdge(src, p) + 3.0f * (readEdge(src, p + int2(d.x, 0)) +
+                 readEdge(src, p + int2(0, d.y))) + readEdge(src, p + d);
+    dst.write(floor(round(sum * 255.0f) / 16.0f + 0.5f) / 255.0f, q);
+}
+
+kernel void present_copy(Source src [[texture(0)]],
+        texture2d<float, access::write> dst [[texture(1)]],
+        constant uint2 &origin [[buffer(0)]], uint2 localPos [[thread_position_in_grid]]) {
+    uint2 p = localPos + origin;
+    dst.write(src.read(p), p);
+}
+
+kernel void overlay_tiles(texture2d<float, access::write> dst [[texture(1)]],
+        device const uint *tiles [[buffer(0)]], constant uint &cols [[buffer(1)]],
+        uint2 group [[threadgroup_position_in_grid]], uint2 tid [[thread_position_in_threadgroup]],
+        uint2 side [[threads_per_threadgroup]]) {
+    uint2 q = tileOrigin(group, tiles, cols) * side + tid;
+    uint2 size(dst.get_width(), dst.get_height());
+    if (all(q < size) && (any(tid == 0u) || any(tid+1u == side) || any(q+1u == size)))
+        dst.write(float4(1, 0, 0, 1), q);
 }
 )MSL";
 
 using Rect = umeshu_display_rect;
 
-Rect unite(Rect a, Rect b) {
-    if (!a.width || !a.height) return b;
-    if (!b.width || !b.height) return a;
-    auto x = std::min(a.x, b.x), y = std::min(a.y, b.y);
-    return {x, y, std::max(a.x + a.width, b.x + b.width) - x,
-            std::max(a.y + a.height, b.y + b.height) - y};
-}
+struct Regions {
+    std::array<Rect, UMESHU_DISPLAY_MAX_DAMAGE_RECTS> rects{};
+    size_t count = 0;
+
+    Regions() = default;
+    Regions(UmeshuDisplayDamageTracker *tracker, bool copies) {
+        count = umeshu_display_plan_output_damage_rects(tracker, copies, rects.data(), rects.size());
+    }
+    void full(uint32_t w, uint32_t h) {
+        count = 1;
+        rects[0] = {0, 0, w, h};
+    }
+    const Rect *begin() const { return rects.data(); }
+    const Rect *end() const { return begin() + count; }
+};
 
 struct Surface {
-    Rect borders{};
+    Regions borders;
     IOSurface *image = nil;
     id<MTLTexture> texture = nil;
     IOSurfaceRef ref() const { return (__bridge IOSurfaceRef)image; }
@@ -328,11 +383,12 @@ struct Surface {
 struct Metal {
     id<MTLDevice> device = nil;
     id<MTLCommandQueue> queue = nil;
-    id<MTLComputePipelineState> diff = nil, copy = nil;
+    id<MTLComputePipelineState> diff = nil, copy = nil, expand = nil, snapshot = nil;
+    id<MTLComputePipelineState> bilinear = nil, overlay = nil;
     id<MTLTexture> prev_input_texture = nil, upload = nil;
     id<MTLTexture> retained_upscaled = nil, intermediate = nil;
     id<MTLComputePipelineState> easu = nil, rcas = nil, luma = nil, anime = nil;
-    id<MTLBuffer> mask = nil, active = nil;
+    id<MTLBuffer> mask = nil, active = nil, indirect = nil;
 
     bool init() {
         device = MTLCreateSystemDefaultDevice();
@@ -344,14 +400,18 @@ struct Metal {
             return fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
         };
         diff = pipeline(@"tile_diff_8x8");
-        copy = pipeline(@"present_copy_overlay");
+        copy = pipeline(@"present_copy");
+        expand = pipeline(@"expand_tiles");
+        snapshot = pipeline(@"snapshot_tiles");
+        bilinear = pipeline(@"bilinear_2x");
+        overlay = pipeline(@"overlay_tiles");
         easu = pipeline(@"fsr1_easu_2x");
         rcas = pipeline(@"fsr1_rcas_2x");
         luma = pipeline(@"anime4k_fast_luma");
         anime = pipeline(@"anime4k_fast_upscale_2x");
         queue = [device newCommandQueue];
         if (error) NSLog(@"Umeshu Metal: %@", error);
-        return diff && copy && easu && rcas && luma && anime && queue;
+        return diff && copy && expand && snapshot && bilinear && overlay && easu && rcas && luma && anime && queue;
     }
 
     id<MTLTexture> texture(uint32_t w, uint32_t h, MTLPixelFormat format, MTLTextureUsage usage,
@@ -372,10 +432,13 @@ struct Metal {
         constexpr auto rw = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
         if (!prev_input_texture) {
             prev_input_texture = texture(w, h, MTLPixelFormatRGBA8Unorm, rw);
-            mask = [device newBufferWithLength:count options:MTLResourceStorageModeShared];
-            active = [device newBufferWithLength:count * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+            mask = [device newBufferWithLength:((count + 31) / 32) * sizeof(uint32_t)
+                                       options:MTLResourceStorageModeShared];
+            indirect = [device newBufferWithLength:sizeof(MTLDispatchThreadgroupsIndirectArguments)
+                                           options:MTLResourceStorageModeShared];
+            active = [device newBufferWithLength:count * sizeof(uint32_t) options:MTLResourceStorageModePrivate];
         }
-        if (!prev_input_texture || !mask || !active) return false;
+        if (!prev_input_texture || !mask || !active || !indirect) return false;
         if (!retained_upscaled) {
             // At 1x the clean snapshot is already the presentation source.
             retained_upscaled = mode ? texture(ow, oh, MTLPixelFormatRGBA8Unorm, rw) : prev_input_texture;
@@ -397,6 +460,7 @@ struct Metal {
         id<MTLCommandBuffer> cmd = [queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
         if (!enc) return false;
+        memset(mask.contents, 0, mask.length);
         [enc setComputePipelineState:diff];
         [enc setTexture:input atIndex:0];
         [enc setTexture:prev_input_texture atIndex:1];
@@ -406,98 +470,90 @@ struct Metal {
         return finish(cmd);
     }
 
-    // Bit 0 marks original damage. Bit 1 marks tiles in the dispatch list
-    // so only original changes propagate and every tile is dispatched once.
-    uint32_t expandTiles(uint32_t cols, uint32_t rows, uint32_t radius) {
-        auto bits = static_cast<uint8_t *>(mask.contents);
-        auto indices = static_cast<uint32_t *>(active.contents);
-        uint32_t count = 0;
-        for (uint32_t y = 0; y < rows; ++y) {
-            for (uint32_t x = 0; x < cols; ++x) {
-                if (!(bits[y * cols + x] & 1)) continue;
-                for (auto j = y - std::min(y, radius); j <= std::min(y + radius, rows - 1); ++j) {
-                    for (auto i = x - std::min(x, radius); i <= std::min(x + radius, cols - 1); ++i) {
-                        auto index = j * cols + i;
-                        if (bits[index] & 2) continue;
-                        bits[index] |= 2;
-                        indices[count++] = index;
-                    }
-                }
-            }
-        }
-        return count;
-    }
-
-    bool copyRegion(id<MTLCommandBuffer> cmd, id<MTLTexture> src, id<MTLTexture> dst, Rect r,
-                    uint32_t side = 0, uint32_t cols = 0) {
-        if (!r.width || !r.height) return true;
+    bool expandTiles(id<MTLCommandBuffer> cmd, const Regions &damage, uint32_t cols, uint32_t rows,
+                     uint32_t side, uint32_t radius) {
+        // finish() fences the last use before either shared buffer is reset.
+        MTLDispatchThreadgroupsIndirectArguments groups{{0, 1, 1}};
+        memcpy(indirect.contents, &groups, sizeof(groups));
         id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
         if (!enc) return false;
-        uint32_t args[] = {r.x, r.y, side, cols};
-        [enc setComputePipelineState:copy];
-        [enc setTexture:src atIndex:0];
-        [enc setTexture:dst atIndex:1];
+        [enc setComputePipelineState:expand];
         [enc setBuffer:mask offset:0 atIndex:0];
-        [enc setBytes:args length:sizeof(args) atIndex:1];
-        [enc dispatchThreads:MTLSizeMake(r.width, r.height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        [enc setBuffer:active offset:0 atIndex:1];
+        [enc setBuffer:indirect offset:0 atIndex:2];
+        [enc setBytes:&radius length:sizeof(radius) atIndex:4];
+        for (auto r : damage) {
+            uint32_t grid[] = {r.x / side, r.y / side, cols, rows};
+            [enc setBytes:grid length:sizeof(grid) atIndex:3];
+            [enc dispatchThreads:MTLSizeMake((r.width + side - 1) / side, (r.height + side - 1) / side, 1)
+                   threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        }
         [enc endEncoding];
         return true;
     }
 
-    bool render(id<MTLTexture> input, Surface &slot, const umeshu_display_decision &plan,
-                uint32_t cols, uint32_t rows, uint32_t mode, bool hud, Rect r) {
+    bool render(id<MTLTexture> input, const Surface &slot, const umeshu_display_decision &plan,
+                uint32_t cols, uint32_t rows, uint32_t mode, bool hud,
+                const Regions &copies, const Regions &damage) {
         const bool full = plan.action == UMESHU_DISPLAY_ACTION_FULL_FRAME;
-        uint32_t count = 0;
-        if (full && hud) memset(mask.contents, 1, cols * rows);
-        if (!full && mode) count = expandTiles(cols, rows, plan.expand_radius_tiles);
-        id<MTLCommandBuffer> cmd = [queue commandBuffer];
-        if (input && !copyRegion(cmd, input, prev_input_texture, plan.input_damage)) return false;
-
-        // Separate serial encoders keep tracked texture writes visible to the
-        // following pass without additional CPU waits.
-        if (mode && (full || count)) {
-            auto groups = full ? MTLSizeMake(cols, rows, 1) : MTLSizeMake(count, 1, 1);
-            uint32_t sparseCols = full ? 0 : cols;
-            auto pass = [&](id<MTLComputePipelineState> pipeline, id<MTLTexture> src, id<MTLTexture> dst,
-                            uint32_t side) {
-                id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
-                if (!enc) return false;
-                [enc setComputePipelineState:pipeline];
-                [enc setTexture:src atIndex:0];
-                [enc setTexture:dst atIndex:1];
-                if (pipeline == anime) [enc setTexture:intermediate atIndex:2];
-                [enc setBuffer:active offset:0 atIndex:0];
-                [enc setBytes:&sparseCols length:sizeof(sparseCols) atIndex:1];
-                [enc dispatchThreadgroups:groups threadsPerThreadgroup:MTLSizeMake(side, side, 1)];
-                [enc endEncoding];
-                return true;
-            };
-            if (mode == UMESHU_DISPLAY_UPSCALER_FSR1) {
-                if (!pass(easu, prev_input_texture, intermediate, 16) ||
-                    !pass(rcas, intermediate, retained_upscaled, 16)) return false;
-            } else if (!pass(luma, prev_input_texture, intermediate, 8) ||
-                       !pass(anime, prev_input_texture, retained_upscaled, 16)) return false;
-        }
-
-        // The tracker accounts for clean pixel history. Restore any old HUD
-        // in this slot and include borders beyond the filter's pixel radius.
-        r = unite(r, slot.borders);
-        slot.borders = {};
         const uint32_t side = tile * plan.scale_factor;
-        if (hud) {
-            if (full) {
-                slot.borders = {0, 0, uint32_t(slot.texture.width), uint32_t(slot.texture.height)};
-            } else {
-                const auto bits = static_cast<const uint8_t *>(mask.contents);
-                for (uint32_t i = 0; i < cols * rows; ++i) {
-                    if (bits[i]) slot.borders = unite(slot.borders, {i % cols * side, i / cols * side, side, side});
-                }
-                slot.borders.width = std::min(slot.borders.width, uint32_t(slot.texture.width) - slot.borders.x);
-                slot.borders.height = std::min(slot.borders.height, uint32_t(slot.texture.height) - slot.borders.y);
+        // Dedup may be disabled on an unchanged frame. A current slot with
+        // no previous overlay can be presented without a second GPU wait.
+        if (!full && !damage.count && !copies.count && !slot.borders.count) return true;
+        id<MTLCommandBuffer> cmd = [queue commandBuffer];
+        if (!full && damage.count && !expandTiles(cmd, damage, cols, rows, side, plan.expand_radius_tiles))
+            return false;
+
+        // Serial encoders with tracked resources order the argument/list writes,
+        // snapshot, filter passes and presentation without intermediate waits.
+        auto pass = [&](id<MTLComputePipelineState> pipeline, id<MTLTexture> src,
+                        id<MTLTexture> dst, uint32_t groupSide) {
+            id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+            if (!enc) return false;
+            uint32_t sparseCols = full ? 0 : cols;
+            [enc setComputePipelineState:pipeline];
+            if (src) [enc setTexture:src atIndex:0];
+            [enc setTexture:dst atIndex:1];
+            if (pipeline == anime) [enc setTexture:intermediate atIndex:2];
+            [enc setBuffer:active offset:0 atIndex:0];
+            [enc setBytes:&sparseCols length:sizeof(sparseCols) atIndex:1];
+            auto threads = MTLSizeMake(groupSide, groupSide, 1);
+            if (full) [enc dispatchThreadgroups:MTLSizeMake(cols, rows, 1) threadsPerThreadgroup:threads];
+            else [enc dispatchThreadgroupsWithIndirectBuffer:indirect indirectBufferOffset:0
+                                    threadsPerThreadgroup:threads];
+            [enc endEncoding];
+            return true;
+        };
+        if (full || damage.count) {
+            if (input && !pass(snapshot, input, prev_input_texture, tile)) return false;
+            if (mode == UMESHU_DISPLAY_UPSCALER_BILINEAR) {
+                if (!pass(bilinear, prev_input_texture, retained_upscaled, side)) return false;
+            } else if (mode == UMESHU_DISPLAY_UPSCALER_FSR1) {
+                if (!pass(easu, prev_input_texture, intermediate, side) ||
+                    !pass(rcas, intermediate, retained_upscaled, side)) return false;
+            } else if (mode == UMESHU_DISPLAY_UPSCALER_ANIME4K_FAST) {
+                if (!pass(luma, prev_input_texture, intermediate, tile) ||
+                    !pass(anime, prev_input_texture, retained_upscaled, side)) return false;
             }
-            r = unite(r, slot.borders);
         }
-        return copyRegion(cmd, retained_upscaled, slot.texture, r, hud ? side : 0, cols) && finish(cmd);
+
+        // The retained image is clean. Only slot debt and this slot's previous
+        // overlay need restoring, even when the current damage is empty.
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        if (!enc) return false;
+        [enc setComputePipelineState:copy];
+        [enc setTexture:retained_upscaled atIndex:0];
+        [enc setTexture:slot.texture atIndex:1];
+        for (const Regions *regions : {&copies, &slot.borders}) {
+            for (auto r : *regions) {
+                uint32_t origin[] = {r.x, r.y};
+                [enc setBytes:origin length:sizeof(origin) atIndex:0];
+                [enc dispatchThreads:MTLSizeMake(r.width, r.height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+            }
+        }
+        [enc endEncoding];
+        if (hud && (full || damage.count) && !pass(overlay, nil, slot.texture, side)) return false;
+        return finish(cmd);
     }
 };
 
@@ -522,8 +578,9 @@ struct Compositor {
     __weak UmeshuMetalView *view = nil;
     std::array<Surface, slots> pool;
     Metal gpu;
+    CpuUpscaler cpu;
     std::vector<uint32_t> previous;
-    std::vector<uint8_t> cpuMask;
+    std::vector<uint32_t> cpuMask;
 
     Compositor(uint32_t w, uint32_t h) : session(umeshu_host_session_new(w, h)), viewW(w), viewH(h) {
         stats.metal_active = gpu.init();
@@ -544,6 +601,7 @@ struct Compositor {
     void resetOutputs() {
         pool = {};
         gpu.retained_upscaled = gpu.intermediate = nil;
+        cpu = {};
     }
 
     void resize(uint32_t w, uint32_t h) {
@@ -552,7 +610,7 @@ struct Compositor {
         stats.content_height = h;
         umeshu_host_session_set_content_size(session, w, h);
         umeshu_host_session_set_view_size(session, viewW, viewH, rect);
-        umeshu_display_damage_tracker_reconfigure(tracker, w, h, stats.metal_active ? mode : 0, dedup);
+        umeshu_display_damage_tracker_reconfigure(tracker, w, h, mode, dedup);
         resetOutputs();
         gpu.prev_input_texture = gpu.upload = nil;
         valid = false;
@@ -563,7 +621,12 @@ struct Compositor {
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
         layer.contentsScale = scale;
-        layer.frame = CGRectMake(rect[0] / scale, rect[1] / scale, rect[2] / scale, rect[3] / scale);
+        // The session always measures from the top. A standalone layer uses
+        // the API's top-left coordinates until attached to a parent.
+        CALayer *parent = layer.superlayer;
+        if (scaling == 3 && parent && !parent.masksToBounds) parent.masksToBounds = YES;
+        const double y = parent && !parent.geometryFlipped ? double(viewH) - rect[1] - rect[3] : rect[1];
+        layer.frame = CGRectMake(rect[0] / scale, y / scale, rect[2] / scale, rect[3] / scale);
         layer.magnificationFilter = scaling == 1 ? kCAFilterNearest : kCAFilterLinear;
         if (image) layer.contents = image;
         [CATransaction commit];
@@ -583,7 +646,7 @@ struct Compositor {
 
     bool cpuDiff(Input in, uint32_t w, uint32_t h, uint32_t cols) {
         previous.resize(size_t(w) * h);
-        cpuMask.assign(cols * ((h + 7) / 8), 0);
+        cpuMask.assign((cols * ((h + 7) / 8) + 31) / 32, 0);
         if (in.surface) {
             if (IOSurfaceLock(in.surface, kIOSurfaceLockReadOnly, nullptr)) return false;
             in.bytes = static_cast<const uint8_t *>(IOSurfaceGetBaseAddress(in.surface));
@@ -595,7 +658,10 @@ struct Compositor {
                 memcpy(&pixel, p, 4);
                 if (in.rgba) pixel = (pixel & 0xff00ff00u) | (pixel & 255u) << 16 | ((pixel >> 16) & 255u);
                 auto &last = previous[y * w + x];
-                if (!valid || pixel != last) cpuMask[(y / tile) * cols + x / tile] = 1;
+                if (valid && pixel != last) {
+                    const uint32_t bit = (y / tile) * cols + x / tile;
+                    cpuMask[bit / 32] |= 1u << (bit % 32);
+                }
                 last = pixel;
             }
         }
@@ -603,36 +669,97 @@ struct Compositor {
         return true;
     }
 
-    void cpuRows(uint8_t *base, size_t pitch, umeshu_display_rect r, uint32_t w, uint32_t h, uint32_t cols) {
-        for (unsigned y = r.y; y < r.y + r.height; ++y) {
-            auto row = reinterpret_cast<uint32_t *>(base + y * pitch);
-            memcpy(row + r.x, previous.data() + y * w + r.x, r.width * 4);
-            if (hud)
-                for (unsigned x = r.x; x < r.x + r.width; ++x) {
-                    if (cpuMask[(y / tile) * cols + x / tile] && (!(x % tile) || !(y % tile) || x % tile == 7 ||
-                                                                  y % tile == 7 || x + 1 == w || y + 1 == h))
-                        row[x] = 0xffff0000;
-                }
-        }
+    uint32_t bilinearPixel(uint32_t x, uint32_t y) const {
+        uint32_t w = stats.content_width, h = stats.content_height;
+        uint32_t i = x / 2, j = y / 2;
+        uint32_t u = x % 2 ? std::min(i + 1, w - 1) : i - (i > 0);
+        uint32_t v = y % 2 ? std::min(j + 1, h - 1) : j - (j > 0);
+        uint32_t a = previous[j * w + i], b = previous[j * w + u];
+        uint32_t c = previous[v * w + i], d = previous[v * w + u];
+        // Two independent 16-bit lanes per operation, including alpha.
+        auto blend = [&](unsigned shift) {
+            constexpr uint32_t lanes = 0x00ff00ff;
+            uint32_t sum = 9 * ((a >> shift) & lanes) + 3 * (((b >> shift) & lanes) +
+                           ((c >> shift) & lanes)) + ((d >> shift) & lanes);
+            return ((sum + 0x00080008) >> 4) & lanes;
+        };
+        return blend(0) | (blend(8) << 8);
     }
 
-    // Some process sandboxes deny access to the IOSurface service as well
-    // as the GPU. Keep offscreen callers functional with a CPU snapshot.
-    id cpuCopy(IOSurfaceRef dst, umeshu_display_rect r, uint32_t w, uint32_t h, uint32_t cols) {
+    bool touchesChange(unsigned x, unsigned y, unsigned radius) const {
+        const unsigned cols = (stats.content_width + tile - 1) / tile;
+        const unsigned rows = (stats.content_height + tile - 1) / tile;
+        for (unsigned j = y - std::min(y, radius); j < std::min(rows, y + radius + 1); ++j)
+            for (unsigned i = x - std::min(x, radius); i < std::min(cols, x + radius + 1); ++i) {
+                auto bit = j * cols + i;
+                if (cpuMask[bit / 32] & (1u << (bit % 32))) return true;
+            }
+        return false;
+    }
+
+    id cpuCopy(Surface &slot, Regions copies, const Regions &damage, uint32_t w, uint32_t h,
+               uint32_t effective, const umeshu_display_decision &plan) {
+        const bool full = plan.action == UMESHU_DISPLAY_ACTION_FULL_FRAME;
+        const uint32_t *source = previous.data();
+        if (effective == UMESHU_DISPLAY_UPSCALER_FSR1 || effective == UMESHU_DISPLAY_UPSCALER_ANIME4K_FAST) {
+            Regions updates = damage;
+            if (full) updates.full(w, h);
+            source = cpu.render(source, stats.content_width, stats.content_height,
+                                effective == UMESHU_DISPLAY_UPSCALER_FSR1, updates);
+        }
+        auto dst = slot.ref();
+        CGContextRef ctx = nullptr;
         if (dst) {
             if (IOSurfaceLock(dst, 0, nullptr)) return nil;
-            cpuRows(static_cast<uint8_t *>(IOSurfaceGetBaseAddress(dst)), IOSurfaceGetBytesPerRow(dst), r, w, h,
-                    cols);
+        } else {
+            // No IOSurface service. A fresh bitmap has no slot history.
+            auto color = CGColorSpaceCreateDeviceRGB();
+            ctx = CGBitmapContextCreate(nullptr, w, h, 8, 0, color,
+                                        uint32_t(kCGBitmapByteOrder32Little) | kCGImageAlphaPremultipliedFirst);
+            CGColorSpaceRelease(color);
+            if (!ctx) return nil;
+            copies.full(w, h);
+        }
+        auto base = static_cast<uint8_t *>(dst ? IOSurfaceGetBaseAddress(dst) : CGBitmapContextGetData(ctx));
+        size_t pitch = dst ? IOSurfaceGetBytesPerRow(dst) : CGBitmapContextGetBytesPerRow(ctx);
+        auto row = [&](unsigned y) { return reinterpret_cast<uint32_t *>(base + y * pitch); };
+        auto restore = [&](umeshu_display_rect r) {
+            for (unsigned y = r.y; y < r.y + r.height; ++y) {
+                uint32_t *out = row(y);
+                if (effective == UMESHU_DISPLAY_UPSCALER_BILINEAR) {
+                    for (unsigned x = r.x; x < r.x + r.width; ++x) out[x] = bilinearPixel(x, y);
+                } else {
+                    memcpy(out + r.x, source + y * w + r.x, r.width * 4);
+                }
+            }
+        };
+        if (dst) {
+            for (auto r : slot.borders) restore(r);
+        }
+        for (auto r : copies) restore(r);
+        if (hud) {
+            const uint32_t side = tile * plan.scale_factor;
+            Regions borders = damage;
+            if (full) borders.full(w, h);
+            // Bounded covers can include clean gaps after merging. Draw
+            // only the same expanded tiles as the indirect Metal pass.
+            for (auto r : borders) {
+                for (unsigned y = r.y; y < r.y + r.height; y += side) {
+                    for (unsigned x = r.x; x < r.x + r.width; x += side) {
+                        if (!full && !touchesChange(x / side, y / side, plan.expand_radius_tiles)) continue;
+                        auto right = std::min(w, x + side), bottom = std::min(h, y + side);
+                        for (unsigned j = y; j < bottom; ++j) {
+                            if (j == y || j + 1 == bottom) std::fill(row(j) + x, row(j) + right, 0xffff0000);
+                            else row(j)[x] = row(j)[right - 1] = 0xffff0000;
+                        }
+                    }
+                }
+            }
+        }
+        if (dst) {
             if (IOSurfaceUnlock(dst, 0, nullptr)) return nil;
             return (__bridge id)dst;
         }
-        auto color = CGColorSpaceCreateDeviceRGB();
-        auto ctx = CGBitmapContextCreate(
-            nullptr, w, h, 8, 0, color, uint32_t(kCGBitmapByteOrder32Little) | kCGImageAlphaPremultipliedFirst);
-        CGColorSpaceRelease(color);
-        if (!ctx) return nil;
-        cpuRows(static_cast<uint8_t *>(CGBitmapContextGetData(ctx)), CGBitmapContextGetBytesPerRow(ctx),
-                {0, 0, w, h}, w, h, cols);
         auto image = CGBitmapContextCreateImage(ctx);
         CGContextRelease(ctx);
         return (__bridge_transfer id)image;
@@ -643,7 +770,6 @@ struct Compositor {
         resetOutputs();
         stats.metal_active = 0;
         gpu = {};
-        umeshu_display_damage_tracker_set_upscaler(tracker, UMESHU_DISPLAY_UPSCALER_OFF);
         // Keep the current layer contents if a paused refresh fails. The next
         // complete producer frame can seed the CPU snapshot.
         return retained ? -EIO : present(in, w, h);
@@ -671,31 +797,23 @@ struct Compositor {
                 input = importMetal(in, w, h);
                 if (!input || (valid && !gpu.compare(input, cols, rows))) return fallback(in, w, h, false);
             }
-            if (!valid || retained) memset(gpu.mask.contents, 1, cols * rows);
-        } else if (!cpuDiff(in, w, h, cols)) {
+        } else if (!retained && !cpuDiff(in, w, h, cols)) {
             invalidate();
             return -EIO;
         }
 
-        // Producers can rotate through slots with different histories. Compare
-        // the complete frame even if the producer supplied a smaller hint.
-        auto mask = stats.metal_active ? static_cast<const uint8_t *>(gpu.mask.contents) : cpuMask.data();
-        uint32_t dirty = 0, x0 = cols, y0 = rows, x1 = 0, y1 = 0;
-        for (unsigned y = 0; y < rows; ++y)
-            for (unsigned x = 0; x < cols; ++x) {
-                if (!mask[y * cols + x]) continue;
-                ++dirty;
-                x0 = std::min(x0, x);
-                y0 = std::min(y0, y);
-                x1 = std::max(x1, x);
-                y1 = std::max(y1, y);
-            }
+        // First frames and paused redraws have no measured coverage. Do not
+        // count either towards the HD video detector's high-coverage streak.
+        auto words = stats.metal_active ? static_cast<const uint32_t *>(gpu.mask.contents) : cpuMask.data();
         umeshu_display_decision plan{};
-        if (!umeshu_display_damage_tracker_plan_frame(tracker, dirty, x0, y0, x1, y1, &plan)) {
+        const bool planned = (!valid || retained)
+            ? umeshu_display_damage_tracker_plan_full(tracker, &plan)
+            : umeshu_display_damage_tracker_plan_bitmap(tracker, words, (cols * rows + 31) / 32, &plan);
+        if (!planned) {
             invalidate();
             return -EINVAL;
         }
-        stats.last_dirty_tiles = dirty;
+        stats.last_dirty_tiles = plan.dirty_tiles;
         stats.last_total_tiles = plan.total_tiles;
         if (plan.action == UMESHU_DISPLAY_ACTION_SKIP) {
             ++stats.deduplicated_frames;
@@ -703,25 +821,28 @@ struct Compositor {
         }
 
         auto &slot = pool[plan.output_slot];
-        auto r = plan.output_copy_rect;
+        // Planning itself can change the effective filter and invalidate every slot.
+        const uint32_t effective = umeshu_display_effective_upscaler(tracker);
+        const bool full = plan.action == UMESHU_DISPLAY_ACTION_FULL_FRAME;
+        Regions damage(tracker, false), copies(tracker, true);
         if (!bitmap && IOSurfaceIsInUse(slot.ref())) {
             if (!slot.allocate(ow, oh)) {
                 if (stats.metal_active) return fallback(in, w, h, retained);
                 invalidate();
                 return -ENOMEM;
             }
-            r = {0, 0, ow, oh};
+            copies.full(ow, oh);
         }
         if (stats.metal_active) {
             if (!slot.texture)
                 slot.texture = gpu.texture(ow, oh, MTLPixelFormatBGRA8Unorm, MTLTextureUsageShaderWrite,
                                            slot.ref());
-            if (!slot.texture || !gpu.render(input, slot, plan, cols, rows, mode, hud, r))
+            if (!slot.texture || !gpu.render(input, slot, plan, cols, rows, effective, hud, copies, damage))
                 return fallback(in, w, h, retained);
-        } else if (hud) {
-            r = {0, 0, w, h};
         }
-        id image = stats.metal_active ? slot.image : cpuCopy(slot.ref(), r, w, h, cols);
+        id image = stats.metal_active ? slot.image : cpuCopy(slot, copies, damage, ow, oh, effective, plan);
+        slot.borders = hud ? damage : Regions{};
+        if (hud && full) slot.borders.full(ow, oh);
         if (!image) {
             invalidate();
             return -EIO;
@@ -734,6 +855,20 @@ struct Compositor {
         return 1;
     }
 };
+
+#ifdef UMESHU_MACOS_TEST
+// Inspect the same plan and completed indirect buffer that produced the surface.
+size_t testDamage(UmeshuMacHost *host, bool copies, umeshu_display_rect *out, uint32_t *groups) {
+    auto &c = *host->display;
+    std::lock_guard lock(c.mutex);
+    if (groups && c.stats.metal_active) memcpy(groups, c.gpu.indirect.contents, sizeof(*groups));
+    return umeshu_display_plan_output_damage_rects(c.tracker, copies, out, UMESHU_DISPLAY_MAX_DAMAGE_RECTS);
+}
+
+void testForceCpu(UmeshuMacHost *host) {
+    host->display->stats.metal_active = 0;
+}
+#endif
 
 UmeshuMacHost *umeshu_macos_host_new(uint32_t w, uint32_t h) {
     if (!validSize(w, h)) return nullptr;
@@ -779,6 +914,7 @@ int32_t umeshu_macos_host_set_view_size(UmeshuMacHost *host, uint32_t w, uint32_
     auto &c = *host->display;
     std::lock_guard lock(c.mutex);
     if (!umeshu_host_session_set_view_size(c.session, w, h, c.rect)) return 0;
+    if (c.viewW != w || c.viewH != h || c.scale != scale) c.invalidate();
     c.viewW = w;
     c.viewH = h;
     c.scale = scale;
@@ -792,6 +928,7 @@ int32_t umeshu_macos_host_set_scaling_mode(UmeshuMacHost *host, uint32_t mode, i
     auto &c = *host->display;
     std::lock_guard lock(c.mutex);
     if (umeshu_host_session_set_scaling_mode(c.session, mode, c.rect) != 1) return 0;
+    if (c.scaling != mode) c.invalidate();
     c.scaling = mode;
     if (out) memcpy(out, c.rect, sizeof(c.rect));
     c.commit();
@@ -813,18 +950,31 @@ int32_t umeshu_macos_host_set_upscaler_mode(UmeshuMacHost *host, uint32_t mode) 
     if (c.mode == mode) return 1;
     if (!umeshu_display_damage_tracker_set_upscaler(c.tracker, mode)) return 0;
     c.mode = mode;
-    if (!c.stats.metal_active) {
-        // The CPU fallback always presents the original resolution.
-        umeshu_display_damage_tracker_set_upscaler(c.tracker, UMESHU_DISPLAY_UPSCALER_OFF);
-        return 1;
-    }
     c.resetOutputs();
     if (c.valid) {
         @autoreleasepool {
-            return c.present({}, c.stats.content_width, c.stats.content_height, true) == 1;
+            try {
+                return c.present({}, c.stats.content_width, c.stats.content_height, true) == 1;
+            } catch (const std::bad_alloc &) {
+                c.invalidate();
+                return 0;
+            }
         }
     }
     return 1;
+}
+
+int32_t umeshu_macos_host_set_video_hint(UmeshuMacHost *host, int32_t active) {
+    if (!host) return 0;
+    auto &c = *host->display;
+    std::lock_guard lock(c.mutex);
+    return umeshu_display_set_video_hint(c.tracker, active);
+}
+
+uint32_t umeshu_macos_host_get_effective_upscaler(const UmeshuMacHost *host) {
+    if (!host) return UMESHU_DISPLAY_UPSCALER_OFF;
+    std::lock_guard lock(host->display->mutex);
+    return umeshu_display_effective_upscaler(host->display->tracker);
 }
 
 int32_t umeshu_macos_host_set_damage_overlay(UmeshuMacHost *host, int32_t enabled) {
@@ -1020,6 +1170,7 @@ void *umeshu_macos_host_create_view(UmeshuMacHost *host, double w, double h) {
     if (!host || ![NSThread isMainThread] || !(w > 0 && h > 0 && w <= INT_MAX && h <= INT_MAX)) return nullptr;
     UmeshuMetalView *v = [[UmeshuMetalView alloc] initWithFrame:NSMakeRect(0, 0, w, h)];
     v.wantsLayer = YES;
+    v.layer.masksToBounds = YES;
     v.layer.backgroundColor = NSColor.blackColor.CGColor;
     CALayer *content = [CALayer layer];
     [v.layer addSublayer:content];
