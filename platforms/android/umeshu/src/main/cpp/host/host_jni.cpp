@@ -2,6 +2,7 @@
 #include "umeshu_binder.hpp"
 #include "umeshu_socket.h"
 #include "host_vulkan_presenter.hpp"
+#include "surface_geometry.hpp"
 #include "umeshu_display.h"
 #include "umeshu_host.h"
 #include <dlfcn.h>
@@ -14,10 +15,12 @@
 #include <list>
 #include <utility>
 #include <cmath>
+#include <android/data_space.h>
 #include <android/hardware_buffer.h>
 #include <android/log.h>
 #include <android/sharedmem.h>
 #include <android/surface_control.h>
+#include <poll.h>
 #include <memory>
 #include <mutex>
 #include <sys/mman.h>
@@ -191,10 +194,21 @@ struct Session {
     // and frame statistics below share render_mutex so touch and blits use the same rect.
     std::mutex render_mutex;
     ANativeWindow *host_window = nullptr;
+    ASurfaceControl *root_surface = nullptr;
+    ASurfaceControl *bg_surface = nullptr;
     ASurfaceControl *vk_surface = nullptr;
+    int32_t bg_w = 0, bg_h = 0;
     AHardwareBuffer *vk_current_ahb = nullptr;
     std::unique_ptr<umeshu_host::HostVulkanPresenter> vk_presenter;
     std::shared_ptr<umeshu_host::OutputRelease> vk_current_release;
+    static constexpr size_t kGdiAhbSlots = 4;
+    struct GdiAhbSlot {
+        AHardwareBuffer *ahb = nullptr;
+        std::shared_ptr<umeshu_host::OutputRelease> release;
+    };
+    std::array<GdiAhbSlot, kGdiAhbSlots> gdi_ahbs{};
+    uint32_t gdi_ahb_w = 0, gdi_ahb_h = 0;
+    size_t gdi_ahb_cursor = 0;
     uint32_t vk_upscaler_mode = UMESHU_DISPLAY_UPSCALER_OFF;
     bool vk_damage_overlay = false;
     bool vk_dedup_enabled = true, video_hint = false;
@@ -362,23 +376,14 @@ int transmit(jlong handle, uint16_t kind, const P &payload, uint32_t delivered =
     return rc;
 }
 
+ARect to_arect(const umeshu_host::SurfaceRect &r) {
+    return ARect{r.left, r.top, r.right, r.bottom};
+}
+
+// Legacy CPU ANativeWindow_lock fallback only. Keep the buffer at 1:1 physical view
+// dimensions so the parent SurfaceView never acquires a non-1x buffer-to-view scale
+// transform that would double-scale child ASurfaceControl layers.
 void compute_buf_geometry(const Session &s, jint &target_w, jint &target_h, int32_t (&target_vp)[4]) {
-    if (s.scaling_mode == 0 && s.width > 0 && s.height > 0 && s.view_w > 0 && s.view_h > 0) {
-        double scale = std::min(double(s.view_w) / s.width, double(s.view_h) / s.height);
-        if (scale > 1.0) {
-            // Keep the buffer at 1:1 content resolution with the view's aspect ratio so
-            // SurfaceFlinger/HWC handles upscaling in hardware and host blits stay pure memcpy.
-            // Integer and Stretch modes fall through to full view dimensions so centering and
-            // stretching match s.vp_rect pixel-accurately.
-            target_w = std::clamp(jint(std::lround(double(s.view_w) / scale)), s.width, s.view_w);
-            target_h = std::clamp(jint(std::lround(double(s.view_h) / scale)), s.height, s.view_h);
-            target_vp[0] = (target_w - s.width) / 2;
-            target_vp[1] = (target_h - s.height) / 2;
-            target_vp[2] = s.width;
-            target_vp[3] = s.height;
-            return;
-        }
-    }
     target_w = s.view_w;
     target_h = s.view_h;
     memcpy(target_vp, s.vp_rect, sizeof(target_vp));
@@ -391,16 +396,7 @@ bool sync_buffer_geometry(Session &s) {
     compute_buf_geometry(s, target_w, target_h, target_vp);
     if (target_w != s.buf_w || target_h != s.buf_h) {
         if (ANativeWindow_setBuffersGeometry(s.host_window, target_w, target_h, WINDOW_FORMAT_RGBA_8888) != 0) {
-            if (s.buf_w == 0 && s.buf_h == 0) {
-                if (ANativeWindow_setBuffersGeometry(s.host_window, s.view_w, s.view_h, WINDOW_FORMAT_RGBA_8888) != 0)
-                    return false;
-                s.buf_w = s.view_w;
-                s.buf_h = s.view_h;
-                memcpy(s.buf_vp, s.vp_rect, sizeof(s.buf_vp));
-                s.needs_full_clear = true;
-                s.cleared_buffers = 4;
-            }
-            return true;
+            return false;
         }
         s.buf_w = target_w;
         s.buf_h = target_h;
@@ -425,9 +421,56 @@ void refresh_presenter_stats(Session &s) {
     s.stat_presenter_active.store(s.vk_presenter && s.vk_presenter->available(), std::memory_order_relaxed);
 }
 
+void release_gdi_ahbs(Session &s) {
+    for (auto &slot : s.gdi_ahbs) {
+        if (slot.ahb) {
+            AHardwareBuffer_release(slot.ahb);
+            slot.ahb = nullptr;
+        }
+        slot.release.reset();
+    }
+    s.gdi_ahb_w = s.gdi_ahb_h = 0;
+    s.gdi_ahb_cursor = 0;
+}
+
+bool ensure_root_surfaces(Session &s, ASurfaceTransaction *tx) {
+    if (!s.host_window || !tx) return false;
+    if (!s.root_surface) {
+        s.root_surface = ASurfaceControl_createFromWindow(s.host_window, "umeshu-root");
+        if (!s.root_surface) {
+            __android_log_print(ANDROID_LOG_ERROR, "umeshu_host",
+                "ASurfaceControl_createFromWindow failed for root surface");
+            return false;
+        }
+        ASurfaceTransaction_setVisibility(tx, s.root_surface, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
+        ASurfaceTransaction_setZOrder(tx, s.root_surface, 0);
+    }
+    if (!s.bg_surface) {
+        s.bg_surface = ASurfaceControl_create(s.root_surface, "umeshu-bg");
+        if (!s.bg_surface) {
+            __android_log_print(ANDROID_LOG_ERROR, "umeshu_host",
+                "ASurfaceControl_create failed for background surface");
+            return false;
+        }
+        ASurfaceTransaction_setZOrder(tx, s.bg_surface, 0);
+        ASurfaceTransaction_setColor(tx, s.bg_surface, 0.0f, 0.0f, 0.0f, 1.0f, ADATASPACE_SRGB);
+        ASurfaceTransaction_setBufferTransparency(tx, s.bg_surface, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
+        ASurfaceTransaction_setVisibility(tx, s.bg_surface, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
+        s.bg_w = s.bg_h = 0;
+    }
+    if (s.view_w > 0 && s.view_h > 0 && (s.bg_w != s.view_w || s.bg_h != s.view_h)) {
+        ARect full{0, 0, s.view_w, s.view_h};
+        ASurfaceTransaction_setGeometry(tx, s.bg_surface, full, full, 0);
+        s.bg_w = s.view_w;
+        s.bg_h = s.view_h;
+    }
+    return true;
+}
+
 void release_vk_surface(Session &s) {
     if (s.vk_presenter) s.vk_presenter->invalidate(true);
     s.vk_current_release.reset();
+    release_gdi_ahbs(s);
     s.vk_src_w = s.vk_src_h = 0;
     s.stat_presenter_active.store(false, std::memory_order_relaxed);
     if (s.vk_surface) {
@@ -450,6 +493,32 @@ void release_vk_surface(Session &s) {
     s.vk_geom_dirty = true;
 }
 
+void release_root_surfaces(Session &s) {
+    if (s.bg_surface || s.root_surface) {
+        if (ASurfaceTransaction *tx = ASurfaceTransaction_create()) {
+            if (s.bg_surface) {
+                ASurfaceTransaction_setVisibility(tx, s.bg_surface, ASURFACE_TRANSACTION_VISIBILITY_HIDE);
+                ASurfaceTransaction_reparent(tx, s.bg_surface, nullptr);
+            }
+            if (s.root_surface) {
+                ASurfaceTransaction_setVisibility(tx, s.root_surface, ASURFACE_TRANSACTION_VISIBILITY_HIDE);
+                ASurfaceTransaction_reparent(tx, s.root_surface, nullptr);
+            }
+            ASurfaceTransaction_apply(tx);
+            ASurfaceTransaction_delete(tx);
+        }
+    }
+    if (s.bg_surface) {
+        ASurfaceControl_release(s.bg_surface);
+        s.bg_surface = nullptr;
+    }
+    if (s.root_surface) {
+        ASurfaceControl_release(s.root_surface);
+        s.root_surface = nullptr;
+    }
+    s.bg_w = s.bg_h = 0;
+}
+
 void layout_popup(const Session &s, const HostWindow &w, ASurfaceTransaction *tx, int z) {
     if (s.width <= 0 || s.height <= 0 || s.vp_rect[2] <= 0 || s.vp_rect[3] <= 0) {
         ASurfaceTransaction_setVisibility(tx, w.layer, ASURFACE_TRANSACTION_VISIBILITY_HIDE);
@@ -462,19 +531,24 @@ void layout_popup(const Session &s, const HostWindow &w, ASurfaceTransaction *tx
                                   double(INT_MIN / 2), double(INT_MAX / 2)));
     };
     const auto x = client_offset(s, w, true), y = client_offset(s, w, false);
-    ARect dst{project(0, x), project(1, y), project(0, x + g.width), project(1, y + g.height)};
-    if (dst.right <= dst.left || dst.bottom <= dst.top) {
+    const int32_t dl = project(0, x);
+    const int32_t dt = project(1, y);
+    const int32_t dr = project(0, x + g.width);
+    const int32_t db = project(1, y + g.height);
+    const int32_t popup_vp[4] = {dl, dt, dr - dl, db - dt};
+    umeshu_host::SurfaceRect src{}, dst{};
+    if (!umeshu_host::clip_surface_geometry(w.buffer_width, w.buffer_height, popup_vp, s.view_w, s.view_h, src, dst)) {
         ASurfaceTransaction_setVisibility(tx, w.layer, ASURFACE_TRANSACTION_VISIBILITY_HIDE);
         return;
     }
     ASurfaceTransaction_setZOrder(tx, w.layer, z);
-    ASurfaceTransaction_setGeometry(tx, w.layer, {0, 0, w.buffer_width, w.buffer_height}, dst, 0);
+    ASurfaceTransaction_setGeometry(tx, w.layer, to_arect(src), to_arect(dst), 0);
     ASurfaceTransaction_setVisibility(tx, w.layer, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
 }
 
 void update_popup_layers(Session &s, ASurfaceTransaction *tx = nullptr) {
     const bool own_transaction = !tx;
-    int z = 2; // Parent GDI at 0, Vulkan child at 1.
+    int z = 2; // Solid black bg at 0, content layer at 1, popups at >= 2.
     for (auto &w : s.windows) {
         if (!w.layer || !w.buffer_width) continue;
         if (!tx && !(tx = ASurfaceTransaction_create())) return;
@@ -492,20 +566,42 @@ void detach_popups(Session &s) {
 }
 
 void update_vk_surface_geometry(Session &s) {
-    update_popup_layers(s);
-    if (s.vk_surface && s.vk_visible && s.width > 0 && s.height > 0 &&
-        s.vp_rect[2] > 0 && s.vp_rect[3] > 0) {
-        if (ASurfaceTransaction *tx = ASurfaceTransaction_create()) {
-            ARect src{0, 0, s.vk_src_w > 0 ? s.vk_src_w : s.width,
-                      s.vk_src_h > 0 ? s.vk_src_h : s.height};
-            ARect dst{s.vp_rect[0], s.vp_rect[1], s.vp_rect[0] + s.vp_rect[2], s.vp_rect[1] + s.vp_rect[3]};
-            ASurfaceTransaction_setGeometry(tx, s.vk_surface, src, dst, 0);
-            ASurfaceTransaction_apply(tx);
-            ASurfaceTransaction_delete(tx);
-            s.vk_geom_dirty = false;
-            return;
-        }
+    const bool has_vk = s.vk_surface && s.vk_visible && s.width > 0 && s.height > 0 &&
+                        s.vp_rect[2] > 0 && s.vp_rect[3] > 0;
+    const bool has_bg = s.bg_surface && s.view_w > 0 && s.view_h > 0 &&
+                        (s.bg_w != s.view_w || s.bg_h != s.view_h);
+    if (!has_vk && !has_bg) {
+        update_popup_layers(s);
+        s.vk_geom_dirty = true;
+        return;
     }
+    if (ASurfaceTransaction *tx = ASurfaceTransaction_create()) {
+        if (has_bg) {
+            ARect full{0, 0, s.view_w, s.view_h};
+            ASurfaceTransaction_setGeometry(tx, s.bg_surface, full, full, 0);
+            s.bg_w = s.view_w;
+            s.bg_h = s.view_h;
+        }
+        if (has_vk) {
+            const int32_t src_w = s.vk_src_w > 0 ? s.vk_src_w : s.width;
+            const int32_t src_h = s.vk_src_h > 0 ? s.vk_src_h : s.height;
+            umeshu_host::SurfaceRect src{}, dst{};
+            if (umeshu_host::clip_surface_geometry(src_w, src_h, s.vp_rect, s.view_w, s.view_h, src, dst)) {
+                ASurfaceTransaction_setGeometry(tx, s.vk_surface, to_arect(src), to_arect(dst), 0);
+                ASurfaceTransaction_setVisibility(tx, s.vk_surface, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
+            } else {
+                ASurfaceTransaction_setVisibility(tx, s.vk_surface, ASURFACE_TRANSACTION_VISIBILITY_HIDE);
+            }
+            s.vk_geom_dirty = false;
+        } else {
+            s.vk_geom_dirty = true;
+        }
+        update_popup_layers(s, tx);
+        ASurfaceTransaction_apply(tx);
+        ASurfaceTransaction_delete(tx);
+        return;
+    }
+    update_popup_layers(s);
     s.vk_geom_dirty = true;
 }
 
@@ -567,7 +663,7 @@ bool set_content_size(Session &s, uint32_t w, uint32_t h) {
     s.vk_geom_dirty = true;
     if (s.view_w > 0 && s.view_h > 0) {
         if (!set_view_size(s, s.view_w, s.view_h)) return false;
-        sync_buffer_geometry(s);
+        if (s.buf_w > 0 || s.buf_h > 0) sync_buffer_geometry(s);
     }
     return true;
 }
@@ -749,20 +845,6 @@ void blit(const ANativeWindow_Buffer &buf, const int32_t (&vp)[4], const Peer::S
     }
 }
 
-void clear_host_window_black(ANativeWindow *win) {
-    ANativeWindow_Buffer buf{};
-    if (ANativeWindow_lock(win, &buf, nullptr) != 0) return;
-    if (buf.bits && buf.format == WINDOW_FORMAT_RGBA_8888 && buf.stride >= buf.width &&
-        buf.width > 0 && buf.height > 0) {
-        constexpr uint32_t black = 0xff000000;
-        for (int y = 0; y < buf.height; ++y) {
-            auto *dst = static_cast<uint32_t *>(buf.bits) + size_t(y) * buf.stride;
-            std::fill(dst, dst + buf.width, black);
-        }
-    }
-    ANativeWindow_unlockAndPost(win);
-}
-
 // The callback may run after detach. It holds no Session pointer or render lock.
 struct PreviousOutput {
     ASurfaceControl *surface;
@@ -783,15 +865,25 @@ bool submit_ahb(Session &s, AHardwareBuffer *ahb, int32_t w, int32_t h, int fenc
         if (s.vk_presenter) s.vk_presenter->invalidate(true);
         return false;
     }
+    if (!ensure_root_surfaces(s, tx) || !s.vk_surface) {
+        ASurfaceTransaction_delete(tx);
+        if (fence_fd >= 0) close(fence_fd);
+        return false;
+    }
+    umeshu_host::SurfaceRect src_rect{}, dst_rect{};
+    const bool visible_geom = umeshu_host::clip_surface_geometry(
+        w, h, s.vp_rect, s.view_w, s.view_h, src_rect, dst_rect);
     AHardwareBuffer_acquire(ahb);
     const bool configure_layer = !s.vk_visible || s.vk_geom_dirty || s.vk_src_w != w || s.vk_src_h != h;
-    ARect dst{s.vp_rect[0], s.vp_rect[1], s.vp_rect[0] + s.vp_rect[2], s.vp_rect[1] + s.vp_rect[3]};
     if (configure_layer) {
-        ASurfaceTransaction_setVisibility(tx, s.vk_surface, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
         ASurfaceTransaction_setZOrder(tx, s.vk_surface, 1);
         ASurfaceTransaction_setBufferTransparency(tx, s.vk_surface, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
-        ARect src{0, 0, w, h};
-        ASurfaceTransaction_setGeometry(tx, s.vk_surface, src, dst, 0);
+        if (visible_geom) {
+            ASurfaceTransaction_setGeometry(tx, s.vk_surface, to_arect(src_rect), to_arect(dst_rect), 0);
+            ASurfaceTransaction_setVisibility(tx, s.vk_surface, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
+        } else {
+            ASurfaceTransaction_setVisibility(tx, s.vk_surface, ASURFACE_TRANSACTION_VISIBILITY_HIDE);
+        }
     }
     ASurfaceTransaction_setBuffer(tx, s.vk_surface, ahb, fence_fd); // Transfers fd ownership.
     if (!configure_layer && outcome.damage_count && outcome.damage_count <= outcome.damage.size()) {
@@ -826,8 +918,10 @@ bool submit_ahb(Session &s, AHardwareBuffer *ahb, int32_t w, int32_t h, int fenc
     s.vk_src_h = h;
     if (!s.vk_visible) {
         __android_log_print(ANDROID_LOG_INFO, "umeshu_host",
-            "presented first Vulkan AHB frame %dx%d -> dst(%d,%d,%d,%d) slot=%u",
-            w, h, dst.left, dst.top, dst.right, dst.bottom, slot_index);
+            "presented first SurfaceControl AHB frame %dx%d src(%d,%d,%d,%d) -> dst(%d,%d,%d,%d) view=%dx%d mode=%d slot=%u",
+            w, h, src_rect.left, src_rect.top, src_rect.right, src_rect.bottom,
+            dst_rect.left, dst_rect.top, dst_rect.right, dst_rect.bottom,
+            s.view_w, s.view_h, s.scaling_mode, slot_index);
     }
     s.vk_visible = true;
     s.vk_geom_dirty = false;
@@ -849,23 +943,32 @@ void refresh_retained_frame(Session &s) {
     if (!s.vk_surface || !s.vk_visible || !s.vk_presenter->has_retained_input() ||
         s.vp_rect[2] <= 0 || s.vp_rect[3] <= 0) return;
     // Off publishes a 1x snapshot. Leave it visible until the next GDI
-    // frame has actually been posted to the parent window.
+    // frame has actually been posted.
     const auto result = s.vk_presenter->reprocess_retained_frame();
     refresh_presenter_stats(s);
     if (result.action == umeshu_host::PresentAction::PresentOutputAhb)
         submit_ahb(s, result.output_ahb, result.output_w, result.output_h, result.release_fence_fd, result, 0);
 }
 
-bool prepare_vk_surface(Session &s) {
+bool prepare_content_surface(Session &s, bool init_presenter) {
+    if (!s.root_surface || !s.bg_surface) {
+        ASurfaceTransaction *tx = ASurfaceTransaction_create();
+        if (!tx) return false;
+        const bool ok = ensure_root_surfaces(s, tx);
+        if (ok) ASurfaceTransaction_apply(tx);
+        ASurfaceTransaction_delete(tx);
+        if (!ok) return false;
+    }
     if (!s.vk_surface) {
-        s.vk_surface = ASurfaceControl_createFromWindow(s.host_window, "umeshu-vk");
+        s.vk_surface = ASurfaceControl_create(s.root_surface, "umeshu-content");
         if (!s.vk_surface) {
             __android_log_print(ANDROID_LOG_ERROR, "umeshu_host",
-                "ASurfaceControl_createFromWindow failed for AHB %dx%d", s.width, s.height);
+                "ASurfaceControl_create failed for content %dx%d", s.width, s.height);
             return false;
         }
+        s.vk_geom_dirty = true;
     }
-    if (!s.vk_presenter) {
+    if (init_presenter && !s.vk_presenter) {
         s.vk_presenter.reset(new (std::nothrow) umeshu_host::HostVulkanPresenter());
         if (s.vk_presenter) sync_presenter_settings(s);
     }
@@ -873,18 +976,96 @@ bool prepare_vk_surface(Session &s) {
     return true;
 }
 
+bool prepare_vk_surface(Session &s) {
+    return prepare_content_surface(s, true);
+}
+
 void clear_vk_background(Session &s) {
-    if (!s.vk_visible || s.needs_full_clear) {
-        clear_host_window_black(s.host_window);
-        s.needs_full_clear = false;
-        s.cleared_buffers = 0;
+    // Solid black bg_surface at z=0 covers [0..view_w, 0..view_h] in hardware without
+    // locking or mutating s.host_window's ANativeWindow buffers.
+    s.needs_full_clear = false;
+    s.cleared_buffers = 0;
+}
+
+bool present_gdi_via_ahb(Session &s, const Peer::Slot &slot, const umeshu_frame_present_payload &f) {
+    if (s.vp_rect[2] <= 0 || s.vp_rect[3] <= 0) return false;
+    if (!prepare_content_surface(s, false)) return false;
+    if (s.gdi_ahb_w != f.width || s.gdi_ahb_h != f.height) {
+        release_gdi_ahbs(s);
+        s.gdi_ahb_w = f.width;
+        s.gdi_ahb_h = f.height;
     }
+    const size_t idx = s.gdi_ahb_cursor++ % Session::kGdiAhbSlots;
+    auto &gdi_slot = s.gdi_ahbs[idx];
+    if (gdi_slot.release) {
+        const int fd = gdi_slot.release->fd.exchange(-1);
+        if (fd >= 0) {
+            pollfd p{fd, POLLIN, 0};
+            int rc;
+            do { rc = poll(&p, 1, 100); } while (rc < 0 && errno == EINTR);
+            close(fd);
+        }
+        gdi_slot.release.reset();
+    }
+    if (!gdi_slot.ahb) {
+        AHardwareBuffer_Desc desc{};
+        desc.width = f.width;
+        desc.height = f.height;
+        desc.layers = 1;
+        desc.format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+        desc.usage = AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE;
+        AHardwareBuffer *ahb = nullptr;
+        if (s.vk_presenter && s.vk_presenter->available()) {
+            ahb = s.vk_presenter->allocate_popup(desc);
+        } else {
+            int rc = AHardwareBuffer_allocate(&desc, &ahb);
+            if (rc == ENOMEM || rc == -ENOMEM) rc = AHardwareBuffer_allocate(&desc, &ahb);
+            if (rc) ahb = nullptr;
+        }
+        if (!ahb) return false;
+        gdi_slot.ahb = ahb;
+    }
+    AHardwareBuffer_Desc desc{};
+    AHardwareBuffer_describe(gdi_slot.ahb, &desc);
+    void *bits = nullptr;
+    if (desc.stride < f.width ||
+        AHardwareBuffer_lock(gdi_slot.ahb, AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, nullptr, &bits) != 0) {
+        return false;
+    }
+    for (uint32_t y = 0; y < f.height; ++y) {
+        memcpy(static_cast<uint32_t *>(bits) + size_t(y) * desc.stride,
+               static_cast<const uint32_t *>(slot.mapping) + size_t(y) * slot.stride_pixels,
+               size_t(f.width) * sizeof(uint32_t));
+    }
+    if (AHardwareBuffer_unlock(gdi_slot.ahb, nullptr) != 0) return false;
+
+    umeshu_host::PresentOutcome outcome{};
+    outcome.release = std::make_shared<umeshu_host::OutputRelease>();
+    if (f.dirty_count > 0 && f.dirty_count <= UMESHU_MAX_DIRTY_RECTS) {
+        const size_t limit = std::min<size_t>(f.dirty_count, outcome.damage.size());
+        for (size_t i = 0; i < limit; ++i) {
+            const auto &d = f.dirty_rects[i];
+            outcome.damage[i] = {d.x, d.y, d.width, d.height};
+        }
+        outcome.damage_count = limit;
+    }
+    gdi_slot.release = outcome.release;
+    clear_vk_background(s);
+    return submit_ahb(s, gdi_slot.ahb, int32_t(f.width), int32_t(f.height), -1, outcome, uint32_t(idx));
 }
 
 // Each popup has its own child layer. SurfaceFlinger retains the submitted buffer
 // until replacement, so closing a modal exposes the live Vulkan or GDI canvas.
 void present_popup(Session &s, HostWindow &w, const Peer::Slot &slot, int &fence_fd) {
-    if (!w.layer) w.layer = ASurfaceControl_createFromWindow(s.host_window, "umeshu-popup");
+    if (!s.root_surface || !s.bg_surface) {
+        ASurfaceTransaction *init_tx = ASurfaceTransaction_create();
+        if (!init_tx) return;
+        const bool ok = ensure_root_surfaces(s, init_tx);
+        if (ok) ASurfaceTransaction_apply(init_tx);
+        ASurfaceTransaction_delete(init_tx);
+        if (!ok) return;
+    }
+    if (!w.layer) w.layer = ASurfaceControl_create(s.root_surface, "umeshu-popup");
     if (!w.layer) return;
     AHardwareBuffer *buffer = slot.ahb;
     std::unique_ptr<AHardwareBuffer, decltype(&AHardwareBuffer_release)> owned(nullptr, AHardwareBuffer_release);
@@ -965,12 +1146,13 @@ void present_shared_frame(Session &s, Peer &peer, const umeshu_frame_present_pay
                            result, f.slot_index)) return;
         }
     }
-    // Off or failed GPU presentation: repaint the black parent before
-    // removing the child, even if the producer only dirtied a single tile.
+    if (present_gdi_via_ahb(s, slot, f)) return;
+    // Fallback if SurfaceControl/AHB is unavailable: paint to the parent window at 1:1 view resolution.
     if (s.vk_surface) {
         s.needs_full_clear = true;
         s.cleared_buffers = 4;
     }
+    if (!sync_buffer_geometry(s)) return;
     ARect area{};
     bool partial = frame_damage(s, f, area);
     ANativeWindow_Buffer buf{};
@@ -983,6 +1165,7 @@ void present_shared_frame(Session &s, Peer &peer, const umeshu_frame_present_pay
     if (valid) blit(buf, s.buf_vp, slot, static_cast<const uint32_t *>(slot.mapping), area);
     if (ANativeWindow_unlockAndPost(s.host_window) == 0 && valid) {
         if (s.vk_surface) release_vk_surface(s);
+        if (s.root_surface || s.bg_surface) release_root_surfaces(s);
         ++s.presented_frames;
         s.stat_frames.store(s.presented_frames, std::memory_order_relaxed);
         if (s.cleared_buffers && --s.cleared_buffers == 0) s.needs_full_clear = false;
@@ -1429,6 +1612,7 @@ extern "C" JNIEXPORT void JNICALL HOST(nativeDestroyHostSession)(JNIEnv *, jobje
     std::lock_guard render(s->render_mutex);
     detach_popups(*s);
     release_vk_surface(*s);
+    release_root_surfaces(*s);
     s->vk_presenter.reset();
     if (s->host_window) ANativeWindow_release(s->host_window);
     s->host_window = nullptr;
@@ -1521,7 +1705,7 @@ extern "C" JNIEXPORT jboolean JNICALL HOST(nativeSetViewSize)(JNIEnv *env, jobje
     if (!s || !out || env->GetArrayLength(out) < 4) return false;
     std::lock_guard render(s->render_mutex);
     if (!set_view_size(*s, w, h)) return false;
-    sync_buffer_geometry(*s);
+    if (s->buf_w > 0 || s->buf_h > 0) sync_buffer_geometry(*s);
     env->SetIntArrayRegion(out, 0, 4, s->vp_rect);
     return !env->ExceptionCheck();
 }
@@ -1540,7 +1724,7 @@ extern "C" JNIEXPORT jboolean JNICALL HOST(nativeSetScalingMode)(JNIEnv *env, jo
     s->cleared_buffers = 4;
     if (rc == 1) {
         update_vk_surface_geometry(*s);
-        sync_buffer_geometry(*s);
+        if (s->buf_w > 0 || s->buf_h > 0) sync_buffer_geometry(*s);
     } else {
         memset(s->vp_rect, 0, sizeof(s->vp_rect));
         s->vk_geom_dirty = true;
@@ -1551,7 +1735,7 @@ extern "C" JNIEXPORT jboolean JNICALL HOST(nativeSetScalingMode)(JNIEnv *env, jo
     s->cleared_buffers = 4;
     if (s->view_w > 0 && s->view_h > 0 && s->width > 0 && s->height > 0) {
         if (!set_view_size(*s, s->view_w, s->view_h)) return false;
-        sync_buffer_geometry(*s);
+        if (s->buf_w > 0 || s->buf_h > 0) sync_buffer_geometry(*s);
     } else {
         memset(s->vp_rect, 0, sizeof(s->vp_rect));
         s->vk_geom_dirty = true;
@@ -1679,31 +1863,18 @@ extern "C" JNIEXPORT jint JNICALL HOST(nativeAttachHostSurface)(JNIEnv *env, job
     if (uint32_t(gen) <= s->surface_gen) return -ESTALE;
     auto *win = ANativeWindow_fromSurface(env, surface);
     if (!win) return -EINVAL;
+    s->needs_full_clear = true;
     if (!set_view_size(*s, w, h)) {
         ANativeWindow_release(win);
         return -EINVAL;
     }
-    jint target_w = 0, target_h = 0;
-    int32_t target_vp[4]{};
-    compute_buf_geometry(*s, target_w, target_h, target_vp);
-    int rc = ANativeWindow_setBuffersGeometry(win, target_w, target_h, WINDOW_FORMAT_RGBA_8888);
-    if (rc && (target_w != w || target_h != h)) {
-        target_w = w;
-        target_h = h;
-        memcpy(target_vp, s->vp_rect, sizeof(target_vp));
-        rc = ANativeWindow_setBuffersGeometry(win, target_w, target_h, WINDOW_FORMAT_RGBA_8888);
-    }
-    if (rc) {
-        ANativeWindow_release(win);
-        return rc;
-    }
     detach_popups(*s);
     release_vk_surface(*s);
+    release_root_surfaces(*s);
     if (s->host_window) ANativeWindow_release(s->host_window);
     s->host_window = win;
-    s->buf_w = target_w;
-    s->buf_h = target_h;
-    memcpy(s->buf_vp, target_vp, sizeof(s->buf_vp));
+    s->buf_w = s->buf_h = 0;
+    memset(s->buf_vp, 0, sizeof(s->buf_vp));
     s->surface_active = true;
     s->surface_gen = gen;
     s->surface_producer = producer;
@@ -1728,9 +1899,12 @@ extern "C" JNIEXPORT jint JNICALL HOST(nativeDetachHostSurface)(JNIEnv *, jobjec
     broadcast(*s, UMESHU_MSG_SURFACE_RELEASE, umeshu_surface_release_payload{1, uint32_t(gen), uint32_t(reason)});
     detach_popups(*s);
     release_vk_surface(*s);
+    release_root_surfaces(*s);
     ANativeWindow_release(s->host_window);
     s->host_window = nullptr;
     s->buf_w = s->buf_h = 0;
+    s->needs_full_clear = true;
+    s->vk_geom_dirty = true;
     s->surface_active = false;
     return 0;
 }
