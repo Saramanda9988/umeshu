@@ -1301,7 +1301,7 @@ mod tests {
                     && r.value == RegistryValue::String("android".to_string())
             }));
             assert!(
-                p.font_stamp_key.starts_with("v5|"),
+                p.font_stamp_key.starts_with("v6|"),
                 "expected bumped font_stamp_key version, got {}",
                 p.font_stamp_key
             );

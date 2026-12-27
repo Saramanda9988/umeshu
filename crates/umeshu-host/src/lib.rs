@@ -3,6 +3,7 @@
 
 pub mod disc_image;
 pub mod ffi;
+pub mod font_aliases;
 pub mod geometry;
 mod gm_dls;
 pub mod paths;

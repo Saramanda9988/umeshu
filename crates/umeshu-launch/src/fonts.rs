@@ -115,7 +115,11 @@ pub(crate) fn plan_fonts_and_drivers(
     if let Some(cjk_font) = cjk {
         let mut registered_system_fonts = HashSet::new();
         let cjk_ext = font_extension(&cjk_font.file_name);
-        let cjk_target_file = format!("umeshu_cjk.{cjk_ext}");
+        let cjk_target_file = if matches!(cjk_ext.as_str(), "ttf" | "otf" | "ttc") {
+            "umeshu_cjk.ttc".to_string()
+        } else {
+            format!("umeshu_cjk.{cjk_ext}")
+        };
         stage_files.push(StageFile {
             asset_id: format!("system_font:{}", cjk_font.path),
             target_in_prefix: format!("drive_c/windows/Fonts/{cjk_target_file}"),
@@ -590,7 +594,7 @@ pub(crate) fn stamp_key(stages: &[StageFile], registry: &[RegistryEntry]) -> Str
         stage.asset_id.hash(&mut hash);
         stage.target_in_prefix.hash(&mut hash);
     }
-    format!("v5|{:016x}", hash.finish())
+    format!("v6|{:016x}", hash.finish())
 }
 
 #[cfg(test)]
@@ -721,7 +725,7 @@ mod tests {
         assert_eq!(
             font_entries,
             vec![
-                ("DroidSansFallback (TrueType)", "umeshu_cjk.ttf"),
+                ("DroidSansFallback (TrueType)", "umeshu_cjk.ttc"),
                 ("Roboto-Regular (TrueType)", "umeshu_latin.ttf"),
             ]
         );

@@ -393,21 +393,33 @@ pub fn stage_file_to_prefix(
     }
     let target = resolve_target_in_prefix(prefix, target_in_prefix)?;
 
+    // Synthesize Windows/Unity OS fallback family aliases (Arial, Microsoft YaHei,
+    // MS Gothic, etc.) into a shared cached TTC when staging `umeshu_cjk.ttc`,
+    // falling back cleanly to the raw source file if unrecognized.
+    let compat_source = if crate::font_aliases::is_compat_cjk_font_target(target_in_prefix) {
+        crate::font_aliases::ensure_compat_cjk_ttc(prefix, source)
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    let effective_source = compat_source.as_deref().unwrap_or(source);
+
     match mode {
         StageMode::SymlinkOrCopy => {
-            if fs::read_link(&target).ok().as_deref() == Some(source) {
+            if fs::read_link(&target).ok().as_deref() == Some(effective_source) {
                 return Ok(());
             }
-            if !force_copy && identical_files(source, &target)? {
+            if !force_copy && identical_files(effective_source, &target)? {
                 return Ok(());
             }
-            symlink_or_copy(source, &target)
+            symlink_or_copy(effective_source, &target)
         }
         StageMode::Copy => {
-            if !force_copy && identical_files(source, &target)? {
+            if !force_copy && identical_files(effective_source, &target)? {
                 return Ok(());
             }
-            copy_atomic(source, &target)
+            copy_atomic(effective_source, &target)
         }
     }
 }

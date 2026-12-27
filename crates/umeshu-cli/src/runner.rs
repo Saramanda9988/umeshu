@@ -3,7 +3,7 @@ pub use crate::paths::{resolve_inside_dir, resolve_target_in_prefix};
 pub use crate::store::{PrefixInfo, PrefixStore, discover_save_dirs};
 use crate::{
     Result,
-    paths::{location, reject_link, stage_atomic, write_atomic},
+    paths::{location, reject_link, write_atomic},
     probe::Runtime,
     registry,
     store::{PrefixLock, lock_prefix},
@@ -457,8 +457,13 @@ fn stage(plan: &LaunchPlan, report: &DryRunReport, fex: bool) -> Result<()> {
             continue;
         }
         if let Some(source) = &action.source {
-            let target = resolve_target_in_prefix(&report.prefix_dir, &entry.target_in_prefix)?;
-            let result = stage_atomic(source, &target, entry.mode == StageMode::SymlinkOrCopy);
+            let result = prefix_ops::stage_file_to_prefix(
+                &report.prefix_dir,
+                source,
+                &entry.target_in_prefix,
+                entry.mode,
+                false,
+            );
             if !entry.optional {
                 result?;
             }
