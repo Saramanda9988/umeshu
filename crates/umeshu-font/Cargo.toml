@@ -1,0 +1,17 @@
+[package]
+name = "umeshu-font"
+description = "Unified OpenType/TTC font parsing, Windows/VN alias catalog, TTC alias synthesis, and Wine font planning"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+serde.workspace = true
+umeshu-profile = { path = "../umeshu-profile" }
+
+[lints]
+workspace = true

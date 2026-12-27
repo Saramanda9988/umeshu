@@ -396,8 +396,8 @@ pub fn stage_file_to_prefix(
     // Synthesize Windows/Unity OS fallback family aliases (Arial, Microsoft YaHei,
     // MS Gothic, etc.) into a shared cached TTC when staging `umeshu_cjk.ttc`,
     // falling back cleanly to the raw source file if unrecognized.
-    let compat_source = if crate::font_aliases::is_compat_cjk_font_target(target_in_prefix) {
-        crate::font_aliases::ensure_compat_cjk_ttc(prefix, source)
+    let compat_source = if umeshu_font::is_compat_cjk_font_target(target_in_prefix) {
+        umeshu_font::ensure_compat_cjk_ttc(prefix, source)
             .ok()
             .flatten()
     } else {

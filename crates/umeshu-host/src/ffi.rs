@@ -1424,6 +1424,43 @@ pub unsafe extern "C" fn umeshu_host_prefix_update_live_fps_json(
     }
 }
 
+/// 解析 OpenType/TrueType/TTC 字体文件中的全部唯一族名列表并序列化为 UTF-8 JSON 数组。
+///
+/// 返回值：
+/// - `0`：成功，向 `out_json` 写出 JSON 字符串数组（例如 `["Noto Sans CJK JP","Noto Sans CJK SC"]`），
+///   由 [`umeshu_host_free_string`] 释放；
+/// - `-1`：参数为空、空路径或非法 UTF-8；
+/// - `-3`：文件读取失败或序列化失败。
+///
+/// # Safety
+/// 非空 `font_path` 须指向以 NUL 结尾的可读字符串；`out_json` 须指向独立、对齐且可写的指针空间。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_host_font_families_json(
+    font_path: *const c_char,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    if out_json.is_null() {
+        return -1;
+    }
+    // SAFETY: 输出可写，初始值可以未初始化。
+    unsafe { out_json.write(std::ptr::null_mut()) };
+    // SAFETY: 调用方保证非空输入字符串有效且以 NUL 结尾。
+    let Some(path) = (unsafe { read_non_empty_utf8_cstr(font_path) }) else {
+        return -1;
+    };
+    let Ok(families) = umeshu_font::read_font_families(Path::new(path)) else {
+        return -3;
+    };
+    match serde_json::to_string(&families) {
+        Ok(json) => {
+            // SAFETY: 输出指针有效，调用方取得字符串所有权。
+            unsafe { out_json.write(into_c_string(&json).into_raw()) };
+            0
+        }
+        Err(_) => -3,
+    }
+}
+
 /// 释放上述 FFI 函数分配的堆字符串，允许传入空指针。
 ///
 /// # Safety
@@ -1987,6 +2024,71 @@ mod tests {
                 -1
             );
         }
+    }
+
+    #[test]
+    fn c_font_families_json_reads_valid_font_and_rejects_invalid_args() {
+        let dir = std::env::temp_dir().join(format!(
+            "umeshu-host-ffi-font-families-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ttf = dir.join("sample.ttf");
+        let name = umeshu_font::sfnt::build_name_table("Umeshu Sample Font");
+        let head = vec![0x55u8; 54];
+        let head_off = umeshu_font::sfnt::align4(12 + 2 * 16);
+        let name_off = umeshu_font::sfnt::align4(head_off + head.len());
+        let records = [
+            umeshu_font::TableRecord {
+                tag: *b"head",
+                checksum: umeshu_font::sfnt::opentype_checksum(&head),
+                offset: head_off as u32,
+                length: head.len() as u32,
+            },
+            umeshu_font::TableRecord {
+                tag: umeshu_font::sfnt::NAME_TAG,
+                checksum: umeshu_font::sfnt::opentype_checksum(&name),
+                offset: name_off as u32,
+                length: name.len() as u32,
+            },
+        ];
+        let mut bytes = Vec::new();
+        umeshu_font::sfnt::write_sfnt_directory(
+            &mut bytes,
+            umeshu_font::sfnt::SFNT_TRUETYPE,
+            &records,
+        )
+        .unwrap();
+        bytes.resize(head_off, 0);
+        bytes.extend_from_slice(&head);
+        bytes.resize(name_off, 0);
+        bytes.extend_from_slice(&name);
+        std::fs::write(&ttf, &bytes).unwrap();
+
+        let path_c = CString::new(ttf.to_str().unwrap()).unwrap();
+        let missing_c = CString::new(dir.join("missing.ttf").to_str().unwrap()).unwrap();
+        // SAFETY: 传入有效 C 字符串与可写输出指针，返回字符串交还 umeshu_host_free_string。
+        unsafe {
+            assert_eq!(
+                umeshu_host_font_families_json(path_c.as_ptr(), ptr::null_mut()),
+                -1
+            );
+            let mut out = ptr::dangling_mut();
+            assert_eq!(umeshu_host_font_families_json(ptr::null(), &mut out), -1);
+            assert!(out.is_null());
+            assert_eq!(
+                umeshu_host_font_families_json(missing_c.as_ptr(), &mut out),
+                -3
+            );
+            assert!(out.is_null());
+            assert_eq!(
+                umeshu_host_font_families_json(path_c.as_ptr(), &mut out),
+                0
+            );
+            let parsed: Vec<String> = serde_json::from_str(&take_c_string(out)).unwrap();
+            assert_eq!(parsed, vec!["Umeshu Sample Font".to_string()]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

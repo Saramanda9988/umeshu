@@ -165,6 +165,10 @@ int32_t umeshu_host_prefix_stage_file(const char *prefix, const char *source_pat
  * -4 表示当前方案不支持实时帧率控制）并向非空 out_error 写出错误信息。 */
 int32_t umeshu_host_prefix_update_live_fps_json(const char *prefix, const char *plan_json,
                                                 int32_t fps, char **out_error);
+/* 解析 OpenType/TrueType/TTC 字体文件中的全部唯一族名列表并输出 UTF-8 JSON 数组，
+ * 由 umeshu_host_free_string 释放。
+ * 成功返回 0；参数无效返回 -1；读取或序列化失败返回 -3。 */
+int32_t umeshu_host_font_families_json(const char *font_path, char **out_json);
 /* 原样交还上述函数返回的堆分配字符串，每个字符串仅释放一次。允许传入 NULL。 */
 void umeshu_host_free_string(char *ptr);
 /* 返回 PE 架构位数 32 或 64。空指针、无效或未知的头部返回 0。 */

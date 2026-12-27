@@ -10,7 +10,6 @@ import android.view.WindowManager
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.io.RandomAccessFile
 import java.nio.file.Files
 
 internal class StagedRuntime(
@@ -331,57 +330,10 @@ object DeviceProbe {
         return result
     }
 
-    // Read Unicode family names of all faces in an OpenType font or TTC collection.
+    // Delegate OpenType/TTC family-name parsing to the shared Rust `umeshu-font` crate.
     private fun fontFamilies(file: File): List<String> = runCatching {
-        val result = linkedSetOf<String>()
-        RandomAccessFile(file, "r").use { font ->
-            val faces = if (font.readInt() == 0x74746366) { // ttcf
-                font.seek(8)
-                val count = font.readInt().coerceIn(0, 64)
-                List(count) { font.readInt().toLong() and 0xffffffffL }
-            } else {
-                listOf(0L)
-            }
-            for (face in faces) {
-                font.seek(face + 4)
-                val tables = font.readUnsignedShort()
-                for (i in 0 until tables) {
-                    font.seek(face + 12 + 16L * i)
-                    if (font.readInt() != 0x6e616d65) continue // name
-                    font.readInt()
-                    val table = font.readInt().toLong() and 0xffffffffL
-                    font.seek(table + 2)
-                    val count = font.readUnsignedShort()
-                    val strings = table + font.readUnsignedShort()
-                    var fallback: String? = null
-                    var english: String? = null
-                    for (j in 0 until count) {
-                        font.seek(table + 6 + 12L * j)
-                        val platform = font.readUnsignedShort()
-                        font.skipBytes(2) // encodingID
-                        val lang = font.readUnsignedShort()
-                        val name = font.readUnsignedShort()
-                        val length = font.readUnsignedShort()
-                        val offset = font.readUnsignedShort()
-                        if (name == 1 && platform in listOf(0, 3) && length in 2..512) {
-                            font.seek(strings + offset)
-                            val bytes = ByteArray(length).also(font::readFully)
-                            val value = String(bytes, Charsets.UTF_16BE)
-                                .takeIf { it.isNotBlank() && it.none(Char::isISOControl) }
-                            if (value != null) {
-                                if (platform == 3 && lang == 0x0409) {
-                                    english = value
-                                    break
-                                }
-                                if (fallback == null) fallback = value
-                            }
-                        }
-                    }
-                    (english ?: fallback)?.let(result::add)
-                    break
-                }
-            }
-        }
-        result.toList()
+        val raw = UmeshuHostBridge.nativeFontFamiliesJson(file.path) ?: return@runCatching emptyList()
+        val arr = JSONArray(raw)
+        List(arr.length()) { idx -> arr.optString(idx) }.filter { it.isNotBlank() }
     }.getOrDefault(emptyList())
 }

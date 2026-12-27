@@ -53,6 +53,7 @@ object UmeshuHostBridge {
     external fun nativePrefixPreparePlannedFiles(prefix: String, planJson: String): String?
     external fun nativePrefixStageFile(prefix: String, sourcePath: String, targetInPrefix: String, mode: Int, forceCopy: Boolean): String?
     external fun nativePrefixUpdateLiveFps(prefix: String, planJson: String, fps: Int): String?
+    external fun nativeFontFamiliesJson(fontPath: String): String?
     external fun nativeSettingsSchema(): String?
     external fun nativeParsePeArch(header: ByteArray): Int
     external fun nativeGetPageSize(): Long

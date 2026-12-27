@@ -12,6 +12,7 @@ crate-type = ["rlib"]
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+umeshu-font = { path = "../umeshu-font" }
 umeshu-profile = { path = "../umeshu-profile" }
 
 [lints]

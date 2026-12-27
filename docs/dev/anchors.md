@@ -8,7 +8,8 @@
 | --- | --- | --- |
 | Workspace 依赖、lints 与 release profile | `Cargo.toml` | [workflow.md](workflow.md) |
 | 游戏目录扫描、PE/引擎/编码/光盘镜像识别、配置迁移 | `crates/umeshu-profile/src/`（`detect.rs`、`types.rs`、`migrate.rs`） | [core-and-host.md](core-and-host.md) |
-| 跨平台启动规划、图形通路、字体/区域、覆盖合并、校验与 Schema | `crates/umeshu-launch/src/`（`lib.rs`、`graphics/`、`fonts.rs`、`locale.rs`、`overrides.rs`、`validate.rs`、`schema.rs`） | [core-and-host.md](core-and-host.md) |
+| 统一字体解析（SFNT/TTC）、Windows/VN/Unity 别名目录、轻量 TTC 虚拟别名合成与字体注册表规划 | `crates/umeshu-font/src/`（`sfnt.rs`、`catalog.rs`、`ttc.rs`、`plan.rs`） | [core-and-host.md](core-and-host.md) |
+| 跨平台启动规划、图形通路、字体/区域/驱动适配、覆盖合并、校验与 Schema | `crates/umeshu-launch/src/`（`lib.rs`、`graphics/`、`fonts.rs`、`locale.rs`、`overrides.rs`、`validate.rs`、`schema.rs`） | [core-and-host.md](core-and-host.md) |
 | 宿主会话、视口/触控几何、`PrefixStore`、离线注册表、模板/暂存与共享模块链接 | `crates/umeshu-host/src/`（`session.rs`、`geometry.rs`、`prefix_store.rs`、`wine_registry.rs`、`prefix_ops.rs`、`prefix_links.rs`、`transport.rs`、`paths.rs`） | [core-and-host.md](core-and-host.md) |
 | 宿主 C ABI 头文件 | `crates/umeshu-host/include/umeshu_host.h` | [core-and-host.md](core-and-host.md) |
 | macOS 桌面后端 CLI 与 NDJSON 常驻服务（`umeshu-backend`） | `crates/umeshu-cli/src/`（`main.rs`、`rpc.rs`、`runner.rs`、`probe.rs`、`store.rs`、`overrides.rs`、`registry.rs`） | [core-and-host.md](core-and-host.md) |

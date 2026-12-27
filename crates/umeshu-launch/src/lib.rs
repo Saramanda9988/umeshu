@@ -122,19 +122,7 @@ pub struct VulkanCaps {
     pub external_memory_ahb: bool,
 }
 
-/// 宿主系统字体探测条目。
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct SystemFontInfo {
-    /// 字体文件在宿主上的绝对路径（例如 `/system/fonts/NotoSansCJK-Regular.ttc`）。
-    pub path: String,
-    /// 字体文件名（例如 `NotoSansCJK-Regular.ttc`）。
-    pub file_name: String,
-    /// 从字体 `name` 表提取出的族名列表。
-    pub families: Vec<String>,
-    /// 是否作为拉丁辅助字体（如 `Roboto-Regular.ttf`）。
-    pub is_latin_fallback: bool,
-}
+pub use umeshu_font::SystemFontInfo;
 
 /// 宿主运行时探测提供的只读设备能力快照。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

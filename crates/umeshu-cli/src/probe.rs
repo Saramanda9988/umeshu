@@ -239,7 +239,7 @@ fn fonts() -> Vec<SystemFontInfo> {
                 found.push(SystemFontInfo {
                     path: p.to_string_lossy().into_owned(),
                     file_name,
-                    families: font_families(&p).unwrap_or_default(),
+                    families: umeshu_font::read_font_families(&p).unwrap_or_default(),
                     is_latin_fallback: latin,
                 });
             }
@@ -252,79 +252,6 @@ fn fonts() -> Vec<SystemFontInfo> {
         )
     });
     found
-}
-
-// Read only the sfnt directory and Unicode family-name records. Font collections
-// use absolute table offsets, even when the face directory starts mid-file.
-fn font_families(path: &Path) -> std::io::Result<Vec<String>> {
-    use std::os::unix::fs::FileExt;
-    let file = fs::File::open(path)?;
-    let word = |offset| -> std::io::Result<u16> {
-        let mut bytes = [0; 2];
-        file.read_exact_at(&mut bytes, offset)?;
-        Ok(u16::from_be_bytes(bytes))
-    };
-    let dword = |offset| -> std::io::Result<u32> {
-        let mut bytes = [0; 4];
-        file.read_exact_at(&mut bytes, offset)?;
-        Ok(u32::from_be_bytes(bytes))
-    };
-    let faces = if dword(0)? == u32::from_be_bytes(*b"ttcf") {
-        (0..dword(8)?.min(64))
-            .map(|i| dword(12 + 4 * u64::from(i)))
-            .collect::<std::io::Result<Vec<_>>>()?
-    } else {
-        vec![0]
-    };
-    let mut families = Vec::new();
-    for face in faces {
-        let face = u64::from(face);
-        for i in 0..word(face + 4)?.min(512) {
-            let table_record = face + 12 + 16 * u64::from(i);
-            if dword(table_record)? != u32::from_be_bytes(*b"name") {
-                continue;
-            }
-            let table = u64::from(dword(table_record + 8)?);
-            let storage = table + u64::from(word(table + 4)?);
-            let mut family = None;
-            for j in 0..word(table + 2)?.min(4096) {
-                let record = table + 6 + 12 * u64::from(j);
-                let platform = word(record)?;
-                let length = word(record + 8)?;
-                if !matches!(platform, 0 | 3)
-                    || word(record + 6)? != 1
-                    || !(2..=512).contains(&length)
-                    || length % 2 != 0
-                {
-                    continue;
-                }
-                let mut bytes = vec![0; usize::from(length)];
-                file.read_exact_at(&mut bytes, storage + u64::from(word(record + 10)?))?;
-                let units = bytes
-                    .chunks_exact(2)
-                    .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
-                    .collect::<Vec<_>>();
-                let Ok(name) = String::from_utf16(&units) else {
-                    continue;
-                };
-                if name.trim().is_empty() || name.chars().any(char::is_control) {
-                    continue;
-                }
-                if platform == 3 && word(record + 4)? == 0x409 {
-                    family = Some(name);
-                    break;
-                }
-                family.get_or_insert(name);
-            }
-            if let Some(name) = family
-                && !families.contains(&name)
-            {
-                families.push(name);
-            }
-            break;
-        }
-    }
-    Ok(families)
 }
 
 /// Plugin identification and Wine availability, serialized by the info command.

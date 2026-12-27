@@ -15,6 +15,7 @@ workspace = true
 [dependencies]
 umeshu-protocol = { path = "../umeshu-protocol" }
 umeshu-profile = { path = "../umeshu-profile" }
+umeshu-font = { path = "../umeshu-font" }
 umeshu-launch = { path = "../umeshu-launch" }
 libc.workspace = true
 serde.workspace = true

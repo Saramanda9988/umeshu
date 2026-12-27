@@ -2248,6 +2248,25 @@ extern "C" JNIEXPORT jstring JNICALL HOST(nativePrefixUpdateLiveFps)(JNIEnv *env
 #endif
 }
 
+extern "C" JNIEXPORT jstring JNICALL HOST(nativeFontFamiliesJson)(JNIEnv *env, jobject, jstring font_path) {
+#ifdef UMESHU_HAS_RUST_HOST
+    std::string path;
+    if (!jstring_to_utf8(env, font_path, path)) {
+        if (env->ExceptionCheck()) return nullptr;
+        return nullptr;
+    }
+    char *json = nullptr;
+    int32_t rc = umeshu_host_font_families_json(path.c_str(), &json);
+    std::unique_ptr<char, decltype(&umeshu_host_free_string)> owned(json, umeshu_host_free_string);
+    if (rc != 0 || !json) return nullptr;
+    return utf8_to_jstring(env, json);
+#else
+    (void)env;
+    (void)font_path;
+    return nullptr;
+#endif
+}
+
 extern "C" JNIEXPORT jstring JNICALL HOST(nativeSettingsSchema)(JNIEnv *env, jobject) {
 #ifdef UMESHU_HAS_RUST_HOST
     char *json = nullptr;

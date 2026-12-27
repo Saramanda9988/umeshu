@@ -1,13 +1,13 @@
 # 规划、宿主与桌面后端规范
 
-> 覆盖范围：`crates/umeshu-profile`、`crates/umeshu-launch`、`crates/umeshu-host`、`crates/umeshu-cli`。
+> 覆盖范围：`crates/umeshu-profile`、`crates/umeshu-font`、`crates/umeshu-launch`、`crates/umeshu-host`、`crates/umeshu-cli`。
 > 本文件只约束模块边界与不变量，文件落点见 [anchors.md](anchors.md)。
 
 ## 分层与依赖方向
 
-- MUST 保持单向依赖：`umeshu-profile` → `umeshu-launch` → `umeshu-host` → `umeshu-cli`；不得反向引用或跨层绕过职责。
-- MUST `umeshu-profile` 与 `umeshu-launch` 保持纯数据与平台无关逻辑，可在桌面宿主（macOS / Linux）无设备直接完成全部单元测试。
-- MUST 所有游戏识别启发式、图形通路决策、引擎/补丁规则、字体与区域映射收敛在 `umeshu-profile` 与 `umeshu-launch` 中；MUST NOT 将引擎特判或图形分支散落到 Android Kotlin 壳、macOS ObjC++ 或 `umeshu-cli` 执行器中。
+- MUST 保持单向依赖：`umeshu-profile` → `umeshu-font` → `umeshu-launch` → `umeshu-host` → `umeshu-cli`；不得反向引用或跨层绕过职责。
+- MUST `umeshu-profile`、`umeshu-font` 与 `umeshu-launch` 保持纯数据与平台无关逻辑，可在桌面宿主（macOS / Linux）无设备直接完成全部单元测试。
+- MUST 所有游戏识别启发式、图形通路决策、引擎/补丁规则、字体解析/别名映射与区域映射收敛在 `umeshu-profile`、`umeshu-font` 与 `umeshu-launch` 中；MUST NOT 将引擎特判、SFNT/TTC 解析或图形分支散落到 Android Kotlin 壳、macOS ObjC++ 或 `umeshu-cli` 执行器中。
 - MUST 绝不向用户游戏目录 `gameDir` 写回任何生成配置（如 `ddraw.ini`、`dxvk.conf`）、暂存 DLL 或临时文件；所有运行时写入仅允许落在隔离的 prefix 或宿主受管目录内。
 
 ## `umeshu-profile`（游戏识别与用户设置）
@@ -15,6 +15,11 @@
 - MUST `GameFacts` 保持只读事实语义，仅表达扫描出的客观信息与建议值；不得在 `GameFacts` 中混入宿主运行时路径或平台会话状态。
 - MUST `GameFacts` 与 `GameSettings` 均携带并校验 `schema_version`；破坏性字段变更须递增版本号并在 `migrate.rs` 中提供从旧版配置的迁移路径，保持既有用户配置可加载。
 - MUST `umeshu-profile` 不直接拉起子进程、不修改文件系统、不依赖 Android/macOS 平台 API。
+
+## `umeshu-font`（字体解析、别名目录、TTC 合成与注册表规划）
+
+- MUST 全仓 OpenType/TrueType/TTC `name` 表解析、Windows/Unity/视觉小说硬编码字体别名目录、轻量虚拟别名 `.ttc` 合成与缓存、Wine 字体注册表规划仅在 `umeshu-font` 中维护唯一真源。
+- MUST `umeshu-font` 保持纯 Rust、不引入额外外部运行时依赖、不进入游戏进程；共享缓存 `.ttc` 须落在 `prefixes/` 之外（`<umeshu_root>/font-cache/`）或独立 prefix 私有子目录中，避免污染 `PrefixStore` 清点。
 
 ## `umeshu-launch`（启动规划、覆盖与 Schema）
 

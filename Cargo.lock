@@ -188,6 +188,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "umeshu-font",
  "umeshu-host",
  "umeshu-launch",
  "umeshu-profile",
@@ -205,6 +206,14 @@ name = "umeshu-dxvk"
 version = "0.1.0"
 
 [[package]]
+name = "umeshu-font"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "umeshu-profile",
+]
+
+[[package]]
 name = "umeshu-gl"
 version = "0.1.0"
 dependencies = [
@@ -218,6 +227,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "umeshu-font",
  "umeshu-launch",
  "umeshu-profile",
  "umeshu-protocol",
@@ -229,6 +239,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "umeshu-font",
  "umeshu-profile",
 ]
 
