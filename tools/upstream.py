@@ -7,7 +7,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
+from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -65,6 +67,27 @@ def files_match(directory, component):
     return True
 
 
+def download_with_retry(url, output_path, attempts=5):
+    last_error = None
+    for attempt in range(1, attempts + 1):
+        try:
+            with urlopen(url, timeout=90) as response, output_path.open("wb") as output:
+                shutil.copyfileobj(response, output)
+            return
+        except (HTTPError, URLError, OSError) as exc:
+            last_error = exc
+            if isinstance(exc, HTTPError) and 400 <= exc.code < 500 and exc.code != 429:
+                raise
+            if attempt < attempts:
+                delay = min(30, 2 ** attempt)
+                print(
+                    f"fetch {url} failed (attempt {attempt}/{attempts}: {exc}); retrying in {delay}s",
+                    file=sys.stderr,
+                )
+                time.sleep(delay)
+    raise last_error
+
+
 def fetch_files(name, component):
     destination = UPSTREAM / "src" / name
     if destination.is_symlink() or destination.exists():
@@ -76,8 +99,7 @@ def fetch_files(name, component):
             staged = Path(scratch) / name
             staged.mkdir()
             for url, _ in pinned_files(component):
-                with urlopen(url, timeout=90) as response, (staged / url.rsplit("/", 1)[1]).open("xb") as output:
-                    shutil.copyfileobj(response, output)
+                download_with_retry(url, staged / url.rsplit("/", 1)[1])
             if not files_match(staged, component):
                 raise RuntimeError(f"{name}: SHA-256 mismatch")
             try:
