@@ -867,4 +867,27 @@ mod tests {
         assert_eq!(facts_gl.arch, ExecutableArch::X64);
         assert_eq!(facts_gl.recommended_graphics, GraphicsPath::OpenGlVulkan);
     }
+
+    #[test]
+    fn bgi_d3d9_prefers_dxvk_and_excludes_installer_helpers() {
+        let dir = temp_test_dir("bgi-d3d9");
+        let pe_d3d9 = build_synthetic_pe_with_imports(false, &["KERNEL32.dll", "d3d9.dll"]);
+        let pe_wrapper = build_synthetic_pe_with_imports(false, &["KERNEL32.dll", "USER32.dll"]);
+
+        fs::write(dir.join("BGIForInstalling.exe"), &pe_d3d9).unwrap();
+        fs::write(dir.join("BHVC.exe"), &pe_wrapper).unwrap();
+        fs::write(dir.join("UnInstaller.exe"), &pe_wrapper).unwrap();
+        fs::write(dir.join("蒼の彼方のフォーリズムPerfect Edition.exe"), &pe_d3d9).unwrap();
+        fs::write(dir.join("苍蓝彼端的四重奏 完备版.exe"), &pe_wrapper).unwrap();
+        fs::write(dir.join("sysgrp.arc"), b"").unwrap();
+        fs::write(dir.join("system.arc"), b"").unwrap();
+
+        let facts = detect_facts(&dir).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(facts.engine, EngineKind::Bgi);
+        assert_eq!(facts.primary_executable, "苍蓝彼端的四重奏 完备版.exe");
+        assert_eq!(facts.executables.len(), 2);
+        assert_eq!(facts.recommended_graphics, GraphicsPath::DxvkVulkan);
+    }
 }

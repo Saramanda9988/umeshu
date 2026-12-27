@@ -20,6 +20,8 @@ const EXCLUDED_EXE_KEYWORDS: &[&str] = &[
     "uninstall",
     "setup",
     "config",
+    "installing",
+    "bhvc.exe",
     "unitycrashhandler",
     "vcredist",
     "dxsetup",
@@ -675,6 +677,8 @@ fn score_executable(entry: &ScannedEntry, file_name_lower: &str) -> i32 {
     // 优先常见中文汉化启动器命名
     if has_simplified_chinese_cue(file_name_lower) || has_traditional_chinese_cue(file_name_lower) {
         score += 30;
+    } else if has_gbk_only_hanzi_without_kana(file_name_lower) {
+        score += 25;
     }
     if file_name_lower == "siglusengine.exe"
         || file_name_lower == "bgi.exe"
@@ -767,9 +771,14 @@ pub fn detect_facts(game_dir: &Path) -> Result<GameFacts, ProfileError> {
     facts.missing_runtime_dlls.sort();
     facts.missing_runtime_dlls.dedup();
     let thin_launcher = !imports_any_graphics_api(&primary_imports);
+    let allow_d3d_upgrade = matches!(
+        facts.engine,
+        EngineKind::GenericWindows | EngineKind::Bgi | EngineKind::CatSystem2 | EngineKind::Kirikiri
+    );
     if (inspect_d2d && d2d)
-        || (facts.engine == EngineKind::GenericWindows
+        || (allow_d3d_upgrade
             && !facts.bundled_configs.has_ddraw_ini
+            && !prefers_ddraw_only(&primary_imports)
             && d3d)
     {
         facts.recommended_graphics = GraphicsPath::DxvkVulkan;
