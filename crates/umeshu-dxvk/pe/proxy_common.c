@@ -120,7 +120,10 @@ ULONG umeshu_proxy_release_base(UmeshuProxyBase* base) {
  */
 #define UMESHU_BOUNCE_INITIAL_SLOTS  64u
 #define UMESHU_BOUNCE_IDLE_MAX_SLOTS 64u
-#define UMESHU_BOUNCE_IDLE_MAX_BYTES ((size_t)(32u * 1024u * 1024u))
+/* Accommodate multi-frame 1080p BGRA video staging rings (e.g. 6 x 8 MiB = 48 MiB)
+ * plus dynamic vertex/constant buffers without LRU thrashing on every video frame.
+ * Active resources release their slots immediately on COM Release. */
+#define UMESHU_BOUNCE_IDLE_MAX_BYTES ((size_t)(96u * 1024u * 1024u))
 
 typedef struct UmeshuBounceSlot {
     umeshu_dxvk_handle_t resource;

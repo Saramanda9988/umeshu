@@ -484,6 +484,11 @@ uint32_t texture2dTotalRows(uint32_t fmt, uint32_t height) {
     return isPlanar420Format(fmt) ? (height + (height + 1u) / 2u) : height;
 }
 
+struct SharedFrameBuf {
+    uint32_t row_pitch = 0;
+    std::vector<uint8_t> data;
+};
+
 struct SharedTexState {
     uint64_t token = 0;
     uint32_t kind = UMESHU_DXVK_KIND_NONE;
@@ -495,9 +500,44 @@ struct SharedTexState {
     UmeshuID3D11Texture2D* readback_staging = nullptr;
 
     std::atomic<uint64_t> seq{0};
-    std::mutex data_mutex;
-    uint32_t row_pitch = 0;
-    std::vector<uint8_t> cpu_data;
+    std::mutex write_mutex; /* serializes producer captures and readback_staging */
+    std::mutex data_mutex;  /* tiny lock for latest_frame snapshot handoff only */
+    std::shared_ptr<SharedFrameBuf> frame_pool[2];
+    std::shared_ptr<const SharedFrameBuf> latest_frame;
+
+    uint64_t publishFrameLocked(const void* src_ptr, size_t bytes, uint32_t rp) {
+        std::shared_ptr<SharedFrameBuf> dst;
+        for (auto& slot : frame_pool) {
+            if (!slot) {
+                slot = std::make_shared<SharedFrameBuf>();
+            }
+            if (slot.use_count() == 1) {
+                dst = slot;
+                break;
+            }
+        }
+        if (!dst) {
+            dst = std::make_shared<SharedFrameBuf>();
+        }
+        dst->row_pitch = rp;
+        dst->data.resize(bytes);
+        std::memcpy(dst->data.data(), src_ptr, bytes);
+        {
+            std::lock_guard<std::mutex> dlock(data_mutex);
+            latest_frame = dst;
+        }
+        return seq.fetch_add(1, std::memory_order_release) + 1u;
+    }
+
+    uint64_t publishFrame(const void* src_ptr, size_t bytes, uint32_t rp) {
+        std::lock_guard<std::mutex> wlock(write_mutex);
+        return publishFrameLocked(src_ptr, bytes, rp);
+    }
+
+    std::shared_ptr<const SharedFrameBuf> snapshotFrame() {
+        std::lock_guard<std::mutex> dlock(data_mutex);
+        return latest_frame;
+    }
 
     ~SharedTexState() {
         if (readback_staging) {
@@ -3118,13 +3158,7 @@ private:
                 : formatBytesPerPixel(st->tex2d_desc.Format)));
         const size_t total = static_cast<size_t>(rp) * rows;
         if (total == 0) return;
-        {
-            std::lock_guard<std::mutex> lock(st->data_mutex);
-            st->row_pitch = rp;
-            st->cpu_data.resize(total);
-            std::memcpy(st->cpu_data.data(), src_ptr, total);
-        }
-        const uint64_t next_seq = st->seq.fetch_add(1, std::memory_order_release) + 1u;
+        const uint64_t next_seq = st->publishFrame(src_ptr, total, rp);
         m_diag.shared_captures.fetch_add(1, std::memory_order_relaxed);
         logDxvkSharedCapture(src_kind, next_seq, total, rp);
     }
@@ -3181,13 +3215,8 @@ private:
         if (mapped.pData) {
             const uint64_t bytes = computeSubresourceBytes(src_obj, src_sub, mapped.RowPitch, mapped.DepthPitch);
             if (bytes > 0) {
-                {
-                    std::lock_guard<std::mutex> lock(st->data_mutex);
-                    st->row_pitch = mapped.RowPitch;
-                    st->cpu_data.resize(static_cast<size_t>(bytes));
-                    std::memcpy(st->cpu_data.data(), mapped.pData, static_cast<size_t>(bytes));
-                }
-                const uint64_t next_seq = st->seq.fetch_add(1, std::memory_order_release) + 1u;
+                const uint64_t next_seq = st->publishFrame(
+                    mapped.pData, static_cast<size_t>(bytes), mapped.RowPitch);
                 m_diag.shared_captures.fetch_add(1, std::memory_order_relaxed);
                 logDxvkSharedCapture("staging", next_seq, static_cast<size_t>(bytes), mapped.RowPitch);
             }
@@ -3204,7 +3233,7 @@ private:
             st->kind != UMESHU_DXVK_KIND_D3D11_TEXTURE2D || ctx->lpVtbl->GetType(ctx) != 0) {
             return;
         }
-        std::lock_guard<std::mutex> lock(st->data_mutex);
+        std::lock_guard<std::mutex> lock(st->write_mutex);
         if (!st->readback_staging) {
             auto* dev = static_cast<UmeshuID3D11Device*>(st->owner_device);
             UMESHU_D3D11_TEXTURE2D_DESC sd = st->tex2d_desc;
@@ -3232,10 +3261,7 @@ private:
             const uint32_t rows = texture2dTotalRows(st->tex2d_desc.Format, st->tex2d_desc.Height);
             const size_t bytes = static_cast<size_t>(mapped.RowPitch) * rows;
             if (bytes > 0) {
-                st->row_pitch = mapped.RowPitch;
-                st->cpu_data.resize(bytes);
-                std::memcpy(st->cpu_data.data(), mapped.pData, bytes);
-                const uint64_t next_seq = st->seq.fetch_add(1, std::memory_order_release) + 1u;
+                const uint64_t next_seq = st->publishFrameLocked(mapped.pData, bytes, mapped.RowPitch);
                 m_diag.shared_captures.fetch_add(1, std::memory_order_relaxed);
                 logDxvkSharedCapture("gpu_readback", next_seq, bytes, mapped.RowPitch);
             }
@@ -3261,9 +3287,43 @@ private:
             return;
         }
 
+        const auto frame = mirror->source->snapshotFrame();
+        if (!frame || frame->data.empty() || frame->row_pitch == 0) {
+            return;
+        }
+
+        const auto& td = mirror->source->tex2d_desc;
+        const uint32_t rows = texture2dTotalRows(td.Format, td.Height);
+        size_t uploaded_bytes = 0;
+        uint32_t upload_pitch = frame->row_pitch;
+
+        /* Fast path for non-planar DEFAULT Texture2D mirrors: UpdateSubresource
+         * uploads through DXVK's lock-free global staging ring without allocating
+         * per-mirror staging textures or stalling the render thread on a single
+         * staging texture's GPU copy fence (e.g. under RenderEngine blur load). */
+        if (td.Usage == UMESHU_D3D11_USAGE_DEFAULT &&
+            td.SampleDesc.Count <= 1 &&
+            !isPlanar420Format(td.Format) &&
+            rows > 0 &&
+            frame->data.size() >= static_cast<size_t>(frame->row_pitch) * rows) {
+            ctx->lpVtbl->UpdateSubresource(
+                ctx,
+                static_cast<UmeshuID3D11Resource*>(mirror->mirror_resource),
+                0,
+                nullptr,
+                frame->data.data(),
+                frame->row_pitch,
+                0);
+            uploaded_bytes = static_cast<size_t>(frame->row_pitch) * rows;
+            mirror->synced_seq.store(cur_target, std::memory_order_release);
+            m_diag.mirror_syncs.fetch_add(1, std::memory_order_relaxed);
+            logDxvkMirrorUpload(cur_target, uploaded_bytes, upload_pitch);
+            return;
+        }
+
         if (!mirror->upload_staging) {
             auto* dev = static_cast<UmeshuID3D11Device*>(mirror->mirror_device);
-            UMESHU_D3D11_TEXTURE2D_DESC sd = mirror->source->tex2d_desc;
+            UMESHU_D3D11_TEXTURE2D_DESC sd = td;
             sd.Usage = UMESHU_D3D11_USAGE_STAGING;
             sd.BindFlags = 0;
             sd.CPUAccessFlags = UMESHU_D3D11_CPU_ACCESS_WRITE;
@@ -3287,36 +3347,28 @@ private:
         if (FAILED(map_hr)) {
             logDxvkError(
                 "syncMirrorIfNeeded Map(staging) failed: fmt=%u %ux%u hr=0x%08x",
-                mirror->source->tex2d_desc.Format,
-                mirror->source->tex2d_desc.Width,
-                mirror->source->tex2d_desc.Height,
-                static_cast<uint32_t>(map_hr));
+                td.Format, td.Width, td.Height, static_cast<uint32_t>(map_hr));
             return;
         }
-        size_t uploaded_bytes = 0;
-        if (mapped.pData) {
-            std::lock_guard<std::mutex> data_lock(mirror->source->data_mutex);
-            const auto& src_bytes = mirror->source->cpu_data;
-            const uint32_t src_pitch = mirror->source->row_pitch;
-            const uint32_t rows = texture2dTotalRows(
-                mirror->source->tex2d_desc.Format, mirror->source->tex2d_desc.Height);
-            if (!src_bytes.empty() && src_pitch > 0 && mapped.RowPitch > 0 && rows > 0) {
-                if (src_pitch == mapped.RowPitch) {
-                    const size_t copy_len = std::min(src_bytes.size(), static_cast<size_t>(mapped.RowPitch) * rows);
-                    std::memcpy(mapped.pData, src_bytes.data(), copy_len);
-                    uploaded_bytes = copy_len;
-                } else {
-                    const uint32_t copy_row = std::min(src_pitch, mapped.RowPitch);
-                    auto* dst_base = static_cast<uint8_t*>(mapped.pData);
-                    for (uint32_t y = 0; y < rows; y++) {
-                        const size_t src_off = static_cast<size_t>(y) * src_pitch;
-                        if (src_off + copy_row > src_bytes.size()) break;
-                        std::memcpy(dst_base + static_cast<size_t>(y) * mapped.RowPitch,
-                                    src_bytes.data() + src_off, copy_row);
-                        uploaded_bytes += copy_row;
-                    }
+        if (mapped.pData && mapped.RowPitch > 0 && rows > 0) {
+            const auto& src_bytes = frame->data;
+            const uint32_t src_pitch = frame->row_pitch;
+            if (src_pitch == mapped.RowPitch) {
+                const size_t copy_len = std::min(src_bytes.size(), static_cast<size_t>(mapped.RowPitch) * rows);
+                std::memcpy(mapped.pData, src_bytes.data(), copy_len);
+                uploaded_bytes = copy_len;
+            } else {
+                const uint32_t copy_row = std::min(src_pitch, mapped.RowPitch);
+                auto* dst_base = static_cast<uint8_t*>(mapped.pData);
+                for (uint32_t y = 0; y < rows; y++) {
+                    const size_t src_off = static_cast<size_t>(y) * src_pitch;
+                    if (src_off + copy_row > src_bytes.size()) break;
+                    std::memcpy(dst_base + static_cast<size_t>(y) * mapped.RowPitch,
+                                src_bytes.data() + src_off, copy_row);
+                    uploaded_bytes += copy_row;
                 }
             }
+            upload_pitch = mapped.RowPitch;
         }
         ctx->lpVtbl->Unmap(ctx, reinterpret_cast<UmeshuID3D11Resource*>(mirror->upload_staging), 0);
         ctx->lpVtbl->CopySubresourceRegion(
@@ -3325,7 +3377,7 @@ private:
             reinterpret_cast<UmeshuID3D11Resource*>(mirror->upload_staging), 0, nullptr);
         mirror->synced_seq.store(cur_target, std::memory_order_release);
         m_diag.mirror_syncs.fetch_add(1, std::memory_order_relaxed);
-        logDxvkMirrorUpload(cur_target, uploaded_bytes, mapped.RowPitch);
+        logDxvkMirrorUpload(cur_target, uploaded_bytes, upload_pitch);
     }
 
     void syncMirrorsForSrvs(
