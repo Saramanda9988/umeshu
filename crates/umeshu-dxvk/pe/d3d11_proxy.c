@@ -3,12 +3,23 @@
 #include <stdlib.h>
 #include <string.h>
 
+typedef struct ProxyD3d11ContextState {
+    UmeshuID3D11RenderTargetView* rtvs[8];
+    UmeshuID3D11DepthStencilView* dsv;
+    UmeshuID3D11UnorderedAccessView* uavs[8];
+    UMESHU_D3D11_VIEWPORT viewports[16];
+    UINT num_viewports;
+    RECT scissors[16];
+    UINT num_scissors;
+} ProxyD3d11ContextState;
+
 typedef struct ProxyD3d11Object {
     UmeshuProxyBase base;
     const UmeshuIDXGIDevice1Vtbl* dxgi_device_vtbl;
     const UmeshuID3D11MultithreadVtbl* multithread_vtbl;
     const UmeshuIDXGIResourceVtbl* dxgi_resource_vtbl;
     UmeshuID3D11Resource* owner_resource; /* optional refcounted resource for RTV/DSV/SRV/UAV */
+    ProxyD3d11ContextState* ctx_state;    /* optional guest-tracked OM/RS state for DeviceContext */
     UINT flags;
     UINT feature_level;
     UINT context_type;
@@ -93,7 +104,81 @@ static ProxyD3d11Object* alloc_d3d11_obj(
     obj->multithread_vtbl = &g_multithread_vtbl;
     obj->dxgi_resource_vtbl = &g_dxgi_resource_vtbl;
     obj->max_frame_latency = 3u;
+    if (kind == UMESHU_DXVK_KIND_D3D11_CONTEXT) {
+        obj->ctx_state = (ProxyD3d11ContextState*)calloc(1, sizeof(ProxyD3d11ContextState));
+        if (!obj->ctx_state) {
+            free(obj);
+            return NULL;
+        }
+    }
     return obj;
+}
+
+static void ctx_state_clear_bound(ProxyD3d11ContextState* st) {
+    if (!st) return;
+    UmeshuID3D11RenderTargetView* old_rtvs[8];
+    UmeshuID3D11DepthStencilView* old_dsv = st->dsv;
+    UmeshuID3D11UnorderedAccessView* old_uavs[8];
+    memcpy(old_rtvs, st->rtvs, sizeof(old_rtvs));
+    memcpy(old_uavs, st->uavs, sizeof(old_uavs));
+    memset(st->rtvs, 0, sizeof(st->rtvs));
+    st->dsv = NULL;
+    memset(st->uavs, 0, sizeof(st->uavs));
+    st->num_viewports = 0;
+    st->num_scissors = 0;
+    for (int i = 0; i < 8; i++) {
+        if (old_rtvs[i]) old_rtvs[i]->lpVtbl->Release(old_rtvs[i]);
+        if (old_uavs[i]) old_uavs[i]->lpVtbl->Release(old_uavs[i]);
+    }
+    if (old_dsv) old_dsv->lpVtbl->Release(old_dsv);
+}
+
+static void ctx_state_set_rtvs_and_dsv(
+    ProxyD3d11ContextState* st, UINT numViews,
+    UmeshuID3D11RenderTargetView* const* ppRTVs, UmeshuID3D11DepthStencilView* pDSV)
+{
+    if (!st) return;
+    UmeshuID3D11RenderTargetView* new_rtvs[8];
+    memset(new_rtvs, 0, sizeof(new_rtvs));
+    UINT count = numViews > 8u ? 8u : numViews;
+    for (UINT i = 0; i < count; i++) {
+        new_rtvs[i] = ppRTVs ? ppRTVs[i] : NULL;
+        if (new_rtvs[i]) new_rtvs[i]->lpVtbl->AddRef(new_rtvs[i]);
+    }
+    if (pDSV) pDSV->lpVtbl->AddRef(pDSV);
+
+    UmeshuID3D11RenderTargetView* old_rtvs[8];
+    UmeshuID3D11DepthStencilView* old_dsv = st->dsv;
+    memcpy(old_rtvs, st->rtvs, sizeof(old_rtvs));
+    memcpy(st->rtvs, new_rtvs, sizeof(st->rtvs));
+    st->dsv = pDSV;
+
+    for (int i = 0; i < 8; i++) {
+        if (old_rtvs[i]) old_rtvs[i]->lpVtbl->Release(old_rtvs[i]);
+    }
+    if (old_dsv) old_dsv->lpVtbl->Release(old_dsv);
+}
+
+static void ctx_state_set_uavs(
+    ProxyD3d11ContextState* st, UINT startSlot, UINT numUAVs, void* const* ppUAVs)
+{
+    if (!st) return;
+    UmeshuID3D11UnorderedAccessView* new_uavs[8];
+    memset(new_uavs, 0, sizeof(new_uavs));
+    if (ppUAVs && startSlot < 8u) {
+        UINT limit = numUAVs > (8u - startSlot) ? (8u - startSlot) : numUAVs;
+        for (UINT i = 0; i < limit; i++) {
+            UmeshuID3D11UnorderedAccessView* u = (UmeshuID3D11UnorderedAccessView*)ppUAVs[i];
+            new_uavs[startSlot + i] = u;
+            if (u) u->lpVtbl->AddRef(u);
+        }
+    }
+    UmeshuID3D11UnorderedAccessView* old_uavs[8];
+    memcpy(old_uavs, st->uavs, sizeof(old_uavs));
+    memcpy(st->uavs, new_uavs, sizeof(st->uavs));
+    for (int i = 0; i < 8; i++) {
+        if (old_uavs[i]) old_uavs[i]->lpVtbl->Release(old_uavs[i]);
+    }
 }
 
 static void release_raw_handle(umeshu_dxvk_handle_t h) {
@@ -115,7 +200,9 @@ static ULONG UMESHU_STDCALL common_release(void* self) {
     int32_t next = umeshu_proxy_dec_ref(&o->base.refcount);
     if (next == 0) {
         UmeshuID3D11Resource* res = o->owner_resource;
+        ProxyD3d11ContextState* st = o->ctx_state;
         o->owner_resource = NULL;
+        o->ctx_state = NULL;
         if (o->base.handle != UMESHU_DXVK_HANDLE_INVALID) {
             umeshu_bounce_release_for_resource(o->base.handle);
             release_raw_handle(o->base.handle);
@@ -123,6 +210,10 @@ static ULONG UMESHU_STDCALL common_release(void* self) {
         }
         o->base.magic = 0;
         free(o);
+        if (st) {
+            ctx_state_clear_bound(st);
+            free(st);
+        }
         if (res) res->lpVtbl->Release(res);
     }
     return next > 0 ? (ULONG)next : 0u;
@@ -743,9 +834,12 @@ static void UMESHU_STDCALL ctx_om_set_rtvs(
     UmeshuID3D11DeviceContext* s, UINT numViews,
     UmeshuID3D11RenderTargetView* const* ppRTVs, UmeshuID3D11DepthStencilView* pDSV)
 {
+    ProxyD3d11Object* ctx_obj = (ProxyD3d11Object*)s;
+    ctx_state_set_rtvs_and_dsv(ctx_obj->ctx_state, numViews, ppRTVs, pDSV);
+    ctx_state_set_uavs(ctx_obj->ctx_state, 0u, 0u, NULL);
     umeshu_d3d11_ctx_om_set_rtvs_params_t p;
     memset(&p, 0, sizeof(p));
-    p.context = ((ProxyD3d11Object*)s)->base.handle;
+    p.context = ctx_obj->base.handle;
     p.num_views = numViews > 8u ? 8u : numViews;
     for (uint32_t i = 0; i < p.num_views; i++) {
         p.rtvs[i] = ppRTVs ? umeshu_proxy_get_handle(ppRTVs[i], UMESHU_DXVK_KIND_D3D11_RTV) : UMESHU_DXVK_HANDLE_INVALID;
@@ -779,10 +873,17 @@ static void UMESHU_STDCALL ctx_rs_set_state(UmeshuID3D11DeviceContext* s, Umeshu
     umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_CTX_RS_SET_STATE, &p, (uint32_t)sizeof(p));
 }
 static void UMESHU_STDCALL ctx_rs_set_viewports(UmeshuID3D11DeviceContext* s, UINT n, const UMESHU_D3D11_VIEWPORT* vps) {
+    ProxyD3d11Object* ctx_obj = (ProxyD3d11Object*)s;
     umeshu_d3d11_ctx_rs_set_viewports_params_t p;
     memset(&p, 0, sizeof(p));
-    p.context = ((ProxyD3d11Object*)s)->base.handle;
-    p.num_viewports = n > 16u ? 16u : n;
+    p.context = ctx_obj->base.handle;
+    p.num_viewports = (vps && n) ? (n > 16u ? 16u : n) : 0u;
+    if (ctx_obj->ctx_state) {
+        ctx_obj->ctx_state->num_viewports = p.num_viewports;
+        if (p.num_viewports > 0u) {
+            memcpy(ctx_obj->ctx_state->viewports, vps, p.num_viewports * sizeof(UMESHU_D3D11_VIEWPORT));
+        }
+    }
     for (uint32_t i = 0; i < p.num_viewports && vps; i++) {
         p.viewports[i].top_left_x = vps[i].TopLeftX;
         p.viewports[i].top_left_y = vps[i].TopLeftY;
@@ -794,10 +895,17 @@ static void UMESHU_STDCALL ctx_rs_set_viewports(UmeshuID3D11DeviceContext* s, UI
     umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_CTX_RS_SET_VIEWPORTS, &p, (uint32_t)sizeof(p));
 }
 static void UMESHU_STDCALL ctx_rs_set_scissors(UmeshuID3D11DeviceContext* s, UINT n, const RECT* rects) {
+    ProxyD3d11Object* ctx_obj = (ProxyD3d11Object*)s;
     umeshu_d3d11_ctx_rs_set_scissors_params_t p;
     memset(&p, 0, sizeof(p));
-    p.context = ((ProxyD3d11Object*)s)->base.handle;
-    p.num_rects = n > 16u ? 16u : n;
+    p.context = ctx_obj->base.handle;
+    p.num_rects = (rects && n) ? (n > 16u ? 16u : n) : 0u;
+    if (ctx_obj->ctx_state) {
+        ctx_obj->ctx_state->num_scissors = p.num_rects;
+        if (p.num_rects > 0u) {
+            memcpy(ctx_obj->ctx_state->scissors, rects, p.num_rects * sizeof(RECT));
+        }
+    }
     for (uint32_t i = 0; i < p.num_rects && rects; i++) {
         p.rects[i].left = rects[i].left;
         p.rects[i].top = rects[i].top;
@@ -873,17 +981,23 @@ static void UMESHU_STDCALL ctx_clear_dsv(UmeshuID3D11DeviceContext* s, UmeshuID3
     umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_CTX_CLEAR_DSV, &p, (uint32_t)sizeof(p));
 }
 static void UMESHU_STDCALL ctx_exec_cmdlist(UmeshuID3D11DeviceContext* s, UmeshuID3D11CommandList* cl, BOOL restore) {
+    ProxyD3d11Object* ctx_obj = (ProxyD3d11Object*)s;
     umeshu_d3d11_ctx_execute_cmdlist_params_t p;
     memset(&p, 0, sizeof(p));
-    p.context = ((ProxyD3d11Object*)s)->base.handle;
+    p.context = ctx_obj->base.handle;
     p.command_list = umeshu_proxy_get_handle(cl, UMESHU_DXVK_KIND_D3D11_COMMAND_LIST);
     p.restore_context_state = restore ? 1u : 0u;
     umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_CTX_EXECUTE_CMDLIST, &p, (uint32_t)sizeof(p));
+    if (!restore) {
+        ctx_state_clear_bound(ctx_obj->ctx_state);
+    }
 }
 static void UMESHU_STDCALL ctx_clear_state(UmeshuID3D11DeviceContext* s) {
+    ProxyD3d11Object* ctx_obj = (ProxyD3d11Object*)s;
+    ctx_state_clear_bound(ctx_obj->ctx_state);
     umeshu_d3d11_ctx_set_handle_params_t p;
     memset(&p, 0, sizeof(p));
-    p.context = ((ProxyD3d11Object*)s)->base.handle;
+    p.context = ctx_obj->base.handle;
     umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_CTX_CLEAR_STATE, &p, (uint32_t)sizeof(p));
 }
 static void UMESHU_STDCALL ctx_flush(UmeshuID3D11DeviceContext* s) {
@@ -901,14 +1015,18 @@ static UINT UMESHU_STDCALL ctx_get_flags(UmeshuID3D11DeviceContext* s) {
 static HRESULT UMESHU_STDCALL ctx_finish_cmdlist(UmeshuID3D11DeviceContext* s, BOOL restore, UmeshuID3D11CommandList** ppCL) {
     if (!ppCL) return E_POINTER;
     *ppCL = NULL;
+    ProxyD3d11Object* ctx_obj = (ProxyD3d11Object*)s;
     umeshu_d3d11_ctx_finish_cmdlist_params_t p;
     memset(&p, 0, sizeof(p));
-    p.context = ((ProxyD3d11Object*)s)->base.handle;
+    p.context = ctx_obj->base.handle;
     p.restore_deferred_context_state = restore ? 1u : 0u;
     HRESULT hr = umeshu_proxy_call(UMESHU_DXVK_OP_D3D11_CTX_FINISH_CMDLIST, &p, (uint32_t)sizeof(p));
+    if (!restore) {
+        ctx_state_clear_bound(ctx_obj->ctx_state);
+    }
     if (FAILED(hr) || !p.out_command_list) return hr;
     ProxyD3d11Object* o = alloc_d3d11_obj(&g_cmdlist_vtbl, UMESHU_DXVK_KIND_D3D11_COMMAND_LIST,
-                                          p.out_command_list, (UmeshuID3D11Device*)((ProxyD3d11Object*)s)->base.owner_device);
+                                          p.out_command_list, (UmeshuID3D11Device*)ctx_obj->base.owner_device);
     if (!o) { release_raw_handle(p.out_command_list); return E_OUTOFMEMORY; }
     *ppCL = (UmeshuID3D11CommandList*)o;
     return S_OK;
@@ -1021,9 +1139,16 @@ static void UMESHU_STDCALL ctx_om_set_rtvs_uavs(
     UmeshuID3D11DepthStencilView* pDSV, UINT uavStartSlot, UINT numUAVs,
     void* const* ppUAVs, const UINT* pUAVInitialCounts)
 {
+    ProxyD3d11Object* ctx_obj = (ProxyD3d11Object*)s;
+    if (numRTVs != 0xFFFFFFFFu) {
+        ctx_state_set_rtvs_and_dsv(ctx_obj->ctx_state, numRTVs, ppRTVs, pDSV);
+    }
+    if (numUAVs != 0xFFFFFFFFu) {
+        ctx_state_set_uavs(ctx_obj->ctx_state, uavStartSlot, numUAVs, ppUAVs);
+    }
     umeshu_d3d11_ctx_om_set_rtvs_uavs_params_t p;
     memset(&p, 0, sizeof(p));
-    p.context = ((ProxyD3d11Object*)s)->base.handle;
+    p.context = ctx_obj->base.handle;
     p.num_rtvs = (numRTVs == 0xFFFFFFFFu) ? 0xFFFFFFFFu : (numRTVs > 8u ? 8u : numRTVs);
     p.uav_start_slot = uavStartSlot;
     p.num_uavs = (numUAVs == 0xFFFFFFFFu) ? 0xFFFFFFFFu : (numUAVs > 8u ? 8u : numUAVs);
@@ -1152,15 +1277,59 @@ static void UMESHU_STDCALL ctx_get_pred(UmeshuID3D11DeviceContext* s, void** pre
     (void)s; if (pred) *pred = NULL; if (val) *val = FALSE;
 }
 static void UMESHU_STDCALL ctx_get_om_rtvs(UmeshuID3D11DeviceContext* s, UINT n, void** rtvs, void** dsv) {
-    (void)s; if (rtvs && n) memset(rtvs, 0, n * sizeof(void*)); if (dsv) *dsv = NULL;
+    ProxyD3d11ContextState* st = ((ProxyD3d11Object*)s)->ctx_state;
+    if (rtvs && n) {
+        for (UINT i = 0; i < n; i++) {
+            UmeshuID3D11RenderTargetView* v = (st && i < 8u) ? st->rtvs[i] : NULL;
+            if (v) v->lpVtbl->AddRef(v);
+            rtvs[i] = v;
+        }
+    }
+    if (dsv) {
+        UmeshuID3D11DepthStencilView* d = st ? st->dsv : NULL;
+        if (d) d->lpVtbl->AddRef(d);
+        *dsv = d;
+    }
 }
 static void UMESHU_STDCALL ctx_get_om_rtvs_uavs(
     UmeshuID3D11DeviceContext* s, UINT nRtv, void** rtvs, void** dsv, UINT uavSt, UINT nUav, void** uavs)
 {
-    (void)s; (void)uavSt;
-    if (rtvs && nRtv) memset(rtvs, 0, nRtv * sizeof(void*));
-    if (dsv) *dsv = NULL;
-    if (uavs && nUav) memset(uavs, 0, nUav * sizeof(void*));
+    ctx_get_om_rtvs(s, nRtv, rtvs, dsv);
+    ProxyD3d11ContextState* st = ((ProxyD3d11Object*)s)->ctx_state;
+    if (uavs && nUav) {
+        for (UINT i = 0; i < nUav; i++) {
+            UINT slot = uavSt + i;
+            UmeshuID3D11UnorderedAccessView* u = (st && slot < 8u) ? st->uavs[slot] : NULL;
+            if (u) u->lpVtbl->AddRef(u);
+            uavs[i] = u;
+        }
+    }
+}
+static void UMESHU_STDCALL ctx_get_rs_viewports(UmeshuID3D11DeviceContext* s, UINT* pNum, UMESHU_D3D11_VIEWPORT* pVps) {
+    if (!pNum) return;
+    ProxyD3d11ContextState* st = ((ProxyD3d11Object*)s)->ctx_state;
+    UINT avail = st ? st->num_viewports : 0u;
+    if (!pVps) {
+        *pNum = avail;
+        return;
+    }
+    UINT copy = (*pNum < avail) ? *pNum : avail;
+    if (copy > 0u) memcpy(pVps, st->viewports, copy * sizeof(UMESHU_D3D11_VIEWPORT));
+    if (*pNum > copy) memset(pVps + copy, 0, (*pNum - copy) * sizeof(UMESHU_D3D11_VIEWPORT));
+    *pNum = copy;
+}
+static void UMESHU_STDCALL ctx_get_rs_scissors(UmeshuID3D11DeviceContext* s, UINT* pNum, RECT* pRects) {
+    if (!pNum) return;
+    ProxyD3d11ContextState* st = ((ProxyD3d11Object*)s)->ctx_state;
+    UINT avail = st ? st->num_scissors : 0u;
+    if (!pRects) {
+        *pNum = avail;
+        return;
+    }
+    UINT copy = (*pNum < avail) ? *pNum : avail;
+    if (copy > 0u) memcpy(pRects, st->scissors, copy * sizeof(RECT));
+    if (*pNum > copy) memset(pRects + copy, 0, (*pNum - copy) * sizeof(RECT));
+    *pNum = copy;
 }
 static void UMESHU_STDCALL ctx_get_om_blend(UmeshuID3D11DeviceContext* s, void** st, FLOAT fac[4], UINT* mask) {
     (void)s; if (st) *st = NULL; if (fac) { fac[0]=1.f; fac[1]=1.f; fac[2]=1.f; fac[3]=1.f; } if (mask) *mask = 0xFFFFFFFFu;
@@ -1170,9 +1339,6 @@ static void UMESHU_STDCALL ctx_get_om_depth(UmeshuID3D11DeviceContext* s, void**
 }
 static void UMESHU_STDCALL ctx_get_so_targets(UmeshuID3D11DeviceContext* s, UINT n, void** out) {
     (void)s; if (out && n) memset(out, 0, n * sizeof(void*));
-}
-static void UMESHU_STDCALL ctx_get_count_arr(UmeshuID3D11DeviceContext* s, UINT* n, void* arr) {
-    (void)s; (void)arr; if (n) *n = 0;
 }
 
 static const UmeshuID3D11DeviceContextVtbl g_context_vtbl = {
@@ -1220,8 +1386,8 @@ static const UmeshuID3D11DeviceContextVtbl g_context_vtbl = {
         (void*)ctx_get_slots3, (void*)ctx_get_slots3,  (void*)ctx_get_pred,
         (void*)ctx_get_slots3, (void*)ctx_get_slots3,  (void*)ctx_get_om_rtvs,
         (void*)ctx_get_om_rtvs_uavs, (void*)ctx_get_om_blend, (void*)ctx_get_om_depth,
-        (void*)ctx_get_so_targets, (void*)ctx_get_1ptr, (void*)ctx_get_count_arr,
-        (void*)ctx_get_count_arr, (void*)ctx_get_slots3, (void*)ctx_get_shader3,
+        (void*)ctx_get_so_targets, (void*)ctx_get_1ptr, (void*)ctx_get_rs_viewports,
+        (void*)ctx_get_rs_scissors, (void*)ctx_get_slots3, (void*)ctx_get_shader3,
         (void*)ctx_get_slots3, (void*)ctx_get_slots3,  (void*)ctx_get_slots3,
         (void*)ctx_get_shader3, (void*)ctx_get_slots3, (void*)ctx_get_slots3,
         (void*)ctx_get_slots3, (void*)ctx_get_slots3,  (void*)ctx_get_shader3,

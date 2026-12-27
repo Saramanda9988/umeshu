@@ -634,6 +634,154 @@ int main(void) {
         assert(mip_tex->lpVtbl->Release(mip_tex) == 0);
     }
 
+    /* 9e. Unity ReadPixels sequence: OMGetRenderTargets / OMGetRenderTargetsAndUAVs / RSGetViewports / RSGetScissorRects */
+    {
+        UMESHU_D3D11_TEXTURE2D_DESC rt_td;
+        memset(&rt_td, 0, sizeof(rt_td));
+        rt_td.Width = 8u; rt_td.Height = 8u; rt_td.MipLevels = 1u; rt_td.ArraySize = 1u;
+        rt_td.Format = UMESHU_DXGI_FORMAT_R8G8B8A8_UNORM;
+        rt_td.SampleDesc.Count = 1u;
+        rt_td.Usage = UMESHU_D3D11_USAGE_DEFAULT;
+        rt_td.BindFlags = UMESHU_D3D11_BIND_RENDER_TARGET | UMESHU_D3D11_BIND_SHADER_RESOURCE;
+        UmeshuID3D11Texture2D* rt_tex = NULL;
+        assert(device->lpVtbl->CreateTexture2D(device, &rt_td, NULL, &rt_tex) == S_OK && rt_tex != NULL);
+        UmeshuID3D11RenderTargetView* rt_view = NULL;
+        assert(device->lpVtbl->CreateRenderTargetView(device, (UmeshuID3D11Resource*)rt_tex, NULL, &rt_view) == S_OK && rt_view != NULL);
+
+        UMESHU_D3D11_TEXTURE2D_DESC ds_td = rt_td;
+        ds_td.Format = 45u; /* DXGI_FORMAT_D24_UNORM_S8_UINT */
+        ds_td.BindFlags = UMESHU_D3D11_BIND_DEPTH_STENCIL;
+        UmeshuID3D11Texture2D* ds_tex = NULL;
+        assert(device->lpVtbl->CreateTexture2D(device, &ds_td, NULL, &ds_tex) == S_OK && ds_tex != NULL);
+        UmeshuID3D11DepthStencilView* ds_view = NULL;
+        assert(device->lpVtbl->CreateDepthStencilView(device, (UmeshuID3D11Resource*)ds_tex, NULL, &ds_view) == S_OK && ds_view != NULL);
+
+        UMESHU_D3D11_TEXTURE2D_DESC uav_td = rt_td;
+        uav_td.BindFlags = UMESHU_D3D11_BIND_UNORDERED_ACCESS;
+        UmeshuID3D11Texture2D* uav_tex = NULL;
+        assert(device->lpVtbl->CreateTexture2D(device, &uav_td, NULL, &uav_tex) == S_OK && uav_tex != NULL);
+        UmeshuID3D11UnorderedAccessView* om_uav = NULL;
+        assert(device->lpVtbl->CreateUnorderedAccessView(device, (UmeshuID3D11Resource*)uav_tex, NULL, (void**)&om_uav) == S_OK && om_uav != NULL);
+
+        const FLOAT thumb_color[4] = { 0.5f, 0.25f, 0.75f, 1.0f };
+        ctx->lpVtbl->ClearRenderTargetView(ctx, rt_view, thumb_color);
+        ctx->lpVtbl->OMSetRenderTargets(ctx, 1, &rt_view, ds_view);
+
+        /* Unity GfxDeviceD3D11::ReadbackImage calls OMGetRenderTargets(1, &got_rtv, NULL)
+         * -> GetResource -> GetType -> GetDesc -> CopySubresourceRegion -> Map(READ). */
+        typedef void (UMESHU_STDCALL *PFN_OMGetRenderTargets)(UmeshuID3D11DeviceContext*, UINT, void**, void**);
+        typedef void (UMESHU_STDCALL *PFN_OMGetRenderTargetsAndUAVs)(UmeshuID3D11DeviceContext*, UINT, void**, void**, UINT, UINT, void**);
+        typedef void (UMESHU_STDCALL *PFN_RSGetViewports)(UmeshuID3D11DeviceContext*, UINT*, UMESHU_D3D11_VIEWPORT*);
+        typedef void (UMESHU_STDCALL *PFN_RSGetScissorRects)(UmeshuID3D11DeviceContext*, UINT*, RECT*);
+        PFN_OMGetRenderTargets fn_om_get_rtvs = (PFN_OMGetRenderTargets)ctx->lpVtbl->_reserved_getters[81 - 64];
+        PFN_OMGetRenderTargetsAndUAVs fn_om_get_rtvs_uavs = (PFN_OMGetRenderTargetsAndUAVs)ctx->lpVtbl->_reserved_getters[82 - 64];
+        PFN_RSGetViewports fn_rs_get_vps = (PFN_RSGetViewports)ctx->lpVtbl->_reserved_getters[87 - 64];
+        PFN_RSGetScissorRects fn_rs_get_scissors = (PFN_RSGetScissorRects)ctx->lpVtbl->_reserved_getters[88 - 64];
+
+        void* got_rtvs[2] = { (void*)0x1, (void*)0x1 };
+        void* got_dsv = (void*)0x1;
+        fn_om_get_rtvs(ctx, 2, got_rtvs, &got_dsv);
+        assert(got_rtvs[0] == (void*)rt_view);
+        assert(got_rtvs[1] == NULL);
+        assert(got_dsv == (void*)ds_view);
+
+        UmeshuID3D11RenderTargetView* queried_rtv = (UmeshuID3D11RenderTargetView*)got_rtvs[0];
+        UmeshuID3D11Resource* queried_res = NULL;
+        queried_rtv->lpVtbl->GetResource(queried_rtv, &queried_res);
+        assert(queried_res == (UmeshuID3D11Resource*)rt_tex);
+        UINT rdim = 0;
+        queried_res->lpVtbl->GetType(queried_res, &rdim);
+        assert(rdim == UMESHU_D3D11_RESOURCE_DIMENSION_TEXTURE2D);
+
+        UmeshuID3D11Texture2D* queried_tex = (UmeshuID3D11Texture2D*)queried_res;
+        UMESHU_D3D11_TEXTURE2D_DESC qdesc;
+        memset(&qdesc, 0, sizeof(qdesc));
+        queried_tex->lpVtbl->GetDesc(queried_tex, &qdesc);
+        assert(qdesc.Width == 8u && qdesc.Height == 8u && qdesc.Format == UMESHU_DXGI_FORMAT_R8G8B8A8_UNORM);
+
+        UMESHU_D3D11_TEXTURE2D_DESC st_rt = qdesc;
+        st_rt.Usage = UMESHU_D3D11_USAGE_STAGING;
+        st_rt.BindFlags = 0;
+        st_rt.CPUAccessFlags = UMESHU_D3D11_CPU_ACCESS_READ;
+        UmeshuID3D11Texture2D* st_rt_tex = NULL;
+        assert(device->lpVtbl->CreateTexture2D(device, &st_rt, NULL, &st_rt_tex) == S_OK && st_rt_tex != NULL);
+        ctx->lpVtbl->CopySubresourceRegion(ctx, (UmeshuID3D11Resource*)st_rt_tex, 0, 0, 0, 0, queried_res, 0, NULL);
+
+        UMESHU_D3D11_MAPPED_SUBRESOURCE rb_map;
+        memset(&rb_map, 0, sizeof(rb_map));
+        assert(ctx->lpVtbl->Map(ctx, (UmeshuID3D11Resource*)st_rt_tex, 0, UMESHU_D3D11_MAP_READ, 0, &rb_map) == S_OK);
+        const uint8_t* px = (const uint8_t*)rb_map.pData;
+        assert(px[0] >= 126 && px[0] <= 129);
+        assert(px[1] >= 62 && px[1] <= 65);
+        assert(px[2] >= 190 && px[2] <= 193);
+        assert(px[3] == 255);
+        ctx->lpVtbl->Unmap(ctx, (UmeshuID3D11Resource*)st_rt_tex, 0);
+
+        queried_res->lpVtbl->Release(queried_res);
+        queried_rtv->lpVtbl->Release(queried_rtv);
+        ((UmeshuID3D11DepthStencilView*)got_dsv)->lpVtbl->Release((UmeshuID3D11DepthStencilView*)got_dsv);
+        assert(st_rt_tex->lpVtbl->Release(st_rt_tex) == 0);
+
+        /* OMSetRenderTargetsAndUnorderedAccessViews with KEEP sentinel (0xFFFFFFFFu) */
+        void* uav_bind[1] = { om_uav };
+        ctx->lpVtbl->OMSetRenderTargetsAndUnorderedAccessViews(
+            ctx, 0xFFFFFFFFu, NULL, NULL, 1u, 1u, uav_bind, NULL);
+        void* got_rtv1 = NULL;
+        void* got_dsv1 = NULL;
+        void* got_uavs[2] = { (void*)0x1, (void*)0x1 };
+        fn_om_get_rtvs_uavs(ctx, 1, &got_rtv1, &got_dsv1, 1u, 2u, got_uavs);
+        assert(got_rtv1 == (void*)rt_view);
+        assert(got_dsv1 == (void*)ds_view);
+        assert(got_uavs[0] == (void*)om_uav);
+        assert(got_uavs[1] == NULL);
+        ((UmeshuIUnknown*)got_rtv1)->lpVtbl->Release((UmeshuIUnknown*)got_rtv1);
+        ((UmeshuIUnknown*)got_dsv1)->lpVtbl->Release((UmeshuIUnknown*)got_dsv1);
+        ((UmeshuIUnknown*)got_uavs[0])->lpVtbl->Release((UmeshuIUnknown*)got_uavs[0]);
+
+        /* RSGetViewports & RSGetScissorRects (count query + array copy + zero padding) */
+        const UMESHU_D3D11_VIEWPORT vps[2] = {
+            { 1.0f, 2.0f, 100.0f, 200.0f, 0.0f, 1.0f },
+            { 3.0f, 4.0f, 300.0f, 400.0f, 0.25f, 0.75f },
+        };
+        ctx->lpVtbl->RSSetViewports(ctx, 2, vps);
+        UINT vp_n = 0;
+        fn_rs_get_vps(ctx, &vp_n, NULL);
+        assert(vp_n == 2u);
+        UMESHU_D3D11_VIEWPORT got_vps[3];
+        memset(got_vps, 0xFF, sizeof(got_vps));
+        vp_n = 3u;
+        fn_rs_get_vps(ctx, &vp_n, got_vps);
+        assert(vp_n == 2u);
+        assert(got_vps[0].Width == 100.0f && got_vps[1].Height == 400.0f && got_vps[2].Width == 0.0f);
+
+        const RECT scs[1] = { { 10, 20, 300, 400 } };
+        ctx->lpVtbl->RSSetScissorRects(ctx, 1, scs);
+        UINT sc_n = 0;
+        fn_rs_get_scissors(ctx, &sc_n, NULL);
+        assert(sc_n == 1u);
+        RECT got_scs[2];
+        memset(got_scs, 0xFF, sizeof(got_scs));
+        sc_n = 2u;
+        fn_rs_get_scissors(ctx, &sc_n, got_scs);
+        assert(sc_n == 1u);
+        assert(got_scs[0].left == 10 && got_scs[0].bottom == 400 && got_scs[1].left == 0);
+
+        /* ClearState releases all context-held OM views and resets RS arrays */
+        ctx->lpVtbl->ClearState(ctx);
+        vp_n = 99u; fn_rs_get_vps(ctx, &vp_n, NULL); assert(vp_n == 0u);
+        sc_n = 99u; fn_rs_get_scissors(ctx, &sc_n, NULL); assert(sc_n == 0u);
+        got_rtv1 = (void*)0x1; got_dsv1 = (void*)0x1;
+        fn_om_get_rtvs(ctx, 1, &got_rtv1, &got_dsv1);
+        assert(got_rtv1 == NULL && got_dsv1 == NULL);
+
+        assert(om_uav->lpVtbl->Release(om_uav) == 0);
+        assert(uav_tex->lpVtbl->Release(uav_tex) == 0);
+        assert(ds_view->lpVtbl->Release(ds_view) == 0);
+        assert(ds_tex->lpVtbl->Release(ds_tex) == 0);
+        assert(rt_view->lpVtbl->Release(rt_view) == 0);
+        assert(rt_tex->lpVtbl->Release(rt_tex) == 0);
+    }
+
     /* 10. Reverse-order COM release and leak verification */
     assert(cmdlist->lpVtbl->Release(cmdlist) == 0);
     assert(def_ctx->lpVtbl->Release(def_ctx) == 0);
