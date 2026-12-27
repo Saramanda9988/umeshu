@@ -116,6 +116,7 @@ enum umeshu_dxvk_d3d8_opcode {
     UMESHU_DXVK_OP_D3D8_TEX_GET_SURFACE_LEVEL     = 0x06A2u,
     UMESHU_DXVK_OP_D3D8_TEX_LOCK_RECT             = 0x06A3u,
     UMESHU_DXVK_OP_D3D8_TEX_UNLOCK_RECT           = 0x06A4u,
+    UMESHU_DXVK_OP_D3D8_TEX_ADD_DIRTY_RECT        = 0x06A5u,
 
     /* IDirect3DVertexBuffer8 & IDirect3DIndexBuffer8 (0x06B0..0x06BF) */
     UMESHU_DXVK_OP_D3D8_BUF_LOCK                  = 0x06B0u,
@@ -603,6 +604,14 @@ typedef struct umeshu_d3d8_unlock_rect_params {
     uint32_t reserved;
 } umeshu_d3d8_unlock_rect_params_t;
 
+typedef struct umeshu_d3d8_tex_add_dirty_rect_params {
+    umeshu_dxvk_call_header_t hdr;
+    umeshu_dxvk_handle_t texture;
+    uint32_t has_rect;
+    uint32_t reserved;
+    umeshu_d3d8_rect_t rect;
+} umeshu_d3d8_tex_add_dirty_rect_params_t;
+
 /*
  * Lock / Unlock cross-architecture protocol (VertexBuffer8 & IndexBuffer8).
  */
@@ -637,6 +646,7 @@ UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_d3d8_buffer_desc_t) == 24, "d3d8 buffer_
 UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_d3d8_create_device_params_t) == 120, "d3d8 create_device size");
 UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_d3d8_lock_rect_params_t) == 96, "d3d8 lock_rect size");
 UMESHU_DXVK_STATIC_ASSERT(offsetof(umeshu_d3d8_lock_rect_params_t, bounce_ptr) == 56, "d3d8 lock_rect bounce_ptr offset");
+UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_d3d8_tex_add_dirty_rect_params_t) == 48, "d3d8 tex add dirty rect params size");
 UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_d3d8_buf_lock_params_t) == 80, "d3d8 buf_lock size");
 UMESHU_DXVK_STATIC_ASSERT(offsetof(umeshu_d3d8_buf_lock_params_t, bounce_ptr) == 40, "d3d8 buf_lock bounce_ptr offset");
 UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_d3d8_draw_params_t) == 72, "d3d8 draw_params size");

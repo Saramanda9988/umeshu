@@ -182,6 +182,8 @@ struct MockD3D9Texture {
     uint32_t format = UMESHU_D3DFMT_A8R8G8B8;
     uint32_t usage = 0;
     uint32_t pool = UMESHU_D3DPOOL_DEFAULT;
+    bool full_dirty = true;
+    std::vector<umeshu_d3d9_rect_t> dirty_rects;
     std::vector<std::shared_ptr<MockD3D9Surface>> levels;
 };
 
@@ -1205,10 +1207,40 @@ int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles
             auto dst = lookupShared<MockD3D9Texture>(handles, p->dst, UMESHU_DXVK_KIND_D3D9_TEXTURE);
             if (!src || !dst) return UMESHU_D3DERR_INVALIDCALL;
             const size_t n = std::min(src->levels.size(), dst->levels.size());
-            for (size_t i = 0; i < n; i++) {
-                const size_t bytes = std::min(src->levels[i]->pixels.size(), dst->levels[i]->pixels.size());
-                if (bytes > 0) std::memcpy(dst->levels[i]->pixels.data(), src->levels[i]->pixels.data(), bytes);
+            if (src->full_dirty) {
+                for (size_t i = 0; i < n; i++) {
+                    const size_t bytes = std::min(src->levels[i]->pixels.size(), dst->levels[i]->pixels.size());
+                    if (bytes > 0) std::memcpy(dst->levels[i]->pixels.data(), src->levels[i]->pixels.data(), bytes);
+                }
+            } else if (!src->dirty_rects.empty() && n > 0) {
+                auto& s0 = *src->levels[0];
+                auto& d0 = *dst->levels[0];
+                const uint32_t bpp = d3d9BytesPerPixel(s0.desc.format);
+                const int32_t max_w = static_cast<int32_t>(std::min(s0.desc.width, d0.desc.width));
+                const int32_t max_h = static_cast<int32_t>(std::min(s0.desc.height, d0.desc.height));
+                if (bpp == d3d9BytesPerPixel(d0.desc.format) && bpp > 0) {
+                    for (const auto& r : src->dirty_rects) {
+                        const int32_t x1 = std::max(0, std::min(r.left, max_w));
+                        const int32_t y1 = std::max(0, std::min(r.top, max_h));
+                        const int32_t x2 = std::max(x1, std::min(r.right, max_w));
+                        const int32_t y2 = std::max(y1, std::min(r.bottom, max_h));
+                        const size_t row_bytes = static_cast<size_t>(x2 - x1) * bpp;
+                        if (row_bytes == 0) continue;
+                        for (int32_t y = y1; y < y2; y++) {
+                            std::memcpy(
+                                d0.pixels.data() + static_cast<size_t>(y) * d0.row_pitch + static_cast<size_t>(x1) * bpp,
+                                s0.pixels.data() + static_cast<size_t>(y) * s0.row_pitch + static_cast<size_t>(x1) * bpp,
+                                row_bytes);
+                        }
+                    }
+                }
+                for (size_t i = 1; i < n; i++) {
+                    const size_t bytes = std::min(src->levels[i]->pixels.size(), dst->levels[i]->pixels.size());
+                    if (bytes > 0) std::memcpy(dst->levels[i]->pixels.data(), src->levels[i]->pixels.data(), bytes);
+                }
             }
+            src->full_dirty = false;
+            src->dirty_rects.clear();
             return UMESHU_D3D_OK;
         }
 
@@ -1630,7 +1662,17 @@ int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles
             auto* p = static_cast<umeshu_d3d9_lock_rect_params_t*>(raw_params);
             auto tex = lookupShared<MockD3D9Texture>(handles, p->object, UMESHU_DXVK_KIND_D3D9_TEXTURE);
             if (!tex || p->level >= tex->levels.size()) return UMESHU_D3DERR_INVALIDCALL;
-            return lockMockSurfaceRect(p->object, p->level, *tex->levels[p->level], p, counters);
+            const int32_t hr = lockMockSurfaceRect(p->object, p->level, *tex->levels[p->level], p, counters);
+            if (hr == UMESHU_D3D_OK && p->level == 0 &&
+                (p->flags & (UMESHU_D3DLOCK_READONLY | UMESHU_D3DLOCK_NO_DIRTY_UPDATE)) == 0) {
+                if (p->has_rect) {
+                    if (!tex->full_dirty) tex->dirty_rects.push_back(p->rect);
+                } else {
+                    tex->full_dirty = true;
+                    tex->dirty_rects.clear();
+                }
+            }
+            return hr;
         }
 
         case UMESHU_DXVK_OP_D3D9_TEX_UNLOCK_RECT: {
@@ -1638,6 +1680,22 @@ int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles
             auto tex = lookupShared<MockD3D9Texture>(handles, p->object, UMESHU_DXVK_KIND_D3D9_TEXTURE);
             if (!tex || p->level >= tex->levels.size()) return UMESHU_D3DERR_INVALIDCALL;
             unlockMockKey(p->object, p->level);
+            return UMESHU_D3D_OK;
+        }
+
+        case UMESHU_DXVK_OP_D3D9_TEX_ADD_DIRTY_RECT: {
+            auto* p = static_cast<umeshu_d3d9_tex_add_dirty_rect_params_t*>(raw_params);
+            auto tex = lookupShared<MockD3D9Texture>(handles, p->texture, UMESHU_DXVK_KIND_D3D9_TEXTURE);
+            if (!tex) return UMESHU_D3DERR_INVALIDCALL;
+            if (p->has_rect) {
+                if (p->rect.left > p->rect.right || p->rect.top > p->rect.bottom) {
+                    return UMESHU_D3DERR_INVALIDCALL;
+                }
+                if (!tex->full_dirty) tex->dirty_rects.push_back(p->rect);
+            } else {
+                tex->full_dirty = true;
+                tex->dirty_rects.clear();
+            }
             return UMESHU_D3D_OK;
         }
 

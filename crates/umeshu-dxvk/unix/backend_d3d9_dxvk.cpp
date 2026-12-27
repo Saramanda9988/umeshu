@@ -1487,6 +1487,16 @@ int32_t dispatchD3D9Dxvk(uint32_t opcode, void* raw_params, HandleTable& handles
             return tex->lpVtbl->UnlockRect(tex, p->level);
         }
 
+        case UMESHU_DXVK_OP_D3D9_TEX_ADD_DIRTY_RECT: {
+            auto* p = static_cast<umeshu_d3d9_tex_add_dirty_rect_params_t*>(raw_params);
+            auto t = handles.lookup(p->texture, UMESHU_DXVK_KIND_D3D9_TEXTURE);
+            if (!t) return UMESHU_D3DERR_INVALIDCALL;
+            RECT r{};
+            if (p->has_rect) toNativeRect(p->rect, r);
+            auto* tex = static_cast<UmeshuIDirect3DTexture9*>(t->ptr);
+            return tex->lpVtbl->AddDirtyRect(tex, p->has_rect ? &r : nullptr);
+        }
+
         /* ---------- IDirect3DVertexBuffer9 & IDirect3DIndexBuffer9 ---------- */
 
         case UMESHU_DXVK_OP_D3D9_BUF_LOCK: {

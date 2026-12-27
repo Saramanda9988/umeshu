@@ -1231,6 +1231,15 @@ int32_t dispatchD3D8Dxvk(
             return tex->lpVtbl->UnlockRect(tex, p->level);
         }
 
+        case UMESHU_DXVK_OP_D3D8_TEX_ADD_DIRTY_RECT: {
+            auto* p = static_cast<umeshu_d3d8_tex_add_dirty_rect_params_t*>(raw_params);
+            auto t = handles.lookup(p->texture, UMESHU_DXVK_KIND_D3D8_TEXTURE);
+            if (!t) return E_INVALIDARG;
+            RECT r{ p->rect.left, p->rect.top, p->rect.right, p->rect.bottom };
+            auto* tex = static_cast<UmeshuIDirect3DTexture8*>(t->ptr);
+            return tex->lpVtbl->AddDirtyRect(tex, p->has_rect ? &r : nullptr);
+        }
+
         /* ---------- IDirect3DVertexBuffer8 & IDirect3DIndexBuffer8 ---------- */
         case UMESHU_DXVK_OP_D3D8_BUF_GET_DESC: {
             auto* p = static_cast<umeshu_d3d8_buffer_desc_params_t*>(raw_params);

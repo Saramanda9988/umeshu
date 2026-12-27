@@ -210,6 +210,64 @@ int main(void) {
 
     assert(dev->lpVtbl->Present(dev, NULL, NULL, NULL, NULL) == S_OK);
 
+    /* 7b. Regression test: LockRect(D3DLOCK_NO_DIRTY_UPDATE) + AddDirtyRect + UpdateTexture */
+    {
+        UmeshuIDirect3DTexture8* sys_tex = NULL;
+        UmeshuIDirect3DTexture8* def_tex = NULL;
+        assert(dev->lpVtbl->CreateTexture(
+            dev, 16u, 16u, 1u, 0u, UMESHU_D3D8_FMT_A8R8G8B8,
+            UMESHU_D3D8_POOL_SYSTEMMEM, &sys_tex) == S_OK);
+        assert(dev->lpVtbl->CreateTexture(
+            dev, 16u, 16u, 1u, 0u, UMESHU_D3D8_FMT_A8R8G8B8,
+            UMESHU_D3D8_POOL_DEFAULT, &def_tex) == S_OK);
+        assert(sys_tex != NULL && def_tex != NULL);
+
+        assert(dev->lpVtbl->UpdateTexture(
+            dev, (UmeshuIDirect3DBaseTexture8*)sys_tex,
+            (UmeshuIDirect3DBaseTexture8*)def_tex) == S_OK);
+
+        UMESHU_D3DLOCKED_RECT8 tlr;
+        memset(&tlr, 0, sizeof(tlr));
+        assert(sys_tex->lpVtbl->LockRect(
+            sys_tex, 0u, &tlr, NULL, UMESHU_D3D8_LOCK_NO_DIRTY_UPDATE) == S_OK);
+        memset(tlr.pBits, 0xBB, (size_t)tlr.Pitch * 16u);
+        assert(sys_tex->lpVtbl->UnlockRect(sys_tex, 0u) == S_OK);
+
+        assert(dev->lpVtbl->UpdateTexture(
+            dev, (UmeshuIDirect3DBaseTexture8*)sys_tex,
+            (UmeshuIDirect3DBaseTexture8*)def_tex) == S_OK);
+        memset(&tlr, 0, sizeof(tlr));
+        assert(def_tex->lpVtbl->LockRect(def_tex, 0u, &tlr, NULL, UMESHU_D3D8_LOCK_READONLY) == S_OK);
+        assert(((const uint8_t*)tlr.pBits)[0] == 0x00u);
+        assert(((const uint8_t*)tlr.pBits)[(size_t)tlr.Pitch * 4u + 4u * 4u] == 0x00u);
+        assert(def_tex->lpVtbl->UnlockRect(def_tex, 0u) == S_OK);
+
+        const RECT dirty = { 4, 4, 8, 8 };
+        assert(sys_tex->lpVtbl->AddDirtyRect(sys_tex, &dirty) == S_OK);
+        assert(dev->lpVtbl->UpdateTexture(
+            dev, (UmeshuIDirect3DBaseTexture8*)sys_tex,
+            (UmeshuIDirect3DBaseTexture8*)def_tex) == S_OK);
+        memset(&tlr, 0, sizeof(tlr));
+        assert(def_tex->lpVtbl->LockRect(def_tex, 0u, &tlr, NULL, UMESHU_D3D8_LOCK_READONLY) == S_OK);
+        assert(((const uint8_t*)tlr.pBits)[0] == 0x00u);
+        assert(((const uint8_t*)tlr.pBits)[(size_t)tlr.Pitch * 4u + 4u * 4u] == 0xBBu);
+        assert(((const uint8_t*)tlr.pBits)[(size_t)tlr.Pitch * 15u + 15u * 4u] == 0x00u);
+        assert(def_tex->lpVtbl->UnlockRect(def_tex, 0u) == S_OK);
+
+        assert(sys_tex->lpVtbl->AddDirtyRect(sys_tex, NULL) == S_OK);
+        assert(dev->lpVtbl->UpdateTexture(
+            dev, (UmeshuIDirect3DBaseTexture8*)sys_tex,
+            (UmeshuIDirect3DBaseTexture8*)def_tex) == S_OK);
+        memset(&tlr, 0, sizeof(tlr));
+        assert(def_tex->lpVtbl->LockRect(def_tex, 0u, &tlr, NULL, UMESHU_D3D8_LOCK_READONLY) == S_OK);
+        assert(((const uint8_t*)tlr.pBits)[0] == 0xBBu);
+        assert(((const uint8_t*)tlr.pBits)[(size_t)tlr.Pitch * 15u + 15u * 4u] == 0xBBu);
+        assert(def_tex->lpVtbl->UnlockRect(def_tex, 0u) == S_OK);
+
+        assert(def_tex->lpVtbl->Release(def_tex) == 0u);
+        assert(sys_tex->lpVtbl->Release(sys_tex) == 0u);
+    }
+
     /* 8. Reverse-order COM release & zero-leak check */
     assert(vb->lpVtbl->Release(vb) == 0u);
     assert(dev->lpVtbl->Release(dev) == 0u);

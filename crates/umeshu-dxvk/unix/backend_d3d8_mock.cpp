@@ -150,6 +150,8 @@ struct MockD3D8Texture {
     uint32_t format = UMESHU_D3D8_FMT_A8R8G8B8;
     uint32_t usage = 0;
     uint32_t pool = UMESHU_D3D8_POOL_DEFAULT;
+    bool full_dirty = true;
+    std::vector<umeshu_d3d8_rect_t> dirty_rects;
     std::vector<std::shared_ptr<MockD3D8Surface>> levels;
 };
 
@@ -1197,11 +1199,42 @@ int32_t dispatchD3D8Mock(
             auto dst = lookupShared<MockD3D8Texture>(handles, p->obj1, UMESHU_DXVK_KIND_D3D8_TEXTURE);
             if (!dev || !src || !dst) return UMESHU_D3DERR_INVALIDCALL;
             const size_t n = std::min(src->levels.size(), dst->levels.size());
-            for (size_t i = 0; i < n; i++) {
-                if (src->levels[i]->pixels.size() == dst->levels[i]->pixels.size()) {
-                    dst->levels[i]->pixels = src->levels[i]->pixels;
+            if (src->full_dirty) {
+                for (size_t i = 0; i < n; i++) {
+                    if (src->levels[i]->pixels.size() == dst->levels[i]->pixels.size()) {
+                        dst->levels[i]->pixels = src->levels[i]->pixels;
+                    }
+                }
+            } else if (!src->dirty_rects.empty() && n > 0) {
+                auto& s0 = *src->levels[0];
+                auto& d0 = *dst->levels[0];
+                const uint32_t bpp = d3d8Bpp(s0.desc.format);
+                const int32_t max_w = static_cast<int32_t>(std::min(s0.desc.width, d0.desc.width));
+                const int32_t max_h = static_cast<int32_t>(std::min(s0.desc.height, d0.desc.height));
+                if (bpp == d3d8Bpp(d0.desc.format) && bpp > 0) {
+                    for (const auto& r : src->dirty_rects) {
+                        const int32_t x1 = std::max(0, std::min(r.left, max_w));
+                        const int32_t y1 = std::max(0, std::min(r.top, max_h));
+                        const int32_t x2 = std::max(x1, std::min(r.right, max_w));
+                        const int32_t y2 = std::max(y1, std::min(r.bottom, max_h));
+                        const size_t row_bytes = static_cast<size_t>(x2 - x1) * bpp;
+                        if (row_bytes == 0) continue;
+                        for (int32_t y = y1; y < y2; y++) {
+                            std::memcpy(
+                                d0.pixels.data() + static_cast<size_t>(y) * d0.pitch + static_cast<size_t>(x1) * bpp,
+                                s0.pixels.data() + static_cast<size_t>(y) * s0.pitch + static_cast<size_t>(x1) * bpp,
+                                row_bytes);
+                        }
+                    }
+                }
+                for (size_t i = 1; i < n; i++) {
+                    if (src->levels[i]->pixels.size() == dst->levels[i]->pixels.size()) {
+                        dst->levels[i]->pixels = src->levels[i]->pixels;
+                    }
                 }
             }
+            src->full_dirty = false;
+            src->dirty_rects.clear();
             return S_OK;
         }
 
@@ -1508,7 +1541,17 @@ int32_t dispatchD3D8Mock(
             auto* p = static_cast<umeshu_d3d8_lock_rect_params_t*>(raw_params);
             auto tex = lookupShared<MockD3D8Texture>(handles, p->object, UMESHU_DXVK_KIND_D3D8_TEXTURE);
             if (!tex || p->level >= tex->levels.size()) return UMESHU_D3DERR_INVALIDCALL;
-            return mockLockSurface(p, tex->levels[p->level], counters);
+            const int32_t hr = mockLockSurface(p, tex->levels[p->level], counters);
+            if (hr == S_OK && p->level == 0 &&
+                (p->flags & (UMESHU_D3D8_LOCK_READONLY | UMESHU_D3D8_LOCK_NO_DIRTY_UPDATE)) == 0) {
+                if (p->has_rect) {
+                    if (!tex->full_dirty) tex->dirty_rects.push_back(p->rect);
+                } else {
+                    tex->full_dirty = true;
+                    tex->dirty_rects.clear();
+                }
+            }
+            return hr;
         }
 
         case UMESHU_DXVK_OP_D3D8_TEX_UNLOCK_RECT: {
@@ -1516,6 +1559,22 @@ int32_t dispatchD3D8Mock(
             auto tex = lookupShared<MockD3D8Texture>(handles, p->object, UMESHU_DXVK_KIND_D3D8_TEXTURE);
             if (!tex || p->level >= tex->levels.size()) return UMESHU_D3DERR_INVALIDCALL;
             mockUnlockSurface(p->object, p->level);
+            return S_OK;
+        }
+
+        case UMESHU_DXVK_OP_D3D8_TEX_ADD_DIRTY_RECT: {
+            auto* p = static_cast<umeshu_d3d8_tex_add_dirty_rect_params_t*>(raw_params);
+            auto tex = lookupShared<MockD3D8Texture>(handles, p->texture, UMESHU_DXVK_KIND_D3D8_TEXTURE);
+            if (!tex) return E_INVALIDARG;
+            if (p->has_rect) {
+                if (p->rect.left > p->rect.right || p->rect.top > p->rect.bottom) {
+                    return UMESHU_D3DERR_INVALIDCALL;
+                }
+                if (!tex->full_dirty) tex->dirty_rects.push_back(p->rect);
+            } else {
+                tex->full_dirty = true;
+                tex->dirty_rects.clear();
+            }
             return S_OK;
         }
 

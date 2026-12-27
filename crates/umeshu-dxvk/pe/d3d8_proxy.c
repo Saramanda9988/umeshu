@@ -367,8 +367,17 @@ static HRESULT UMESHU_STDCALL tex8_unlock_rect(UmeshuIDirect3DTexture8* self, UI
     return hr;
 }
 static HRESULT UMESHU_STDCALL tex8_add_dirty_rect(UmeshuIDirect3DTexture8* self, const RECT* pDirtyRect) {
-    (void)self; (void)pDirtyRect;
-    return S_OK;
+    umeshu_d3d8_tex_add_dirty_rect_params_t p;
+    memset(&p, 0, sizeof(p));
+    p.texture = ((ProxyD3d8Object*)self)->base.handle;
+    if (pDirtyRect) {
+        p.has_rect = 1u;
+        p.rect.left = (int32_t)pDirtyRect->left;
+        p.rect.top = (int32_t)pDirtyRect->top;
+        p.rect.right = (int32_t)pDirtyRect->right;
+        p.rect.bottom = (int32_t)pDirtyRect->bottom;
+    }
+    return umeshu_proxy_call(UMESHU_DXVK_OP_D3D8_TEX_ADD_DIRTY_RECT, &p, (uint32_t)sizeof(p));
 }
 
 static const UmeshuIDirect3DTexture8Vtbl g_d3d8_texture_vtbl = {
