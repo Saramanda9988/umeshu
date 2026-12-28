@@ -484,18 +484,20 @@ fn plan_stages_all_x32_native_dxvk_proxies_and_overrides_on_arm64() {
     ]);
     assert_eq!(plan["env"]["DXVK_WSI_DRIVER"], "Umeshu");
     let overrides = plan["env"]["WINEDLLOVERRIDES"].as_str().unwrap();
-    for dll in [
-        "d3d8",
-        "d3d9",
-        "d3d10core",
-        "d3d10",
-        "d3d10_1",
-        "d3d11",
-        "dxgi",
+    for (dll, expected) in [
+        ("d3d8", "n,b"),
+        ("d3d9", "n,b"),
+        ("d3d10core", "n,b"),
+        ("d3d10", "n,b"),
+        ("d3d10_1", "n,b"),
+        ("d3d11", "n"),
+        ("dxgi", "n"),
     ] {
         assert!(
-            overrides.split(';').any(|entry| entry == format!("{dll}=n")),
-            "expected {dll}=n in {overrides}"
+            overrides
+                .split(';')
+                .any(|entry| entry == format!("{dll}={expected}")),
+            "expected {dll}={expected} in {overrides}"
         );
     }
     let staged = plan["stage_files"].as_array().unwrap();

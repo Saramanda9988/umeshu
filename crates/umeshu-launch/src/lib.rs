@@ -1775,18 +1775,16 @@ mod tests {
             assert!(!p.stage_files.iter().any(|s| s.asset_id.starts_with("dxvk/x32/")));
 
             let overrides = p.env.get("WINEDLLOVERRIDES").unwrap();
-            for dll in [
-                "d3d8",
-                "d3d9",
-                "d3d10core",
-                "d3d10",
-                "d3d10_1",
-                "d3d11",
-                "dxgi",
-            ] {
+            for dll in ["d3d11", "dxgi"] {
                 assert!(
                     overrides.split(';').any(|entry| entry == format!("{dll}=n")),
                     "expected {dll}=n in WINEDLLOVERRIDES: {overrides}"
+                );
+            }
+            for dll in ["d3d8", "d3d9", "d3d10core", "d3d10", "d3d10_1"] {
+                assert!(
+                    overrides.split(';').any(|entry| entry == format!("{dll}=n,b")),
+                    "missing Wine fallback for optional {dll}: {overrides}"
                 );
             }
         };

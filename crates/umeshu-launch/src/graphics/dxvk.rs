@@ -13,13 +13,6 @@ pub(crate) const VK_API_VERSION_1_3: u32 = (1 << 22) | (3 << 12);
 
 const DXVK_CORE_DLLS: &[&str] = &["d3d9.dll", "d3d11.dll", "dxgi.dll"];
 const DXVK_NATIVE_REQUIRED_DLLS: &[&str] = &["dxgi.dll", "d3d11.dll"];
-const DXVK_NATIVE_OPTIONAL_DLLS: &[&str] = &[
-    "d3d10core.dll",
-    "d3d10.dll",
-    "d3d10_1.dll",
-    "d3d9.dll",
-    "d3d8.dll",
-];
 const DXVK_OPTIONAL_DLLS: &[&str] = &["d3d10core.dll", "d3d8.dll", "d3d10.dll", "d3d10_1.dll"];
 
 /// 生成 DXVK Vulkan 通路的 DLL 暂存、环境变量、`dxvk.conf` 与 Turnip 控制计划。
@@ -36,12 +29,13 @@ pub(crate) fn plan_dxvk(
     let mut warnings = Vec::new();
 
     let use_x86_native = select_x86_native(caps);
+    let has_x86_dxvk = use_x86_native || caps.available_components.dxvk_x86;
     if use_x86_native {
-        stage_x86_native_set(arch == ExecutableArch::X86, &mut stage_files);
         env.insert("DXVK_WSI_DRIVER".to_string(), "Umeshu".to_string());
-    } else if caps.available_components.dxvk_x86 {
+    }
+    if has_x86_dxvk {
         stage_dxvk_set(
-            "x32",
+            if use_x86_native { "x32-native" } else { "x32" },
             "drive_c/windows/syswow64",
             arch == ExecutableArch::X86,
             &mut stage_files,
@@ -57,7 +51,6 @@ pub(crate) fn plan_dxvk(
         );
     }
 
-    let has_x86_dxvk = use_x86_native || caps.available_components.dxvk_x86;
     let has_x64_dxvk = x64_variant.1;
     let target_dxvk_available = match arch {
         ExecutableArch::X86 => has_x86_dxvk,
@@ -72,21 +65,14 @@ pub(crate) fn plan_dxvk(
     }
 
     if has_x86_dxvk || has_x64_dxvk {
-        let mode = if arch == ExecutableArch::X86 && use_x86_native {
-            "n"
-        } else {
-            "n,b"
-        };
-        for dll in [
-            "d3d8",
-            "d3d9",
-            "d3d10core",
-            "d3d10",
-            "d3d10_1",
-            "d3d11",
-            "dxgi",
-        ] {
-            backend_dll_overrides.push((dll.to_string(), mode.to_string()));
+        // Native readiness guarantees only the required x86 proxies.
+        for dll in DXVK_CORE_DLLS.iter().chain(DXVK_OPTIONAL_DLLS) {
+            let native_only = arch == ExecutableArch::X86
+                && use_x86_native
+                && DXVK_NATIVE_REQUIRED_DLLS.contains(dll);
+            let mode = if native_only { "n" } else { "n,b" };
+            let name = dll.trim_end_matches(".dll");
+            backend_dll_overrides.push((name.to_string(), mode.to_string()));
         }
     }
 
@@ -160,32 +146,6 @@ fn select_x86_native(caps: &DeviceCaps) -> bool {
         && caps.available_components.dxvk_x86_native
 }
 
-fn stage_x86_native_set(copy_to_overrides: bool, out: &mut Vec<StageFile>) {
-    let mut push_dll = |asset_id: String, dll: &str, optional: bool| {
-        out.push(StageFile {
-            asset_id: asset_id.clone(),
-            target_in_prefix: format!("drive_c/windows/syswow64/{dll}"),
-            mode: StageMode::Copy,
-            optional,
-        });
-        if copy_to_overrides {
-            out.push(StageFile {
-                asset_id,
-                target_in_prefix: format!("umeshu-overrides/{dll}"),
-                mode: StageMode::Copy,
-                optional,
-            });
-        }
-    };
-
-    for dll in DXVK_NATIVE_REQUIRED_DLLS {
-        push_dll(format!("dxvk/x32-native/{dll}"), dll, false);
-    }
-    for dll in DXVK_NATIVE_OPTIONAL_DLLS {
-        push_dll(format!("dxvk/x32-native/{dll}"), dll, true);
-    }
-}
-
 /// Apple Silicon prefers ARM64EC DXVK and can run x64 DLLs through FEX.
 fn select_x64_variant(caps: &DeviceCaps) -> (&'static str, bool) {
     if caps.platform == Platform::Macos
@@ -203,12 +163,13 @@ fn stage_dxvk_set(
     copy_to_overrides: bool,
     out: &mut Vec<StageFile>,
 ) {
-    let entries = DXVK_CORE_DLLS
-        .iter()
-        .map(|dll| (*dll, false))
-        .chain(DXVK_OPTIONAL_DLLS.iter().map(|dll| (*dll, true)));
-
-    for (dll, optional) in entries {
+    let required = if arch_dir == "x32-native" {
+        DXVK_NATIVE_REQUIRED_DLLS
+    } else {
+        DXVK_CORE_DLLS
+    };
+    for dll in DXVK_CORE_DLLS.iter().chain(DXVK_OPTIONAL_DLLS) {
+        let optional = !required.contains(dll);
         let asset_id = format!("dxvk/{arch_dir}/{dll}");
         out.push(StageFile {
             asset_id: asset_id.clone(),
@@ -482,6 +443,47 @@ fn build_dxvk_conf_with_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn android_pe_dxvk_stages_optional_dlls_for_both_guest_architectures() {
+        let mut caps = DeviceCaps {
+            platform: Platform::Android,
+            ..DeviceCaps::default()
+        };
+        caps.available_components.dxvk_x86 = true;
+        caps.available_components.dxvk_x64 = true;
+        for (arch, variant, system) in [
+            (ExecutableArch::X86, "x32", "syswow64"),
+            (ExecutableArch::X64, "x64", "system32"),
+        ] {
+            let plan = plan_dxvk(arch, &GameSettings::default(), &caps);
+            let dlls = [
+                "d3d8",
+                "d3d9",
+                "d3d10",
+                "d3d10_1",
+                "d3d10core",
+                "d3d11",
+                "dxgi",
+            ];
+            let system_dir = format!("drive_c/windows/{system}");
+            for dll in dlls {
+                let optional = !matches!(dll, "d3d9" | "d3d11" | "dxgi");
+                for dir in [system_dir.as_str(), "umeshu-overrides"] {
+                    assert!(plan.stage_files.iter().any(|s| {
+                        s.asset_id == format!("dxvk/{variant}/{dll}.dll")
+                            && s.target_in_prefix == format!("{dir}/{dll}.dll")
+                            && s.optional == optional
+                    }));
+                }
+                assert!(
+                    plan.backend_dll_overrides
+                        .iter()
+                        .any(|(name, mode)| name == dll && mode == "n,b")
+                );
+            }
+        }
+    }
 
     fn dxvk_conf_from_plan(platform: Platform, overrides: BTreeMap<String, String>) -> String {
         let caps = DeviceCaps {

@@ -91,35 +91,27 @@ internal class StagedRuntime(
             ?: extractAsset("runtime/midi/TimGM6mb.sf2", primary)
     }
 
-    fun ensureDxvk(arch: String): Map<String, File> {
-        val (dir, names) = when (arch) {
-            "x86", "x32" -> "x32" to DXVK_DLLS
-            "x86-native", "x32-native" -> "x32-native" to DXVK_NATIVE_PROXY_DLLS
-            "x64" -> "x64" to DXVK_DLLS
+    fun ensureDxvkDll(arch: String, name: String): File? {
+        if (name !in DXVK_DLLS) return null
+        val dir = when (arch) {
+            "x86", "x32" -> "x32"
+            "x86-native", "x32-native" -> "x32-native"
+            "x64" -> "x64"
             else -> throw IllegalArgumentException("Unsupported DXVK architecture $arch")
         }
-        val targetDir = File(runtimeDir, "dxvk/$dir")
-        val dlls = linkedMapOf<String, File>()
-        for (name in names) {
-            val target = File(targetDir, name)
-            val file = if (target.isFile) target else extractAsset("runtime/dxvk/$dir/$name", target)
-            if (file != null && file.isFile) dlls[name] = file
-        }
-        return dlls
+        val target = File(runtimeDir, "dxvk/$dir/$name")
+        return target.takeIf { it.isFile } ?: extractAsset("runtime/dxvk/$dir/$name", target)
     }
+
+    fun hasDxvk(arch: String, names: List<String> = DXVK_CORE_DLLS): Boolean =
+        runCatching { names.all { ensureDxvkDll(arch, it) != null } }.getOrDefault(false)
 
     companion object {
         val DXVK_CORE_DLLS = listOf("d3d9.dll", "d3d11.dll", "dxgi.dll")
+        val DXVK_OPTIONAL_DLLS = listOf("d3d8.dll", "d3d10.dll", "d3d10_1.dll", "d3d10core.dll")
+        val DXVK_DLLS = DXVK_CORE_DLLS + DXVK_OPTIONAL_DLLS
         val DXVK_NATIVE_REQUIRED_DLLS = listOf("dxgi.dll", "d3d11.dll")
-        val DXVK_NATIVE_OPTIONAL_DLLS = listOf(
-            "d3d10core.dll",
-            "d3d10.dll",
-            "d3d10_1.dll",
-            "d3d9.dll",
-            "d3d8.dll",
-        )
-        val DXVK_NATIVE_PROXY_DLLS = DXVK_NATIVE_REQUIRED_DLLS + DXVK_NATIVE_OPTIONAL_DLLS
-        val DXVK_DLLS = DXVK_CORE_DLLS
+        val DXVK_NATIVE_PROXY_DLLS = DXVK_DLLS
     }
 
     val files by lazy {
@@ -147,7 +139,7 @@ internal class StagedRuntime(
         dxvkNativeUnix != null &&
             dxvkNativeCorePresent &&
             dxvkNativeBridgePe != null &&
-            runCatching { ensureDxvk("x32-native").keys.containsAll(DXVK_NATIVE_REQUIRED_DLLS) }.getOrDefault(false)
+            hasDxvk("x32-native", DXVK_NATIVE_REQUIRED_DLLS)
     val turnip = listOf(turnipDir, nativeDir).firstNotNullOfOrNull { dir ->
         listOf("libvulkan_freedreno.so", "libvulkan_turnip.so").map { File(dir, it) }.firstOrNull { it.isFile }
     }
@@ -214,21 +206,23 @@ object DeviceProbe {
             put("umeshuGlStaged", staged.umeshuGlLib != null)
             put("mesaZinkStaged", staged.mesaZinkStaged)
             put("cncDdrawStaged", runCatching { staged.ensureCncDdraw() != null }.getOrDefault(false))
-            val nativeProxies = runCatching { staged.ensureDxvk("x32-native").keys }.getOrDefault(emptySet())
-            val nativeReady = staged.dxvkNativeUnix != null &&
-                staged.dxvkNativeCorePresent &&
-                staged.dxvkNativeBridgePe != null &&
-                nativeProxies.containsAll(StagedRuntime.DXVK_NATIVE_REQUIRED_DLLS)
-            put("dxvkX86Staged", runCatching { staged.ensureDxvk("x86").keys.containsAll(StagedRuntime.DXVK_CORE_DLLS) }.getOrDefault(false))
+            val nativeReady = staged.dxvkX86NativeReady
+            put("dxvkX86Staged", staged.hasDxvk("x86"))
             put("dxvkX86NativeStaged", nativeReady)
             put(
                 "dxvkX86NativeD3d10Staged",
                 nativeReady && staged.dxvkNativeD3d10Present &&
-                    nativeProxies.containsAll(listOf("d3d10core.dll", "d3d10.dll", "d3d10_1.dll")),
+                    staged.hasDxvk("x32-native", listOf("d3d10core.dll", "d3d10.dll", "d3d10_1.dll")),
             )
-            put("dxvkX86NativeD3d9Staged", nativeReady && staged.dxvkNativeD3d9Present && "d3d9.dll" in nativeProxies)
-            put("dxvkX86NativeD3d8Staged", nativeReady && staged.dxvkNativeD3d8Present && "d3d8.dll" in nativeProxies)
-            put("dxvkX64Staged", runCatching { staged.ensureDxvk("x64").keys.containsAll(StagedRuntime.DXVK_CORE_DLLS) }.getOrDefault(false))
+            put(
+                "dxvkX86NativeD3d9Staged",
+                nativeReady && staged.dxvkNativeD3d9Present && staged.hasDxvk("x32-native", listOf("d3d9.dll")),
+            )
+            put(
+                "dxvkX86NativeD3d8Staged",
+                nativeReady && staged.dxvkNativeD3d8Present && staged.hasDxvk("x32-native", listOf("d3d8.dll")),
+            )
+            put("dxvkX64Staged", staged.hasDxvk("x64"))
             put("turnipStaged", staged.turnip != null)
             put("vkLoaderStaged", staged.vkLoader != null)
             put("wineVulkanUnixStaged", staged.wineVulkanUnix != null)
@@ -268,9 +262,9 @@ object DeviceProbe {
             wineAndroid = staged.wineAndroidPresent,
             wineAAudio = staged.wineAAudioPresent,
             cncDdraw = runCatching { staged.ensureCncDdraw() != null }.getOrDefault(false),
-            dxvkX86 = runCatching { staged.ensureDxvk("x86").keys.containsAll(StagedRuntime.DXVK_CORE_DLLS) }.getOrDefault(false),
+            dxvkX86 = staged.hasDxvk("x86"),
             dxvkX86Native = staged.dxvkX86NativeReady,
-            dxvkX64 = runCatching { staged.ensureDxvk("x64").keys.containsAll(StagedRuntime.DXVK_CORE_DLLS) }.getOrDefault(false),
+            dxvkX64 = staged.hasDxvk("x64"),
             turnip = staged.turnip != null,
             wineVulkan = staged.wineVulkanUnix != null,
             vkLoader = staged.vkLoader != null,

@@ -399,7 +399,8 @@ internal class PrefixManager(
         for (stage in entries) {
             checkCancelled()
             val action = { stageSingle(prefix, gameDir, runtime, stage, forceCopy) }
-            if (stage.optional) {
+            // Missing optional DXVK DLLs are handled in stageSingle. Surface extraction and copy errors.
+            if (stage.optional && !stage.assetId.startsWith("dxvk/")) {
                 runCatching(action)
             } else {
                 action()
@@ -460,9 +461,9 @@ internal class PrefixManager(
     private fun resolveAsset(assetId: String, runtime: StagedRuntime, gameDir: File): File? = when {
         assetId.startsWith("fex/") -> runtime.find(assetId.removePrefix("fex/"))
         assetId == "cnc-ddraw/ddraw.dll" -> runtime.ensureCncDdraw()
-        assetId.startsWith("dxvk/x32/") -> runtime.ensureDxvk("x86")[assetId.removePrefix("dxvk/x32/")]
-        assetId.startsWith("dxvk/x32-native/") -> runtime.ensureDxvk("x32-native")[assetId.removePrefix("dxvk/x32-native/")]
-        assetId.startsWith("dxvk/x64/") -> runtime.ensureDxvk("x64")[assetId.removePrefix("dxvk/x64/")]
+        assetId.startsWith("dxvk/x32/") -> runtime.ensureDxvkDll("x32", assetId.removePrefix("dxvk/x32/"))
+        assetId.startsWith("dxvk/x32-native/") -> runtime.ensureDxvkDll("x32-native", assetId.removePrefix("dxvk/x32-native/"))
+        assetId.startsWith("dxvk/x64/") -> runtime.ensureDxvkDll("x64", assetId.removePrefix("dxvk/x64/"))
         assetId.startsWith("system_font:") -> {
             File(assetId.removePrefix("system_font:")).takeIf { it.isFile && it.canRead() }
         }
