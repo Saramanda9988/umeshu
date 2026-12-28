@@ -9,11 +9,12 @@ pub mod arena;
 pub mod futex;
 pub mod lock;
 pub mod object;
+pub mod timer;
 pub mod wait;
 
 use core::ffi::c_void;
 
-use abi::{EventArgs, MutexArgs, SemArgs, WaitArgs};
+use abi::{EventArgs, MutexArgs, SemArgs, TimerArgs, TimerInfo, WaitArgs};
 use arena::{ARENA_SIZE, Arena};
 
 /// # Safety
@@ -27,7 +28,7 @@ unsafe fn arena_ref<'a>(arena: *mut Arena) -> Result<&'a Arena, i32> {
     Ok(unsafe { &*arena })
 }
 
-/// 返回 C ABI 版本号（当前为 1）。
+/// 返回 C ABI 版本号（当前为 2）。
 #[unsafe(no_mangle)]
 pub extern "C" fn umeshu_ntsync_abi_version() -> u32 {
     abi::ABI_VERSION
@@ -349,6 +350,163 @@ pub unsafe extern "C" fn umeshu_ntsync_create_event(
     match arena.create_event(unsafe { *args }) {
         Ok(h) | Err(h) => h,
     }
+}
+
+/// Create an unsignaled waitable timer. Returns a handle or a negative status.
+///
+/// # Safety
+/// The arena must be mapped and args must point to readable creation options.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_ntsync_create_timer(
+    arena: *mut Arena,
+    args: *const TimerArgs,
+) -> i32 {
+    if args.is_null() || !args.is_aligned() {
+        return abi::EINVAL;
+    }
+    // SAFETY: The caller keeps the arena and validated argument buffer live.
+    match unsafe { arena_ref(arena).and_then(|a| a.create_timer(*args)) } {
+        Ok(handle) | Err(handle) => handle,
+    }
+}
+
+// SAFETY: Callers guarantee a live arena and writable non-null outputs.
+unsafe fn timer_output<T>(
+    arena: *mut Arena,
+    out: *mut T,
+    op: impl FnOnce(&Arena) -> Result<T, i32>,
+) -> i32 {
+    if !out.is_aligned() {
+        return abi::EINVAL;
+    }
+    // SAFETY: The caller keeps the mapping live through op.
+    match unsafe { arena_ref(arena) }.and_then(op) {
+        Ok(value) => {
+            if !out.is_null() {
+                // SAFETY: Non-null aligned output is writable by contract.
+                unsafe { out.write(value) };
+            }
+            abi::OK
+        }
+        Err(status) => status,
+    }
+}
+
+/// Arm a local relative one-shot.
+///
+/// # Safety
+/// The caller must keep the arena mapped. Any non-null output must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_ntsync_timer_set(
+    arena: *mut Arena,
+    obj: i32,
+    rel_ns: u64,
+    out_prev: *mut u32,
+) -> i32 {
+    // SAFETY: The arena and output satisfy the caller's contract.
+    unsafe { timer_output(arena, out_prev, |a| a.timer_set(obj, rel_ns).map(u32::from)) }
+}
+
+/// Cancel a local deadline.
+///
+/// # Safety
+/// The caller must keep the arena mapped. Any non-null output must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_ntsync_timer_cancel(
+    arena: *mut Arena,
+    obj: i32,
+    out_prev: *mut u32,
+) -> i32 {
+    // SAFETY: The arena and output satisfy the caller's contract.
+    unsafe { timer_output(arena, out_prev, |a| a.timer_cancel(obj).map(u32::from)) }
+}
+
+/// Read a local timer snapshot.
+///
+/// # Safety
+/// The caller must keep the arena mapped. Any non-null output must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_ntsync_timer_query(
+    arena: *mut Arena,
+    obj: i32,
+    out_info: *mut TimerInfo,
+) -> i32 {
+    if out_info.is_null() {
+        return abi::EINVAL;
+    }
+    // SAFETY: The arena and output satisfy the caller's contract.
+    unsafe { timer_output(arena, out_info, |a| a.timer_query(obj)) }
+}
+
+/// Replace scheduling from wineserver, applying manual reset.
+///
+/// # Safety
+/// The caller must keep the arena mapped. Any non-null output must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_ntsync_timer_server_claim(
+    arena: *mut Arena,
+    obj: i32,
+    armed: u32,
+    out_prev: *mut u32,
+) -> i32 {
+    // SAFETY: The arena and output satisfy the caller's contract.
+    unsafe {
+        timer_output(arena, out_prev, |a| {
+            a.timer_server_claim(obj, armed != 0).map(u32::from)
+        })
+    }
+}
+
+/// Publish a wineserver expiration.
+///
+/// # Safety
+/// The caller must keep the arena mapped.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_ntsync_timer_server_signal(
+    arena: *mut Arena,
+    obj: i32,
+    still_armed: u32,
+) -> i32 {
+    // SAFETY: The arena stays mapped throughout the operation.
+    unsafe { arena_ref(arena) }
+        .and_then(|a| a.timer_server_signal(obj, still_armed != 0))
+        .err()
+        .unwrap_or(abi::OK)
+}
+
+/// Cancel either schedule from wineserver.
+///
+/// # Safety
+/// The caller must keep the arena mapped. Any non-null output must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_ntsync_timer_server_cancel(
+    arena: *mut Arena,
+    obj: i32,
+    out_prev: *mut u32,
+) -> i32 {
+    // SAFETY: The arena and output satisfy the caller's contract.
+    unsafe {
+        timer_output(arena, out_prev, |a| {
+            a.timer_server_cancel(obj).map(u32::from)
+        })
+    }
+}
+
+/// Read either schedule from wineserver.
+///
+/// # Safety
+/// The caller must keep the arena mapped. Any non-null output must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_ntsync_timer_server_query(
+    arena: *mut Arena,
+    obj: i32,
+    out_info: *mut TimerInfo,
+) -> i32 {
+    if out_info.is_null() {
+        return abi::EINVAL;
+    }
+    // SAFETY: The arena and output satisfy the caller's contract.
+    unsafe { timer_output(arena, out_info, |a| a.timer_server_query(obj)) }
 }
 
 /// 为客户端增加对象引用。
@@ -724,7 +882,7 @@ mod tests {
     fn c_abi_roundtrip_event_sem_mutex_and_wait() {
         let len = umeshu_ntsync_arena_size();
         assert_eq!(len, ARENA_SIZE);
-        assert_eq!(umeshu_ntsync_abi_version(), 1);
+        assert_eq!(umeshu_ntsync_abi_version(), 2);
 
         let mut buf = vec![0u64; len.div_ceil(8)];
         let mut arena: *mut Arena = core::ptr::null_mut();

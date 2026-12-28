@@ -14,7 +14,7 @@ pub const MAX_OBJECTS: usize = 16384;
 /// 同时处于阻塞等待中的线程上限（8 × 64 位活跃等待者位图）。
 pub const MAX_WAITERS: usize = 512;
 /// C ABI 版本号。
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 2;
 /// 表示“无限等待”的超时值。
 pub const TIMEOUT_INFINITE: u64 = u64::MAX;
 
@@ -24,6 +24,8 @@ pub const OK: i32 = 0;
 pub const EPERM: i32 = -1;
 /// 对象句柄无效或已销毁。
 pub const EBADF: i32 = -9;
+/// The server owns this timer. Retry through wineserver.
+pub const EAGAIN: i32 = -11;
 /// 槽位池（对象或等待者）耗尽。
 pub const ENOMEM: i32 = -12;
 /// 参数不合法。
@@ -67,6 +69,39 @@ pub struct EventArgs {
     pub signaled: u32,
 }
 
+/// Keep the timer signaled until the next set.
+pub const TIMER_MANUAL_RESET: u32 = 1;
+/// Permit relative delays shorter than a millisecond.
+pub const TIMER_HIGH_RESOLUTION: u32 = 2;
+
+/// Immutable creation options for a waitable timer.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TimerArgs {
+    /// Combination of TIMER_MANUAL_RESET and TIMER_HIGH_RESOLUTION.
+    pub flags: u32,
+}
+
+/// Snapshot taken under the timer's slot lock.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TimerInfo {
+    /// Time to local expiration. Server deadlines remain in Wine's clock domain.
+    pub remaining_ns: u64,
+    /// The next wait can acquire the timer.
+    pub signaled: u32,
+    /// Either backend has an outstanding expiration.
+    pub armed: u32,
+    /// The arena holds a monotonic deadline.
+    pub local_armed: u32,
+    /// The server schedules expiration and must handle changes.
+    pub server_owned: u32,
+    /// Acquisition preserves the signal.
+    pub manual: u32,
+    /// Sub-millisecond relative delays are allowed.
+    pub high_resolution: u32,
+}
+
 /// 等待参数（对应 `struct ntsync_wait_args`）。
 ///
 /// 与内核接口的区别：`objs` 指向 `int32_t` 对象句柄数组而不是 fd 数组，
@@ -101,6 +136,15 @@ mod tests {
         assert_eq!(core::mem::size_of::<SemArgs>(), 8);
         assert_eq!(core::mem::size_of::<MutexArgs>(), 8);
         assert_eq!(core::mem::size_of::<EventArgs>(), 8);
+        assert_eq!(core::mem::size_of::<TimerArgs>(), 4);
+        assert_eq!(core::mem::size_of::<TimerInfo>(), 32);
+        assert_eq!(core::mem::offset_of!(TimerInfo, remaining_ns), 0);
+        assert_eq!(core::mem::offset_of!(TimerInfo, signaled), 8);
+        assert_eq!(core::mem::offset_of!(TimerInfo, armed), 12);
+        assert_eq!(core::mem::offset_of!(TimerInfo, local_armed), 16);
+        assert_eq!(core::mem::offset_of!(TimerInfo, server_owned), 20);
+        assert_eq!(core::mem::offset_of!(TimerInfo, manual), 24);
+        assert_eq!(core::mem::offset_of!(TimerInfo, high_resolution), 28);
         assert_eq!(core::mem::size_of::<WaitArgs>(), 40);
     }
 }

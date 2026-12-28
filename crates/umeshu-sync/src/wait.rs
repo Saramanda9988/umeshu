@@ -11,11 +11,46 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::abi::{self, MAX_WAIT_COUNT, TIMEOUT_INFINITE, WAIT_REALTIME, WaitArgs};
 use crate::arena::Arena;
-use crate::futex::{self, Clock, WaitOutcome};
+use crate::futex::{self, Clock};
+use crate::timer::materialize_timer_locked;
 
 const SLOT_FREE: u32 = 0;
 const SLOT_WAITING: u32 = 1;
 const SLOT_DONE: u32 = 2;
+const SLOT_RECHECK: u32 = 3;
+
+/// Preserve each absolute deadline in its original clock domain.
+#[derive(Clone, Copy)]
+struct Deadline {
+    at: Option<u64>,
+    clock: Clock,
+}
+
+impl Deadline {
+    fn expired(self) -> bool {
+        self.at.is_some_and(|at| futex::now_ns(self.clock) >= at)
+    }
+
+    fn earliest(self, timer: Option<u64>) -> Self {
+        let Some(at) = timer else { return self };
+        if let Some(caller) = self.at {
+            let caller_first = match self.clock {
+                Clock::Monotonic => caller <= at,
+                Clock::Realtime => {
+                    caller.saturating_sub(futex::now_ns(self.clock))
+                        <= at.saturating_sub(futex::now_ns(Clock::Monotonic))
+                }
+            };
+            if caller_first {
+                return self;
+            }
+        }
+        Self {
+            at: Some(at),
+            clock: Clock::Monotonic,
+        }
+    }
+}
 
 /// 等待者表中的一项。`state` 同时是等待者阻塞用的 futex 字。
 #[repr(C)]
@@ -140,6 +175,22 @@ impl Drop for MultiSlotGuard<'_> {
 }
 
 impl Arena {
+    // All request slots are locked. Sample once, and only for timer waits.
+    fn timers_locked(&self, req: &Request) -> Option<u64> {
+        let mut now = None;
+        req.objs[..req.count]
+            .iter()
+            .filter_map(|&handle| {
+                let slot = self.slot_locked(handle).ok()?;
+                if !slot.is_timer() {
+                    return None;
+                }
+                let sample = *now.get_or_insert_with(|| futex::now_ns(Clock::Monotonic));
+                materialize_timer_locked(slot, sample)?.deadline()
+            })
+            .min()
+    }
+
     /// 尝试立即满足请求；成功时已完成获取（调用方须已锁住 `req` 涉及的全部对象槽）。
     fn try_satisfy_locked(&self, req: &Request) -> Option<Satisfied> {
         let objs = &req.objs[..req.count];
@@ -236,8 +287,9 @@ impl Arena {
         }
     }
 
-    /// 对象状态变化后，通过活跃位图仅扫描等待中的槽位，代替等待者完成获取并唤醒它们（调用方持 `Arena.lock`）。
-    pub(crate) fn wake_waiters(&self) {
+    // Iterate the registration bitmap under Arena.lock. A visitor may
+    // unregister the current entry without invalidating the local bit mask.
+    fn visit_waiters(&self, mut visit: impl FnMut(usize, &WaiterSlot)) {
         if self.active_waiters.load(Ordering::Relaxed) == 0 {
             return;
         }
@@ -248,28 +300,45 @@ impl Arena {
                 bits &= bits - 1;
                 let slot_idx = word_idx * 64 + tz;
                 let w = &self.waiters[slot_idx];
-                if w.state.load(Ordering::Relaxed) != SLOT_WAITING {
-                    continue;
-                }
+                visit(slot_idx, w);
+            }
+        }
+    }
+
+    /// Mark a deadline change even if the waiter has yet to enter futex_wait.
+    pub(crate) fn recheck_timer_waiters(&self, handle: i32) {
+        self.visit_waiters(|_, w| {
+            if w.state.load(Ordering::Relaxed) == SLOT_WAITING {
                 let req = w.load_request();
-                let woken = {
-                    let _slots = MultiSlotGuard::lock_request_lenient(self, &req, None);
-                    if let Some(sat) = self.try_satisfy_locked(&req) {
-                        self.unregister_waiter_locked(slot_idx, &req);
-                        w.index.store(sat.index, Ordering::Relaxed);
-                        w.owner_dead
-                            .store(u32::from(sat.owner_dead), Ordering::Relaxed);
-                        w.state.store(SLOT_DONE, Ordering::Release);
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if woken {
+                if req.objs[..req.count].contains(&handle) {
+                    w.state.store(SLOT_RECHECK, Ordering::Release);
                     futex::wake(&w.state, 1);
                 }
             }
-        }
+        });
+    }
+
+    /// Complete pending waits under Arena.lock, including rechecks in flight.
+    pub(crate) fn wake_waiters(&self) {
+        self.visit_waiters(|slot_idx, w| {
+            if !matches!(w.state.load(Ordering::Relaxed), SLOT_WAITING | SLOT_RECHECK) {
+                return;
+            }
+            let req = w.load_request();
+            {
+                let _slots = MultiSlotGuard::lock_request_lenient(self, &req, None);
+                self.timers_locked(&req);
+                let Some(sat) = self.try_satisfy_locked(&req) else {
+                    return;
+                };
+                self.unregister_waiter_locked(slot_idx, &req);
+                w.index.store(sat.index, Ordering::Relaxed);
+                w.owner_dead
+                    .store(u32::from(sat.owner_dead), Ordering::Relaxed);
+                w.state.store(SLOT_DONE, Ordering::Release);
+            }
+            futex::wake(&w.state, 1);
+        });
     }
 
     /// 清理某个客户端的等待者槽位（调用方持 `Arena.lock`）。
@@ -277,12 +346,13 @@ impl Arena {
         for (slot_idx, w) in self.waiters.iter().enumerate() {
             let state = w.state.load(Ordering::Relaxed);
             if state != SLOT_FREE && w.client.load(Ordering::Relaxed) == client {
-                if state == SLOT_WAITING {
+                if matches!(state, SLOT_WAITING | SLOT_RECHECK) {
                     let req = w.load_request();
                     let _slots = MultiSlotGuard::lock_request_lenient(self, &req, dead_pid);
                     self.unregister_waiter_locked(slot_idx, &req);
                 }
                 w.state.store(SLOT_FREE, Ordering::Release);
+                futex::wake(&w.state, 1);
             }
         }
     }
@@ -352,7 +422,10 @@ impl Arena {
         } else {
             Clock::Monotonic
         };
-        let deadline = (args.timeout != TIMEOUT_INFINITE).then_some(args.timeout);
+        let deadline = Deadline {
+            at: (args.timeout != TIMEOUT_INFINITE).then_some(args.timeout),
+            clock,
+        };
 
         // 单对象无 alert 快路径：仅锁本对象，不触碰 Arena.lock。
         if req.count == 1 && req.alert == 0 {
@@ -362,7 +435,13 @@ impl Arena {
             if !obj.matches(generation) {
                 return Err(abi::EBADF);
             }
-            let mut state = obj.load().ok_or(abi::EBADF)?;
+            let mut state = if obj.is_timer() {
+                let timer = materialize_timer_locked(obj, futex::now_ns(Clock::Monotonic))
+                    .ok_or(abi::EBADF)?;
+                crate::object::ObjState::Timer(timer)
+            } else {
+                obj.load().ok_or(abi::EBADF)?
+            };
             if state.is_mutex() && req.owner == 0 {
                 return Err(abi::EINVAL);
             }
@@ -377,20 +456,21 @@ impl Arena {
                     },
                 );
             }
-            if deadline.is_some_and(|d| futex::now_ns(clock) >= d) {
+            if deadline.expired() {
                 return Err(abi::ETIMEDOUT);
             }
         }
 
         // 慢路径：需要睡眠登记，或是多对象 / alertable 等待。
-        let slot_idx = {
+        let (slot_idx, sleep) = {
             let _g = self.lock.lock();
             let _slots = MultiSlotGuard::lock_request(self, &req, None)?;
             self.validate_request_locked(&req)?;
+            let timer = self.timers_locked(&req);
             if let Some(sat) = self.try_satisfy_locked(&req) {
                 return finish(args, sat);
             }
-            if deadline.is_some_and(|d| futex::now_ns(clock) >= d) {
+            if deadline.expired() {
                 return Err(abi::ETIMEDOUT);
             }
             let slot_idx = self
@@ -399,10 +479,10 @@ impl Arena {
                 .position(|w| w.state.load(Ordering::Acquire) == SLOT_FREE)
                 .ok_or(abi::ENOMEM)?;
             self.register_waiter_locked(slot_idx, client, &req);
-            slot_idx
+            (slot_idx, deadline.earliest(timer))
         };
 
-        finish(args, self.wait_registered(slot_idx, &req, deadline, clock)?)
+        finish(args, self.wait_registered(slot_idx, &req, deadline, sleep)?)
     }
 
     // Wine 的挂起状态由服务器维护。futex 中断后仍使用原登记项和绝对期限，
@@ -411,28 +491,38 @@ impl Arena {
         &self,
         slot_idx: usize,
         req: &Request,
-        deadline: Option<u64>,
-        clock: Clock,
+        deadline: Deadline,
+        mut sleep: Deadline,
     ) -> Result<Satisfied, i32> {
         let slot = &self.waiters[slot_idx];
         loop {
+            // A recheck just before this call changes the futex value, so
+            // the kernel cannot put us to sleep on the obsolete deadline.
+            if slot.state.load(Ordering::Acquire) == SLOT_WAITING {
+                futex::wait(&slot.state, SLOT_WAITING, sleep.at, sleep.clock);
+            }
+            // Keep completed handoffs independent of contention on Arena.lock.
             match slot.state.load(Ordering::Acquire) {
                 SLOT_DONE => return Ok(slot.take_result()),
                 SLOT_FREE => return Err(abi::ETIMEDOUT),
                 _ => {}
             }
-            if futex::wait(&slot.state, SLOT_WAITING, deadline, clock) == WaitOutcome::TimedOut {
-                let _g = self.lock.lock();
-                if slot.state.load(Ordering::Acquire) == SLOT_DONE {
-                    return Ok(slot.take_result());
-                }
-                if slot.state.load(Ordering::Relaxed) == SLOT_WAITING {
-                    let _slots = MultiSlotGuard::lock_request_lenient(self, req, None);
-                    self.unregister_waiter_locked(slot_idx, req);
-                }
-                slot.state.store(SLOT_FREE, Ordering::Release);
-                return Err(abi::ETIMEDOUT);
+            let _g = self.lock.lock();
+            match slot.state.load(Ordering::Acquire) {
+                SLOT_DONE => return Ok(slot.take_result()),
+                SLOT_FREE => return Err(abi::ETIMEDOUT),
+                _ => {}
             }
+            let _slots = MultiSlotGuard::lock_request_lenient(self, req, None);
+            let timer = self.timers_locked(req);
+            let result = self.try_satisfy_locked(req);
+            if result.is_some() || deadline.expired() {
+                self.unregister_waiter_locked(slot_idx, req);
+                slot.state.store(SLOT_FREE, Ordering::Release);
+                return result.ok_or(abi::ETIMEDOUT);
+            }
+            sleep = deadline.earliest(timer);
+            slot.state.store(SLOT_WAITING, Ordering::Release);
         }
     }
 }
@@ -488,7 +578,7 @@ impl WaiterSlot {
 
 #[cfg(test)]
 mod tests {
-    use crate::abi::{EventArgs, MutexArgs, SemArgs};
+    use crate::abi::{EventArgs, MutexArgs, SemArgs, TIMER_MANUAL_RESET, TimerArgs};
     use crate::arena::testing::TestArena;
     use crate::futex::{Clock, now_ns};
 
@@ -516,6 +606,187 @@ mod tests {
     fn wait_until_waiting(arena: &Arena) {
         while arena.active_waiters.load(Ordering::Relaxed) == 0 {
             std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn wait_for(
+        a: &Arena,
+        objs: &[i32],
+        timeout: u64,
+        all: bool,
+        alert: i32,
+        flags: u32,
+    ) -> Result<u32, i32> {
+        let mut w = args(objs, timeout, 1, alert);
+        w.flags = flags;
+        // SAFETY: objs lives throughout the wait and supplies exactly w.count handles.
+        unsafe { a.wait(0, &mut w, all) }.map(|()| w.index)
+    }
+
+    #[test]
+    fn timer_poll_and_blocking_reset_modes() {
+        let t = TestArena::new();
+        let a = t.arena();
+        for flags in [0, TIMER_MANUAL_RESET] {
+            let h = a.create_timer(TimerArgs { flags }).unwrap();
+            let poll = || wait_for(a, &[h], 0, false, 0, 0);
+            let next = if flags == 0 {
+                Err(abi::ETIMEDOUT)
+            } else {
+                Ok(0)
+            };
+            assert_eq!(poll(), Err(abi::ETIMEDOUT));
+            a.timer_set(h, 0).unwrap();
+            assert_eq!(poll(), Ok(0));
+            assert_eq!(poll(), next);
+            let start = now_ns(Clock::Monotonic);
+            a.timer_set(h, 500_000).unwrap();
+            assert_eq!(wait_for(a, &[h], after_ms(500), false, 0, 0), Ok(0));
+            assert!(now_ns(Clock::Monotonic) - start >= 1_000_000);
+            assert_eq!(poll(), next);
+            a.timer_set(h, 1_000_000).unwrap();
+            std::thread::sleep(Duration::from_millis(3));
+            let _arena = a.lock.lock();
+            assert_eq!(poll(), Ok(0));
+            assert_eq!(poll(), next);
+        }
+    }
+
+    #[test]
+    fn idle_and_long_timer_rearmed_while_blocked() {
+        for initial in [None, Some(500_000_000)] {
+            let t = TestArena::new();
+            let a = t.arena();
+            let h = a.create_timer(TimerArgs::default()).unwrap();
+            if let Some(ns) = initial {
+                a.timer_set(h, ns).unwrap();
+            }
+            std::thread::scope(|scope| {
+                let waiter = scope.spawn(|| wait_for(a, &[h], after_ms(1500), false, 0, 0));
+                wait_until_waiting(a);
+                let start = now_ns(Clock::Monotonic);
+                a.timer_set(h, 5_000_000).unwrap();
+                assert_eq!(waiter.join().unwrap(), Ok(0));
+                assert!((5_000_000..400_000_000).contains(&(now_ns(Clock::Monotonic) - start)));
+            });
+        }
+    }
+
+    // Register before releasing the arena to control the race just before futex_wait.
+    fn register_timer(a: &Arena, h: i32) -> Request {
+        let objs = [h];
+        // SAFETY: objs is valid while parse_request copies the handle.
+        let req = unsafe { a.parse_request(&args(&objs, TIMEOUT_INFINITE, 1, 0), false) }.unwrap();
+        let _guard = a.lock.lock();
+        let _slots = MultiSlotGuard::lock_request(a, &req, None).unwrap();
+        a.register_waiter_locked(0, 7, &req);
+        req
+    }
+
+    #[test]
+    fn cancel_and_extension_replace_short_sleep() {
+        for cancel in [true, false] {
+            let t = TestArena::new();
+            let a = t.arena();
+            let h = a.create_timer(TimerArgs::default()).unwrap();
+            let req = register_timer(a, h);
+            let caller = Deadline {
+                at: Some(after_ms(60)),
+                clock: Clock::Monotonic,
+            };
+            std::thread::scope(|scope| {
+                let waiter = scope.spawn(|| a.wait_registered(0, &req, caller, caller));
+                a.timer_set(h, 5_000_000).unwrap();
+                while a.waiters[0].state.load(Ordering::Acquire) == SLOT_RECHECK
+                    && !caller.expired()
+                {
+                    std::thread::yield_now();
+                }
+                if cancel {
+                    assert_eq!(a.timer_cancel(h), Ok(false));
+                } else {
+                    assert_eq!(a.timer_set(h, 500_000_000), Ok(false));
+                }
+                assert_eq!(waiter.join().unwrap(), Err(abi::ETIMEDOUT));
+                assert!(caller.expired());
+            });
+        }
+    }
+
+    #[test]
+    fn timer_wait_all_any_alert_and_realtime() {
+        let t = TestArena::new();
+        let a = t.arena();
+        let slow = a.create_timer(TimerArgs::default()).unwrap();
+        let fast = a.create_timer(TimerArgs::default()).unwrap();
+        let e = a.create_event(EventArgs::default()).unwrap();
+        a.timer_set(slow, 500_000_000).unwrap();
+        a.timer_set(fast, 3_000_000).unwrap();
+        let realtime = || now_ns(Clock::Realtime) + 100_000_000;
+        assert_eq!(
+            wait_for(a, &[slow, fast], realtime(), false, 0, WAIT_REALTIME),
+            Ok(1)
+        );
+        a.event_set(e).unwrap();
+        a.timer_set(fast, 3_000_000).unwrap();
+        assert_eq!(wait_for(a, &[fast, e], after_ms(100), true, 0, 0), Ok(0));
+        assert_eq!(a.event_read(e).unwrap().signaled, 0);
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| wait_for(a, &[slow], after_ms(1000), false, e, 0));
+            wait_until_waiting(a);
+            a.event_set(e).unwrap();
+            assert_eq!(waiter.join().unwrap(), Ok(1));
+        });
+        let short = now_ns(Clock::Realtime) + 2_000_000;
+        assert_eq!(
+            wait_for(a, &[slow], short, false, 0, WAIT_REALTIME),
+            Err(abi::ETIMEDOUT)
+        );
+        assert_eq!(a.timer_query(slow).unwrap().local_armed, 1);
+    }
+
+    #[test]
+    fn expired_timer_handed_off_before_manual_reset_and_server_signal() {
+        let t = TestArena::new();
+        let a = t.arena();
+        let h = a
+            .create_timer(TimerArgs {
+                flags: TIMER_MANUAL_RESET,
+            })
+            .unwrap();
+        register_timer(a, h);
+        a.timer_set(h, 1_000_000).unwrap();
+        assert_eq!(a.waiters[0].state.load(Ordering::Acquire), SLOT_RECHECK);
+        std::thread::sleep(Duration::from_millis(3));
+        assert_eq!(a.timer_server_claim(h, true), Ok(true));
+        assert_eq!(a.waiters[0].state.load(Ordering::Acquire), SLOT_DONE);
+        assert_eq!(a.waiters[0].take_result().index, 0);
+        assert_eq!(a.timer_server_query(h).unwrap().signaled, 0);
+        register_timer(a, h);
+        a.timer_server_signal(h, false).unwrap();
+        assert_eq!(a.waiters[0].state.load(Ordering::Acquire), SLOT_DONE);
+        assert_eq!(a.waiters[0].take_result().index, 0);
+        assert_eq!(a.timer_query(h).unwrap().signaled, 1);
+    }
+
+    #[test]
+    fn cleanup_unregisters_pending_timer_rechecks() {
+        let t = TestArena::new();
+        let a = t.arena();
+        let h = a.create_timer(TimerArgs::default()).unwrap();
+        for state in [SLOT_WAITING, SLOT_RECHECK] {
+            register_timer(a, h);
+            if state == SLOT_RECHECK {
+                a.timer_set(h, 500_000_000).unwrap();
+            }
+            assert_eq!(a.waiters[0].state.load(Ordering::Acquire), state);
+            a.cleanup_client(7).unwrap();
+            assert_eq!(a.waiters[0].state.load(Ordering::Acquire), SLOT_FREE);
+            assert_eq!(a.active_waiters.load(Ordering::Relaxed), 0);
+            assert_eq!(a.waiter_mask[0].load(Ordering::Relaxed), 0);
+            let obj = &a.objects[Arena::decode_handle(h).unwrap().0];
+            let _guard = obj.lock.lock();
+            assert_eq!(obj.waiter_count(), 0);
         }
     }
 
@@ -648,7 +919,11 @@ mod tests {
 
         // 模拟等待线程暂停执行，信号方完成交接之后，等待线程才在期限过后恢复。
         ARENA.mutex_kill(mutex, 3).unwrap();
-        let result = ARENA.wait_registered(0, &req, Some(0), Clock::Monotonic).unwrap();
+        let expired = Deadline {
+            at: Some(0),
+            clock: Clock::Monotonic,
+        };
+        let result = ARENA.wait_registered(0, &req, expired, expired).unwrap();
         assert_eq!(finish(&mut w, result), Err(abi::EOWNERDEAD));
         assert_eq!(w.index, 1);
         assert_eq!(ARENA.mutex_read(mutex).unwrap().0, MutexArgs { owner: 4, count: 1 });
@@ -674,8 +949,7 @@ mod tests {
         // 槽位被回收后，信号不会再交给已死亡的客户端。
         a.event_set(e).unwrap();
         assert_eq!(a.event_read(e).unwrap().signaled, 1);
-        // 测试线程实际仍存活：它会在超时后看到槽位已空闲并返回。
-        let _ = waiter.join();
+        assert_eq!(waiter.join().unwrap(), Err(abi::ETIMEDOUT));
     }
 
     #[test]

@@ -24,7 +24,7 @@ use crate::wait::WaiterSlot;
 /// arena 魔数 `"UMSY"`。
 const ARENA_MAGIC: u32 = 0x5953_4D55;
 /// arena 布局版本；任何布局变化都要递增，wineserver 与 ntdll 必须来自同一次构建。
-const ARENA_VERSION: u32 = 3;
+const ARENA_VERSION: u32 = 4;
 
 const INDEX_BITS: u32 = 14;
 const INDEX_MASK: u32 = (1 << INDEX_BITS) - 1;
@@ -171,7 +171,7 @@ impl Arena {
 
     // ---- 对象生命周期 ----
 
-    fn create(&self, state: ObjState) -> Result<i32, i32> {
+    pub(crate) fn create(&self, state: ObjState) -> Result<i32, i32> {
         let _g = self.lock.lock();
         let start = self.alloc_hint.load(Ordering::Relaxed) as usize;
         for i in 0..MAX_OBJECTS {

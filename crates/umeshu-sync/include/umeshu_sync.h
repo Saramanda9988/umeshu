@@ -20,7 +20,7 @@
 extern "C" {
 #endif
 
-#define UMESHU_NTSYNC_ABI_VERSION     1u
+#define UMESHU_NTSYNC_ABI_VERSION     2u
 #define UMESHU_NTSYNC_WAIT_REALTIME   0x1u
 #define UMESHU_NTSYNC_MAX_WAIT_COUNT  64u
 #define UMESHU_NTSYNC_MAX_CLIENTS     32u
@@ -31,6 +31,7 @@ extern "C" {
 #define UMESHU_SYNC_OK           0
 #define UMESHU_SYNC_EPERM       (-1)
 #define UMESHU_SYNC_EBADF       (-9)
+#define UMESHU_SYNC_EAGAIN      (-11)
 #define UMESHU_SYNC_ENOMEM      (-12)
 #define UMESHU_SYNC_EINVAL      (-22)
 #define UMESHU_SYNC_ENOSYS      (-38)
@@ -55,6 +56,23 @@ struct umeshu_ntsync_event_args {
     uint32_t signaled;
 };
 
+#define UMESHU_NTSYNC_TIMER_MANUAL_RESET    0x1u
+#define UMESHU_NTSYNC_TIMER_HIGH_RESOLUTION 0x2u
+
+struct umeshu_ntsync_timer_args {
+    uint32_t flags;
+};
+
+struct umeshu_ntsync_timer_info {
+    uint64_t remaining_ns; /* local deadline only */
+    uint32_t signaled;
+    uint32_t armed;
+    uint32_t local_armed;
+    uint32_t server_owned;
+    uint32_t manual;
+    uint32_t high_resolution;
+};
+
 struct umeshu_ntsync_wait_args {
     uint64_t timeout;
     uint64_t objs;
@@ -66,7 +84,7 @@ struct umeshu_ntsync_wait_args {
     uint32_t pad;
 };
 
-/* Return C ABI version (1). */
+/* Return C ABI version. */
 uint32_t umeshu_ntsync_abi_version(void);
 
 /* Return exact byte size of `struct umeshu_sync_arena` for memfd / mmap sizing. */
@@ -94,6 +112,20 @@ int32_t umeshu_ntsync_client_bind(struct umeshu_sync_arena *arena, uint32_t clie
 int32_t umeshu_ntsync_create_sem(struct umeshu_sync_arena *arena, const struct umeshu_ntsync_sem_args *args);
 int32_t umeshu_ntsync_create_mutex(struct umeshu_sync_arena *arena, const struct umeshu_ntsync_mutex_args *args);
 int32_t umeshu_ntsync_create_event(struct umeshu_sync_arena *arena, const struct umeshu_ntsync_event_args *args);
+int32_t umeshu_ntsync_create_timer(struct umeshu_sync_arena *arena, const struct umeshu_ntsync_timer_args *args);
+
+/* Local operations return UMESHU_SYNC_EAGAIN while wineserver owns the schedule.
+ * out_prev is optional. Zero delay signals the timer immediately. */
+int32_t umeshu_ntsync_timer_set(struct umeshu_sync_arena *arena, int32_t obj, uint64_t rel_ns, uint32_t *out_prev);
+int32_t umeshu_ntsync_timer_cancel(struct umeshu_sync_arena *arena, int32_t obj, uint32_t *out_prev);
+int32_t umeshu_ntsync_timer_query(struct umeshu_sync_arena *arena, int32_t obj, struct umeshu_ntsync_timer_info *out_info);
+
+/* Only wineserver may replace or release server ownership. Claim applies
+ * the timer's immutable reset mode. Cancel always preserves the signal. */
+int32_t umeshu_ntsync_timer_server_claim(struct umeshu_sync_arena *arena, int32_t obj, uint32_t armed, uint32_t *out_prev);
+int32_t umeshu_ntsync_timer_server_signal(struct umeshu_sync_arena *arena, int32_t obj, uint32_t still_armed);
+int32_t umeshu_ntsync_timer_server_cancel(struct umeshu_sync_arena *arena, int32_t obj, uint32_t *out_prev);
+int32_t umeshu_ntsync_timer_server_query(struct umeshu_sync_arena *arena, int32_t obj, struct umeshu_ntsync_timer_info *out_info);
 
 /* Reference management and abnormal client crash cleanup. */
 int32_t umeshu_ntsync_acquire_client_ref(struct umeshu_sync_arena *arena, int32_t obj, uint32_t client_idx);

@@ -1,17 +1,19 @@
-//! 同步对象的状态机：信号量、互斥体、事件。
+//! 同步对象的状态机：信号量、互斥体、事件与计时器。
 //!
 //! [`ObjState`] 是纯值类型，语义与 Linux ntsync 驱动一致，可脱离共享内存单独测试；
-//! [`ObjectSlot`] 是它在 arena 中的存储形式，只在持有 arena 锁时读写。
+//! [`ObjectSlot`] 是它在 arena 中的存储形式，仅在持有对象锁时访问。
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::abi::{self, MAX_CLIENTS};
 use crate::lock::ArenaLock;
+use crate::timer::Timer;
 
 const KIND_FREE: u32 = 0;
 const KIND_SEM: u32 = 1;
 const KIND_MUTEX: u32 = 2;
 const KIND_EVENT: u32 = 3;
+const KIND_TIMER: u32 = 4;
 
 /// wineserver 尚未销毁该对象（相当于服务器自己持有的一个引用）。
 const FLAG_SERVER_ALIVE: u32 = 1 << 0;
@@ -21,6 +23,8 @@ const FLAG_OWNER_DEAD: u32 = 1 << 1;
 /// 同步对象的当前状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObjState {
+    /// One-shot timer with optional server scheduling.
+    Timer(Timer),
     /// 信号量。
     Sem {
         /// 当前计数。
@@ -55,6 +59,7 @@ impl ObjState {
             Self::Mutex {
                 owner: cur, count, ..
             } => (cur == 0 || cur == owner) && count != u32::MAX,
+            Self::Timer(timer) => timer.signaled,
             Self::Event { signaled, .. } => signaled,
         }
     }
@@ -77,7 +82,10 @@ impl ObjState {
                 *count += 1;
                 core::mem::replace(owner_dead, false)
             }
-            Self::Event { manual, signaled } => {
+            Self::Timer(Timer {
+                manual, signaled, ..
+            })
+            | Self::Event { manual, signaled } => {
                 if !*manual {
                     *signaled = false;
                 }
@@ -171,6 +179,7 @@ pub struct ObjectSlot {
     flags: AtomicU32,
     waiters: AtomicU32,
     refs: [AtomicU32; MAX_CLIENTS],
+    timer_deadline_ns: AtomicU64,
 }
 
 impl ObjectSlot {
@@ -189,6 +198,11 @@ impl ObjectSlot {
         self.generation.load(Ordering::Relaxed)
     }
 
+    /// Check the object type under the slot lock.
+    pub(crate) fn is_timer(&self) -> bool {
+        self.kind.load(Ordering::Relaxed) == KIND_TIMER
+    }
+
     /// 读取对象状态；空闲槽位返回 `None`。
     pub fn load(&self) -> Option<ObjState> {
         let a = self.a.load(Ordering::Relaxed);
@@ -201,6 +215,11 @@ impl ObjectSlot {
                 count: b,
                 owner_dead: flags & FLAG_OWNER_DEAD != 0,
             }),
+            KIND_TIMER => Some(ObjState::Timer(Timer::decode(
+                a,
+                b,
+                self.timer_deadline_ns.load(Ordering::Relaxed),
+            ))),
             KIND_EVENT => Some(ObjState::Event {
                 manual: a != 0,
                 signaled: b != 0,
@@ -218,6 +237,11 @@ impl ObjectSlot {
                 count,
                 owner_dead,
             } => (KIND_MUTEX, owner, count, owner_dead),
+            ObjState::Timer(timer) => {
+                let (options, state, deadline) = timer.encode();
+                self.timer_deadline_ns.store(deadline, Ordering::Relaxed);
+                (KIND_TIMER, options, state, false)
+            }
             ObjState::Event { manual, signaled } => {
                 (KIND_EVENT, u32::from(manual), u32::from(signaled), false)
             }
@@ -320,6 +344,12 @@ impl ObjectSlot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arena_v4_timer_slot_layout() {
+        assert_eq!(core::mem::offset_of!(ObjectSlot, timer_deadline_ns), 160);
+        assert_eq!(core::mem::size_of::<ObjectSlot>(), 168);
+    }
 
     #[test]
     fn semaphore_release_and_overflow() {
