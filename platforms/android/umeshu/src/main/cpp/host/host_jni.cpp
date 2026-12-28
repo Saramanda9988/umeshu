@@ -174,6 +174,8 @@ struct Session {
     std::list<HostWindow> windows;
     HostWindow *primary = nullptr;
     HostWindow *pointer_capture = nullptr;
+    uint32_t logged_input_pid = 0;
+    uint64_t logged_input_window = 0;
     HostWindow *window(const Peer &owner, uint64_t id) {
         for (auto &w : windows)
             if (w.owner.get() == &owner && w.geometry.window_id == id) return &w;
@@ -306,7 +308,10 @@ std::shared_ptr<Peer> find_input_peer(const Session &s, uint32_t preferred_pid,
 
 int route_input(Session &s, umeshu_input_event_payload event) {
     const bool pointer = event.kind <= UMESHU_INPUT_MOUSE_WHEEL;
-    if (pointer && s.primary) {
+    const uint32_t active_pid = uint32_t(s.stat_pid.load(std::memory_order_relaxed));
+    const bool primary_matches_peer = s.primary && s.primary_peer &&
+        s.primary->owner->pid == s.primary_peer->pid;
+    if (pointer && primary_matches_peer) {
         const uint32_t cw = uint32_t(s.stat_width.load(std::memory_order_relaxed));
         const uint32_t ch = uint32_t(s.stat_height.load(std::memory_order_relaxed));
         const uint32_t pw = s.primary->geometry.width;
@@ -339,9 +344,27 @@ int route_input(Session &s, umeshu_input_event_payload event) {
         auto peer = peer_accepts_input(*target->owner) ? target->owner : find_input_peer(s, target->owner->pid);
         return peer ? send_to(*peer, UMESHU_MSG_INPUT_EVENT, event) : 0;
     }
-    auto peer = s.primary && s.primary_peer ? s.primary_peer :
-        find_input_peer(s, uint32_t(s.stat_pid.load(std::memory_order_relaxed)));
-    if (s.primary && peer == s.primary_peer) event.window_id = s.primary->geometry.window_id;
+    std::shared_ptr<Peer> peer;
+    if (s.primary_peer && (!s.primary || s.primary->owner->pid == s.primary_peer->pid || s.primary_peer->pid == active_pid)) {
+        peer = s.primary_peer;
+    } else {
+        peer = find_input_peer(s, active_pid);
+    }
+    if (primary_matches_peer && peer == s.primary_peer) {
+        event.window_id = s.primary->geometry.window_id;
+    } else {
+        event.window_id = 1;
+    }
+    if (peer && (s.logged_input_pid != peer->pid || s.logged_input_window != event.window_id)) {
+        s.logged_input_pid = peer->pid;
+        s.logged_input_window = event.window_id;
+        __android_log_print(ANDROID_LOG_INFO, "umeshu_host",
+            "routing input to pid=%u role=%u win=%llu active_pid=%u primary_pid=%u content=%lldx%lld",
+            peer->pid, peer->role, static_cast<unsigned long long>(event.window_id), active_pid,
+            s.primary ? s.primary->owner->pid : 0u,
+            static_cast<long long>(s.stat_width.load(std::memory_order_relaxed)),
+            static_cast<long long>(s.stat_height.load(std::memory_order_relaxed)));
+    }
     return peer ? send_to(*peer, UMESHU_MSG_INPUT_EVENT, event) : 0;
 }
 
@@ -1272,7 +1295,22 @@ bool prepare_window_frame(Session &s, const std::shared_ptr<Peer> &peer, const u
     }
     if (!vulkan && s.vk_swapchain_active) return false;
     if (window && window != s.primary) select_primary(s, window);
-    if (!s.primary) s.primary_peer = peer_accepts_input(*peer) ? peer : find_input_peer(s, peer->pid);
+    if (vulkan && !window && (!s.primary || s.primary->owner->pid != peer->pid)) {
+        HostWindow *pid_window = nullptr;
+        for (auto it = s.windows.rbegin(); it != s.windows.rend(); ++it) {
+            if (!it->popup && it->owner->pid == peer->pid && peer_accepts_input(*it->owner)) {
+                pid_window = &*it;
+                break;
+            }
+        }
+        if (pid_window) {
+            select_primary(s, pid_window);
+        } else if (auto input_peer = find_input_peer(s, peer->pid)) {
+            s.primary_peer = std::move(input_peer);
+        }
+    } else if (!s.primary) {
+        s.primary_peer = peer_accepts_input(*peer) ? peer : find_input_peer(s, peer->pid);
+    }
     s.active_pid = peer->pid;
     s.stat_pid.store(s.active_pid, std::memory_order_relaxed);
     return set_content_size(s, f.width, f.height);

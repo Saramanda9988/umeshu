@@ -538,10 +538,8 @@ class UmeshuSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
 
     fun sendMouseClick(button: Int = P.MOUSE_LEFT): Boolean {
         if (!canDispatchInput() || button !in P.MOUSE_LEFT..P.MOUSE_MIDDLE) return false
-        val (cx, cy) = inputController.currentCursor()
-        val downOk = Host.nativeSendInputEvent(session, P.INPUT_MOUSE_DOWN, cx, cy, button, 1) == 0
-        val upOk = Host.nativeSendInputEvent(session, P.INPUT_MOUSE_UP, cx, cy, button, 0) == 0
-        return downOk && upOk
+        inputController.clickAtCurrentCursor(button)
+        return true
     }
 
     fun sendMouseWheel(delta: Int): Boolean {

@@ -22,6 +22,7 @@ internal class TouchInputController(
     var touchSlopPx: Float = 24f,
     var wheelStepPx: Float = 48f,
     var multiTouchGraceMs: Long = 75L,
+    var clickHoldMs: Long = DEFAULT_CLICK_HOLD_MS,
     var tapTimeoutMs: Long = 280L,
     var doubleTapTimeoutMs: Long = 280L,
     var trackpadSensitivity: Float = 1.0f,
@@ -78,6 +79,16 @@ internal class TouchInputController(
     private var pendingRightClick = false
     private var rightClickX = 0
     private var rightClickY = 0
+    private var pendingClickReleaseButton = 0
+    private var pendingClickReleaseX = 0
+    private var pendingClickReleaseY = 0
+
+    private val releasePendingClick = Runnable {
+        val button = pendingClickReleaseButton
+        if (button == 0) return@Runnable
+        pendingClickReleaseButton = 0
+        emitMouse(P.INPUT_MOUSE_UP, pendingClickReleaseX, pendingClickReleaseY, button, 0)
+    }
 
     private val commitDirectLeftDown = Runnable {
         if (!pendingDirectLeftDown || state != GestureState.SINGLE_FINGER || touchMode != TouchMode.DIRECT) return@Runnable
@@ -135,6 +146,30 @@ internal class TouchInputController(
         setFastForwardActive(false)
     }
 
+    fun clickAtCurrentCursor(button: Int) {
+        ensureCursorInitialized()
+        emitSyntheticClick(cursorX, cursorY, button)
+    }
+
+    private fun flushPendingClickRelease() {
+        if (pendingClickReleaseButton == 0) return
+        cancelDelayed(releasePendingClick)
+        releasePendingClick.run()
+    }
+
+    private fun emitSyntheticClick(x: Int, y: Int, button: Int) {
+        flushPendingClickRelease()
+        emitMouse(P.INPUT_MOUSE_DOWN, x, y, button, 1)
+        if (clickHoldMs > 0L) {
+            pendingClickReleaseButton = button
+            pendingClickReleaseX = x
+            pendingClickReleaseY = y
+            scheduleDelayed(clickHoldMs, releasePendingClick)
+        } else {
+            emitMouse(P.INPUT_MOUSE_UP, x, y, button, 0)
+        }
+    }
+
     fun onDown(pointer: TouchPointer, timeMs: Long) {
         cancelTouchGesture()
         primaryId = pointer.id
@@ -178,6 +213,7 @@ internal class TouchInputController(
 
     fun onPointerDown(second: TouchPointer, allPointers: List<TouchPointer>, timeMs: Long) {
         if (state == GestureState.TWO_FINGER || state == GestureState.TWO_FINGER_ENDING) return
+        flushPendingClickRelease()
         if (pendingDirectLeftDown) {
             cancelDelayed(commitDirectLeftDown)
             pendingDirectLeftDown = false
@@ -295,8 +331,7 @@ internal class TouchInputController(
             pendingDirectLeftDown = false
             val mapped = mapPoint(pointer.x, pointer.y) ?: (pendingDownContentX to pendingDownContentY)
             syncCursor(mapped.first, mapped.second)
-            emitMouse(P.INPUT_MOUSE_DOWN, cursorX, cursorY, P.MOUSE_LEFT, 1)
-            emitMouse(P.INPUT_MOUSE_UP, cursorX, cursorY, P.MOUSE_LEFT, 0)
+            emitSyntheticClick(cursorX, cursorY, P.MOUSE_LEFT)
             resetGesture()
             return
         }
@@ -304,8 +339,7 @@ internal class TouchInputController(
         when (state) {
             GestureState.TWO_FINGER, GestureState.TWO_FINGER_ENDING -> {
                 if (pendingRightClick) {
-                    emitMouse(P.INPUT_MOUSE_DOWN, rightClickX, rightClickY, P.MOUSE_RIGHT, 1)
-                    emitMouse(P.INPUT_MOUSE_UP, rightClickX, rightClickY, P.MOUSE_RIGHT, 0)
+                    emitSyntheticClick(rightClickX, rightClickY, P.MOUSE_RIGHT)
                 }
             }
             GestureState.TRACKPAD_DRAG -> {
@@ -325,8 +359,7 @@ internal class TouchInputController(
                 } else {
                     if (!primaryMoved && (timeMs - primaryDownTimeMs) <= tapTimeoutMs) {
                         ensureCursorInitialized()
-                        emitMouse(P.INPUT_MOUSE_DOWN, cursorX, cursorY, P.MOUSE_LEFT, 1)
-                        emitMouse(P.INPUT_MOUSE_UP, cursorX, cursorY, P.MOUSE_LEFT, 0)
+                        emitSyntheticClick(cursorX, cursorY, P.MOUSE_LEFT)
                         lastSingleTapTimeMs = timeMs
                         lastSingleTapViewX = pointer.x
                         lastSingleTapViewY = pointer.y
@@ -341,6 +374,7 @@ internal class TouchInputController(
     fun onCancel() = cancelTouchGesture()
 
     private fun cancelTouchGesture() {
+        flushPendingClickRelease()
         if (pendingDirectLeftDown) {
             cancelDelayed(commitDirectLeftDown)
             pendingDirectLeftDown = false
@@ -405,5 +439,7 @@ internal class TouchInputController(
     companion object {
         const val WHEEL_DELTA = 120
         const val VK_CONTROL = 0x11
+        /** Hold synthetic tap clicks long enough for GetAsyncKeyState-polling engines (e.g. BGI). */
+        const val DEFAULT_CLICK_HOLD_MS = 80L
     }
 }

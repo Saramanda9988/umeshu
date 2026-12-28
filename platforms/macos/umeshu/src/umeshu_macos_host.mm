@@ -202,6 +202,16 @@ struct HostServer {
             window = popup.window_id;
             return popup_peer;
         }
+        if (swapchain_peer && (!primary || primary->role == UMESHU_ROLE_VULKAN_WSI ||
+                               primary->pid != swapchain_peer->pid)) {
+            for (auto it = peers.rbegin(); it != peers.rend(); ++it) {
+                auto &p = *it;
+                if (p->pid == swapchain_peer->pid && p->role != UMESHU_ROLE_VULKAN_WSI) {
+                    window = p->primary_window_id ? p->primary_window_id : 1;
+                    return p.get();
+                }
+            }
+        }
         if (primary && primary->role != UMESHU_ROLE_VULKAN_WSI) {
             window = primary->primary_window_id;
             return primary;
@@ -234,9 +244,11 @@ struct HostServer {
             auto change = p.read<umeshu_producer_switch_payload>();
             if (change.surface_generation != generation) return true;
             if (change.target_producer == UMESHU_BACKEND_VULKAN_SWAPCHAIN) {
+                std::lock_guard lock(mutex);
                 swapchain_peer = &p;
                 swapchain_window = change.window_id;
             } else if (change.target_producer == UMESHU_BACKEND_GDI_SURFACE) {
+                std::lock_guard lock(mutex);
                 swapchain_peer = nullptr;
             } else return false;
             return true;
@@ -268,6 +280,7 @@ struct HostServer {
             }
             if (result < 0) return true;
             if (f.backend == UMESHU_BACKEND_VULKAN_SWAPCHAIN) {
+                std::lock_guard lock(mutex);
                 swapchain_peer = &p;
                 swapchain_window = f.window_id;
             }
