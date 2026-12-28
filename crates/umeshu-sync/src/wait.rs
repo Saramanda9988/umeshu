@@ -383,7 +383,7 @@ impl Arena {
         }
 
         // 慢路径：需要睡眠登记，或是多对象 / alertable 等待。
-        let (slot_idx, slot) = {
+        let slot_idx = {
             let _g = self.lock.lock();
             let _slots = MultiSlotGuard::lock_request(self, &req, None)?;
             self.validate_request_locked(&req)?;
@@ -399,23 +399,36 @@ impl Arena {
                 .position(|w| w.state.load(Ordering::Acquire) == SLOT_FREE)
                 .ok_or(abi::ENOMEM)?;
             self.register_waiter_locked(slot_idx, client, &req);
-            (slot_idx, &self.waiters[slot_idx])
+            slot_idx
         };
 
+        finish(args, self.wait_registered(slot_idx, &req, deadline, clock)?)
+    }
+
+    // Wine 的挂起状态由服务器维护。futex 中断后仍使用原登记项和绝对期限，
+    // 恢复时优先读取信号方完成的获取结果，避免丢失互斥体所有权。
+    fn wait_registered(
+        &self,
+        slot_idx: usize,
+        req: &Request,
+        deadline: Option<u64>,
+        clock: Clock,
+    ) -> Result<Satisfied, i32> {
+        let slot = &self.waiters[slot_idx];
         loop {
             match slot.state.load(Ordering::Acquire) {
-                SLOT_DONE => return finish(args, slot.take_result()),
+                SLOT_DONE => return Ok(slot.take_result()),
                 SLOT_FREE => return Err(abi::ETIMEDOUT),
                 _ => {}
             }
             if futex::wait(&slot.state, SLOT_WAITING, deadline, clock) == WaitOutcome::TimedOut {
                 let _g = self.lock.lock();
                 if slot.state.load(Ordering::Acquire) == SLOT_DONE {
-                    return finish(args, slot.take_result());
+                    return Ok(slot.take_result());
                 }
                 if slot.state.load(Ordering::Relaxed) == SLOT_WAITING {
-                    let _slots = MultiSlotGuard::lock_request_lenient(self, &req, None);
-                    self.unregister_waiter_locked(slot_idx, &req);
+                    let _slots = MultiSlotGuard::lock_request_lenient(self, req, None);
+                    self.unregister_waiter_locked(slot_idx, req);
                 }
                 slot.state.store(SLOT_FREE, Ordering::Release);
                 return Err(abi::ETIMEDOUT);
@@ -615,6 +628,32 @@ mod tests {
         let mut w = args(&objs, TIMEOUT_INFINITE, 0, 0);
         // SAFETY: objs 在调用期间有效。
         assert_eq!(unsafe { a.wait(0, &mut w, false) }, Err(abi::EINVAL), "等待互斥体需要 owner");
+    }
+
+    #[test]
+    fn delayed_waiter_keeps_abandoned_mutex_after_deadline() {
+        // SAFETY: Arena 全部字段均为原子整数，零值表示空槽。此静态存储仅供本测试使用。
+        static ARENA: Arena = unsafe { core::mem::zeroed() };
+        let event = ARENA.create_event(EventArgs::default()).unwrap();
+        let mutex = ARENA.create_mutex(MutexArgs { owner: 3, count: 1 }).unwrap();
+        let objs = [event, mutex];
+        let mut w = args(&objs, TIMEOUT_INFINITE, 4, 0);
+        // SAFETY: objs 在解析期间包含两个有效的 i32，长度与 w.count 相同。
+        let req = unsafe { ARENA.parse_request(&w, false) }.unwrap();
+        {
+            let _guard = ARENA.lock.lock();
+            let _slots = MultiSlotGuard::lock_request(&ARENA, &req, None).unwrap();
+            ARENA.register_waiter_locked(0, 0, &req);
+        }
+
+        // 模拟等待线程暂停执行，信号方完成交接之后，等待线程才在期限过后恢复。
+        ARENA.mutex_kill(mutex, 3).unwrap();
+        let result = ARENA.wait_registered(0, &req, Some(0), Clock::Monotonic).unwrap();
+        assert_eq!(finish(&mut w, result), Err(abi::EOWNERDEAD));
+        assert_eq!(w.index, 1);
+        assert_eq!(ARENA.mutex_read(mutex).unwrap().0, MutexArgs { owner: 4, count: 1 });
+        assert_eq!(ARENA.active_waiters.load(Ordering::Relaxed), 0);
+        assert_eq!(ARENA.waiters[0].state.load(Ordering::Acquire), SLOT_FREE);
     }
 
     #[test]

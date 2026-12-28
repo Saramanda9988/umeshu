@@ -16,7 +16,7 @@ internal class TouchInputController(
     private val contentBounds: () -> Pair<Int, Int>,
     private val viewBounds: () -> Pair<Int, Int>,
     private val emitMouse: (kind: Int, x: Int, y: Int, code: Int, value: Int) -> Unit,
-    private val emitKey: (vk: Int, down: Boolean) -> Unit,
+    private val emitKey: (vk: Int, down: Boolean) -> Boolean,
     private val scheduleDelayed: (Long, Runnable) -> Unit,
     private val cancelDelayed: (Runnable) -> Unit,
     var touchSlopPx: Float = 24f,
@@ -115,8 +115,9 @@ internal class TouchInputController(
 
     fun setFastForwardActive(active: Boolean): Boolean {
         if (fastForwardActive == active) return false
+        val sent = emitKey(fastForwardKeyVk, active)
+        if (active && !sent) return false
         fastForwardActive = active
-        emitKey(fastForwardKeyVk, active)
         return true
     }
 

@@ -12,7 +12,6 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -172,6 +171,7 @@ constexpr uint64_t kAhbUsageComposerOverlay = 1ULL << 11;
 
 constexpr uint32_t kMinSwapchainImages = 4;
 constexpr uint32_t kMaxSwapchainImages = 8;
+constexpr int kFenceTimeoutMs = 1000;
 constexpr int64_t kMinSlotReuseNs = 34000000LL; // ~2 display refresh intervals at 60Hz
 
 int64_t monotonic_now_ns() {
@@ -215,15 +215,21 @@ uint32_t resolve_target_fps() {
     return 60;
 }
 
-void wait_sync_fd(int fd, int timeout_ms) {
-    if (fd < 0) return;
-    struct pollfd pfd{};
-    pfd.fd = fd;
-    pfd.events = POLLIN;
-    while (true) {
-        int rc = poll(&pfd, 1, timeout_ms);
+// Return zero only for a clean signal. Interruptions share one timeout budget.
+int wait_sync_fd(int fd, int timeout_ms) {
+    if (fd < 0) return -EBADF;
+    const int64_t deadline = monotonic_now_ns() + static_cast<int64_t>(timeout_ms) * 1000000;
+    struct pollfd pfd{fd, POLLIN, 0};
+    for (;;) {
+        const int64_t left = deadline - monotonic_now_ns();
+        if (left <= 0) return -ETIMEDOUT;
+        const int rc = poll(&pfd, 1, static_cast<int>((left + 999999) / 1000000));
         if (rc < 0 && errno == EINTR) continue;
-        break;
+        if (rc < 0) return -errno;
+        if (rc == 0) return -ETIMEDOUT;
+        if (pfd.revents & POLLNVAL) return -EBADF;
+        if (pfd.revents & (POLLERR | POLLHUP)) return -EIO;
+        return (pfd.revents & POLLIN) ? 0 : -EIO;
     }
 }
 
@@ -282,14 +288,12 @@ struct FramePacer {
     int64_t frame_interval_ns = 0;
     int64_t next_present_ns = 0;
     std::string target_fps_file;
-    time_t target_fps_mtime = 0;
     int64_t last_fps_check_ns = 0;
 
     void init() {
         target_fps = resolve_target_fps();
         frame_interval_ns = target_fps > 0 ? (1000000000LL / target_fps) : 0;
         next_present_ns = 0;
-        target_fps_mtime = 0;
         last_fps_check_ns = 0;
         if (const char *fps_file = std::getenv("UMESHU_TARGET_FPS_FILE"); fps_file && fps_file[0]) {
             target_fps_file = fps_file;
@@ -301,19 +305,17 @@ struct FramePacer {
 
     void refresh_from_file(int64_t now_ns) {
         if (target_fps_file.empty()) return;
-        constexpr int64_t kPollIntervalNs = 1000000000LL; // 1 Hz stat check
+        // The host atomically replaces this tiny file. A seconds-only mtime
+        // cache loses rapid updates, including transitions to unlimited FPS.
+        constexpr int64_t kPollIntervalNs = 250000000LL;
         if (last_fps_check_ns != 0 && (now_ns - last_fps_check_ns) < kPollIntervalNs) return;
         last_fps_check_ns = now_ns;
-        struct stat st{};
-        if (stat(target_fps_file.c_str(), &st) != 0) return;
-        if (st.st_mtime == target_fps_mtime && target_fps_mtime != 0) return;
-        int fd = open(target_fps_file.c_str(), O_RDONLY | O_CLOEXEC);
+        int fd = open(target_fps_file.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
         if (fd < 0) return;
         char buf[32]{};
         ssize_t n = read(fd, buf, sizeof(buf) - 1);
         close(fd);
         if (n <= 0) return;
-        target_fps_mtime = st.st_mtime;
         uint32_t fps = target_fps;
         if (parse_target_fps_str(buf, fps) && fps != target_fps) {
             target_fps = fps;
@@ -353,6 +355,7 @@ struct UmeshuSwapchain {
     bool owns_window_ref = false;
     bool api_connected = false;
     bool retired = false;
+    std::atomic<bool> sync_failed{false};
     uint32_t width = 0;
     uint32_t height = 0;
     FramePacer pacer;
@@ -1216,7 +1219,8 @@ VKAPI_ATTR VkResult VKAPI_CALL shim_vkCreateSwapchainKHR(
     // released cleanly and its later vkDestroySwapchainKHR won't disconnect us.
     if (pCreateInfo->oldSwapchain != VK_NULL_HANDLE) {
         auto *old_sc = from_vk_handle<UmeshuSwapchain>(pCreateInfo->oldSwapchain);
-        if (dev->device_wait_idle) dev->device_wait_idle(device);
+        const VkResult idle = dev->device_wait_idle ? dev->device_wait_idle(device) : VK_ERROR_DEVICE_LOST;
+        if (idle != VK_SUCCESS) return idle;
         for (auto &slot : old_sc->slots) {
             if (slot.dequeued && old_sc->window && old_sc->window->cancelBuffer) {
                 old_sc->window->cancelBuffer(old_sc->window, slot.anb, -1);
@@ -1324,13 +1328,26 @@ VKAPI_ATTR VkResult VKAPI_CALL shim_vkCreateSwapchainKHR(
         UmeshuNativeWindowBuffer *anb = nullptr;
         int fence_fd = -1;
         int drc = window->dequeueBuffer(window, &anb, &fence_fd);
-        if (fence_fd >= 0) close(fence_fd);
         if (drc != 0 || !anb || !anb->handle) {
+            if (drc == 0 && anb) window->cancelBuffer(window, anb, fence_fd);
+            else if (fence_fd >= 0) close(fence_fd);
             __android_log_print(ANDROID_LOG_ERROR, kLogTag,
                                 "dequeueBuffer[%u/%u] failed: %d (anb=%p)",
                                 i, image_count, drc, static_cast<void *>(anb));
             cleanup_swapchain_partial(sc, device, pAllocator);
             return VK_ERROR_SURFACE_LOST_KHR;
+        }
+        // Do not discard the consumer fence when probing the initial buffers.
+        if (fence_fd >= 0) {
+            const int rc = wait_sync_fd(fence_fd, kFenceTimeoutMs);
+            if (rc != 0) {
+                __android_log_print(ANDROID_LOG_ERROR, kLogTag,
+                                    "initial slot %u fence wait failed: %s", i, std::strerror(-rc));
+                window->cancelBuffer(window, anb, fence_fd);
+                cleanup_swapchain_partial(sc, device, pAllocator);
+                return VK_ERROR_OUT_OF_DATE_KHR;
+            }
+            close(fence_fd);
         }
         sc->slots[i].anb = anb;
         sc->slots[i].dequeued = true;
@@ -1402,14 +1419,15 @@ VKAPI_ATTR void VKAPI_CALL shim_vkDestroySwapchainKHR(
     VkDevice device, VkSwapchainKHR swapchain, const VkAllocationCallbacks *pAllocator) {
     if (swapchain == VK_NULL_HANDLE) return;
     auto *sc = from_vk_handle<UmeshuSwapchain>(swapchain);
-    if (sc->dev && sc->dev->device_wait_idle) sc->dev->device_wait_idle(device);
+    const bool idle = sc->dev && sc->dev->device_wait_idle && sc->dev->device_wait_idle(device) == VK_SUCCESS;
+    // On device loss disconnect the queue without recycling potentially busy slots.
 
     for (auto &slot : sc->slots) {
         if (slot.image != VK_NULL_HANDLE && sc->dev && sc->dev->destroy_image) {
             sc->dev->destroy_image(device, slot.image, pAllocator);
             slot.image = VK_NULL_HANDLE;
         }
-        if (slot.dequeued && !sc->retired && sc->window && sc->window->cancelBuffer) {
+        if (idle && slot.dequeued && !sc->retired && sc->window && sc->window->cancelBuffer) {
             sc->window->cancelBuffer(sc->window, slot.anb, -1);
             slot.dequeued = false;
         }
@@ -1450,7 +1468,7 @@ VkResult acquire_next_image_impl(VkDevice device,
                                  uint32_t *pImageIndex) {
     if (swapchain == VK_NULL_HANDLE || !pImageIndex) return VK_ERROR_INITIALIZATION_FAILED;
     auto *sc = from_vk_handle<UmeshuSwapchain>(swapchain);
-    if (!sc->dev || !sc->dev->acquire_image_android || !sc->window || sc->retired) {
+    if (!sc->dev || !sc->dev->acquire_image_android || !sc->window || sc->retired || sc->sync_failed) {
         return VK_ERROR_OUT_OF_DATE_KHR;
     }
 
@@ -1475,25 +1493,26 @@ VkResult acquire_next_image_impl(VkDevice device,
     }
 
     if (sc->slots[matched].last_present_ns > 0) {
-        const int64_t elapsed = monotonic_now_ns() - sc->slots[matched].last_present_ns;
-        if (elapsed >= 0 && elapsed < kMinSlotReuseNs) {
-            const int64_t rem = kMinSlotReuseNs - elapsed;
-            struct timespec ts{static_cast<time_t>(rem / 1000000000LL),
-                               static_cast<long>(rem % 1000000000LL)};
-            while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {}
-        }
+        sleep_until_monotonic_ns(sc->slots[matched].last_present_ns + kMinSlotReuseNs);
     }
 
+    // The ICD consumes its fd even on error. Keep the original consumer
+    // fence for cancelBuffer if acquisition fails. Virtual windows return -1.
+    const int acquire_fd = fence_fd >= 0 ? fcntl(fence_fd, F_DUPFD_CLOEXEC, 0) : -1;
+    if (fence_fd >= 0 && acquire_fd < 0) {
+        sc->window->cancelBuffer(sc->window, anb, fence_fd);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
     sc->slots[matched].dequeued = true;
-    // vkAcquireImageANDROID takes ownership of fence_fd even on error.
     VkResult rc = sc->dev->acquire_image_android(
-        device, sc->slots[matched].image, fence_fd, semaphore, fence);
+        device, sc->slots[matched].image, acquire_fd, semaphore, fence);
     if (rc != VK_SUCCESS) {
-        sc->window->cancelBuffer(sc->window, anb, -1);
+        sc->window->cancelBuffer(sc->window, anb, fence_fd);
         sc->slots[matched].dequeued = false;
         return rc;
     }
 
+    if (fence_fd >= 0) close(fence_fd);
     *pImageIndex = matched;
     return VK_SUCCESS;
 }
@@ -1523,28 +1542,32 @@ VKAPI_ATTR VkResult VKAPI_CALL shim_vkQueuePresentKHR(
     }
 
     VkResult overall = VK_SUCCESS;
+    uint32_t wait_count = pPresentInfo->waitSemaphoreCount;
     for (uint32_t k = 0; k < pPresentInfo->swapchainCount; ++k) {
         VkResult r = VK_SUCCESS;
         auto *sc = from_vk_handle<UmeshuSwapchain>(pPresentInfo->pSwapchains[k]);
         const uint32_t idx = pPresentInfo->pImageIndices[k];
-        if (!sc || sc->retired || !sc->window || idx >= sc->slots.size()) {
+        if (!sc || sc->retired || sc->sync_failed || !sc->window || idx >= sc->slots.size()) {
             r = VK_ERROR_OUT_OF_DATE_KHR;
         } else {
             int release_fence = -1;
-            const uint32_t wait_count = (k == 0) ? pPresentInfo->waitSemaphoreCount : 0;
-            const VkSemaphore *wait_sems = (k == 0) ? pPresentInfo->pWaitSemaphores : nullptr;
+            // A skipped, invalid swapchain has not consumed the batch waits.
             r = dev->queue_signal_release_image_android(
-                queue, wait_count, wait_sems, sc->slots[idx].image, &release_fence);
-            if (r == VK_SUCCESS) {
-                // Ensure Turnip GPU tile resolves and cache flushes complete in DRAM
-                // before handing the AHB to SurfaceFlinger via host_jni.
-                if (release_fence >= 0) {
-                    wait_sync_fd(release_fence, 1000);
-                    close(release_fence);
-                    release_fence = -1;
-                } else if (dev->queue_wait_idle) {
-                    dev->queue_wait_idle(queue);
+                queue, wait_count, wait_count ? pPresentInfo->pWaitSemaphores : nullptr,
+                sc->slots[idx].image, &release_fence);
+            if (r == VK_SUCCESS) wait_count = 0;
+            if (r == VK_SUCCESS && release_fence >= 0) {
+                const int rc = wait_sync_fd(release_fence, kFenceTimeoutMs);
+                if (rc != 0) {
+                    __android_log_print(ANDROID_LOG_ERROR, kLogTag,
+                                        "slot %u release fence wait failed: %s", idx, std::strerror(-rc));
+                    r = VK_ERROR_OUT_OF_DATE_KHR;
                 }
+            } else if (r == VK_SUCCESS) {
+                r = dev->queue_wait_idle ? dev->queue_wait_idle(queue) : VK_ERROR_DEVICE_LOST;
+            }
+            if (release_fence >= 0) close(release_fence);
+            if (r == VK_SUCCESS) {
                 int qrc = sc->window->queueBuffer(sc->window, sc->slots[idx].anb, -1);
                 const int64_t now = monotonic_now_ns();
                 sc->slots[idx].last_present_ns = now;
@@ -1555,9 +1578,11 @@ VKAPI_ATTR VkResult VKAPI_CALL shim_vkQueuePresentKHR(
                     sc->pacer.pace(now);
                 }
             } else {
-                if (release_fence >= 0) close(release_fence);
-                sc->window->cancelBuffer(sc->window, sc->slots[idx].anb, -1);
-                sc->slots[idx].dequeued = false;
+                // The virtual windows make cancelled slots immediately reusable.
+                // Keep this one dequeued until device-idle swapchain teardown.
+                sc->sync_failed = true;
+                __android_log_print(ANDROID_LOG_ERROR, kLogTag,
+                                    "dropping slot %u, swapchain synchronization failed (%d)", idx, r);
             }
         }
         if (pPresentInfo->pResults) pPresentInfo->pResults[k] = r;
