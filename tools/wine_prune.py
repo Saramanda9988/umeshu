@@ -243,6 +243,7 @@ SEED_KEEP_GROUPS: dict[str, tuple[str, ...]] = {
     "audio_midi_and_xaudio": (
         "dlls/mmdevapi",
         "dlls/winmm",
+        "dlls/winmmbase",
         "dlls/avrt",
         "dlls/dsound",
         "dlls/dsdmo",
@@ -333,6 +334,7 @@ SEED_KEEP_GROUPS: dict[str, tuple[str, ...]] = {
 # Only ignored when explicitly opted in via --allow-missing-fork-modules.
 FORK_ONLY_MODULES: frozenset[str] = frozenset({
     "dlls/wineaaudio.drv",
+    "dlls/winmmbase",
 })
 
 # Legacy VC6-VS2008 C/C++ runtimes and pre-2010 DirectX helper DLLs are only
