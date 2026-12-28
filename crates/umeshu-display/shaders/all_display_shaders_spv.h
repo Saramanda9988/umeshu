@@ -4,6 +4,8 @@
 #include "anime4k_fast_luma_spv.h"
 #include "anime4k_fast_upscale_spv.h"
 #include "damage_overlay_spv.h"
+#include "dedither_spv.h"
+#include "display_style_spv.h"
 #include "fsr1_easu_spv.h"
 #include "fsr1_rcas_spv.h"
 #include "tile_diff_spv.h"

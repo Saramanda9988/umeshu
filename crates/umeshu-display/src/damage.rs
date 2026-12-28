@@ -1,5 +1,6 @@
 //! 将 GPU 分块差分结果转换为超分辨率计算范围与各输出槽位的拷贝范围。
 
+use crate::DisplayEffects;
 use crate::bypass::UpscalerBypassController;
 pub use crate::regions::MAX_DAMAGE_RECTS;
 use crate::regions::Regions;
@@ -287,6 +288,7 @@ impl OutputSlot {
 pub struct OutputPoolDamageTracker {
     grid: TileGrid,
     upscaler: UpscalerMode,
+    effects: DisplayEffects,
     dedup_enabled: bool,
     retained_valid: bool,
     slots: Vec<OutputSlot>,
@@ -306,6 +308,7 @@ impl OutputPoolDamageTracker {
         Self {
             grid: TileGrid::new(0, 0),
             upscaler: UpscalerMode::Off,
+            effects: DisplayEffects::default(),
             dedup_enabled: false,
             retained_valid: false,
             slots: vec![OutputSlot::INVALID; slot_count.clamp(MIN_OUTPUT_SLOTS, MAX_OUTPUT_SLOTS)],
@@ -346,6 +349,14 @@ impl OutputPoolDamageTracker {
         if self.upscaler != mode {
             self.upscaler = mode;
             self.bypass.reset(self.bypass_eligible());
+            self.invalidate_all();
+        }
+    }
+
+    /// Invalidate all output history when either pass changes, even at 1x.
+    pub fn set_effects(&mut self, effects: DisplayEffects) {
+        if self.effects != effects {
+            self.effects = effects;
             self.invalidate_all();
         }
     }
@@ -467,11 +478,14 @@ impl OutputPoolDamageTracker {
     }
 
     fn radius_px(&self) -> u32 {
-        if self.bypass.active {
+        let scale_radius = if self.bypass.active {
             1
         } else {
             self.upscaler.receptive_field_px()
-        }
+        };
+        // The checkerboard test confirms repetition two pixels away.
+        // Even Anime4K plus this extra support fits a single 8x8 halo.
+        scale_radius + if self.effects.dedither { 2 } else { 0 }
     }
 
     fn observe(&mut self, dirty: u32) {

@@ -4,7 +4,7 @@ endif
 OUT := ../../../target/display-cpp
 LIB := libumeshu_display_vk_layer.dylib
 SOURCES := umeshu_vk_layer.cpp umeshu_vk_display_core.cpp
-HEADERS := umeshu_vk_display_core.hpp ../include/umeshu_display.h $(wildcard ../shaders/*_spv.h)
+HEADERS := damage_regions.hpp umeshu_vk_display_core.hpp ../include/umeshu_display.h $(wildcard ../shaders/*_spv.h)
 HEADER_DIRS := $(addsuffix /include,$(VULKAN_SDK) /opt/homebrew /usr/local /usr)
 INCLUDE := $(firstword $(foreach dir,$(HEADER_DIRS),\
     $(if $(and $(wildcard $(dir)/vulkan/vulkan.h),$(wildcard $(dir)/vulkan/vk_layer.h)),$(dir))))

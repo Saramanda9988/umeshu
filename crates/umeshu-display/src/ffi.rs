@@ -3,6 +3,7 @@
 use crate::damage::{
     DamageStats, DispatchAction, FrameDecision, OutputPoolDamageTracker, PixelRect, TILE_SIZE,
 };
+use crate::{DisplayEffects, DisplayStyle};
 use umeshu_profile::UpscalerMode;
 
 /// 差分分块边长。
@@ -92,6 +93,33 @@ pub unsafe extern "C" fn umeshu_display_damage_tracker_set_upscaler(
         return 0;
     };
     tracker.0.set_upscaler(mode);
+    1
+}
+
+/// Select the optional display passes. Invalid values leave the plan unchanged.
+///
+/// # Safety
+/// A non-null handle must be valid and exclusively borrowed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_display_damage_tracker_set_effects(
+    tracker: *mut UmeshuDisplayDamageTracker,
+    dedither: u32,
+    style: u32,
+) -> i32 {
+    // SAFETY: The caller grants exclusive access to any non-null tracker.
+    let Some(tracker) = (unsafe { tracker.as_mut() }) else {
+        return 0;
+    };
+    let Some(style) = DisplayStyle::from_raw(style) else {
+        return 0;
+    };
+    if dedither > 1 {
+        return 0;
+    }
+    tracker.0.set_effects(DisplayEffects {
+        dedither: dedither != 0,
+        style,
+    });
     1
 }
 
@@ -316,4 +344,61 @@ pub unsafe extern "C" fn umeshu_display_plan_output_damage_rects(
         }
     }
     rects.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effects_invalidate_only_on_change_and_expand_native_tiles() {
+        // SAFETY: The handle is exclusively owned until freed. All outputs
+        // are independent stack values and the bitmap spans the 8x8 grid.
+        unsafe {
+            let t = umeshu_display_damage_tracker_new(2);
+            let mut p = FrameDecision::default();
+            let bits = [1, 1 << 31];
+            assert_eq!(
+                umeshu_display_damage_tracker_reconfigure(t, 64, 64, 0, 1),
+                1
+            );
+            assert_eq!(umeshu_display_damage_tracker_plan_full(t, &mut p), 1);
+            assert_eq!(p.expand_radius_tiles, 0);
+            assert_eq!(umeshu_display_damage_tracker_set_effects(t, 0, 0), 1);
+            assert_eq!(umeshu_display_damage_tracker_set_effects(t, 2, 0), 0);
+            assert_eq!(umeshu_display_damage_tracker_set_effects(t, 1, 4), 0);
+            assert_eq!(
+                umeshu_display_damage_tracker_set_effects(std::ptr::null_mut(), 1, 0),
+                0
+            );
+            assert_eq!(
+                umeshu_display_damage_tracker_plan_frame(t, 0, 0, 0, 0, 0, &mut p),
+                1
+            );
+            assert_eq!(p.action, DispatchAction::Skip);
+            for style in 0..=3 {
+                assert_eq!(umeshu_display_damage_tracker_set_effects(t, 1, style), 1);
+                assert_eq!(
+                    umeshu_display_damage_tracker_plan_frame(t, 0, 0, 0, 0, 0, &mut p),
+                    1
+                );
+                assert_eq!(p.action, DispatchAction::FullFrame);
+                assert_eq!(umeshu_display_damage_tracker_set_effects(t, 1, style), 1);
+                assert_eq!(
+                    umeshu_display_damage_tracker_plan_bitmap(t, bits.as_ptr(), 2, &mut p),
+                    1
+                );
+                assert_eq!(p.action, DispatchAction::Incremental);
+                assert_eq!((p.scale_factor, p.expand_radius_tiles), (1, 1));
+                let mut rects = [PixelRect::default(); 2];
+                assert_eq!(
+                    umeshu_display_plan_output_damage_rects(t, 0, rects.as_mut_ptr(), 2),
+                    2
+                );
+                assert_eq!(rects[0], PixelRect::full(16, 16));
+                assert_eq!((rects[1].x, rects[1].y), (48, 48));
+            }
+            umeshu_display_damage_tracker_free(t);
+        }
+    }
 }

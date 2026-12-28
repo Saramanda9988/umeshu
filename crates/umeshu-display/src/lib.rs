@@ -7,4 +7,4 @@ mod regions;
 pub mod shaders;
 mod shaders_spv;
 
-pub use shaders::DisplayShader;
+pub use shaders::{DisplayEffects, DisplayShader, DisplayStyle};

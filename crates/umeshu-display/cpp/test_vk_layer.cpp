@@ -63,6 +63,10 @@ uint32_t bilinear_dispatches = 0;
 std::string pipeline;
 std::vector<std::string> dispatches;
 std::vector<VkExtent3D> copies;
+std::vector<VkImageCopy> swap_copies;
+std::vector<uint32_t> dirty_indices;
+uint32_t style_mode = 0;
+VkImage raw_reference{}, filtered_input{}, overlay_target{};
 uint32_t acquired = 0, presented = 0, empty_submits = 0, callbacks = 0;
 uint32_t max_extent = 4096, fail_view = 0;
 bool storage = false, fail_swap = false;
@@ -192,6 +196,8 @@ VkResult CreateShaderModule(VkDevice, const VkShaderModuleCreateInfo *ci, Alloc,
     IDENTIFY(fsr1_rcas);
     IDENTIFY(anime4k_fast_luma);
     IDENTIFY(anime4k_fast_upscale);
+    IDENTIFY(dedither);
+    IDENTIFY(display_style);
     IDENTIFY(damage_overlay);
 #undef IDENTIFY
     assert(!shaders[*p].empty());
@@ -264,9 +270,15 @@ void CmdPipelineBarrier(VkCommandBuffer cmd, VkPipelineStageFlags src, VkPipelin
 }
 void CmdCopyImage(VkCommandBuffer, VkImage a, VkImageLayout al, VkImage b, VkImageLayout bl,
                   uint32_t n, const VkImageCopy *r) {
-    assert(n == 1 && layouts[a] == al && layouts[b] == bl && r->extent.width && r->extent.height);
+    assert(n && n <= UMESHU_DISPLAY_MAX_DAMAGE_RECTS && layouts[a] == al && layouts[b] == bl);
     pixels[b] = pixels[a];
-    copies.push_back(r->extent);
+    for (uint32_t i = 0; i < n; ++i) {
+        assert(r[i].extent.width && r[i].extent.height);
+        copies.push_back(r[i].extent);
+        for (const auto &swap : swaps)
+            if (std::find(swap.second.begin(), swap.second.end(), b) != swap.second.end())
+                swap_copies.push_back(r[i]);
+    }
 }
 void CmdBlitImage(VkCommandBuffer, VkImage a, VkImageLayout al, VkImage b, VkImageLayout bl,
                   uint32_t n, const VkImageBlit *, VkFilter) {
@@ -282,6 +294,24 @@ void check_descriptors(VkCommandBuffer cmd) {
         assert(im.imageLayout == (sampled ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL));
         assert(layouts.at(views.at(im.imageView)) == im.imageLayout);
     }
+    if (pipeline == "tile_diff") raw_reference = views.at(descriptors[1].imageView);
+    if (pipeline == "dedither") {
+        raw_reference = views.at(descriptors[0].imageView);
+        filtered_input = views.at(descriptors[1].imageView);
+        assert(raw_reference != filtered_input);
+    }
+    if (filtered_input && (pipeline == "fsr1_easu" || pipeline == "anime4k_fast_luma" ||
+                           pipeline == "anime4k_fast_upscale" || pipeline == "display_style"))
+        assert(views.at(descriptors[0].imageView) == filtered_input);
+    if (pipeline == "display_style") {
+        style_mode = push_words[5];
+        assert(style_mode >= 1 && style_mode <= 3);
+        assert(views.at(descriptors[1].imageView) != raw_reference);
+    }
+    if (pipeline == "damage_overlay") {
+        overlay_target = views.at(descriptors[0].imageView);
+        assert(overlay_target != raw_reference && overlay_target != filtered_input);
+    }
     if (pipeline == "fsr1_easu" && (push_words[4] & 2)) ++bilinear_dispatches;
 }
 void CmdDispatch(VkCommandBuffer cmd, uint32_t x, uint32_t y, uint32_t z) {
@@ -296,7 +326,17 @@ void CmdDispatch(VkCommandBuffer cmd, uint32_t x, uint32_t y, uint32_t z) {
         auto &v = inputs.at(bound_set);
         auto a = views.at(v[0]), b = views.at(v[1]);
         assert(layouts[a] == VK_IMAGE_LAYOUT_GENERAL && layouts[b] == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        if (pixels[a] != pixels[b]) {
+        if (!dirty_indices.empty()) {
+            for (auto bit : dirty_indices) {
+                assert(bit < x * y);
+                ++words[0];
+                words[1] = std::min(words[1], bit % x);
+                words[2] = std::min(words[2], bit / x);
+                words[3] = std::max(words[3], bit % x);
+                words[4] = std::max(words[4], bit / x);
+                words[8 + bit / 32] |= 1u << (bit % 32);
+            }
+        } else if (pixels[a] != pixels[b]) {
             words[0] = 1;
             words[1] = words[2] = words[3] = words[4] = 2;
             words[8 + (2 * x + 2) / 32] = 1u << ((2 * x + 2) % 32);
@@ -562,6 +602,9 @@ struct Swap {
         signal(done);
         dispatches.clear();
         copies.clear();
+        swap_copies.clear();
+        style_mode = 0;
+        filtered_input = overlay_target = raw_reference = {};
         auto p = info<VkPresentInfoKHR>(VK_STRUCTURE_TYPE_PRESENT_INFO_KHR);
         p.swapchainCount = p.waitSemaphoreCount = 1;
         p.pSwapchains = &h;
@@ -594,6 +637,33 @@ struct Swap {
 void expect(std::initializer_list<std::string> calls) {
     assert(dispatches == std::vector<std::string>(calls));
 }
+void region_tests() {
+    using umeshu_display::DamageRegions;
+    DamageRegions regions;
+    for (uint32_t i = 0; i < 8; ++i) regions.include({32 * i, 0, 8, 8});
+    assert(regions.size() == 8);
+    regions.include({240, 0, 8, 8});
+    assert(regions.size() == 8);
+    uint32_t area = 0;
+    for (auto r : regions) area += r.width * r.height;
+    assert(area == 10 * 64); // One 8x8 gap at the cheapest pair.
+    regions = DamageRegions({0, 0, 8, 24});
+    regions.include({0, 16, 24, 8});
+    regions.include({0, 16, 24, 8});
+    area = 0;
+    for (auto r : regions) area += r.width * r.height;
+    assert(regions.size() == 2 && area == 5 * 64);
+
+    regions = DamageRegions({25, 33, 4, 1});
+    auto r = regions.aligned(41, 39, 12, 16).bounds();
+    assert(r.x == 24 && r.y == 32 && r.width == 17 && r.height == 7);
+    r = regions.aligned(41, 39, 1, 0).bounds();
+    assert(r.x == 24 && r.y == 32 && r.width == 8 && r.height == 7);
+    regions.include({35, 34, 1, 1});
+    assert(regions.aligned(41, 39, 12, 16).size() == 1);
+    std::puts("PASS eight regions, minimum-area overflow, exact overlap, tile alignment and edge clipping");
+}
+
 void single_pass(uint32_t mode) {
     umeshu_display::VkDisplayCore core;
     VkPhysicalDeviceMemoryProperties memory{};
@@ -645,10 +715,9 @@ void single_pass(uint32_t mode) {
         dispatches.clear();
         auto p = core.plan_from_dirty_rects(&dirty, 1);
         if (p.action != UMESHU_DISPLAY_ACTION_SKIP) {
-            umeshu_display_rect border{};
+            umeshu_display::DamageRegions border;
             core.record_update_prev_input(expected_cmd, input, VK_IMAGE_LAYOUT_GENERAL, p.input_damage);
-            core.record_render_to_output(expected_cmd, input, VK_IMAGE_LAYOUT_GENERAL, output, {}, layout,
-                                         p, border, false);
+            core.record_render_to_output(expected_cmd, output, {}, layout, p, core.plan_regions(true), border);
         }
         return p.action;
     };
@@ -663,6 +732,17 @@ void single_pass(uint32_t mode) {
     assert(cpu_frame(empty) == UMESHU_DISPLAY_ACTION_FULL_FRAME);
     assert(dispatches.size() == 2 && bilinear_dispatches == before + 2);
     assert(core.plan_output_rects(false, nullptr, 0) == 1);
+    core.set_effects(true, UMESHU_DISPLAY_STYLE_LCD);
+    assert(core.outputs_need_recreate() && core.configure(1280, 48) && !core.can_run_diff());
+    record();
+    assert(dispatches.size() == 4 && dispatches.front() == "dedither" && dispatches.back() == "display_style");
+    assert(style_mode == UMESHU_DISPLAY_STYLE_LCD);
+    record();
+    assert(indirect_groups == std::vector<uint32_t>(4, 0));
+    core.set_video_hint(true);
+    record();
+    expect({"dedither", "fsr1_easu", "display_style"});
+    filtered_input = {};
     drop(expected_cmd);
     expected_cmd = {};
     drop(view);
@@ -673,6 +753,7 @@ void single_pass(uint32_t mode) {
 
 int main() {
     start();
+    region_tests();
     single_pass(UMESHU_DISPLAY_UPSCALER_FSR1);
     single_pass(UMESHU_DISPLAY_UPSCALER_ANIME4K_FAST);
     std::puts("PASS single command buffer, sampled layouts, zero and sparse indirect dispatch, video hint");
@@ -702,6 +783,31 @@ int main() {
         assert(copies.back().width == 48 && copies.back().height == 48);
     }
     std::puts("PASS virtual 1x images, 2x FSR1, full -> skip -> incremental, out-of-order WSI");
+    for (auto fmt : {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB}) {
+        // WSI returns 2, 0, 2. The third frame owes both corners to image 2,
+        // even though the planner's third round-robin slot is still fresh.
+        Swap s(2, fmt);
+        OK(s.frame(1));
+        dirty_indices = {0};
+        OK(s.frame(2));
+        dirty_indices = {47};
+        OK(s.frame(3));
+        auto check_corners = [] {
+            std::set<std::pair<int, int>> offsets;
+            for (const auto &r : swap_copies) {
+                assert(r.extent.width == 32 && r.extent.height == 32);
+                offsets.emplace(r.dstOffset.x, r.dstOffset.y);
+            }
+            assert(swap_copies.size() == 2 && offsets.count({0, 0}) && offsets.count({96, 64}));
+        };
+        check_corners();
+        dirty_indices = {0, 47};
+        OK(s.frame(4));
+        OK(s.frame(5));
+        check_corners();
+        dirty_indices.clear();
+    }
+    std::puts("PASS opposite corners across frames and in one bitmap, RGBA and staged BGRA sRGB");
     setenv("UMESHU_DISPLAY_UPSCALER", "anime4k_fast", 1);
     setenv("UMESHU_DISPLAY_DAMAGE_OVERLAY", "on", 1);
     {
@@ -731,6 +837,32 @@ int main() {
         assert(presented == 1);
         OK(s.frame(2));
     }
+    for (bool direct : {false, true}) {
+        storage = direct;
+        Swap s(2);
+        OK(s.frame(1));
+        if (direct) assert(overlay_target == swaps[s.h][2]);
+        dirty_indices = {0};
+        OK(s.frame(2));
+        dirty_indices = {47};
+        OK(s.frame(3));
+        // Slot 2 originally held full-frame borders. Even a tiny new
+        // update must erase those borders across the entire image.
+        assert(swap_copies.size() == 1 && swap_copies[0].extent.width == 128 &&
+               swap_copies[0].extent.height == 96);
+        dirty_indices = {47};
+        OK(s.frame(4));
+        OK(s.frame(5));
+        // Slot 0 (frame 2) still owes the old top-left tint on reuse.
+        assert(swap_copies.size() == 2);
+        assert(std::any_of(swap_copies.begin(), swap_copies.end(), [](const auto &r) {
+            return r.dstOffset.x == 0 && r.dstOffset.y == 0 && r.extent.width == 32 && r.extent.height == 32;
+        }));
+        dirty_indices.clear();
+        OK(s.frame(5));
+        expect({"tile_diff"});
+    }
+    std::puts("PASS staged and storage overlays erase old borders on out-of-order slot reuse");
     std::puts("PASS Anime4K Fast, staged and storage HUD, extent clamp, BGRA and sRGB");
     unsetenv("UMESHU_DISPLAY_DAMAGE_OVERLAY");
     fail_view = 5;
@@ -809,22 +941,54 @@ int main() {
         assert(fd >= 0);
         auto stream = fdopen(fd, "w");
         assert(stream);
-        std::fputs("UMESHU_DISPLAY_UPSCALER=fsr1\ndedup=true\n", stream);
+        std::fputs("UMESHU_DISPLAY_UPSCALER=fsr1\ndedup=true\ndedither=1\nstyle=crt\n", stream);
         std::fclose(stream);
         setenv("UMESHU_DISPLAY_CONFIG_FILE", path, 1);
         Swap s(2);
         OK(s.frame(1));
+        expect({"dedither", "fsr1_easu", "fsr1_rcas", "display_style"});
+        assert(style_mode == UMESHU_DISPLAY_STYLE_CRT);
+        OK(s.frame(2));
+        expect({"tile_diff", "tile_expand", "tile_finalize_indirect", "dedither*", "fsr1_easu*",
+                "fsr1_rcas*", "display_style*"});
         stream = std::fopen(path, "w");
         assert(stream);
-        std::fputs("upscaler=anime4k_fast\ndamage_overlay=true\n", stream);
+        std::fputs("upscaler=anime4k_fast\ndamage_overlay=true\ndedither=1\nstyle=lcd\n", stream);
         std::fclose(stream);
         sleep(1);
         OK(s.frame(1));
-        expect({"tile_expand", "tile_finalize_indirect", "anime4k_fast_luma", "anime4k_fast_upscale", "damage_overlay"});
+        expect({"tile_expand", "tile_finalize_indirect", "dedither", "anime4k_fast_luma",
+                "anime4k_fast_upscale", "display_style", "damage_overlay"});
+        assert(style_mode == UMESHU_DISPLAY_STYLE_LCD);
         assert(!std::remove(path));
         unsetenv("UMESHU_DISPLAY_CONFIG_FILE");
         std::puts("PASS config file reload at acquisition");
     }
+    for (const char *config : {"dedither=1\nstyle=warm_paper", "dedither=0\nstyle=lcd",
+                               "dedither=1\nstyle=none", "dedither=0\nstyle=none", "dedither=2\nstyle=unknown"}) {
+        char path[] = "native-effects-XXXXXX";
+        auto stream = fdopen(mkstemp(path), "w");
+        assert(stream);
+        std::fputs(config, stream);
+        std::fclose(stream);
+        setenv("UMESHU_DISPLAY_CONFIG_FILE", path, 1);
+        const bool dedither = std::strstr(config, "dedither=1");
+        const uint32_t mode = std::strstr(config, "warm_paper") ? UMESHU_DISPLAY_STYLE_WARM_PAPER :
+                              std::strstr(config, "lcd") ? UMESHU_DISPLAY_STYLE_LCD : 0;
+        Swap s(dedither || mode ? 1 : 0);
+        OK(s.frame(7));
+        assert(style_mode == mode && bool(filtered_input) == dedither);
+        if (dedither || mode) {
+            dirty_indices = {0};
+            OK(s.frame(8));
+            assert(style_mode == mode && bool(filtered_input) == dedither);
+            assert(indirect_groups.back() == (dedither ? 4u : 1u));
+            dirty_indices.clear();
+        } else assert(dispatches.empty());
+        assert(!std::remove(path));
+        unsetenv("UMESHU_DISPLAY_CONFIG_FILE");
+    }
+    std::puts("PASS native-scale effects, style modes, disabled and invalid configuration");
     DEVICE(DestroyDevice)(device, nullptr);
     INSTANCE(DestroyInstance)(instance, nullptr);
     assert(live.empty() && children.empty() && !api.pfnGetDeviceProcAddr(device, "vkCreateImage"));

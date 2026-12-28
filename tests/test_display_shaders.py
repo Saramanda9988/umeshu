@@ -5,6 +5,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,6 +26,14 @@ INTERFACES = {
     "damage_overlay": (
         "uOutput active_tiles diff_state",
         "dst_w dst_h scale_factor full_frame tiles_x color_abgr",
+    ),
+    "dedither": (
+        "uInput uOutput active_tiles diff_state",
+        "src_w src_h full_frame tiles_x reserved0 reserved1",
+    ),
+    "display_style": (
+        "uInput uOutput active_tiles diff_state",
+        "dst_w dst_h scale_factor full_frame tiles_x mode",
     ),
     "fsr1_easu": ("uInput uOutput active_tiles diff_state", UPSCALE_PUSH),
     "fsr1_rcas": (
@@ -117,6 +126,88 @@ class DisplayShaderTest(unittest.TestCase):
                 if push:
                     types = " ".join("%float" if f == "sharpness" else "%uint" for f in push.split())
                     self.assertIn(f"%Push = OpTypeStruct {types}\n", asm)
+
+    def test_effect_math(self) -> None:
+        """Exercise the GLSL pixel functions on the CPU, including image edges."""
+        compiler = find_tool("clang++")
+        if not compiler:
+            self.skipTest("Clang vector extensions unavailable")
+
+        def kernel(name: str, start: str) -> str:
+            source = (SHADERS / f"{name}.comp").read_text()
+            body = source[source.index(start):source.index("void main()")]
+            # GLSL decimal literals are single precision by default.
+            return re.sub(r"(\d+\.\d+)", r"\1f", body)
+
+        # Map the small subset of GLSL used by the pixel functions onto
+        # Clang vectors. Dispatch and layout are checked separately.
+        source = """
+#include <algorithm>
+#include <cassert>
+using vec3 = float __attribute__((ext_vector_type(3)));
+using vec4 = float __attribute__((ext_vector_type(4)));
+using ivec2 = int __attribute__((ext_vector_type(2)));
+using uvec2 = unsigned __attribute__((ext_vector_type(2)));
+vec3 rgb3(float a) { return (vec3)a; }
+vec3 rgb3(float a, float b, float c) { return (vec3){a,b,c}; }
+vec4 rgba4(vec3 c, float a) { return (vec4){c.x,c.y,c.z,a}; }
+#define vec3(...) rgb3(__VA_ARGS__)
+#define vec4(...) rgba4(__VA_ARGS__)
+#define ivec2(...) (ivec2){__VA_ARGS__}
+struct { int src_w = 7, src_h = 7; unsigned mode = 0; } pc;
+vec4 uInput[7][7];
+vec4 texelFetch(vec4 a[][7], ivec2 p, int) {
+    assert(p.x >= 0 && p.y >= 0 && p.x < pc.src_w && p.y < pc.src_h);
+    return a[p.y][p.x];
+}
+template<class T> T abs(T v) { return __builtin_elementwise_abs(v); }
+template<class T> T max(T a, T b) { return __builtin_elementwise_max(a, b); }
+template<class T> vec3 mix(vec3 a, vec3 b, T t) { return a + (b - a) * t; }
+float smoothstep(float a, float b, float v) {
+    float t = std::clamp((v - a) / (b - a), 0.f, 1.f);
+    return t * t * (3 - 2 * t);
+}
+"""
+        source += kernel("dedither", "vec4 sampleAt")
+        source += kernel("display_style", "vec3 treatment")
+        source += """
+int main() {
+    const vec4 black = {0,0,0,1}, white = {1,1,1,1};
+    // Flat fill, vertical and diagonal strokes, hard edge, dot, plus and X.
+    for (int pattern = 0; pattern < 7; ++pattern) {
+        for (int y = 0; y < 7; ++y) for (int x = 0; x < 7; ++x) {
+            bool ink[] = {false, x == 3, x == y, x >= 3, x == 3 && y == 3, x == 3 || y == 3, x == y || x + y == 6};
+            uInput[y][x] = ink[pattern] ? black : white;
+        }
+        for (int y = 0; y < 7; ++y) for (int x = 0; x < 7; ++x)
+            assert(peak(abs(resolve(ivec2(x,y)) - uInput[y][x])) == 0);
+    }
+    auto checker = [](vec4 a, vec4 b) {
+        for (int y = 0; y < 7; ++y) for (int x = 0; x < 7; ++x)
+            uInput[y][x] = (x + y) % 2 ? a : b;
+        for (int y = 0; y < 7; ++y) for (int x = 0; x < 7; ++x)
+            assert(peak(abs(resolve(ivec2(x,y)) - (a + b) * .5f)) < 1e-5f);
+    };
+    checker(black, white);
+    checker((vec4){1,0,0,.7f}, (vec4){0,.297f,0,.7f});
+    pc.src_w = pc.src_h = 2;
+    assert(peak(abs(resolve(ivec2(1,1)) - (uInput[0][0] + uInput[0][1]) * .5f)) < 1e-5f);
+    pc.src_w = 1;
+    assert(peak(abs(resolve(ivec2(0,0)) - uInput[0][0])) == 0);
+    vec3 gray = vec3(.5f);
+    for (pc.mode = 0; pc.mode < 4; ++pc.mode) {
+        auto a = treatment(gray, (uvec2){0,0}), b = treatment(gray, (uvec2){1,1});
+        if (pc.mode == 0) assert(a.x == gray.x && a.y == gray.y && a.z == gray.z);
+        if (pc.mode == 1 || pc.mode == 2) assert(a.x != b.x && a.y != b.y);
+        if (pc.mode == 3) assert(a.x > a.y && a.y > a.z && a.x == b.x);
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "effects"
+            subprocess.run([compiler, "-std=c++17", "-x", "c++", "-", "-o", binary],
+                           input=source, text=True, check=True)
+            subprocess.run([binary], check=True)
 
     def test_generated_files_are_current(self) -> None:
         for tool in ("glslangValidator", "spirv-val"):

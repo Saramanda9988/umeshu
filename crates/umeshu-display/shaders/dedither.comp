@@ -1,0 +1,95 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uInput;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D uOutput;
+layout(std430, set = 0, binding = 2) readonly buffer ActiveTiles {
+    uint packed_coords[];
+} active_tiles;
+layout(std430, set = 0, binding = 3) readonly buffer DiffState {
+    uint dirty_tile_count;
+    uint bbox_min_tx;
+    uint bbox_min_ty;
+    uint bbox_max_tx;
+    uint bbox_max_ty;
+    uint active_tile_count;
+    uint reserved0;
+    uint reserved1;
+    uint dirty_bitmap[];
+} diff_state;
+
+layout(push_constant) uniform Push {
+    uint src_w;
+    uint src_h;
+    uint full_frame;
+    uint tiles_x;
+    uint reserved0;
+    uint reserved1;
+} pc;
+
+// Reflect the outer sample to keep parity at the image edge.
+vec4 sampleAt(ivec2 p) {
+    ivec2 last = ivec2(pc.src_w, pc.src_h) - 1;
+    return texelFetch(uInput, last - abs(last - abs(p)), 0);
+}
+
+float peak(vec4 v) {
+    return max(max(v.x, v.y), max(v.z, v.w));
+}
+
+vec4 resolve(ivec2 p) {
+    vec4 c = texelFetch(uInput, p, 0);
+    if (pc.src_w < 2u || pc.src_h < 2u) return c;
+
+    // The four axial samples must agree on the opposite phase. A line,
+    // step edge or isolated diagonal pair fails at least one of these tests.
+    vec4 n = sampleAt(p + ivec2( 0, -1));
+    vec4 s = sampleAt(p + ivec2( 0,  1));
+    vec4 w = sampleAt(p + ivec2(-1,  0));
+    vec4 e = sampleAt(p + ivec2( 1,  0));
+    vec4 other = (n + s + w + e) * 0.25;
+    // RGB distance also detects equal-luminance chromatic patterns.
+    float contrast = peak(vec4(abs(c.rgb - other.rgb), 0.0));
+    if (contrast <= 1.0 / 255.0 || abs(other.a - c.a) > 0.5 / 255.0) return c;
+    float error = peak(max(max(abs(n - other), abs(s - other)),
+                           max(abs(w - other), abs(e - other))));
+    if (error >= 0.25 * contrast) return c;
+
+    // Require the same center phase in all four overlapping 2x2 cells.
+    // This rejects dots, corners, and single-pixel diagonal text strokes.
+    vec4 nw = sampleAt(p + ivec2(-1, -1));
+    vec4 ne = sampleAt(p + ivec2( 1, -1));
+    vec4 sw = sampleAt(p + ivec2(-1,  1));
+    vec4 se = sampleAt(p + ivec2( 1,  1));
+    error = max(error, peak(max(max(abs(nw - c), abs(ne - c)),
+                                max(abs(sw - c), abs(se - c)))));
+    if (error >= 0.25 * contrast) return c;
+
+    // A thin X has the same 3x3 center as a checker. Confirm the next
+    // repetition wherever the image has room, including at stroke tips.
+    if (p.x >= 2) error = max(error, peak(abs(sampleAt(p + ivec2(-2, 0)) - c)));
+    if (p.y >= 2) error = max(error, peak(abs(sampleAt(p + ivec2(0, -2)) - c)));
+    if (p.x + 2 < int(pc.src_w)) error = max(error, peak(abs(sampleAt(p + ivec2(2, 0)) - c)));
+    if (p.y + 2 < int(pc.src_h)) error = max(error, peak(abs(sampleAt(p + ivec2(0, 2)) - c)));
+    float confidence = 1.0 - smoothstep(0.05, 0.25, error / contrast);
+    confidence *= smoothstep(1.0 / 255.0, 5.0 / 255.0, contrast);
+    return vec4(mix(c.rgb, other.rgb, 0.5 * confidence), c.a);
+}
+
+void main() {
+    uvec2 tile;
+    if (pc.full_frame != 0u) {
+        tile = gl_WorkGroupID.xy;
+        if (tile.x >= pc.tiles_x) return;
+    } else {
+        uint list_idx = gl_WorkGroupID.y * 65535u + gl_WorkGroupID.x;
+        if (list_idx >= diff_state.active_tile_count) return;
+        uint packed = active_tiles.packed_coords[list_idx];
+        tile = uvec2(packed & 0xFFFFu, packed >> 16u);
+    }
+
+    ivec2 p = ivec2(tile * 8u + gl_LocalInvocationID.xy);
+    if (p.x >= int(pc.src_w) || p.y >= int(pc.src_h)) return;
+    imageStore(uOutput, p, resolve(p));
+}

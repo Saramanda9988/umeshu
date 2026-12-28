@@ -5,7 +5,7 @@
 #endif
 #include <vulkan/vulkan.h>
 
-#include "umeshu_display.h"
+#include "damage_regions.hpp"
 
 #include <memory>
 
@@ -27,6 +27,7 @@ public:
     void destroy();
 
     void set_upscaler_mode(uint32_t mode);
+    void set_effects(bool dedither, uint32_t style);
     void set_damage_overlay(bool enabled);
     void set_dedup_enabled(bool enabled);
     void set_video_hint(bool active);
@@ -66,9 +67,12 @@ public:
                                         VkImage output, VkImageView output_view, VkImageLayout &output_layout);
 
     // Rectangles from the latest CPU plan, before caller overrides or HUD
-    // borders. The standalone build returns a conservative bounding rectangle.
+    // borders. Both planners retain up to eight disjoint rectangles.
     // Returns required count, copying only if the entire set fits.
     size_t plan_output_rects(bool slot_copy, umeshu_display_rect *out, size_t capacity) const;
+
+    DamageRegions plan_regions(bool slot_copy) const;
+    DamageRegions plan_input_regions(const umeshu_display_decision &decision) const;
 
     // Alternative to reset/diff/plan for complete CPU frames with explicit
     // damage. Zero rectangles means the entire frame may have changed.
@@ -78,14 +82,15 @@ public:
 
     // On skipped frames, omit the remaining commands. Otherwise update the
     // retained input before rendering. Invalidate with discard_input on failure.
-    // Source images must be transfer-readable. Uploads and retained reprocessing may pass
-    // a null current image. Outputs must be acquired for transfer writes.
+    // Source images must be transfer-readable. Outputs are acquired for transfer writes.
     void record_update_prev_input(VkCommandBuffer cmd, VkImage current_img,
                                   VkImageLayout current_layout, const umeshu_display_rect &rect);
-    void record_render_to_output(VkCommandBuffer cmd, VkImage current_img, VkImageLayout current_layout,
-                                 VkImage output_img, VkImageView output_view, VkImageLayout &output_layout,
-                                 umeshu_display_decision &decision, umeshu_display_rect &slot_overlay_rect,
-                                 bool is_retained_reprocess);
+    // The caller supplies the actual acquired image's copy debt and previous
+    // overlay. Returns presentation damage including any erased borders.
+    DamageRegions record_render_to_output(VkCommandBuffer cmd, VkImage output_img, VkImageView output_view,
+                                          VkImageLayout &output_layout, const umeshu_display_decision &decision,
+                                          DamageRegions copies, DamageRegions &slot_overlay,
+                                          VkExtent2D granularity = {});
     void record_copy_retained_input(VkCommandBuffer cmd, VkImage dst_img, VkImageLayout dst_layout);
 
     // The caller owns the allocation, including when importing external memory.

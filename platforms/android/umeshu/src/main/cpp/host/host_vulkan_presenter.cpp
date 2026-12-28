@@ -26,6 +26,7 @@ constexpr uint32_t kPoolSize = 4;
 constexpr VkFormat kRgba = VK_FORMAT_R8G8B8A8_UNORM;
 constexpr auto kSyncFd = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
 constexpr auto kGeneral = VK_IMAGE_LAYOUT_GENERAL;
+using umeshu_display::DamageRegions;
 using Rect = umeshu_display_rect;
 
 bool oom(VkResult result) {
@@ -62,7 +63,7 @@ T info(VkStructureType type) {
 #define DEVICE_FUNCTIONS(X) \
     X(DestroyDevice) X(DeviceWaitIdle) X(GetDeviceQueue) X(QueueWaitIdle) X(QueueSubmit) \
     X(GetAndroidHardwareBufferPropertiesANDROID) X(CreateImage) X(DestroyImage) \
-    X(BindImageMemory) X(AllocateMemory) X(CmdCopyImage) X(FreeMemory) X(CreateImageView) X(DestroyImageView) \
+    X(BindImageMemory) X(AllocateMemory) X(FreeMemory) X(CreateImageView) X(DestroyImageView) \
     X(CreateBuffer) X(DestroyBuffer) X(GetBufferMemoryRequirements) X(BindBufferMemory) \
     X(MapMemory) X(UnmapMemory) \
     X(CreateCommandPool) X(DestroyCommandPool) X(ResetCommandPool) X(AllocateCommandBuffers) \
@@ -88,7 +89,7 @@ struct Image {
 };
 struct Output {
     Image image;
-    Rect overlay{};
+    DamageRegions overlay;
     std::shared_ptr<OutputRelease> release;
 };
 
@@ -130,9 +131,8 @@ struct HostVulkanPresenter::Impl {
     bool should_passthrough(uint32_t width, uint32_t height);
     void record_frame_outcome(PresentAction action);
     VkResult allocation_result = VK_SUCCESS;
-    VkImage planned_dst{};
-    // VkDisplayCore accepts a device dispatch resolver. Scope these two Android
-    // adapters to synchronous core calls, including retained redraws on the UI thread.
+    VkExtent2D granularity{UMESHU_DISPLAY_TILE_SIZE, UMESHU_DISPLAY_TILE_SIZE};
+    // Scope the allocation adapter to synchronous core calls, including UI redraws.
     inline static thread_local Impl *active = nullptr;
     struct Scope {
         Impl *previous;
@@ -142,8 +142,6 @@ struct HostVulkanPresenter::Impl {
     static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL resolve(VkDevice, const char *);
     static VKAPI_ATTR VkResult VKAPI_CALL allocate(VkDevice, const VkMemoryAllocateInfo *,
                                                   const VkAllocationCallbacks *, VkDeviceMemory *);
-    static VKAPI_ATTR void VKAPI_CALL copy(VkCommandBuffer, VkImage, VkImageLayout, VkImage,
-                                            VkImageLayout, uint32_t, const VkImageCopy *);
     VkResult reclaim();
     void check_allocation(bool ok, const char *phase);
     Output &prepare_output(uint32_t, bool &);
@@ -169,27 +167,19 @@ struct HostVulkanPresenter::Impl {
 
     ~Impl();
     void init();
+    void query_granularity();
     void destroy(Image &);
     void free_outputs();
     void free_inputs();
     void free_staging();
     void stage_rgba(const uint8_t *, uint32_t, const Rect &);
     template<class F> void for_input_regions(const umeshu_display_decision &p, F apply) {
-        // Split input transfers only when disjoint output damage is available.
-        // Undo the configured integer scale, retaining the planner's filter halo.
-        Rect rects[UMESHU_DISPLAY_MAX_DAMAGE_RECTS];
-        if (p.action == UMESHU_DISPLAY_ACTION_INCREMENTAL && p.scale_factor) {
-            const auto count = core.plan_output_rects(false, rects, std::size(rects));
-            if (count > 1 && count <= std::size(rects)) {
-                for (size_t i = 0; i < count; ++i) {
-                    const auto &r = rects[i];
-                    const auto k = p.scale_factor;
-                    apply(Rect{r.x / k, r.y / k, r.width / k, r.height / k});
-                }
-                return;
-            }
-        }
-        apply(p.input_damage);
+        const auto input = p.action == UMESHU_DISPLAY_ACTION_INCREMENTAL
+            ? core.plan_input_regions(p) : DamageRegions(p.input_damage);
+        // Align in source coordinates, after undoing any output scale. Stage
+        // and upload the identical cover, including partial edge tiles.
+        for (auto r : input.aligned(core.width(), core.height(), granularity.width, granularity.height))
+            apply(r);
     }
     void create_image(Image &, uint32_t, uint32_t, VkImageUsageFlags, AHardwareBuffer *);
     AHardwareBuffer *allocate_ahb(const AHardwareBuffer_Desc &);
@@ -328,6 +318,7 @@ void HostVulkanPresenter::Impl::init() {
     auto fc = info<VkFenceCreateInfo>(VK_STRUCTURE_TYPE_FENCE_CREATE_INFO);
     check(vk.CreateFence(device, &fc, nullptr, &fence), "fence");
     gdpa = GetDeviceProcAddr;
+    query_granularity();
     single_pass = gdpa(device, "vkCmdFillBuffer") != nullptr;
     require(core.init(device, resolve, memory_properties, properties.limits, kPoolSize),
             "initialize Vulkan display core");
@@ -335,7 +326,6 @@ void HostVulkanPresenter::Impl::init() {
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL HostVulkanPresenter::Impl::resolve(VkDevice device, const char *name) {
     if (!std::strcmp(name, "vkAllocateMemory")) return reinterpret_cast<PFN_vkVoidFunction>(allocate);
-    if (!std::strcmp(name, "vkCmdCopyImage")) return reinterpret_cast<PFN_vkVoidFunction>(copy);
     return active->gdpa(device, name);
 }
 
@@ -380,28 +370,38 @@ void HostVulkanPresenter::Impl::check_allocation(bool ok, const char *phase) {
     require(ok, phase);
 }
 
-// The portable core emits one bounding copy from its private retained canvas.
-// Substitute the planner's slot history only for this exact destination. Preserve
-// full copies for replacement buffers and overlay borders outside the plan.
-VKAPI_ATTR void VKAPI_CALL HostVulkanPresenter::Impl::copy(VkCommandBuffer cmd, VkImage src,
-        VkImageLayout sl, VkImage dst, VkImageLayout dl, uint32_t count, const VkImageCopy *regions) {
-    auto &self = *active;
-    Rect rects[UMESHU_DISPLAY_MAX_DAMAGE_RECTS];
-    VkImageCopy copies[UMESHU_DISPLAY_MAX_DAMAGE_RECTS];
-    if (dst == self.planned_dst && count == 1) {
-        const auto n = self.core.plan_output_rects(true, rects, std::size(rects));
-        if (n > 1 && n <= std::size(rects)) {
-            for (size_t i = 0; i < n; ++i) {
-                const auto &r = rects[i];
-                copies[i] = regions[0];
-                copies[i].srcOffset = copies[i].dstOffset = {int32_t(r.x), int32_t(r.y), 0};
-                copies[i].extent = {r.width, r.height, 1};
-            }
-            regions = copies;
-            count = uint32_t(n);
-        }
-    }
-    self.vk.CmdCopyImage(cmd, src, sl, dst, dl, count, regions);
+void HostVulkanPresenter::Impl::query_granularity() {
+    // Compute/transfer has no live render pass. Probe a matching RGBA8
+    // single-sample attachment once, using the result as a tiling hint only.
+    auto create = reinterpret_cast<PFN_vkCreateRenderPass>(gdpa(device, "vkCreateRenderPass"));
+    auto query = reinterpret_cast<PFN_vkGetRenderAreaGranularity>(gdpa(device, "vkGetRenderAreaGranularity"));
+    auto destroy_pass = reinterpret_cast<PFN_vkDestroyRenderPass>(gdpa(device, "vkDestroyRenderPass"));
+    if (!create || !query || !destroy_pass) return;
+    VkAttachmentDescription color{};
+    color.format = kRgba;
+    color.samples = VK_SAMPLE_COUNT_1_BIT;
+    color.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    color.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    color.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    color.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    color.finalLayout = VK_IMAGE_LAYOUT_GENERAL;
+    VkAttachmentReference ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription subpass{};
+    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpass.colorAttachmentCount = 1;
+    subpass.pColorAttachments = &ref;
+    auto ci = info<VkRenderPassCreateInfo>(VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO);
+    ci.attachmentCount = ci.subpassCount = 1;
+    ci.pAttachments = &color;
+    ci.pSubpasses = &subpass;
+    VkRenderPass pass{};
+    if (create(device, &ci, nullptr, &pass) != VK_SUCCESS) return;
+    query(device, pass, &granularity);
+    destroy_pass(device, pass, nullptr);
+    // DamageRegions::aligned combines each axis with the 8x8 compute grid.
+    if (!granularity.width) granularity.width = UMESHU_DISPLAY_TILE_SIZE;
+    if (!granularity.height) granularity.height = UMESHU_DISPLAY_TILE_SIZE;
 }
 
 void HostVulkanPresenter::Impl::destroy(Image &i) {
@@ -721,7 +721,7 @@ PresentOutcome HostVulkanPresenter::Impl::publish(VkCommandBuffer cmd, Output &o
 }
 
 bool HostVulkanPresenter::Impl::should_passthrough(uint32_t width, uint32_t height) {
-    if (core.upscaler_mode() != UMESHU_DISPLAY_UPSCALER_OFF || core.damage_overlay()) {
+    if (core.needs_output_pool()) {
         return false;
     }
     if (!dedup || video_hint) {
@@ -743,7 +743,7 @@ bool HostVulkanPresenter::Impl::should_passthrough(uint32_t width, uint32_t heig
 }
 
 void HostVulkanPresenter::Impl::record_frame_outcome(PresentAction action) {
-    if (core.upscaler_mode() != UMESHU_DISPLAY_UPSCALER_OFF || core.damage_overlay()) {
+    if (core.needs_output_pool()) {
         return;
     }
     if (action == PresentAction::Skip) {
@@ -814,19 +814,18 @@ PresentOutcome HostVulkanPresenter::Impl::render(umeshu_display_decision p, Imag
         });
     }
 
+    auto damage = core.plan_regions(false);
     Output *output = nullptr;
     if (core.needs_output_pool()) {
         bool replaced;
         output = &prepare_output(p.output_slot, replaced);
-        if (replaced) p.output_copy_rect = {0, 0, core.out_width(), core.out_height()};
-        if (!replaced && !core.damage_overlay()) planned_dst = output->image.image;
+        auto copies = replaced ? DamageRegions({0, 0, core.out_width(), core.out_height()})
+                               : core.plan_regions(true);
         auto &dst = output->image;
         transition(cmd_work, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
                    VK_QUEUE_FAMILY_FOREIGN_EXT, family);
-        core.record_render_to_output(cmd_work, current ? current->image : VK_NULL_HANDLE,
-                                     current ? current->layout : VK_IMAGE_LAYOUT_UNDEFINED,
-                                     dst.image, dst.view, dst.layout, p, output->overlay, !current && !upload);
-        planned_dst = VK_NULL_HANDLE;
+        damage = core.record_render_to_output(cmd_work, dst.image, dst.view, dst.layout,
+                                              p, copies, output->overlay, granularity);
         transition(cmd_work, dst, kGeneral, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, 0,
                    family, VK_QUEUE_FAMILY_FOREIGN_EXT);
     }
@@ -856,12 +855,9 @@ PresentOutcome HostVulkanPresenter::Impl::render(umeshu_display_decision p, Imag
         result.release_fence_fd = submit(cmd_work, fd, true, false);
         result.action = PresentAction::PresentOriginal;
     }
-    if (core.damage_overlay()) {
-        result.damage[0] = p.output_damage_rect;
-        result.damage_count = 1;
-    } else {
-        result.damage_count = core.plan_output_rects(false, result.damage.data(), result.damage.size());
-    }
+    damage = damage.aligned(result.output_w, result.output_h, granularity.width, granularity.height);
+    result.damage_count = damage.size();
+    std::copy(damage.begin(), damage.end(), result.damage.begin());
     return result;
 }
 

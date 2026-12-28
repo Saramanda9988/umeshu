@@ -15,6 +15,10 @@ extern "C" {
 #define UMESHU_DISPLAY_UPSCALER_OFF 0u
 #define UMESHU_DISPLAY_UPSCALER_FSR1 1u
 #define UMESHU_DISPLAY_UPSCALER_ANIME4K_FAST 2u
+#define UMESHU_DISPLAY_STYLE_NONE 0u
+#define UMESHU_DISPLAY_STYLE_CRT 1u
+#define UMESHU_DISPLAY_STYLE_LCD 2u
+#define UMESHU_DISPLAY_STYLE_WARM_PAPER 3u
 #define UMESHU_DISPLAY_ACTION_SKIP 0u
 #define UMESHU_DISPLAY_ACTION_INCREMENTAL 1u
 #define UMESHU_DISPLAY_ACTION_FULL_FRAME 2u
@@ -60,6 +64,10 @@ int32_t umeshu_display_damage_tracker_reconfigure(UmeshuDisplayDamageTracker *tr
                                                   uint32_t upscaler_mode, int32_t dedup_enabled);
 int32_t umeshu_display_damage_tracker_set_upscaler(UmeshuDisplayDamageTracker *tracker,
                                                    uint32_t upscaler_mode);
+/* Optional. Defaults to dedither=0 and STYLE_NONE. Changing either invalidates
+ * all slots. Returns zero for invalid dedither (outside 0..1) or style (0..3). */
+int32_t umeshu_display_damage_tracker_set_effects(UmeshuDisplayDamageTracker *tracker,
+                                                 uint32_t dedither, uint32_t style);
 int32_t umeshu_display_damage_tracker_set_dedup(UmeshuDisplayDamageTracker *tracker,
                                                 int32_t dedup_enabled);
 /* 表面重建、视口变化或提交失败后调用。 */

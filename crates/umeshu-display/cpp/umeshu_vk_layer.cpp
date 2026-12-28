@@ -26,6 +26,7 @@ constexpr auto general = VK_IMAGE_LAYOUT_GENERAL;
 constexpr auto dst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
 constexpr auto src = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
 constexpr auto present = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+using umeshu_display::DamageRegions;
 using Rect = umeshu_display_rect;
 using Clock = std::chrono::steady_clock;
 using Lock = std::lock_guard<std::mutex>;
@@ -40,8 +41,9 @@ bool equal(const char *a, const char *b) { return a && !std::strcmp(a, b); }
 
 struct Config {
     uint32_t mode = 0;
-    bool dedup = true, hud = false;
-    bool enabled() const { return mode || dedup || hud; }
+    uint32_t style = UMESHU_DISPLAY_STYLE_NONE;
+    bool dedup = true, hud = false, dedither = false;
+    bool enabled() const { return mode || dedup || hud || dedither || style; }
 
     void set(const char *key, const char *value) {
         if (equal(key, "UMESHU_DISPLAY_UPSCALER") || equal(key, "upscaler"))
@@ -49,6 +51,11 @@ struct Config {
                    equal(value, "anime4k_fast") ? UMESHU_DISPLAY_UPSCALER_ANIME4K_FAST : 0;
         if (equal(key, "UMESHU_DISPLAY_DEDUP") || equal(key, "dedup"))
             dedup = !(equal(value, "0") || equal(value, "off") || equal(value, "false"));
+        if (equal(key, "dedither")) dedither = equal(value, "1");
+        if (equal(key, "style"))
+            style = equal(value, "crt") ? UMESHU_DISPLAY_STYLE_CRT :
+                    equal(value, "lcd") ? UMESHU_DISPLAY_STYLE_LCD :
+                    equal(value, "warm_paper") ? UMESHU_DISPLAY_STYLE_WARM_PAPER : UMESHU_DISPLAY_STYLE_NONE;
         if (equal(key, "UMESHU_DISPLAY_DAMAGE_OVERLAY") || equal(key, "damage_overlay"))
             hud = equal(value, "1") || equal(value, "on") || equal(value, "true");
     }
@@ -340,14 +347,6 @@ SUBMIT2(QueueSubmit2KHR)
 #undef SUBMIT2
 #endif
 
-Rect unite(Rect a, Rect b) {
-    if (!a.width) return b;
-    if (!b.width) return a;
-    auto x = std::min(a.x, b.x), y = std::min(a.y, b.y);
-    return {x, y, std::max(a.x + a.width, b.x + b.width) - x,
-            std::max(a.y + a.height, b.y + b.height) - y};
-}
-
 struct Image {
     VkImage handle{};
     VkDeviceMemory memory{};
@@ -359,7 +358,7 @@ struct Slot {
     Image game, real;
     bool acquired = false;
     VkSemaphore ready{}; // Reuse only after WSI returns this particular real image.
-    Rect debt{}, overlay{};
+    DamageRegions debt, overlay;
 };
 
 struct Chain {
@@ -393,7 +392,7 @@ struct Chain {
     VkFence fence{};
     VkSemaphore acquire_sem{};
     Image staging, normalized, encoded_input, encoded_output;
-    Rect staging_overlay{};
+    DamageRegions staging_overlay;
     explicit Chain(Device &dev) : d(dev) {}
 
     void release(Image &image) {
@@ -501,6 +500,7 @@ struct Chain {
         }
         core.set_dedup_enabled(c.dedup);
         core.set_damage_overlay(c.hud);
+        core.set_effects(c.dedither, c.style);
         core.set_upscaler_mode(c.mode);
         bool rebuilt = false;
         if (!core.configure(size.width, size.height, nullptr, &rebuilt)) return false;
@@ -509,7 +509,7 @@ struct Chain {
             staging_overlay = {};
             for (auto &s : slots) {
                 s.overlay = {};
-                s.debt = {0, 0, output.width, output.height};
+                s.debt = DamageRegions({0, 0, output.width, output.height});
             }
         }
         if (!core.needs_output_pool()) return true;
@@ -620,7 +620,7 @@ struct Chain {
 
     void copy(Image &from, Image &to, Rect r, bool convert = false) {
         if (!r.width || !r.height) return;
-        transition(to, dst);
+        if (to.layout != dst) transition(to, dst);
         if (convert) {
             VkImageBlit b{};
             b.srcSubresource = b.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -650,30 +650,36 @@ struct Chain {
     }
 
     void render(Image &game, Image &current, Slot &s, umeshu_display_decision p) {
-        core.record_update_prev_input(cmd, current.handle, general, p.input_damage);
-        // WSI acquisition order is independent of the tracker's round robin.
-        // Accumulate changes against the actual image, even after a skipped frame.
-        Rect changed = p.output_damage_rect;
+        auto changed = core.plan_regions(false);
+        for (auto r : core.plan_input_regions(p))
+            core.record_update_prev_input(cmd, current.handle, general, r);
+
+        // Real WSI indices need not follow the CPU planner's slot rotation.
+        // A fresh planner slot can report full legacy bounds even on sparse frames.
+        s.debt.include(changed);
         if (!core.needs_output_pool()) {
-            copy(game, s.real, unite(s.debt, changed));
+            for (auto r : s.debt) copy(game, s.real, r);
         } else {
             auto &target = staging.handle ? staging : s.real;
             auto &border = staging.handle ? staging_overlay : s.overlay;
-            p.output_copy_rect = staging.handle ? changed : unite(s.debt, changed);
-            core.record_render_to_output(cmd, current.handle, general, target.handle, target.view,
-                                         target.layout, p, border, false);
+            const auto presented = core.record_render_to_output(cmd, target.handle, target.view,
+                target.layout, p, staging.handle ? changed : s.debt, border);
             if (staging.handle) {
+                // Staging has its own overlay history. Propagate its erasures
+                // to every real image, including images acquired much later.
+                changed = presented;
+                s.debt.include(changed);
                 transition(staging, src);
-                changed = p.output_damage_rect; // Includes erased and new HUD borders.
-                auto rect = unite(s.debt, changed);
                 if (encoded_output.handle) {
-                    copy(staging, encoded_output, rect, true);
+                    for (auto r : s.debt) copy(staging, encoded_output, r, true);
                     transition(encoded_output, src);
-                    copy(encoded_output, s.real, rect);
-                } else copy(staging, s.real, rect, bgra);
+                    for (auto r : s.debt) copy(encoded_output, s.real, r);
+                } else {
+                    for (auto r : s.debt) copy(staging, s.real, r, bgra);
+                }
             }
         }
-        for (auto &other : slots) other.debt = unite(other.debt, changed);
+        for (auto &other : slots) if (&other != &s) other.debt.include(changed);
         s.debt = {};
         transition(s.real, present);
         transition(game, present);
@@ -729,7 +735,7 @@ struct Chain {
     }
 
     bool should_passthrough() {
-        if (core.upscaler_mode() != UMESHU_DISPLAY_UPSCALER_OFF || core.damage_overlay()) {
+        if (core.needs_output_pool()) {
             return false;
         }
         if (!settings.current.dedup) {
@@ -750,7 +756,7 @@ struct Chain {
     }
 
     void record_frame_outcome(uint32_t action) {
-        if (core.upscaler_mode() != UMESHU_DISPLAY_UPSCALER_OFF || core.damage_overlay()) {
+        if (core.needs_output_pool()) {
             return;
         }
         if (action == UMESHU_DISPLAY_ACTION_SKIP) {
@@ -776,7 +782,7 @@ struct Chain {
             Rect full{0, 0, output.width, output.height};
             transition(game, src);
             copy(game, slot.real, full);
-            for (auto &other : slots) other.debt = full;
+            for (auto &other : slots) other.debt = DamageRegions(full);
             slot.debt = {};
             transition(slot.real, present);
             transition(game, present);

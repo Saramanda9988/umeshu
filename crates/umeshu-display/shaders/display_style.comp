@@ -1,0 +1,78 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uInput;
+layout(set = 0, binding = 1, rgba8) uniform image2D uOutput;
+layout(std430, set = 0, binding = 2) readonly buffer ActiveTiles {
+    uint packed_coords[];
+} active_tiles;
+layout(std430, set = 0, binding = 3) readonly buffer DiffState {
+    uint dirty_tile_count;
+    uint bbox_min_tx;
+    uint bbox_min_ty;
+    uint bbox_max_tx;
+    uint bbox_max_ty;
+    uint active_tile_count;
+    uint reserved0;
+    uint reserved1;
+    uint dirty_bitmap[];
+} diff_state;
+
+layout(push_constant) uniform Push {
+    uint dst_w;
+    uint dst_h;
+    uint scale_factor;
+    uint full_frame;
+    uint tiles_x;
+    uint mode;
+} pc;
+
+vec3 treatment(vec3 rgb, uvec2 p) {
+    // Anchor masks to absolute output pixels, independent of damage ordering.
+    if (pc.mode == 1u) {
+        vec3 grille = vec3(0.955);
+        grille[p.x % 3u] = 1.07;
+        float scan = (p.y & 1u) == 0u ? 1.035 : 0.935;
+        return rgb * grille * scan * vec3(1.025, 1.0, 0.965);
+    }
+    if (pc.mode == 2u) {
+        vec3 backlight = rgb * vec3(0.935, 0.95, 0.965) + vec3(0.034, 0.038, 0.045);
+        vec3 subpixel = vec3(1.0);
+        subpixel[p.x % 3u] = 0.972;
+        float grid = (p.y % 3u == 2u) ? 0.976 : 1.0;
+        return backlight * subpixel * grid;
+    }
+    if (pc.mode == 3u) {
+        vec3 paper = vec3(0.955, 0.902, 0.807);
+        vec3 ink = vec3(0.047, 0.039, 0.032);
+        return mix(ink, paper, rgb + 0.12 * rgb * (1.0 - rgb) * (2.0 * rgb - 1.0));
+    }
+    return rgb;
+}
+
+void main() {
+    uvec2 tile;
+    if (pc.full_frame != 0u) {
+        tile = gl_WorkGroupID.xy;
+        if (tile.x >= pc.tiles_x) return;
+    } else {
+        uint list_idx = gl_WorkGroupID.y * 65535u + gl_WorkGroupID.x;
+        if (list_idx >= diff_state.active_tile_count) return;
+        uint packed = active_tiles.packed_coords[list_idx];
+        tile = uvec2(packed & 0xFFFFu, packed >> 16u);
+    }
+
+    uvec2 base = (tile * 8u + gl_LocalInvocationID.xy) * pc.scale_factor;
+    for (uint y = 0u; y < pc.scale_factor; ++y) {
+        for (uint x = 0u; x < pc.scale_factor; ++x) {
+            uvec2 p = base + uvec2(x, y);
+            if (p.x >= pc.dst_w || p.y >= pc.dst_h) continue;
+            // At 2x each invocation owns freshly upscaled pixels. At 1x
+            // sample the clean input, never a previously treated pixel.
+            vec4 c = pc.scale_factor == 1u ? texelFetch(uInput, ivec2(p), 0)
+                                           : imageLoad(uOutput, ivec2(p));
+            imageStore(uOutput, ivec2(p), vec4(treatment(c.rgb, p), c.a));
+        }
+    }
+}
