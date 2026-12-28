@@ -1,4 +1,4 @@
-//! Wine font staging, `HKLM\...\Fonts`, `FontSubstitutes`, `FontLink\SystemLink`,
+//! Wine font staging, GDI substitutions, DirectWrite replacements, `FontLink\SystemLink`,
 //! `FontAssoc\Associated Charset`, and `FontSmoothing` planning.
 
 use crate::catalog::{
@@ -21,6 +21,7 @@ pub const FONTS_REG_PATH: &str =
 /// GDI font substitution table key.
 pub const FONT_SUBSTITUTES_PATH: &str =
     r"HKEY_LOCAL_MACHINE\Software\Microsoft\Windows NT\CurrentVersion\FontSubstitutes";
+const FONT_REPLACEMENTS_PATH: &str = r"HKEY_CURRENT_USER\Software\Wine\Fonts\Replacements";
 /// GDI font linking fallback chain key.
 pub const FONT_LINK_PATH: &str =
     r"HKEY_LOCAL_MACHINE\Software\Microsoft\Windows NT\CurrentVersion\FontLink\SystemLink";
@@ -220,15 +221,7 @@ pub fn plan_fonts(input: FontPlanInput<'_>) -> FontPlan {
             }
         }
 
-        apply_user_font_map(input.font_map, &mut substitutions);
-
-        for (alias, target) in &substitutions {
-            registry.push(FontRegistryEntry {
-                path: FONT_SUBSTITUTES_PATH.to_string(),
-                name: alias.clone(),
-                value: FontRegistryValue::String(target.clone()),
-            });
-        }
+        register_substitutions(input.font_map, &mut substitutions, &mut registry);
 
         let default_families = match input.locale {
             TextLocale::JapaneseShiftJis => dedup_families(&[&jp_family, &sc_family]),
@@ -276,14 +269,7 @@ pub fn plan_fonts(input: FontPlanInput<'_>) -> FontPlan {
             link(alias, &default_links);
         }
     } else if !input.font_map.is_empty() {
-        apply_user_font_map(input.font_map, &mut substitutions);
-        for (alias, target) in &substitutions {
-            registry.push(FontRegistryEntry {
-                path: FONT_SUBSTITUTES_PATH.to_string(),
-                name: alias.clone(),
-                value: FontRegistryValue::String(target.clone()),
-            });
-        }
+        register_substitutions(input.font_map, &mut substitutions, &mut registry);
     }
 
     // 3. FontAssoc\Associated Charset（不依赖系统 CJK 字体探测）
@@ -425,14 +411,27 @@ fn upsert_pair(list: &mut Vec<(String, String)>, key: &str, value: &str) {
     }
 }
 
-fn apply_user_font_map(font_map: &BTreeMap<String, String>, out: &mut Vec<(String, String)>) {
+fn register_substitutions(
+    font_map: &BTreeMap<String, String>,
+    substitutions: &mut Vec<(String, String)>,
+    registry: &mut Vec<FontRegistryEntry>,
+) {
     for (alias, target) in font_map {
         let alias = alias.trim();
         let target = target.trim();
         if alias.is_empty() || target.is_empty() || target.eq_ignore_ascii_case("auto") {
             continue;
         }
-        upsert_pair(out, alias, target);
+        upsert_pair(substitutions, alias, target);
+    }
+    for path in [FONT_SUBSTITUTES_PATH, FONT_REPLACEMENTS_PATH] {
+        for (alias, target) in substitutions.iter() {
+            registry.push(FontRegistryEntry {
+                path: path.into(),
+                name: alias.clone(),
+                value: FontRegistryValue::String(target.clone()),
+            });
+        }
     }
 }
 
@@ -456,6 +455,44 @@ fn format_link_entries(file_name: &str, families: &[&str]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn matching_substitutions(plan: &FontPlan) -> Vec<(&str, &str)> {
+        let mappings = |path: &str| {
+            plan.registry
+                .iter()
+                .filter(|entry| entry.path == path)
+                .map(|entry| match &entry.value {
+                    FontRegistryValue::String(target) => (entry.name.as_str(), target.as_str()),
+                    other => panic!("expected REG_SZ, got {other:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        let gdi = mappings(FONT_SUBSTITUTES_PATH);
+        assert_eq!(
+            mappings(r"HKEY_CURRENT_USER\Software\Wine\Fonts\Replacements"),
+            gdi
+        );
+        gdi
+    }
+
+    #[test]
+    fn user_aliases_without_system_fonts_match_in_gdi_and_directwrite() {
+        let out = plan_fonts(FontPlanInput {
+            bundled_fonts: &[],
+            system_fonts: &[],
+            locale: TextLocale::Utf8,
+            font_smoothing: FontSmoothing::Game,
+            font_map: &BTreeMap::from([
+                ("Verdana".into(), " Custom ".into()),
+                ("Arial".into(), "Game Font".into()),
+                ("System".into(), "auto".into()),
+            ]),
+        });
+        assert_eq!(
+            matching_substitutions(&out),
+            [("Arial", "Game Font"), ("Verdana", "Custom")]
+        );
+    }
 
     #[test]
     fn registers_staged_cjk_latin_and_mono_system_fonts_in_hklm_fonts() {
@@ -492,8 +529,21 @@ mod tests {
             system_fonts: &system_fonts,
             locale: TextLocale::JapaneseShiftJis,
             font_smoothing: FontSmoothing::Game,
-            font_map: &BTreeMap::new(),
+            font_map: &BTreeMap::from([("MS Gothic".into(), "Custom Gothic".into())]),
         });
+
+        let aliases = matching_substitutions(&out);
+        assert!(aliases.contains(&("MS PGothic", "Noto Sans CJK JP")));
+        assert!(aliases.contains(&("Verdana", "Roboto")));
+        assert!(aliases.contains(&("SimSun", "Noto Sans Mono CJK SC")));
+        assert!(aliases.contains(&("MS Gothic", "Custom Gothic")));
+        assert_eq!(
+            aliases
+                .iter()
+                .filter(|(name, _)| *name == "MS Gothic")
+                .count(),
+            1
+        );
 
         let font_entries: Vec<(&str, &str)> = out
             .registry
