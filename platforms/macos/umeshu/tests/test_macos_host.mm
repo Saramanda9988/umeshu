@@ -421,14 +421,41 @@ static void socketTest(UmeshuMacHost *host, CALayer *layer, IOSurfaceRef surface
         assert(event.window_id == window && event.kind == kind && event.x == x && event.y == y &&
                event.value == -1 && event.code == 0x41);
     };
+    auto expectBlocked = [&](uint8_t kind, int x, int y) {
+        assert(!umeshu_macos_host_send_input(host, kind, x, y, UMESHU_MOUSE_LEFT, 0));
+        // send_input sends synchronously. Check both sockets, including a shared owner/popup peer.
+        pollfd clients[] = {{fd, POLLIN, 0}, {pending, POLLIN, 0}};
+        assert(poll(clients, 2, 0) == 0);
+    };
     umeshu_window_geometry_payload popup{11, 2, 3, 5, 6, UMESHU_WINDOW_VISIBLE_POPUP, 0};
     geometry(pending, popup);
+    char popupFile[] = "/tmp/umeshu-popup.XXXXXX";
+    int popupBuffer = mkstemp(popupFile);
+    assert(popupBuffer >= 0 && !unlink(popupFile));
+    uint32_t popupPixels[5 * 6] = {0xff556677};
+    assert(write(popupBuffer, popupPixels, sizeof(popupPixels)) == sizeof(popupPixels));
+    registerFd(pending, popupBuffer, {11, 0, gen, 5, 6, 5, 1});
+    close(popupBuffer);
+    umeshu_frame_present_payload popupFrame{11, 0, 0, gen, 5, 6, UMESHU_BACKEND_GDI_SURFACE, 0, {}};
+    stale = popupFrame;
+    stale.generation--;
+    sendPacket(pending, UMESHU_MSG_FRAME_PRESENT, stale);
+    geometry(pending, popup);
+    assert(stats(host).presented_frames == n);
+    sendPacket(pending, UMESHU_MSG_FRAME_PRESENT, popupFrame);
+    geometry(pending, popup);
+    ++n;
+    assert(stats(host).presented_frames == n);
+    assert(pixel(layer, 0, 0) == 0xff776655);
     expectInput(pending, 11, UMESHU_INPUT_POINTER_MOVE, 2, 3);
     expectInput(fd, 7, UMESHU_INPUT_MOUSE_WHEEL, 7, 3);
     expectInput(fd, 7, UMESHU_INPUT_KEY_DOWN, 2, 3);
     mainWindow.reserved = UMESHU_WINDOW_FLAG_DISABLED;
     geometry(fd, mainWindow);
-    expectInput(pending, 11, UMESHU_INPUT_MOUSE_DOWN, 14, 15);
+    expectBlocked(UMESHU_INPUT_MOUSE_DOWN, 14, 15);
+    expectBlocked(UMESHU_INPUT_MOUSE_UP, 14, 15);
+    expectInput(pending, 11, UMESHU_INPUT_MOUSE_DOWN, 6, 8);
+    expectInput(pending, 11, UMESHU_INPUT_MOUSE_UP, 6, 8);
     expectInput(pending, 11, UMESHU_INPUT_UNICODE_CHAR, 0, 0);
     mainWindow.reserved = 0;
     geometry(fd, mainWindow);
@@ -436,43 +463,68 @@ static void socketTest(UmeshuMacHost *host, CALayer *layer, IOSurfaceRef surface
     popup.reserved = UMESHU_WINDOW_FLAG_POPUP | UMESHU_WINDOW_FLAG_MODAL;
     geometry(pending, popup);
     assert(stats(host).content_width == 16 && stats(host).content_height == 16);
-    expectInput(pending, 11, UMESHU_INPUT_MOUSE_UP, -1, -2);
+    expectBlocked(UMESHU_INPUT_MOUSE_DOWN, 7, 3);
+    expectBlocked(UMESHU_INPUT_MOUSE_UP, -1, -2);
+    expectInput(pending, 11, UMESHU_INPUT_MOUSE_DOWN, 2, 3);
     expectInput(pending, 11, UMESHU_INPUT_KEY_UP, 0, 0);
     geometry(pending, {11, 0, 0, 0, 0, UMESHU_WINDOW_DESTROYED, 0});
+    sendPacket(pending, UMESHU_MSG_FRAME_PRESENT, popupFrame);
+    geometry(pending, {11, 0, 0, 0, 0, UMESHU_WINDOW_DESTROYED, 0});
+    assert(stats(host).presented_frames == n);
     expectInput(fd, 7, UMESHU_INPUT_MOUSE_DOWN, 4, 4);
     // A popup can also share the primary's connection.
     geometry(fd, popup);
+    expectBlocked(UMESHU_INPUT_MOUSE_DOWN, 1, 3);
+    expectInput(fd, 11, UMESHU_INPUT_MOUSE_DOWN, 4, 4);
     expectInput(fd, 11, UMESHU_INPUT_KEY_DOWN, 0, 0);
+    mainWindow.reserved = UMESHU_WINDOW_FLAG_DISABLED;
+    geometry(fd, mainWindow);
     geometry(fd, {11, 0, 0, 0, 0, UMESHU_WINDOW_DESTROYED, UMESHU_WINDOW_FLAG_POPUP});
+    expectBlocked(UMESHU_INPUT_MOUSE_DOWN, 4, 4);
+    mainWindow.reserved = 0;
+    geometry(fd, mainWindow);
     expectInput(fd, 7, UMESHU_INPUT_KEY_UP, 0, 0);
     assert(vk >= 0);
     assert(!umeshu_sock_handshake(vk, UMESHU_ROLE_VULKAN_WSI));
     assert(receive<umeshu_surface_delivered_payload>(vk, UMESHU_MSG_SURFACE_DELIVERED).surface_generation ==
            gen);
+    // A popup may also have a Vulkan producer on the geometry owner's connection.
+    auto vkPopup = popup;
+    vkPopup.width = vkPopup.height = 16;
+    vkPopup.client_x = vkPopup.client_y = 0;
+    vkPopup.reserved = UMESHU_WINDOW_FLAG_POPUP;
+    geometry(fd, vkPopup);
+    auto vkFrame = frame;
+    vkFrame.backend = UMESHU_BACKEND_VULKAN_SWAPCHAIN;
+    vkFrame.slot_index = 1;
+    vkFrame.window_id = vkPopup.window_id;
     if (surface) {
+        sendPacket(fd, UMESHU_MSG_BUFFER_REGISTER,
+                   umeshu_buffer_register_payload{11, 1, gen, 16, 16, IOSurfaceGetID(surface), 0x494F5346u});
         sendPacket(vk, UMESHU_MSG_BUFFER_REGISTER,
                    umeshu_buffer_register_payload{7, 1, gen, 16, 16, IOSurfaceGetID(surface), 0x494F5346u});
-        auto vkFrame = frame;
-        vkFrame.slot_index = 1;
-        vkFrame.backend = UMESHU_BACKEND_VULKAN_SWAPCHAIN;
-        sendPacket(vk, UMESHU_MSG_FRAME_PRESENT, vkFrame);
-        waitFrame(host, ++n);
-        assert(pixel(layer, 0, 0) == 0xffabcdef);
-    }
-    // Also exercise the Vulkan handoff without an IOSurface service.
-    if (!surface) {
+    } else {
+        // Exercise the same handoff without an IOSurface service.
         char file2[] = "/tmp/umeshu-vk.XXXXXX";
         int memory = mkstemp(file2);
         assert(memory >= 0 && !unlink(file2));
         pixels[0] = 0xffefcdab;
         assert(write(memory, pixels, sizeof(pixels)) == sizeof(pixels));
-        registerFd(vk, memory, {7, 0, gen, 16, 16, 16, 1});
+        registerFd(fd, memory, {11, 1, gen, 16, 16, 16, 1});
+        registerFd(vk, memory, {7, 1, gen, 16, 16, 16, 1});
         close(memory);
-        auto vkFrame = frame;
-        vkFrame.backend = UMESHU_BACKEND_VULKAN_SWAPCHAIN;
-        sendPacket(vk, UMESHU_MSG_FRAME_PRESENT, vkFrame);
-        waitFrame(host, ++n);
     }
+    sendPacket(fd, UMESHU_MSG_FRAME_PRESENT, vkFrame);
+    waitFrame(host, ++n);
+    assert(pixel(layer, 0, 0) == 0xffabcdef);
+    expectInput(fd, 7, UMESHU_INPUT_KEY_DOWN, 0, 0);
+    geometry(fd, {11, 0, 0, 0, 0, UMESHU_WINDOW_DESTROYED, UMESHU_WINDOW_FLAG_POPUP});
+    sendPacket(fd, UMESHU_MSG_FRAME_PRESENT, frame);
+    waitFrame(host, ++n);
+    vkFrame.window_id = mainWindow.window_id;
+    sendPacket(vk, UMESHU_MSG_FRAME_PRESENT, vkFrame);
+    waitFrame(host, ++n);
+    assert(pixel(layer, 0, 0) == 0xffabcdef);
     sendPacket(fd, UMESHU_MSG_FRAME_PRESENT, frame);
     geometry(fd, mainWindow);
     assert(stats(host).presented_frames == n && pixel(layer, 0, 0) == 0xffabcdef);

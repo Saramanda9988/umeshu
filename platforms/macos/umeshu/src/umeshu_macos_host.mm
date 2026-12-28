@@ -173,6 +173,13 @@ struct HostServer {
             std::lock_guard lock(mutex);
             if (g.reserved & UMESHU_WINDOW_FLAG_SWAPCHAIN_INACTIVE) swapchain_peer = nullptr;
             if (g.state == UMESHU_WINDOW_DESTROYED) {
+                // A WSI socket can still have queued frames for the same HWND.
+                // Require a fresh buffer registration before accepting it again.
+                for (auto &peer : peers) {
+                    if (peer->pid != p.pid) continue;
+                    for (auto &slot : peer->slots)
+                        if (slot.info.window_id == g.window_id) slot.info = {};
+                }
                 if (popup_peer == &p && popup.window_id == g.window_id) clearPopup();
                 if (swapchain_window == g.window_id && (swapchain_peer == &p || primary == &p))
                     swapchain_peer = nullptr;
@@ -194,14 +201,20 @@ struct HostServer {
     }
 
     Peer *inputTarget(uint8_t kind, int32_t x, int32_t y, uint64_t &window) const {
-        const bool hit = kind <= UMESHU_INPUT_MOUSE_WHEEL &&
-            x >= popup.client_x && y >= popup.client_y &&
-            int64_t(x) - popup.client_x < popup.width && int64_t(y) - popup.client_y < popup.height;
-        if (popup_peer && popup.width && popup.height &&
-            (hit || (popup.reserved & UMESHU_WINDOW_FLAG_MODAL) || (primary && primary->primary_disabled))) {
-            window = popup.window_id;
-            return popup_peer;
+        const bool modal = (primary && primary->primary_disabled) ||
+                           (popup.reserved & UMESHU_WINDOW_FLAG_MODAL);
+        if (popup_peer && popup.width && popup.height && !(popup.reserved & UMESHU_WINDOW_FLAG_DISABLED)) {
+            const bool pointer = kind <= UMESHU_INPUT_MOUSE_WHEEL;
+            const bool hit = x >= popup.client_x && y >= popup.client_y &&
+                             int64_t(x) - popup.client_x < popup.width &&
+                             int64_t(y) - popup.client_y < popup.height;
+            if (pointer ? hit : modal) {
+                window = popup.window_id;
+                return popup_peer;
+            }
         }
+        // Modality gives the dialog keyboard focus, never an out-of-bounds click.
+        if (modal) return nullptr;
         if (swapchain_peer && (!primary || primary->role == UMESHU_ROLE_VULKAN_WSI ||
                                primary->pid != swapchain_peer->pid)) {
             for (auto it = peers.rbegin(); it != peers.rend(); ++it) {
@@ -264,8 +277,7 @@ struct HostServer {
                 return true;
             if (f.backend != UMESHU_BACKEND_GDI_SURFACE && f.backend != UMESHU_BACKEND_VULKAN_SWAPCHAIN)
                 return false;
-            // A popup owns input, never the main presentation canvas.
-            if (popup_peer == &p && popup.window_id == f.window_id) return true;
+            const bool isPopup = popup_peer && popup_peer->pid == p.pid && popup.window_id == f.window_id;
             if (f.backend == UMESHU_BACKEND_GDI_SURFACE && swapchain_peer &&
                 swapchain_window == f.window_id) return true;
             int result;
@@ -278,7 +290,8 @@ struct HostServer {
                                                         f.width, f.height, r.stride_pixels, f.dirty_rects,
                                                         f.dirty_count);
             }
-            if (result < 0) return true;
+            // A presented popup must not replace the primary input or swapchain owner.
+            if (result < 0 || isPopup) return true;
             if (f.backend == UMESHU_BACKEND_VULKAN_SWAPCHAIN) {
                 std::lock_guard lock(mutex);
                 swapchain_peer = &p;

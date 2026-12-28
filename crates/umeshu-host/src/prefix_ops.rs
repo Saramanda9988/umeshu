@@ -203,6 +203,7 @@ fn prepare_user_dirs(prefix: &Path, user: &str) -> io::Result<()> {
         "Documents",
         "Desktop",
         "AppData/Local",
+        "AppData/Local/Temp",
         "AppData/Roaming",
     ] {
         create_prefix_dir(prefix, &format!("drive_c/users/{user}/{dir}"))?;
@@ -619,9 +620,10 @@ mod tests {
             "Documents",
             "Desktop",
             "AppData/Local",
+            "AppData/Local/Temp",
             "AppData/Roaming",
         ] {
-            assert!(home.join(name).is_dir());
+            assert!(home.join(name).is_dir(), "missing {name}");
         }
         fs::write(home.join("Documents/save"), b"save").unwrap();
         prepare_user_dirs(&prefix, "Guest").unwrap();
@@ -629,6 +631,15 @@ mod tests {
         symlink(tmp.path(), prefix.join("drive_c/users/Other")).unwrap();
         assert!(prepare_user_dirs(&prefix, "Other").is_err());
         assert!(!tmp.path().join("Documents").exists());
+        let temp = home.join("AppData/Local/Temp");
+        fs::remove_dir(&temp).unwrap();
+        symlink(tmp.path(), &temp).unwrap();
+        assert_eq!(
+            prepare_user_dirs(&prefix, "Guest").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(fs::read_link(&temp).unwrap(), tmp.path());
+        fs::remove_file(temp).unwrap();
         fs::remove_dir(home.join("Desktop")).unwrap();
         fs::write(home.join("Desktop"), b"keep").unwrap();
         assert!(prepare_user_dirs(&prefix, "Guest").is_err());

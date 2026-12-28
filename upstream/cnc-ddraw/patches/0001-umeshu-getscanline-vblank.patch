@@ -28,7 +28,7 @@ index 9384714..eeacd45 100644
  
  HRESULT __stdcall IDirectDraw__GetVerticalBlankStatus(IDirectDrawImpl* This, LPBOOL lpbIsInVB)
 diff --git a/src/dd.c b/src/dd.c
-index e69063a..c040ca5 100644
+index e69063a..46a5060 100644
 --- a/src/dd.c
 +++ b/src/dd.c
 @@ -465,6 +465,7 @@ HRESULT dd_GetCaps(LPDDCAPS_DX1 lpDDDriverCaps, LPDDCAPS_DX1 lpDDEmulCaps)
@@ -39,7 +39,13 @@ index e69063a..c040ca5 100644
              DDCAPS_BLT | 
              DDCAPS_PALETTE | 
              DDCAPS_BLTCOLORFILL | 
-@@ -594,26 +595,42 @@ HRESULT dd_GetMonitorFrequency(LPDWORD lpdwFreq)
+@@ -589,31 +590,47 @@ HRESULT dd_GetDisplayMode(LPDDSURFACEDESC lpDDSurfaceDesc)
+ HRESULT dd_GetMonitorFrequency(LPDWORD lpdwFreq)
+ {
+     if (lpdwFreq)
+-        *lpdwFreq = 60;
++        *lpdwFreq = g_config.maxfps > 0 ? g_config.maxfps : 60;
+
      return DD_OK;
  }
  
