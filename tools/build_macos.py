@@ -8,6 +8,7 @@ import plistlib
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 
 from build_android import add_pe_commands, verify_dxvk_pe_set
@@ -25,9 +26,11 @@ MACOS_TARGET = "arm64-apple-darwin"
 BUNDLE = "umeshu-desktop-macos-arm64"
 CPP = ROOT / "crates/umeshu-display/cpp"
 DISPLAY_LIB = "libumeshu_display.dylib"
+MIDI_LIB = "libumeshu_midi.dylib"
+SOUNDFONT = "TimGM6mb.sf2"
 LAYER_LIB = "libumeshu_display_vk_layer.dylib"
 LAYER_JSON = "umeshu_display_layer.json"
-COMPONENTS = ("wine", "fex", "dxvk", "cnc-ddraw", "moltenvk")
+COMPONENTS = ("wine", "fex", "dxvk", "cnc-ddraw", "moltenvk", "midi")
 
 
 def vulkan_include():
@@ -92,6 +95,39 @@ def output_dir(path):
     return path
 
 
+def stage_rust_dylib(package, library, stage):
+    subprocess.run(["cargo", "build", "--release", "-p", package, "--locked"], cwd=ROOT, check=True)
+    release = ROOT / os.environ.get("CARGO_TARGET_DIR", "target") / "release"
+    # Set a relocatable install name on a copy, leaving Cargo's cached dylib intact.
+    dylib = stage / library
+    shutil.copy2(release / library, dylib)
+    subprocess.run(["install_name_tool", "-id", f"@loader_path/{library}", dylib], check=True)
+    subprocess.run(["codesign", "--force", "--sign", "-", dylib], check=True)
+
+
+def midi(args):
+    if not apple_silicon():
+        raise RuntimeError(f"Building native MIDI requires a native {MACOS_TARGET} host")
+    out = output_dir(args.out_dir)
+    bank = args.soundfont or ROOT / "upstream/src/timgm6mb" / SOUNDFONT
+    with tempfile.TemporaryDirectory(dir=out) as scratch:
+        stage = Path(scratch)
+        stage_rust_dylib("umeshu-midi", MIDI_LIB, stage)
+        if bank.is_file():
+            shutil.copy2(bank, stage / SOUNDFONT)
+            notice = bank.with_name("COPYING.txt")
+            if notice.is_file():
+                shutil.copy2(notice, stage / notice.name)
+        else:
+            print(f"WARNING: SoundFont not found at {bank}. Staging only {MIDI_LIB}. "
+                  "Run python3 tools/upstream.py fetch --component timgm6mb "
+                  "or pass --soundfont /path/to/bank.sf2 when rebuilding MIDI.", file=sys.stderr)
+        for item in sorted(stage.iterdir()):
+            item.replace(out / item.name)
+            print(out / item.name)
+    return 0
+
+
 def display_layer(args):
     if not apple_silicon():
         raise RuntimeError(f"Building the display layer requires a native {MACOS_TARGET} host")
@@ -102,16 +138,10 @@ def display_layer(args):
     if not include:
         raise RuntimeError("Missing Vulkan headers. Run brew install vulkan-headers or set VULKAN_SDK")
     out = output_dir(args.out_dir)
-    subprocess.run(["cargo", "build", "--release", "-p", "umeshu-display", "--locked"], cwd=ROOT, check=True)
-    release = ROOT / os.environ.get("CARGO_TARGET_DIR", "target") / "release"
     TARGET.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=TARGET) as scratch:
         stage = Path(scratch)
-        rust = stage / DISPLAY_LIB
-        shutil.copy2(release / DISPLAY_LIB, rust)
-        # The layer inherits this install name at link time. Keep Cargo's cached dylib intact.
-        subprocess.run(["install_name_tool", "-id", f"@loader_path/{DISPLAY_LIB}", rust], check=True)
-        subprocess.run(["codesign", "--force", "--sign", "-", rust], check=True)
+        stage_rust_dylib("umeshu-display", DISPLAY_LIB, stage)
         relative = os.path.relpath(stage, CPP)
         subprocess.run([
             "make", "-C", "crates/umeshu-display/cpp", "macos-layer",
@@ -178,6 +208,11 @@ if [ -d "$ff_prefix" ]; then
     export FFMPEG_CFLAGS="-I$ff_prefix/include"
     export FFMPEG_LIBS="-L$ff_prefix/lib -lavformat -lavcodec -lavutil"
     media_flags="--with-ffmpeg --without-gstreamer --with-umeshu-media"
+elif [ "${REQUIRE_FFMPEG:-0}" = 1 ]; then
+    echo "ERROR: FFMPEG_PREFIX not found at $ff_prefix and REQUIRE_FFMPEG=1. Run python3 tools/build_macos.py ffmpeg or set FFMPEG_PREFIX." >&2
+    exit 1
+else
+    echo "WARNING: FFMPEG_PREFIX not found; building macOS Wine without FFmpeg/umeshu-media video support. Run python3 tools/build_macos.py ffmpeg or set FFMPEG_PREFIX (checked $ff_prefix)." >&2
 fi
 # win32u.so opens Vulkan from wine/lib/wine/aarch64-unix. Prefer the Vulkan
 # loader for layer support and keep its name relative when the bundle moves.
@@ -333,6 +368,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(required=True)
     add_pe_commands(commands, RUNTIME)
+    synth = commands.add_parser("midi", help="build the native DirectMusic synthesizer and stage a SoundFont")
+    synth.add_argument("--out-dir", type=Path, default=RUNTIME / "midi")
+    synth.add_argument("--soundfont", type=Path, help=f"override upstream/src/timgm6mb/{SOUNDFONT}")
+    synth.set_defaults(run=midi)
     media = commands.add_parser("ffmpeg", help="build pinned ARM64 shared codecs for wine-plan")
     media.add_argument("--out-dir", type=Path, default=RUNTIME / "ffmpeg")
     media.set_defaults(run=ffmpeg)

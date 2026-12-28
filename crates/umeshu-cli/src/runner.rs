@@ -118,7 +118,10 @@ pub fn build_desktop_env(
     runtime: &Runtime,
 ) -> Result<BTreeMap<String, String>> {
     let mut vars = BTreeMap::new();
-    for key in ["HOME", "USER", "LOGNAME", "PATH", "TMPDIR", "LANG"] {
+    const SOUNDFONT: &str = "UMESHU_MIDI_SOUNDFONT";
+    for key in [
+        "HOME", "USER", "LOGNAME", "PATH", "TMPDIR", "LANG", SOUNDFONT,
+    ] {
         if let Ok(value) = env::var(key) {
             vars.insert(key.to_owned(), value);
         }
@@ -178,7 +181,15 @@ pub fn build_desktop_env(
             vars.entry("VK_LAYER_PATH".into())
                 .or_insert_with(|| display.display().to_string());
         }
-        let mut dirs: Vec<_> = ["wine/lib", "moltenvk", "display"]
+        if !vars.contains_key(SOUNDFONT)
+            && let Some(bank) = ["midi/TimGM6mb.sf2", "midi/soundfont.sf2"]
+                .into_iter()
+                .map(|name| root.join(name))
+                .find(|path| path.is_file())
+        {
+            vars.insert(SOUNDFONT.into(), bank.display().to_string());
+        }
+        let mut dirs: Vec<_> = ["wine/lib", "moltenvk", "display", "midi"]
             .iter()
             .map(|subdir| root.join(subdir))
             .filter(|dir| dir.is_dir())
@@ -503,8 +514,8 @@ fn prepare_locked(plan: &LaunchPlan, report: &DryRunReport, log: &Path) -> Resul
         )?;
     }
     let prepared = (|| -> Result<()> {
+        prefix_ops::prepare_user_and_music(prefix)?;
         if init {
-            prefix_ops::prepare_user_and_music(prefix)?;
             for file in [&stamp, &fonts, &prefix.join(".update-timestamp")] {
                 remove_file(file)?;
             }
@@ -539,6 +550,8 @@ fn prepare_locked(plan: &LaunchPlan, report: &DryRunReport, log: &Path) -> Resul
             // wineboot and regedit can leave a persistent server with cached hives.
             stop_server(report, log)?;
             umeshu_host::disc_image::mount_iso(prefix, disc)?;
+        } else {
+            umeshu_host::disc_image::unmount_managed_iso(prefix)?;
         }
         for (i, args) in plan.pre_commands.iter().enumerate() {
             run_setup(

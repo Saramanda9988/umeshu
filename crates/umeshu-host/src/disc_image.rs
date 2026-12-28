@@ -1,16 +1,17 @@
 //! Read-only ISO9660 and Joliet CD-ROMs for a locked desktop Wine prefix.
 
-use crate::paths::{delete_tree, ensure_symlink, reject_link, resolve_target_in_prefix};
+use crate::paths::{delete_tree, ensure_symlink, location, reject_link, resolve_target_in_prefix};
 use crate::wine_registry;
 use std::collections::HashSet;
 use std::fs::{self, File, Permissions};
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Component, Path};
 use umeshu_launch::{RegistryEntry, RegistryValue};
 
 const BLOCK: usize = 2048;
+const DISC_CACHE: &str = ".umeshu-discs";
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -302,7 +303,45 @@ fn fingerprint(file: &mut File, size: u64) -> io::Result<String> {
     Ok(format!("iso-v1-{size:x}-{:016x}", hash.finish()))
 }
 
-/// Mount an image under `umeshu-disc/d` and register Wine drive D as a CD-ROM.
+/// Remove only a D: symlink into this prefix's disc cache, retaining extracted images.
+/// Returns true if the link was removed. The caller must hold the prefix lock.
+pub fn unmount_managed_iso(prefix: &Path) -> io::Result<bool> {
+    let drive = resolve_target_in_prefix(prefix, "dosdevices/d:")?;
+    match fs::symlink_metadata(&drive) {
+        Ok(meta) if !meta.is_symlink() => return Ok(false),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+        Ok(_) => {}
+    }
+    let cache = resolve_target_in_prefix(prefix, DISC_CACHE)?;
+    if cache.is_symlink() {
+        return Ok(false);
+    }
+    // Resolve existing ancestors before applying ".." so a link cannot disguise
+    // an escape. location also handles missing components of evicted images.
+    let mut target = drive.parent().unwrap().to_owned();
+    for component in fs::read_link(&drive)?.components() {
+        if component == Component::ParentDir {
+            let Ok(resolved) = location(&target) else {
+                return Ok(false);
+            };
+            target = resolved;
+            target.pop();
+        } else {
+            target.push(component);
+        }
+    }
+    let Ok(target) = location(&target) else {
+        return Ok(false);
+    };
+    if target == cache || !target.starts_with(cache) {
+        return Ok(false);
+    }
+    fs::remove_file(drive)?;
+    Ok(true)
+}
+
+/// Mount an image from `.umeshu-discs` and register Wine drive D as a CD-ROM.
 /// The caller must hold the prefix lock and ensure its wineserver has exited.
 pub fn mount_iso(prefix: &Path, source: &Path) -> io::Result<()> {
     let mut file = File::open(source)?;
@@ -311,11 +350,11 @@ pub fn mount_iso(prefix: &Path, source: &Path) -> io::Result<()> {
         return Err(invalid("ISO source must be a regular file"));
     }
     let key = fingerprint(&mut file, before.len())?;
-    let cache = resolve_target_in_prefix(prefix, &format!("umeshu-disc/{key}"))?;
+    let cache = resolve_target_in_prefix(prefix, &format!("{DISC_CACHE}/{key}"))?;
     reject_link(&cache)?;
     if !cache.is_dir() {
         let (mut image, root, joliet) = Image::probe(file.try_clone()?)?;
-        let staging = resolve_target_in_prefix(prefix, "umeshu-disc/.extracting")?;
+        let staging = resolve_target_in_prefix(prefix, &format!("{DISC_CACHE}/.extracting"))?;
         // A previous interrupted preparation may have left this private tree.
         delete_tree(&staging)?;
         fs::create_dir_all(staging.parent().unwrap())?;
@@ -342,7 +381,6 @@ pub fn mount_iso(prefix: &Path, source: &Path) -> io::Result<()> {
         }
     }
     let drive = resolve_target_in_prefix(prefix, "dosdevices/d:")?;
-    let active = resolve_target_in_prefix(prefix, "umeshu-disc/d")?;
     reject_link(&prefix.join("system.reg"))?;
     wine_registry::apply_entries(
         prefix,
@@ -352,8 +390,7 @@ pub fn mount_iso(prefix: &Path, source: &Path) -> io::Result<()> {
             value: RegistryValue::String("cdrom".into()),
         }],
     )?;
-    ensure_symlink(Path::new(&key), &active)?;
-    ensure_symlink(Path::new("../umeshu-disc/d"), &drive)
+    ensure_symlink(&Path::new("..").join(DISC_CACHE).join(key), &drive)
 }
 
 #[cfg(test)]
@@ -437,6 +474,67 @@ mod tests {
     }
 
     #[test]
+    fn unmount_removes_managed_links_even_after_cache_eviction() {
+        let tmp = Temp::new();
+        let prefix = &tmp.0;
+        let drive = prefix.join("dosdevices/d:");
+        fs::create_dir(prefix.join("dosdevices")).unwrap();
+        let image = prefix.join(".umeshu-discs/disc");
+        for target in [
+            PathBuf::from("../.umeshu-discs/disc"),
+            image.clone(),
+            PathBuf::from("../.umeshu-discs/missing/../disc"),
+        ] {
+            symlink(target, &drive).unwrap();
+            assert!(unmount_managed_iso(prefix).unwrap());
+            assert!(!drive.is_symlink());
+            assert!(!unmount_managed_iso(prefix).unwrap());
+        }
+        fs::create_dir_all(&image).unwrap();
+        symlink(&image, &drive).unwrap();
+        assert!(unmount_managed_iso(prefix).unwrap());
+        assert!(image.is_dir());
+    }
+
+    #[test]
+    fn unmount_preserves_other_mounts_and_non_links() {
+        let tmp = Temp::new();
+        let prefix = &tmp.0;
+        let drive = prefix.join("dosdevices/d:");
+        assert!(!unmount_managed_iso(prefix).unwrap());
+        fs::create_dir(prefix.join("dosdevices")).unwrap();
+        fs::write(&drive, b"keep").unwrap();
+        assert!(!unmount_managed_iso(prefix).unwrap());
+        assert_eq!(fs::read(&drive).unwrap(), b"keep");
+        fs::remove_file(&drive).unwrap();
+
+        let cache = prefix.join(".umeshu-discs");
+        let external = prefix.join("user/disc");
+        fs::create_dir_all(&external).unwrap();
+        fs::create_dir(&cache).unwrap();
+        symlink(&external, cache.join("redirect")).unwrap();
+        for target in [
+            external,
+            PathBuf::from("../.umeshu-discs-other/disc"),
+            PathBuf::from("../.umeshu-discs/missing/../../user/disc"),
+            cache.join("redirect"),
+            cache.join("redirect/missing"),
+            cache.join("redirect/../other"),
+            cache.clone(),
+        ] {
+            symlink(&target, &drive).unwrap();
+            assert!(!unmount_managed_iso(prefix).unwrap(), "{target:?}");
+            assert_eq!(fs::read_link(&drive).unwrap(), target);
+            fs::remove_file(&drive).unwrap();
+        }
+        fs::rename(&cache, prefix.join("old-cache")).unwrap();
+        symlink("user", &cache).unwrap();
+        symlink("../.umeshu-discs/disc", &drive).unwrap();
+        assert!(!unmount_managed_iso(prefix).unwrap());
+        assert!(drive.is_symlink());
+    }
+
+    #[test]
     fn extracts_cooked_and_raw_media_reuses_cache_and_updates_cdrom_drive() {
         let tmp = Temp::new();
         let prefix = tmp.0.join("prefix");
@@ -506,7 +604,7 @@ mod tests {
         img[25 * BLOCK] = b'c';
         fs::write(&source, img).unwrap();
         mount_iso(&prefix, &source).unwrap();
-        let actual = fs::read(prefix.join("umeshu-disc/d/DATA/LARGE.BIN")).unwrap();
+        let actual = fs::read(prefix.join("dosdevices/d:/DATA/LARGE.BIN")).unwrap();
         assert_eq!(
             actual,
             [vec![b'a'; BLOCK], vec![b'b'; BLOCK], vec![b'c']].concat()
@@ -521,7 +619,7 @@ mod tests {
         let valid = image(false, "GAME.BIN;1");
         fs::write(&source, &valid).unwrap();
         mount_iso(&prefix, &source).unwrap();
-        let active = prefix.join("umeshu-disc/d");
+        let active = prefix.join("dosdevices/d:");
         let old_mount = fs::read_link(&active).unwrap();
         let mut cycle = valid.clone();
         cycle[19 * BLOCK + 2..19 * BLOCK + 6].copy_from_slice(&19u32.to_le_bytes());
@@ -539,11 +637,11 @@ mod tests {
             assert!(mount_iso(&prefix, &source).is_err());
             assert_eq!(fs::read_link(&active).unwrap(), old_mount);
             assert!(active.join("DATA/GAME.BIN").is_file());
-            assert!(!prefix.join("umeshu-disc/.extracting").exists());
+            assert!(!prefix.join(".umeshu-discs/.extracting").exists());
         }
         let other = tmp.0.join("other");
         fs::create_dir(&other).unwrap();
-        symlink(&tmp.0, other.join("umeshu-disc")).unwrap();
+        symlink(&tmp.0, other.join(".umeshu-discs")).unwrap();
         assert!(mount_iso(&other, &source).is_err());
         assert!(!tmp.0.join(".extracting").exists());
     }

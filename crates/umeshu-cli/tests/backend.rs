@@ -105,7 +105,11 @@ wineboot)
     touch "$WINEPREFIX/drive_c/windows/syswow64/kernel32.dll"
     touch "$WINEPREFIX/booted"
     ;;
-regedit) test "$2" = /S; test -s "$WINEPREFIX/umeshu-setup.reg";;
+regedit)
+    test "$2" = /S
+    test -s "$WINEPREFIX/umeshu-setup.reg"
+    test -d "$WINEPREFIX/drive_c/users/${USER:-user}/AppData/Local/Temp"
+    ;;
 setup.exe) test -f "$WINEPREFIX/config";;
 *) echo game-stdout; echo game-stderr >&2
    if test "${WAIT_FOR_STOP:-}" = yes; then exec sleep 8; fi
@@ -402,6 +406,53 @@ fn bundled_prepare_wires_vulkan_and_stages_fex_before_wineboot() {
 }
 
 #[test]
+fn bundled_midi_discovers_soundfonts_and_respects_overrides() {
+    let g = Game::new(0x14c);
+    let mut plan = g.plan();
+    g.save_plan(&plan);
+    let mut args = g.run_args("prepare");
+    args.extend(["--dry-run", "--runtime-dir", "runtime"]);
+    let report = || {
+        g.run_json(
+            g.cmd()
+                .args(&args)
+                .env_remove("UMESHU_MIDI_SOUNDFONT")
+                .env("DYLD_FALLBACK_LIBRARY_PATH", "/extra/lib"),
+        )
+    };
+    let midi = g.root.join("runtime/midi");
+    let bank = midi.join("TimGM6mb.sf2");
+    let fallback = midi.join("soundfont.sf2");
+    assert_eq!(report()["env"]["DYLD_FALLBACK_LIBRARY_PATH"], "/extra/lib");
+    fs::create_dir_all(&bank).unwrap();
+    fs::write(midi.join("libumeshu_midi.dylib"), b"library").unwrap();
+    let dry = report();
+    let paths: Vec<_> =
+        std::env::split_paths(dry["env"]["DYLD_FALLBACK_LIBRARY_PATH"].as_str().unwrap()).collect();
+    assert_eq!(paths, [midi, PathBuf::from("/extra/lib")]);
+    assert!(dry["env"].get("UMESHU_MIDI_SOUNDFONT").is_none());
+    fs::write(&fallback, b"fallback").unwrap();
+    assert_eq!(report()["env"]["UMESHU_MIDI_SOUNDFONT"], json!(fallback));
+    fs::remove_dir(&bank).unwrap();
+    fs::write(&bank, b"default").unwrap();
+    assert_eq!(report()["env"]["UMESHU_MIDI_SOUNDFONT"], json!(bank));
+    let mut custom = g.cmd();
+    custom
+        .args(&args)
+        .env("UMESHU_MIDI_SOUNDFONT", "/parent.sf2");
+    assert_eq!(
+        g.run_json(&mut custom)["env"]["UMESHU_MIDI_SOUNDFONT"],
+        "/parent.sf2"
+    );
+    plan["env"]["UMESHU_MIDI_SOUNDFONT"] = json!("/custom.sf2");
+    g.save_plan(&plan);
+    assert_eq!(
+        g.run_json(&mut custom)["env"]["UMESHU_MIDI_SOUNDFONT"],
+        "/custom.sf2"
+    );
+}
+
+#[test]
 fn probe_respects_overrides_and_complete_component_sets() {
     let g = Game::new(0x8664);
     g.install_tools();
@@ -615,6 +666,33 @@ fn dry_run_and_preparation_share_file_actions_and_registry_stamps() {
     assert_eq!(calls.lines().filter(|s| *s == "setup.exe").count(), 3);
     assert_eq!(fs::read_dir(&g.game).unwrap().count(), 2);
     assert_eq!(fs::read(g.game.join("custom.ttf")).unwrap(), b"font");
+}
+
+#[test]
+fn existing_prefix_repairs_user_dirs_before_registry_import_and_preserves_files() {
+    let g = Game::new(0x14c);
+    g.install_tools();
+    let mut plan = g.plan();
+    plan["stage_files"] = json!([]);
+    g.save_plan(&plan);
+    let prepare = || g.run_json(g.cmd().args(g.run_args("prepare")).env("USER", "Guest"));
+    prepare();
+    assert!(g.prefix().join(".umeshu-prefix-v2").is_file());
+    let home = g.prefix().join("drive_c/users/Guest");
+    let temp = home.join("AppData/Local/Temp");
+    let save = home.join("Documents/save");
+    let collection = g.prefix().join("drive_c/windows/system32/drivers/gm.dls");
+    fs::remove_dir(&temp).unwrap();
+    fs::write(&save, b"saved game").unwrap();
+    fs::write(&collection, b"custom bank").unwrap();
+    plan["font_stamp_key"] = json!("new stamp");
+    g.save_plan(&plan);
+    prepare();
+    assert!(temp.is_dir());
+    assert_eq!(fs::read(save).unwrap(), b"saved game");
+    assert_eq!(fs::read(collection).unwrap(), b"custom bank");
+    let calls = fs::read_to_string(g.prefix().join("calls")).unwrap();
+    assert_eq!(calls, "wineboot\nregedit\nregedit\n");
 }
 
 #[test]
@@ -1080,6 +1158,16 @@ fn prepares_detected_disc_and_launches_explicit_batch_with_raised_soft_limit() {
         soft.trim().parse::<u64>().unwrap(),
         hard.trim().parse::<u64>().unwrap_or(u64::MAX).min(8192)
     );
+    let drive = g.prefix().join("dosdevices/d:");
+    let cache = drive.canonicalize().unwrap();
+    p["disc_image"] = Value::Null;
+    g.save_plan(&p);
+    g.json(&g.run_args("prepare"));
+    assert!(!drive.is_symlink());
+    assert!(cache.is_dir());
+    symlink(&g.game, &drive).unwrap();
+    g.json(&g.run_args("prepare"));
+    assert_eq!(fs::read_link(drive).unwrap(), g.game);
     // Removing a prefix containing read-only cached directories must still succeed.
     PrefixStore::new(&g.root.join("prefixes"))
         .unwrap()
