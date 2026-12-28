@@ -23,10 +23,35 @@ typedef struct ProxyD3d9Object {
     UINT     max_frame_latency;
     INT      gpu_thread_priority;
     RECT     scissor_rect;
+    HWND focus_window;
+    struct ProxyD3d9Object* implicit_swapchain; /* weak, guarded by swapchain_lock */
     UMESHU_D3DPRESENT_PARAMETERS cached_pp;
     uint32_t* shader_tokens;
     UINT      shader_dwords;
 } ProxyD3d9Object;
+
+#if defined(_WIN32) && !defined(UMESHU_DXVK_HOST_TEST)
+static SRWLOCK swapchain_lock = SRWLOCK_INIT;
+static void lock_swapchain(void) { AcquireSRWLockExclusive(&swapchain_lock); }
+static void unlock_swapchain(void) { ReleaseSRWLockExclusive(&swapchain_lock); }
+#else
+#include <pthread.h>
+static pthread_mutex_t swapchain_lock = PTHREAD_MUTEX_INITIALIZER;
+static void lock_swapchain(void) { pthread_mutex_lock(&swapchain_lock); }
+static void unlock_swapchain(void) { pthread_mutex_unlock(&swapchain_lock); }
+#endif
+
+static void activate_fullscreen(const UMESHU_D3DPRESENT_PARAMETERS* pp, HWND focus) {
+#if defined(_WIN32) && !defined(UMESHU_DXVK_HOST_TEST)
+    if (pp->Windowed) return;
+    HWND device = pp->hDeviceWindow ? pp->hDeviceWindow : focus;
+    if (device) ShowWindow(device, SW_SHOWNORMAL);
+    if (focus || device) SetForegroundWindow(focus ? focus : device);
+#else
+    (void)pp;
+    (void)focus;
+#endif
+}
 
 static const UmeshuIDirect3D9ExVtbl               g_d3d9_vtbl;
 static const UmeshuIDirect3DDevice9ExVtbl         g_device_vtbl;
@@ -158,6 +183,19 @@ static ULONG UMESHU_STDCALL d3d9_common_addref(void* self) {
 static ULONG UMESHU_STDCALL d3d9_common_release(void* self) {
     ProxyD3d9Object* obj = (ProxyD3d9Object*)self;
     if (!obj) return 0;
+    if (obj->base.kind == UMESHU_DXVK_KIND_D3D9_SWAPCHAIN) {
+        ProxyD3d9Object* device = obj->base.owner_device;
+        lock_swapchain();
+        ULONG refs = (ULONG)umeshu_proxy_dec_ref(&obj->base.refcount);
+        if (!refs && device->implicit_swapchain == obj) device->implicit_swapchain = NULL;
+        unlock_swapchain();
+        if (!refs) {
+            release_raw_handle(obj->base.handle);
+            free(obj);
+            d3d9_common_release(device);
+        }
+        return refs;
+    }
     if (obj->shader_tokens) {
         int32_t rc = umeshu_proxy_dec_ref(&obj->base.refcount);
         if (rc <= 0) {
@@ -315,6 +353,7 @@ static HRESULT lock_rect_common(
                 bounce = NULL;
                 bounce_cap = 0;
             }
+            if (p.required_bytes > SIZE_MAX) return E_OUTOFMEMORY;
             bounce = umeshu_bounce_acquire(handle, level, (size_t)p.required_bytes, &bounce_cap);
             if (!bounce) return E_OUTOFMEMORY;
             continue;
@@ -413,13 +452,21 @@ static DWORD UMESHU_STDCALL tex_get_level_count(UmeshuIDirect3DTexture9* self) {
     return p.out_value;
 }
 static HRESULT UMESHU_STDCALL tex_set_autogen_filter(UmeshuIDirect3DTexture9* s, UINT f) {
-    ((ProxyD3d9Object*)s)->autogen_filter = f;
-    return UMESHU_D3D_OK;
+    umeshu_d3d9_dev_u32_out_params_t p = {0};
+    p.device = ((ProxyD3d9Object*)s)->base.handle;
+    p.in_value = f;
+    HRESULT hr = umeshu_proxy_call(UMESHU_DXVK_OP_D3D9_TEX_SET_AUTOGEN_FILTER, &p, sizeof(p));
+    if (SUCCEEDED(hr)) ((ProxyD3d9Object*)s)->autogen_filter = f;
+    return hr;
 }
 static UINT UMESHU_STDCALL tex_get_autogen_filter(UmeshuIDirect3DTexture9* s) {
     return ((ProxyD3d9Object*)s)->autogen_filter;
 }
-static void UMESHU_STDCALL tex_gen_mips(UmeshuIDirect3DTexture9* s) { (void)s; }
+static void UMESHU_STDCALL tex_gen_mips(UmeshuIDirect3DTexture9* s) {
+    umeshu_d3d9_dev_simple_params_t p = {0};
+    p.device = ((ProxyD3d9Object*)s)->base.handle;
+    umeshu_proxy_call(UMESHU_DXVK_OP_D3D9_TEX_GENERATE_MIPS, &p, sizeof(p));
+}
 
 static HRESULT UMESHU_STDCALL tex_get_level_desc(UmeshuIDirect3DTexture9* self, UINT level, UMESHU_D3DSURFACE_DESC* pDesc) {
     if (!pDesc) return UMESHU_D3DERR_INVALIDCALL;
@@ -772,8 +819,30 @@ static HRESULT UMESHU_STDCALL sc_present(
     return umeshu_proxy_call(UMESHU_DXVK_OP_D3D9_SC_PRESENT, &p, (uint32_t)sizeof(p));
 }
 
+static HRESULT get_front_buffer(void* self, UINT index, UmeshuIDirect3DSurface9* dst, uint32_t opcode) {
+    umeshu_d3d9_front_buffer_params_t p = {0};
+    p.object = ((ProxyD3d9Object*)self)->base.handle;
+    p.destination = umeshu_proxy_get_handle(dst, UMESHU_DXVK_KIND_D3D9_SURFACE);
+    if (!p.destination) return UMESHU_D3DERR_INVALIDCALL;
+    p.swapchain_index = index;
+    return umeshu_proxy_call(opcode, &p, sizeof(p));
+}
+
+static HRESULT raster_status(void* self, UINT index, UMESHU_D3DRASTER_STATUS* rs, uint32_t opcode) {
+    if (!rs && opcode != UMESHU_DXVK_OP_D3D9_DEV_WAIT_VBLANK) return UMESHU_D3DERR_INVALIDCALL;
+    umeshu_d3d9_raster_params_t p = {0};
+    p.object = ((ProxyD3d9Object*)self)->base.handle;
+    p.swapchain_index = index;
+    HRESULT hr = umeshu_proxy_call(opcode, &p, sizeof(p));
+    if (SUCCEEDED(hr) && rs) {
+        rs->InVBlank = p.in_vblank;
+        rs->ScanLine = p.scan_line;
+    }
+    return hr;
+}
+
 static HRESULT UMESHU_STDCALL sc_get_front_buffer(UmeshuIDirect3DSwapChain9Ex* s, UmeshuIDirect3DSurface9* dst) {
-    (void)s; (void)dst; return UMESHU_D3D_OK;
+    return get_front_buffer(s, 0, dst, UMESHU_DXVK_OP_D3D9_SC_GET_FRONT_BUFFER);
 }
 
 static HRESULT UMESHU_STDCALL sc_get_back_buffer(
@@ -796,8 +865,7 @@ static HRESULT UMESHU_STDCALL sc_get_back_buffer(
 }
 
 static HRESULT UMESHU_STDCALL sc_get_raster_status(UmeshuIDirect3DSwapChain9Ex* s, UMESHU_D3DRASTER_STATUS* rs) {
-    (void)s; if (!rs) return UMESHU_D3DERR_INVALIDCALL;
-    rs->InVBlank = TRUE; rs->ScanLine = 0; return UMESHU_D3D_OK;
+    return raster_status(s, 0, rs, UMESHU_DXVK_OP_D3D9_SC_GET_RASTER_STATUS);
 }
 
 static HRESULT UMESHU_STDCALL sc_get_display_mode(UmeshuIDirect3DSwapChain9Ex* s, UMESHU_D3DDISPLAYMODE* dm) {
@@ -943,6 +1011,7 @@ static HRESULT UMESHU_STDCALL dev_create_add_sc(
     ProxyD3d9Object* sc = alloc_d3d9_obj(&g_swapchain_vtbl, UMESHU_DXVK_KIND_D3D9_SWAPCHAIN,
                                          p.out_swapchain, self, ((ProxyD3d9Object*)self)->is_ex);
     if (!sc) { release_raw_handle(p.out_swapchain); return E_OUTOFMEMORY; }
+    d3d9_common_addref(self);
     *ppSC = (UmeshuIDirect3DSwapChain9*)sc;
     return UMESHU_D3D_OK;
 }
@@ -950,6 +1019,17 @@ static HRESULT UMESHU_STDCALL dev_create_add_sc(
 static HRESULT UMESHU_STDCALL dev_get_swapchain(UmeshuIDirect3DDevice9Ex* self, UINT iSC, UmeshuIDirect3DSwapChain9** ppSC) {
     if (!ppSC) return UMESHU_D3DERR_INVALIDCALL;
     *ppSC = NULL;
+    ProxyD3d9Object* device = (ProxyD3d9Object*)self;
+    if (!iSC) {
+        lock_swapchain();
+        ProxyD3d9Object* cached = device->implicit_swapchain;
+        if (cached) d3d9_common_addref(cached);
+        unlock_swapchain();
+        if (cached) {
+            *ppSC = (UmeshuIDirect3DSwapChain9*)cached;
+            return UMESHU_D3D_OK;
+        }
+    }
     umeshu_d3d9_dev_handle_out_params_t p;
     memset(&p, 0, sizeof(p));
     p.device = ((ProxyD3d9Object*)self)->base.handle;
@@ -959,6 +1039,18 @@ static HRESULT UMESHU_STDCALL dev_get_swapchain(UmeshuIDirect3DDevice9Ex* self, 
     ProxyD3d9Object* sc = alloc_d3d9_obj(&g_swapchain_vtbl, UMESHU_DXVK_KIND_D3D9_SWAPCHAIN,
                                          p.out_handle, self, ((ProxyD3d9Object*)self)->is_ex);
     if (!sc) { release_raw_handle(p.out_handle); return E_OUTOFMEMORY; }
+    d3d9_common_addref(self);
+    if (!iSC) {
+        lock_swapchain();
+        ProxyD3d9Object* cached = device->implicit_swapchain;
+        if (cached) d3d9_common_addref(cached);
+        else device->implicit_swapchain = sc;
+        unlock_swapchain();
+        if (cached) {
+            d3d9_common_release(sc);
+            sc = cached;
+        }
+    }
     *ppSC = (UmeshuIDirect3DSwapChain9*)sc;
     return UMESHU_D3D_OK;
 }
@@ -993,6 +1085,7 @@ static HRESULT dev_reset_impl(
     if (SUCCEEDED(hr)) {
         unpack_present_params(&p.present_params, pp);
         ((ProxyD3d9Object*)self)->cached_pp = *pp;
+        activate_fullscreen(pp, ((ProxyD3d9Object*)self)->focus_window);
     }
     return hr;
 }
@@ -1043,8 +1136,7 @@ static HRESULT UMESHU_STDCALL dev_get_back_buffer(
 }
 
 static HRESULT UMESHU_STDCALL dev_get_raster_status(UmeshuIDirect3DDevice9Ex* s, UINT i, UMESHU_D3DRASTER_STATUS* rs) {
-    (void)s; (void)i; if (!rs) return UMESHU_D3DERR_INVALIDCALL;
-    rs->InVBlank = TRUE; rs->ScanLine = 0; return UMESHU_D3D_OK;
+    return raster_status(s, i, rs, UMESHU_DXVK_OP_D3D9_DEV_GET_RASTER_STATUS);
 }
 static HRESULT UMESHU_STDCALL dev_set_dialog_box(UmeshuIDirect3DDevice9Ex* s, BOOL b) { (void)s; (void)b; return UMESHU_D3D_OK; }
 static void UMESHU_STDCALL dev_set_gamma(UmeshuIDirect3DDevice9Ex* s, UINT i, DWORD f, const UMESHU_D3DGAMMARAMP* r) { (void)s; (void)i; (void)f; (void)r; }
@@ -1192,7 +1284,7 @@ static HRESULT UMESHU_STDCALL dev_get_rt_data(
 }
 
 static HRESULT UMESHU_STDCALL dev_get_front_buffer(UmeshuIDirect3DDevice9Ex* s, UINT i, UmeshuIDirect3DSurface9* dst) {
-    (void)s; (void)i; (void)dst; return UMESHU_D3D_OK;
+    return get_front_buffer(s, i, dst, UMESHU_DXVK_OP_D3D9_DEV_GET_FRONT_BUFFER);
 }
 
 static HRESULT UMESHU_STDCALL dev_stretch_rect(
@@ -1786,7 +1878,9 @@ static HRESULT UMESHU_STDCALL dev_present_ex(UmeshuIDirect3DDevice9Ex* self, con
 }
 static HRESULT UMESHU_STDCALL dev_get_gpu_prio(UmeshuIDirect3DDevice9Ex* s, INT* p) { if (p) *p = ((ProxyD3d9Object*)s)->gpu_thread_priority; return UMESHU_D3D_OK; }
 static HRESULT UMESHU_STDCALL dev_set_gpu_prio(UmeshuIDirect3DDevice9Ex* s, INT p) { ((ProxyD3d9Object*)s)->gpu_thread_priority = p; return UMESHU_D3D_OK; }
-static HRESULT UMESHU_STDCALL dev_wait_vblank(UmeshuIDirect3DDevice9Ex* s, UINT i) { (void)s; (void)i; return UMESHU_D3D_OK; }
+static HRESULT UMESHU_STDCALL dev_wait_vblank(UmeshuIDirect3DDevice9Ex* s, UINT i) {
+    return raster_status(s, i, NULL, UMESHU_DXVK_OP_D3D9_DEV_WAIT_VBLANK);
+}
 static HRESULT UMESHU_STDCALL dev_check_residency(UmeshuIDirect3DDevice9Ex* s, UmeshuIDirect3DResource9** r, UINT n) { (void)s; (void)r; (void)n; return UMESHU_D3D_OK; }
 static HRESULT UMESHU_STDCALL dev_set_max_latency(UmeshuIDirect3DDevice9Ex* s, UINT l) { ((ProxyD3d9Object*)s)->max_frame_latency = l; return UMESHU_D3D_OK; }
 static HRESULT UMESHU_STDCALL dev_get_max_latency(UmeshuIDirect3DDevice9Ex* s, UINT* l) { if (l) *l = ((ProxyD3d9Object*)s)->max_frame_latency; return UMESHU_D3D_OK; }
@@ -2130,6 +2224,8 @@ static HRESULT d3d9_create_device_impl(
                                           p.out_device, NULL, is_ex);
     if (!dev) { release_raw_handle(p.out_device); return E_OUTOFMEMORY; }
     dev->cached_pp = *pp;
+    dev->focus_window = focusWnd;
+    activate_fullscreen(pp, focusWnd);
     *ppDev = dev;
     return UMESHU_D3D_OK;
 }

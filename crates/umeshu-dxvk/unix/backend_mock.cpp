@@ -62,6 +62,7 @@ struct MockBuffer {
 };
 
 struct MockTexture2D {
+    bool dc_outstanding = false;
     umeshu_d3d11_texture2d_desc_t desc{};
     uint32_t row_pitch = 0;
     std::vector<uint8_t> pixels;
@@ -146,9 +147,7 @@ struct MockCommandList {
     uint32_t draw_calls = 0;
 };
 
-struct MockContext {
-    bool is_deferred = false;
-    uint32_t context_flags = 0;
+struct MockPipelineState {
     std::shared_ptr<BackendObject> rtvs[8];
     uint32_t num_rtvs = 0;
     std::shared_ptr<BackendObject> dsv;
@@ -164,6 +163,12 @@ struct MockContext {
     uint32_t topology = UMESHU_D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
     umeshu_d3d11_viewport_t viewports[16]{};
     uint32_t num_viewports = 0;
+};
+
+struct MockContext : MockPipelineState {
+    std::shared_ptr<BackendObject> active_state;
+    bool is_deferred = false;
+    uint32_t context_flags = 0;
     uint32_t deferred_draws = 0;
     std::mutex map_mutex;
     std::unordered_map<uint64_t, ActiveMap> active_maps;
@@ -618,6 +623,89 @@ public:
                         return E_OUTOFMEMORY;
                     }
                 }
+                return S_OK;
+            }
+
+            case UMESHU_DXVK_OP_DXGI_QUERY_D3D11_DEVICE: {
+                auto* p = static_cast<umeshu_dxgi_query_device_params_t*>(raw_params);
+                if (!handles.lookup(p->device10, UMESHU_DXVK_KIND_D3D10_DEVICE)) return E_INVALIDARG;
+                umeshu_d3d11_create_device_params_t create{};
+                create.flags = p->flags;
+                create.feature_levels[0] = p->feature_level;
+                create.feature_level_count = 1;
+                HRESULT hr = dispatch(UMESHU_DXVK_OP_D3D11_CREATE_DEVICE, &create, handles);
+                if (FAILED(hr)) return hr;
+                handles.release(create.out_context, nullptr);
+                p->out_device = create.out_device;
+                return S_OK;
+            }
+
+            case UMESHU_DXVK_OP_DXGI_SURFACE_GET_DESC:
+            case UMESHU_DXVK_OP_DXGI_SURFACE_GET_DEVICE:
+            case UMESHU_DXVK_OP_DXGI_SURFACE_GET_PARENT: {
+                auto* p = static_cast<umeshu_dxgi_surface_info_params_t*>(raw_params);
+                auto t = handles.lookup(p->texture, UMESHU_DXVK_KIND_D3D11_TEXTURE2D);
+                if (!t) return E_INVALIDARG;
+                const auto& desc = static_cast<MockTexture2D*>(t->ptr)->desc;
+                if (desc.mip_levels != 1 || desc.array_size != 1) return E_NOINTERFACE;
+                if (opcode != UMESHU_DXVK_OP_DXGI_SURFACE_GET_DESC)
+                    return handles.lookup(p->device, UMESHU_DXVK_KIND_D3D11_DEVICE) ? S_OK : E_INVALIDARG;
+                p->width = desc.width;
+                p->height = desc.height;
+                p->format = desc.format;
+                p->sample_count = desc.sample_desc.count;
+                p->sample_quality = desc.sample_desc.quality;
+                return S_OK;
+            }
+
+            case UMESHU_DXVK_OP_DXGI_SURFACE_GET_DC:
+            case UMESHU_DXVK_OP_DXGI_SURFACE_RELEASE_DC: {
+                auto* p = static_cast<umeshu_dxgi_surface_dc_params_t*>(raw_params);
+                auto t = handles.lookup(p->texture, UMESHU_DXVK_KIND_D3D11_TEXTURE2D);
+                if (!t) return E_INVALIDARG;
+                auto* tex = static_cast<MockTexture2D*>(t->ptr);
+                bool acquire = opcode == UMESHU_DXVK_OP_DXGI_SURFACE_GET_DC;
+                if (!(tex->desc.misc_flags & UMESHU_D3D11_RESOURCE_MISC_GDI_COMPATIBLE) ||
+                    tex->desc.format != UMESHU_DXGI_FORMAT_B8G8R8A8_UNORM || tex->dc_outstanding == acquire)
+                    return DXGI_ERROR_INVALID_CALL;
+                tex->dc_outstanding = acquire;
+                if (acquire) p->out_dc = umeshu_dxvk_handle_slot(p->texture);
+                return S_OK;
+            }
+
+            case UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_CONTEXT_STATE: {
+                auto* p = static_cast<umeshu_d3d11_create_context_state_params_t*>(raw_params);
+                auto d = handles.lookup(p->device, UMESHU_DXVK_KIND_D3D11_DEVICE);
+                if (!d || !p->count || p->count > 8 || p->sdk_version != UMESHU_D3D11_SDK_VERSION)
+                    return E_INVALIDARG;
+                if (std::memcmp(p->emulated_iid, &UMESHU_IID_ID3D11Device, sizeof(GUID)) &&
+                    std::memcmp(p->emulated_iid, &UMESHU_IID_ID3D11Device1, sizeof(GUID))) return E_NOINTERFACE;
+                auto* dev = static_cast<MockDevice*>(d->ptr);
+                for (uint32_t i = 0; i < p->count; ++i) {
+                    if (p->levels[i] > dev->feature_level) continue;
+                    p->chosen_level = p->levels[i];
+                    p->out_state = handles.insert(UMESHU_DXVK_KIND_D3D11_CONTEXT_STATE, new MockPipelineState(),
+                        [](void* ptr) { delete static_cast<MockPipelineState*>(ptr); });
+                    return p->out_state ? S_OK : E_OUTOFMEMORY;
+                }
+                return E_INVALIDARG;
+            }
+
+            case UMESHU_DXVK_OP_D3D11_CTX_SWAP_STATE: {
+                auto* p = static_cast<umeshu_d3d11_swap_state_params_t*>(raw_params);
+                auto c = handles.lookup(p->context, UMESHU_DXVK_KIND_D3D11_CONTEXT);
+                auto state = handles.lookup(p->state, UMESHU_DXVK_KIND_D3D11_CONTEXT_STATE);
+                if (!c || !state) return E_INVALIDARG;
+                auto* ctx = static_cast<MockContext*>(c->ptr);
+                MockPipelineState& current = *ctx;
+                if (ctx->active_state) *static_cast<MockPipelineState*>(ctx->active_state->ptr) = current;
+                if (p->want_previous) {
+                    p->previous = handles.insert(UMESHU_DXVK_KIND_D3D11_CONTEXT_STATE, new MockPipelineState(current),
+                        [](void* ptr) { delete static_cast<MockPipelineState*>(ptr); });
+                    if (!p->previous) return E_OUTOFMEMORY;
+                }
+                current = *static_cast<MockPipelineState*>(state->ptr);
+                ctx->active_state = state;
                 return S_OK;
             }
 
@@ -1189,6 +1277,7 @@ public:
                 return S_OK;
             }
 
+            case UMESHU_DXVK_OP_DXGI_SURFACE_MAP:
             case UMESHU_DXVK_OP_D3D11_CTX_MAP: {
                 auto* p = static_cast<umeshu_d3d11_ctx_map_params_t*>(raw_params);
                 auto c = handles.lookup(p->context, UMESHU_DXVK_KIND_D3D11_CONTEXT);
@@ -1196,6 +1285,14 @@ public:
                 if (!c || !r) return E_INVALIDARG;
                 auto* ctx = static_cast<MockContext*>(c->ptr);
 
+                if (opcode == UMESHU_DXVK_OP_DXGI_SURFACE_MAP) {
+                    if (r->kind != UMESHU_DXVK_KIND_D3D11_TEXTURE2D || p->subresource) return E_INVALIDARG;
+                    auto* tex = static_cast<MockTexture2D*>(r->ptr);
+                    if (tex->dc_outstanding ||
+                        (isReadMap(p->map_type) && !(tex->desc.cpu_access_flags & UMESHU_D3D11_CPU_ACCESS_READ)) ||
+                        (isWriteMap(p->map_type) && !(tex->desc.cpu_access_flags & UMESHU_D3D11_CPU_ACCESS_WRITE)))
+                        return DXGI_ERROR_INVALID_CALL;
+                }
                 void* host_ptr = nullptr;
                 uint64_t byte_size = 0;
                 uint32_t row_pitch = 0;
@@ -1253,6 +1350,7 @@ public:
                 return S_OK;
             }
 
+            case UMESHU_DXVK_OP_DXGI_SURFACE_UNMAP:
             case UMESHU_DXVK_OP_D3D11_CTX_UNMAP: {
                 auto* p = static_cast<umeshu_d3d11_ctx_unmap_params_t*>(raw_params);
                 auto c = handles.lookup(p->context, UMESHU_DXVK_KIND_D3D11_CONTEXT);
@@ -1260,6 +1358,8 @@ public:
                 auto* ctx = static_cast<MockContext*>(c->ptr);
                 std::lock_guard<std::mutex> lock(ctx->map_mutex);
                 auto it = ctx->active_maps.find(mapKey(p->resource, p->subresource));
+                if (opcode == UMESHU_DXVK_OP_DXGI_SURFACE_UNMAP && it == ctx->active_maps.end())
+                    return DXGI_ERROR_INVALID_CALL;
                 if (it != ctx->active_maps.end()) {
                     const ActiveMap am = it->second;
                     if (am.used_bounce && isWriteMap(am.map_type) && am.bounce_ptr != 0 && am.byte_size > 0) {

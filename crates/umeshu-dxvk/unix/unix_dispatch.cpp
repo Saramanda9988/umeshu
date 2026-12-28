@@ -2,6 +2,7 @@
 #include "handle_table.hpp"
 #include "umeshu_dxvk_abi.h"
 #include "umeshu_dxvk_d3d11_defs.h"
+#include "umeshu_dxvk_d3d9_abi.h"
 #include "wine_unix_entry.hpp"
 
 #include <cstdint>
@@ -43,13 +44,41 @@ RuntimeState& runtimeState() {
     return state;
 }
 
+// Validate the complete record before either backend can cast its payload.
+size_t minimumCallSize(uint32_t opcode) {
+    switch (opcode) {
+        case UMESHU_DXVK_OP_DXGI_SURFACE_GET_DESC:
+        case UMESHU_DXVK_OP_DXGI_SURFACE_GET_DEVICE:
+        case UMESHU_DXVK_OP_DXGI_SURFACE_GET_PARENT: return sizeof(umeshu_dxgi_surface_info_params_t);
+        case UMESHU_DXVK_OP_DXGI_SURFACE_GET_DC:
+        case UMESHU_DXVK_OP_DXGI_SURFACE_RELEASE_DC: return sizeof(umeshu_dxgi_surface_dc_params_t);
+        case UMESHU_DXVK_OP_DXGI_SURFACE_MAP: return sizeof(umeshu_d3d11_ctx_map_params_t);
+        case UMESHU_DXVK_OP_DXGI_SURFACE_UNMAP: return sizeof(umeshu_d3d11_ctx_unmap_params_t);
+        case UMESHU_DXVK_OP_DXGI_QUERY_D3D11_DEVICE: return sizeof(umeshu_dxgi_query_device_params_t);
+        case UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_CONTEXT_STATE: return sizeof(umeshu_d3d11_create_context_state_params_t);
+        case UMESHU_DXVK_OP_D3D11_CTX_SWAP_STATE: return sizeof(umeshu_d3d11_swap_state_params_t);
+        case UMESHU_DXVK_OP_D3D9_DEV_GET_FRONT_BUFFER:
+        case UMESHU_DXVK_OP_D3D9_SC_GET_FRONT_BUFFER: return sizeof(umeshu_d3d9_front_buffer_params_t);
+        case UMESHU_DXVK_OP_D3D9_DEV_GET_RASTER_STATUS:
+        case UMESHU_DXVK_OP_D3D9_SC_GET_RASTER_STATUS:
+        case UMESHU_DXVK_OP_D3D9_DEV_WAIT_VBLANK: return sizeof(umeshu_d3d9_raster_params_t);
+        case UMESHU_DXVK_OP_D3D9_TEX_GENERATE_MIPS: return sizeof(umeshu_d3d9_dev_simple_params_t);
+        case UMESHU_DXVK_OP_D3D9_TEX_SET_AUTOGEN_FILTER: return sizeof(umeshu_d3d9_dev_u32_out_params_t);
+        case UMESHU_DXVK_OP_D3D9_TEX_LOCK_RECT:
+        case UMESHU_DXVK_OP_D3D9_SURF_LOCK_RECT: return sizeof(umeshu_d3d9_lock_rect_params_t);
+        case UMESHU_DXVK_OP_D3D9_TEX_UNLOCK_RECT:
+        case UMESHU_DXVK_OP_D3D9_SURF_UNLOCK_RECT: return sizeof(umeshu_d3d9_unlock_rect_params_t);
+        default: return sizeof(umeshu_dxvk_call_header_t);
+    }
+}
+
 int32_t dispatchImpl(void* raw_params) {
     if (!raw_params) {
         return E_INVALIDARG;
     }
     auto* hdr = static_cast<umeshu_dxvk_call_header_t*>(raw_params);
     if (hdr->abi_version != UMESHU_DXVK_ABI_VERSION ||
-        hdr->struct_size < sizeof(umeshu_dxvk_call_header_t)) {
+        hdr->struct_size < minimumCallSize(hdr->opcode)) {
         hdr->hresult = E_INVALIDARG;
         return E_INVALIDARG;
     }

@@ -56,6 +56,7 @@ enum umeshu_dxvk_object_kind {
     UMESHU_DXVK_KIND_D3D11_HULL_SHADER   = 25,
     UMESHU_DXVK_KIND_D3D11_DOMAIN_SHADER = 26,
     UMESHU_DXVK_KIND_D3D11_COMPUTE_SHADER = 27,
+    UMESHU_DXVK_KIND_D3D11_CONTEXT_STATE = 28,
 
     /* D3D9 object kinds (64..95) */
     UMESHU_DXVK_KIND_D3D9_BASE           = 64,
@@ -155,6 +156,14 @@ enum umeshu_dxvk_opcode {
     UMESHU_DXVK_OP_DXGI_SWAPCHAIN_SET_FULLSCREEN     = 0x0114u,
     UMESHU_DXVK_OP_DXGI_SWAPCHAIN_GET_FULLSCREEN     = 0x0115u,
     UMESHU_DXVK_OP_DXGI_SWAPCHAIN_GET_CONTAINING_OUTPUT = 0x0116u,
+    UMESHU_DXVK_OP_DXGI_SURFACE_GET_DC               = 0x0117u,
+    UMESHU_DXVK_OP_DXGI_SURFACE_RELEASE_DC           = 0x0118u,
+    UMESHU_DXVK_OP_DXGI_SURFACE_MAP                  = 0x0119u,
+    UMESHU_DXVK_OP_DXGI_SURFACE_UNMAP                = 0x011Au,
+    UMESHU_DXVK_OP_DXGI_QUERY_D3D11_DEVICE           = 0x011Bu,
+    UMESHU_DXVK_OP_DXGI_SURFACE_GET_DESC             = 0x011Cu,
+    UMESHU_DXVK_OP_DXGI_SURFACE_GET_DEVICE           = 0x011Du,
+    UMESHU_DXVK_OP_DXGI_SURFACE_GET_PARENT           = 0x011Eu,
 
     /* D3D11 Device */
     UMESHU_DXVK_OP_D3D11_CREATE_DEVICE               = 0x0200u,
@@ -188,6 +197,7 @@ enum umeshu_dxvk_opcode {
     UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_CS            = 0x021Cu,
     UMESHU_DXVK_OP_D3D11_RESOURCE_GET_SHARED_HANDLE  = 0x021Du,
     UMESHU_DXVK_OP_D3D11_DEVICE_OPEN_SHARED_RESOURCE = 0x021Eu,
+    UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_CONTEXT_STATE = 0x021Fu,
 
     /* D3D11 DeviceContext */
     UMESHU_DXVK_OP_D3D11_CTX_CLEAR_RTV               = 0x0300u,
@@ -253,6 +263,7 @@ enum umeshu_dxvk_opcode {
     UMESHU_DXVK_OP_D3D11_CTX_CLEAR_UAV_UINT          = 0x033Cu,
     UMESHU_DXVK_OP_D3D11_CTX_CLEAR_UAV_FLOAT         = 0x033Du,
     UMESHU_DXVK_OP_D3D11_CTX_SET_RESOURCE_MIN_LOD    = 0x033Eu,
+    UMESHU_DXVK_OP_D3D11_CTX_SWAP_STATE              = 0x033Fu,
 
     /* D3D10 opcode range: 0x0400..0x04FF (detailed opcodes in umeshu_dxvk_d3d10_abi.h) */
     UMESHU_DXVK_OP_D3D10_BASE                        = 0x0400u,
@@ -469,6 +480,61 @@ typedef struct umeshu_dxgi_get_parent_params {
     umeshu_dxvk_handle_t child;
     umeshu_dxvk_handle_t out_parent;
 } umeshu_dxgi_get_parent_params_t;
+
+/* GetDevice/GetParent validate the existing controlling device. The PE side
+ * obtains the requested IID from that proxy, preserving IUnknown identity. */
+typedef struct umeshu_dxgi_surface_info_params {
+    umeshu_dxvk_call_header_t hdr;
+    umeshu_dxvk_handle_t texture;
+    umeshu_dxvk_handle_t device;
+    uint32_t width;
+    uint32_t height;
+    uint32_t format;
+    uint32_t sample_count;
+    uint32_t sample_quality;
+    uint32_t reserved;
+} umeshu_dxgi_surface_info_params_t;
+
+typedef struct umeshu_dxgi_query_device_params {
+    umeshu_dxvk_call_header_t hdr;
+    umeshu_dxvk_handle_t device10;
+    uint32_t feature_level;
+    uint32_t flags;
+    umeshu_dxvk_handle_t out_device;
+} umeshu_dxgi_query_device_params_t;
+
+/* Surface Map/Unmap reuse the context map records. HDC is a Win32
+ * scalar handle. No native pointers or COM interfaces cross this boundary. */
+typedef struct umeshu_dxgi_surface_dc_params {
+    umeshu_dxvk_call_header_t hdr;
+    umeshu_dxvk_handle_t texture;
+    uint32_t discard;
+    uint32_t has_dirty_rect;
+    int32_t dirty_rect[4];
+    uint32_t out_dc;
+    uint32_t reserved;
+} umeshu_dxgi_surface_dc_params_t;
+
+typedef struct umeshu_d3d11_create_context_state_params {
+    umeshu_dxvk_call_header_t hdr;
+    umeshu_dxvk_handle_t device;
+    uint32_t flags;
+    uint32_t sdk_version;
+    uint32_t count;
+    uint32_t chosen_level;
+    uint32_t levels[8];
+    uint8_t emulated_iid[16];
+    umeshu_dxvk_handle_t out_state;
+} umeshu_d3d11_create_context_state_params_t;
+
+typedef struct umeshu_d3d11_swap_state_params {
+    umeshu_dxvk_call_header_t hdr;
+    umeshu_dxvk_handle_t context;
+    umeshu_dxvk_handle_t state;
+    umeshu_dxvk_handle_t previous;
+    uint32_t want_previous;
+    uint32_t reserved;
+} umeshu_d3d11_swap_state_params_t;
 
 typedef struct umeshu_dxgi_output_get_modes_params {
     umeshu_dxvk_call_header_t hdr;
@@ -1185,6 +1251,11 @@ int32_t umeshu_dxvk_native_dispatch(void* params);
 #define UMESHU_DXVK_STATIC_ASSERT(cond, msg)
 #endif
 
+UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_dxgi_surface_info_params_t) == 56, "DXGI surface info");
+UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_dxgi_query_device_params_t) == 40, "query device params");
+UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_dxgi_surface_dc_params_t) == 56, "surface DC params");
+UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_d3d11_create_context_state_params_t) == 96, "create context state params");
+UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_d3d11_swap_state_params_t) == 48, "swap context state params");
 UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_dxvk_call_header_t) == 16, "call header size");
 UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_dxvk_ref_params_t) == 32, "ref params size");
 UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_dxvk_stats_params_t) == 72, "stats params size");

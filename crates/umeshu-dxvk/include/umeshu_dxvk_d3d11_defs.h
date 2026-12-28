@@ -42,6 +42,7 @@ typedef int32_t  BOOL;
 typedef float    FLOAT;
 typedef size_t   SIZE_T;
 typedef void*    HWND;
+typedef void*    HDC;
 typedef void*    HMODULE;
 typedef void*    HMONITOR;
 typedef void*    HANDLE;
@@ -89,6 +90,11 @@ typedef const GUID* UmeshuRefIID;
 #endif
 
 /* Exact COM IIDs */
+static const GUID UMESHU_IID_IDXGISurface           = {0xcafcb56c,0x6ac3,0x4889,{0xbf,0x47,0x9e,0x23,0xbb,0xd2,0x60,0xec}};
+static const GUID UMESHU_IID_IDXGISurface1          = {0x4ae63092,0x6327,0x4c1b,{0x80,0xae,0xbf,0xe1,0x2e,0xa3,0x2b,0x86}};
+static const GUID UMESHU_IID_ID3D11Device1         = {0xa04bfb29,0x08ef,0x43d6,{0xa4,0x9c,0xa9,0xbd,0xbd,0xcb,0xe6,0x86}};
+static const GUID UMESHU_IID_ID3D11DeviceContext1  = {0xbb2c6faa,0xb5fb,0x4082,{0x8e,0x6b,0x38,0x8b,0x8c,0xfa,0x90,0xe1}};
+static const GUID UMESHU_IID_ID3DDeviceContextState = {0x5c1e0d8a,0x7c23,0x48f9,{0x8c,0x59,0xa9,0x29,0x58,0xce,0xff,0x11}};
 static const GUID UMESHU_IID_IUnknown               = {0x00000000,0x0000,0x0000,{0xc0,0x00,0x00,0x00,0x00,0x00,0x00,0x46}};
 static const GUID UMESHU_IID_IDXGIObject            = {0xaec22fb8,0x76f3,0x4639,{0x9b,0xe0,0x28,0xeb,0x43,0xa6,0x7a,0x2e}};
 static const GUID UMESHU_IID_IDXGIDeviceSubObject   = {0x3d3e0379,0xf9de,0x4d58,{0xbb,0x6c,0x18,0xd6,0x29,0x92,0xf1,0xa6}};
@@ -580,6 +586,45 @@ typedef struct UmeshuIDXGIFactory2Vtbl {
 } UmeshuIDXGIFactory2Vtbl;
 struct UmeshuIDXGIFactory2 { const UmeshuIDXGIFactory2Vtbl* lpVtbl; };
 
+#define UMESHU_DXGI_MAP_READ    1u
+#define UMESHU_DXGI_MAP_WRITE   2u
+#define UMESHU_DXGI_MAP_DISCARD 4u
+#define UMESHU_D3D11_RESOURCE_MISC_GDI_COMPATIBLE 0x200u
+
+typedef struct {
+    UINT Width, Height, Format;
+    UMESHU_DXGI_SAMPLE_DESC SampleDesc;
+} UMESHU_DXGI_SURFACE_DESC;
+
+/* In-process COM layout only. Never sent as a Unix call record. */
+typedef struct {
+    INT Pitch;
+#if UINTPTR_MAX > UINT32_MAX
+    uint32_t reserved;
+#endif
+    BYTE* pBits;
+} UMESHU_DXGI_MAPPED_RECT;
+
+typedef struct UmeshuIDXGISurface1 UmeshuIDXGISurface1;
+typedef UmeshuIDXGISurface1 UmeshuIDXGISurface;
+#define UMESHU_IDXGISURFACE_METHODS(T) \
+    UMESHU_IDXGIOBJECT_METHODS(T) \
+    HRESULT (UMESHU_STDCALL *GetDevice)(T*, UmeshuRefIID, void**); \
+    HRESULT (UMESHU_STDCALL *GetDesc)(T*, UMESHU_DXGI_SURFACE_DESC*); \
+    HRESULT (UMESHU_STDCALL *Map)(T*, UMESHU_DXGI_MAPPED_RECT*, UINT); \
+    HRESULT (UMESHU_STDCALL *Unmap)(T*);
+
+typedef struct UmeshuIDXGISurfaceVtbl {
+    UMESHU_IDXGISURFACE_METHODS(UmeshuIDXGISurface)
+} UmeshuIDXGISurfaceVtbl;
+typedef struct UmeshuIDXGISurface1Vtbl {
+    UMESHU_IDXGISURFACE_METHODS(UmeshuIDXGISurface1)
+    HRESULT (UMESHU_STDCALL *GetDC)(UmeshuIDXGISurface1*, BOOL, HDC*);
+    HRESULT (UMESHU_STDCALL *ReleaseDC)(UmeshuIDXGISurface1*, RECT*);
+} UmeshuIDXGISurface1Vtbl;
+#undef UMESHU_IDXGISURFACE_METHODS
+struct UmeshuIDXGISurface1 { const UmeshuIDXGISurface1Vtbl* lpVtbl; };
+
 typedef struct UmeshuIDXGIDevice1Vtbl {
     UMESHU_IDXGIOBJECT_METHODS(UmeshuIDXGIDevice1)
     HRESULT (UMESHU_STDCALL *GetAdapter)(UmeshuIDXGIDevice1* self, UmeshuIDXGIAdapter1** ppAdapter);
@@ -785,131 +830,184 @@ typedef struct UmeshuID3D11CommandListVtbl {
 } UmeshuID3D11CommandListVtbl;
 struct UmeshuID3D11CommandList { const UmeshuID3D11CommandListVtbl* lpVtbl; };
 
-typedef struct UmeshuID3D11DeviceVtbl {
-    UMESHU_IUNKNOWN_METHODS(UmeshuID3D11Device)
-    HRESULT (UMESHU_STDCALL *CreateBuffer)(UmeshuID3D11Device* self, const UMESHU_D3D11_BUFFER_DESC* pDesc, const UMESHU_D3D11_SUBRESOURCE_DATA* pInitialData, UmeshuID3D11Buffer** ppBuffer);
-    HRESULT (UMESHU_STDCALL *CreateTexture1D)(UmeshuID3D11Device* self, const void* pDesc, const UMESHU_D3D11_SUBRESOURCE_DATA* pInitialData, void** ppTexture1D);
-    HRESULT (UMESHU_STDCALL *CreateTexture2D)(UmeshuID3D11Device* self, const UMESHU_D3D11_TEXTURE2D_DESC* pDesc, const UMESHU_D3D11_SUBRESOURCE_DATA* pInitialData, UmeshuID3D11Texture2D** ppTexture2D);
-    HRESULT (UMESHU_STDCALL *CreateTexture3D)(UmeshuID3D11Device* self, const void* pDesc, const UMESHU_D3D11_SUBRESOURCE_DATA* pInitialData, void** ppTexture3D);
-    HRESULT (UMESHU_STDCALL *CreateShaderResourceView)(UmeshuID3D11Device* self, UmeshuID3D11Resource* pResource, const UMESHU_D3D11_SHADER_RESOURCE_VIEW_DESC* pDesc, UmeshuID3D11ShaderResourceView** ppSRView);
-    HRESULT (UMESHU_STDCALL *CreateUnorderedAccessView)(UmeshuID3D11Device* self, UmeshuID3D11Resource* pResource, const void* pDesc, void** ppUAView);
-    HRESULT (UMESHU_STDCALL *CreateRenderTargetView)(UmeshuID3D11Device* self, UmeshuID3D11Resource* pResource, const UMESHU_D3D11_RENDER_TARGET_VIEW_DESC* pDesc, UmeshuID3D11RenderTargetView** ppRTView);
-    HRESULT (UMESHU_STDCALL *CreateDepthStencilView)(UmeshuID3D11Device* self, UmeshuID3D11Resource* pResource, const UMESHU_D3D11_DEPTH_STENCIL_VIEW_DESC* pDesc, UmeshuID3D11DepthStencilView** ppDSView);
-    HRESULT (UMESHU_STDCALL *CreateInputLayout)(UmeshuID3D11Device* self, const UMESHU_D3D11_INPUT_ELEMENT_DESC* pInputElementDescs, UINT numElements, const void* pShaderBytecodeWithInputSignature, SIZE_T bytecodeLength, UmeshuID3D11InputLayout** ppInputLayout);
-    HRESULT (UMESHU_STDCALL *CreateVertexShader)(UmeshuID3D11Device* self, const void* pShaderBytecode, SIZE_T bytecodeLength, void* pClassLinkage, UmeshuID3D11VertexShader** ppVertexShader);
-    HRESULT (UMESHU_STDCALL *CreateGeometryShader)(UmeshuID3D11Device* self, const void* pShaderBytecode, SIZE_T bytecodeLength, void* pClassLinkage, void** ppGeometryShader);
-    HRESULT (UMESHU_STDCALL *CreateGeometryShaderWithStreamOutput)(UmeshuID3D11Device* self, const void* pShaderBytecode, SIZE_T bytecodeLength, const void* pSODeclaration, UINT numEntries, const UINT* pBufferStrides, UINT numStrides, UINT rasterizedStream, void* pClassLinkage, void** ppGeometryShader);
-    HRESULT (UMESHU_STDCALL *CreatePixelShader)(UmeshuID3D11Device* self, const void* pShaderBytecode, SIZE_T bytecodeLength, void* pClassLinkage, UmeshuID3D11PixelShader** ppPixelShader);
-    HRESULT (UMESHU_STDCALL *CreateHullShader)(UmeshuID3D11Device* self, const void* pShaderBytecode, SIZE_T bytecodeLength, void* pClassLinkage, void** ppHullShader);
-    HRESULT (UMESHU_STDCALL *CreateDomainShader)(UmeshuID3D11Device* self, const void* pShaderBytecode, SIZE_T bytecodeLength, void* pClassLinkage, void** ppDomainShader);
-    HRESULT (UMESHU_STDCALL *CreateComputeShader)(UmeshuID3D11Device* self, const void* pShaderBytecode, SIZE_T bytecodeLength, void* pClassLinkage, void** ppComputeShader);
-    HRESULT (UMESHU_STDCALL *CreateClassLinkage)(UmeshuID3D11Device* self, void** ppLinkage);
-    HRESULT (UMESHU_STDCALL *CreateBlendState)(UmeshuID3D11Device* self, const UMESHU_D3D11_BLEND_DESC* pBlendStateDesc, UmeshuID3D11BlendState** ppBlendState);
-    HRESULT (UMESHU_STDCALL *CreateDepthStencilState)(UmeshuID3D11Device* self, const UMESHU_D3D11_DEPTH_STENCIL_DESC* pDepthStencilDesc, UmeshuID3D11DepthStencilState** ppDepthStencilState);
-    HRESULT (UMESHU_STDCALL *CreateRasterizerState)(UmeshuID3D11Device* self, const UMESHU_D3D11_RASTERIZER_DESC* pRasterizerDesc, UmeshuID3D11RasterizerState** ppRasterizerState);
-    HRESULT (UMESHU_STDCALL *CreateSamplerState)(UmeshuID3D11Device* self, const UMESHU_D3D11_SAMPLER_DESC* pSamplerDesc, UmeshuID3D11SamplerState** ppSamplerState);
-    HRESULT (UMESHU_STDCALL *CreateQuery)(UmeshuID3D11Device* self, const UMESHU_D3D11_QUERY_DESC* pQueryDesc, UmeshuID3D11Query** ppQuery);
-    HRESULT (UMESHU_STDCALL *CreatePredicate)(UmeshuID3D11Device* self, const UMESHU_D3D11_QUERY_DESC* pPredicateDesc, void** ppPredicate);
-    HRESULT (UMESHU_STDCALL *CreateCounter)(UmeshuID3D11Device* self, const void* pCounterDesc, void** ppCounter);
-    HRESULT (UMESHU_STDCALL *CreateDeferredContext)(UmeshuID3D11Device* self, UINT contextFlags, UmeshuID3D11DeviceContext** ppDeferredContext);
-    HRESULT (UMESHU_STDCALL *OpenSharedResource)(UmeshuID3D11Device* self, HANDLE hResource, UmeshuRefIID returnedInterface, void** ppResource);
-    HRESULT (UMESHU_STDCALL *CheckFormatSupport)(UmeshuID3D11Device* self, UINT format, UINT* pFormatSupport);
-    HRESULT (UMESHU_STDCALL *CheckMultisampleQualityLevels)(UmeshuID3D11Device* self, UINT format, UINT sampleCount, UINT* pNumQualityLevels);
-    void    (UMESHU_STDCALL *CheckCounterInfo)(UmeshuID3D11Device* self, void* pCounterInfo);
-    HRESULT (UMESHU_STDCALL *CheckCounter)(UmeshuID3D11Device* self, const void* pDesc, void* pType, void* pActiveCounters, char* szName, UINT* pNameLength, char* szUnits, UINT* pUnitsLength, char* szDescription, UINT* pDescriptionLength);
-    HRESULT (UMESHU_STDCALL *CheckFeatureSupport)(UmeshuID3D11Device* self, UINT feature, void* pFeatureSupportData, UINT featureSupportDataSize);
-    HRESULT (UMESHU_STDCALL *GetPrivateData)(UmeshuID3D11Device* self, UmeshuRefIID guid, UINT* pDataSize, void* pData);
-    HRESULT (UMESHU_STDCALL *SetPrivateData)(UmeshuID3D11Device* self, UmeshuRefIID guid, UINT dataSize, const void* pData);
-    HRESULT (UMESHU_STDCALL *SetPrivateDataInterface)(UmeshuID3D11Device* self, UmeshuRefIID guid, const void* pData);
-    UINT    (UMESHU_STDCALL *GetFeatureLevel)(UmeshuID3D11Device* self);
-    UINT    (UMESHU_STDCALL *GetCreationFlags)(UmeshuID3D11Device* self);
-    HRESULT (UMESHU_STDCALL *GetDeviceRemovedReason)(UmeshuID3D11Device* self);
-    void    (UMESHU_STDCALL *GetImmediateContext)(UmeshuID3D11Device* self, UmeshuID3D11DeviceContext** ppImmediateContext);
-    HRESULT (UMESHU_STDCALL *SetExceptionMode)(UmeshuID3D11Device* self, UINT raiseFlags);
+typedef UmeshuID3D11Device UmeshuID3D11Device1;
+typedef UmeshuID3D11DeviceContext UmeshuID3D11DeviceContext1;
+typedef struct UmeshuID3DDeviceContextState {
+    const UmeshuID3D11DeviceChildVtbl* lpVtbl;
+} UmeshuID3DDeviceContextState;
+
+#define UMESHU_ID3D11DEVICE_METHODS \
+    UMESHU_IUNKNOWN_METHODS(UmeshuID3D11Device) \
+    HRESULT (UMESHU_STDCALL *CreateBuffer)(UmeshuID3D11Device* self, const UMESHU_D3D11_BUFFER_DESC* pDesc, const UMESHU_D3D11_SUBRESOURCE_DATA* pInitialData, UmeshuID3D11Buffer** ppBuffer); \
+    HRESULT (UMESHU_STDCALL *CreateTexture1D)(UmeshuID3D11Device* self, const void* pDesc, const UMESHU_D3D11_SUBRESOURCE_DATA* pInitialData, void** ppTexture1D); \
+    HRESULT (UMESHU_STDCALL *CreateTexture2D)(UmeshuID3D11Device* self, const UMESHU_D3D11_TEXTURE2D_DESC* pDesc, const UMESHU_D3D11_SUBRESOURCE_DATA* pInitialData, UmeshuID3D11Texture2D** ppTexture2D); \
+    HRESULT (UMESHU_STDCALL *CreateTexture3D)(UmeshuID3D11Device* self, const void* pDesc, const UMESHU_D3D11_SUBRESOURCE_DATA* pInitialData, void** ppTexture3D); \
+    HRESULT (UMESHU_STDCALL *CreateShaderResourceView)(UmeshuID3D11Device* self, UmeshuID3D11Resource* pResource, const UMESHU_D3D11_SHADER_RESOURCE_VIEW_DESC* pDesc, UmeshuID3D11ShaderResourceView** ppSRView); \
+    HRESULT (UMESHU_STDCALL *CreateUnorderedAccessView)(UmeshuID3D11Device* self, UmeshuID3D11Resource* pResource, const void* pDesc, void** ppUAView); \
+    HRESULT (UMESHU_STDCALL *CreateRenderTargetView)(UmeshuID3D11Device* self, UmeshuID3D11Resource* pResource, const UMESHU_D3D11_RENDER_TARGET_VIEW_DESC* pDesc, UmeshuID3D11RenderTargetView** ppRTView); \
+    HRESULT (UMESHU_STDCALL *CreateDepthStencilView)(UmeshuID3D11Device* self, UmeshuID3D11Resource* pResource, const UMESHU_D3D11_DEPTH_STENCIL_VIEW_DESC* pDesc, UmeshuID3D11DepthStencilView** ppDSView); \
+    HRESULT (UMESHU_STDCALL *CreateInputLayout)(UmeshuID3D11Device* self, const UMESHU_D3D11_INPUT_ELEMENT_DESC* pInputElementDescs, UINT numElements, const void* pShaderBytecodeWithInputSignature, SIZE_T bytecodeLength, UmeshuID3D11InputLayout** ppInputLayout); \
+    HRESULT (UMESHU_STDCALL *CreateVertexShader)(UmeshuID3D11Device* self, const void* pShaderBytecode, SIZE_T bytecodeLength, void* pClassLinkage, UmeshuID3D11VertexShader** ppVertexShader); \
+    HRESULT (UMESHU_STDCALL *CreateGeometryShader)(UmeshuID3D11Device* self, const void* pShaderBytecode, SIZE_T bytecodeLength, void* pClassLinkage, void** ppGeometryShader); \
+    HRESULT (UMESHU_STDCALL *CreateGeometryShaderWithStreamOutput)(UmeshuID3D11Device* self, const void* pShaderBytecode, SIZE_T bytecodeLength, const void* pSODeclaration, UINT numEntries, const UINT* pBufferStrides, UINT numStrides, UINT rasterizedStream, void* pClassLinkage, void** ppGeometryShader); \
+    HRESULT (UMESHU_STDCALL *CreatePixelShader)(UmeshuID3D11Device* self, const void* pShaderBytecode, SIZE_T bytecodeLength, void* pClassLinkage, UmeshuID3D11PixelShader** ppPixelShader); \
+    HRESULT (UMESHU_STDCALL *CreateHullShader)(UmeshuID3D11Device* self, const void* pShaderBytecode, SIZE_T bytecodeLength, void* pClassLinkage, void** ppHullShader); \
+    HRESULT (UMESHU_STDCALL *CreateDomainShader)(UmeshuID3D11Device* self, const void* pShaderBytecode, SIZE_T bytecodeLength, void* pClassLinkage, void** ppDomainShader); \
+    HRESULT (UMESHU_STDCALL *CreateComputeShader)(UmeshuID3D11Device* self, const void* pShaderBytecode, SIZE_T bytecodeLength, void* pClassLinkage, void** ppComputeShader); \
+    HRESULT (UMESHU_STDCALL *CreateClassLinkage)(UmeshuID3D11Device* self, void** ppLinkage); \
+    HRESULT (UMESHU_STDCALL *CreateBlendState)(UmeshuID3D11Device* self, const UMESHU_D3D11_BLEND_DESC* pBlendStateDesc, UmeshuID3D11BlendState** ppBlendState); \
+    HRESULT (UMESHU_STDCALL *CreateDepthStencilState)(UmeshuID3D11Device* self, const UMESHU_D3D11_DEPTH_STENCIL_DESC* pDepthStencilDesc, UmeshuID3D11DepthStencilState** ppDepthStencilState); \
+    HRESULT (UMESHU_STDCALL *CreateRasterizerState)(UmeshuID3D11Device* self, const UMESHU_D3D11_RASTERIZER_DESC* pRasterizerDesc, UmeshuID3D11RasterizerState** ppRasterizerState); \
+    HRESULT (UMESHU_STDCALL *CreateSamplerState)(UmeshuID3D11Device* self, const UMESHU_D3D11_SAMPLER_DESC* pSamplerDesc, UmeshuID3D11SamplerState** ppSamplerState); \
+    HRESULT (UMESHU_STDCALL *CreateQuery)(UmeshuID3D11Device* self, const UMESHU_D3D11_QUERY_DESC* pQueryDesc, UmeshuID3D11Query** ppQuery); \
+    HRESULT (UMESHU_STDCALL *CreatePredicate)(UmeshuID3D11Device* self, const UMESHU_D3D11_QUERY_DESC* pPredicateDesc, void** ppPredicate); \
+    HRESULT (UMESHU_STDCALL *CreateCounter)(UmeshuID3D11Device* self, const void* pCounterDesc, void** ppCounter); \
+    HRESULT (UMESHU_STDCALL *CreateDeferredContext)(UmeshuID3D11Device* self, UINT contextFlags, UmeshuID3D11DeviceContext** ppDeferredContext); \
+    HRESULT (UMESHU_STDCALL *OpenSharedResource)(UmeshuID3D11Device* self, HANDLE hResource, UmeshuRefIID returnedInterface, void** ppResource); \
+    HRESULT (UMESHU_STDCALL *CheckFormatSupport)(UmeshuID3D11Device* self, UINT format, UINT* pFormatSupport); \
+    HRESULT (UMESHU_STDCALL *CheckMultisampleQualityLevels)(UmeshuID3D11Device* self, UINT format, UINT sampleCount, UINT* pNumQualityLevels); \
+    void    (UMESHU_STDCALL *CheckCounterInfo)(UmeshuID3D11Device* self, void* pCounterInfo); \
+    HRESULT (UMESHU_STDCALL *CheckCounter)(UmeshuID3D11Device* self, const void* pDesc, void* pType, void* pActiveCounters, char* szName, UINT* pNameLength, char* szUnits, UINT* pUnitsLength, char* szDescription, UINT* pDescriptionLength); \
+    HRESULT (UMESHU_STDCALL *CheckFeatureSupport)(UmeshuID3D11Device* self, UINT feature, void* pFeatureSupportData, UINT featureSupportDataSize); \
+    HRESULT (UMESHU_STDCALL *GetPrivateData)(UmeshuID3D11Device* self, UmeshuRefIID guid, UINT* pDataSize, void* pData); \
+    HRESULT (UMESHU_STDCALL *SetPrivateData)(UmeshuID3D11Device* self, UmeshuRefIID guid, UINT dataSize, const void* pData); \
+    HRESULT (UMESHU_STDCALL *SetPrivateDataInterface)(UmeshuID3D11Device* self, UmeshuRefIID guid, const void* pData); \
+    UINT    (UMESHU_STDCALL *GetFeatureLevel)(UmeshuID3D11Device* self); \
+    UINT    (UMESHU_STDCALL *GetCreationFlags)(UmeshuID3D11Device* self); \
+    HRESULT (UMESHU_STDCALL *GetDeviceRemovedReason)(UmeshuID3D11Device* self); \
+    void    (UMESHU_STDCALL *GetImmediateContext)(UmeshuID3D11Device* self, UmeshuID3D11DeviceContext** ppImmediateContext); \
+    HRESULT (UMESHU_STDCALL *SetExceptionMode)(UmeshuID3D11Device* self, UINT raiseFlags); \
     UINT    (UMESHU_STDCALL *GetExceptionMode)(UmeshuID3D11Device* self);
+
+typedef struct UmeshuID3D11DeviceVtbl {
+    UMESHU_ID3D11DEVICE_METHODS
 } UmeshuID3D11DeviceVtbl;
-struct UmeshuID3D11Device { const UmeshuID3D11DeviceVtbl* lpVtbl; };
+
+typedef struct UmeshuID3D11Device1Vtbl {
+    UMESHU_ID3D11DEVICE_METHODS
+    /* ID3D11Device1, slots 43..49 */
+    void (UMESHU_STDCALL *GetImmediateContext1)(UmeshuID3D11Device1*, UmeshuID3D11DeviceContext1**);
+    HRESULT (UMESHU_STDCALL *CreateDeferredContext1)(UmeshuID3D11Device1*, UINT, UmeshuID3D11DeviceContext1**);
+    HRESULT (UMESHU_STDCALL *CreateBlendState1)(UmeshuID3D11Device1*, const void*, void**);
+    HRESULT (UMESHU_STDCALL *CreateRasterizerState1)(UmeshuID3D11Device1*, const void*, void**);
+    HRESULT (UMESHU_STDCALL *CreateDeviceContextState)(UmeshuID3D11Device1*, UINT, const UINT*, UINT, UINT,
+                                                      UmeshuRefIID, UINT*, UmeshuID3DDeviceContextState**);
+    HRESULT (UMESHU_STDCALL *OpenSharedResource1)(UmeshuID3D11Device1*, HANDLE, UmeshuRefIID, void**);
+    HRESULT (UMESHU_STDCALL *OpenSharedResourceByName)(UmeshuID3D11Device1*, const WCHAR*, DWORD, UmeshuRefIID, void**);
+} UmeshuID3D11Device1Vtbl;
+#undef UMESHU_ID3D11DEVICE_METHODS
+struct UmeshuID3D11Device { const UmeshuID3D11Device1Vtbl* lpVtbl; };
+
+#define UMESHU_ID3D11DEVICECONTEXT_METHODS \
+    UMESHU_ID3D11DEVICECHILD_METHODS(UmeshuID3D11DeviceContext) \
+    /* 0..19 */ \
+    void    (UMESHU_STDCALL *VSSetConstantBuffers)(UmeshuID3D11DeviceContext* self, UINT startSlot, UINT numBuffers, UmeshuID3D11Buffer* const* ppConstantBuffers); \
+    void    (UMESHU_STDCALL *PSSetShaderResources)(UmeshuID3D11DeviceContext* self, UINT startSlot, UINT numViews, UmeshuID3D11ShaderResourceView* const* ppShaderResourceViews); \
+    void    (UMESHU_STDCALL *PSSetShader)(UmeshuID3D11DeviceContext* self, UmeshuID3D11PixelShader* pPixelShader, void* const* ppClassInstances, UINT numClassInstances); \
+    void    (UMESHU_STDCALL *PSSetSamplers)(UmeshuID3D11DeviceContext* self, UINT startSlot, UINT numSamplers, UmeshuID3D11SamplerState* const* ppSamplers); \
+    void    (UMESHU_STDCALL *VSSetShader)(UmeshuID3D11DeviceContext* self, UmeshuID3D11VertexShader* pVertexShader, void* const* ppClassInstances, UINT numClassInstances); \
+    void    (UMESHU_STDCALL *DrawIndexed)(UmeshuID3D11DeviceContext* self, UINT indexCount, UINT startIndexLocation, INT baseVertexLocation); \
+    void    (UMESHU_STDCALL *Draw)(UmeshuID3D11DeviceContext* self, UINT vertexCount, UINT startVertexLocation); \
+    HRESULT (UMESHU_STDCALL *Map)(UmeshuID3D11DeviceContext* self, UmeshuID3D11Resource* pResource, UINT subresource, UINT mapType, UINT mapFlags, UMESHU_D3D11_MAPPED_SUBRESOURCE* pMappedResource); \
+    void    (UMESHU_STDCALL *Unmap)(UmeshuID3D11DeviceContext* self, UmeshuID3D11Resource* pResource, UINT subresource); \
+    void    (UMESHU_STDCALL *PSSetConstantBuffers)(UmeshuID3D11DeviceContext* self, UINT startSlot, UINT numBuffers, UmeshuID3D11Buffer* const* ppConstantBuffers); \
+    void    (UMESHU_STDCALL *IASetInputLayout)(UmeshuID3D11DeviceContext* self, UmeshuID3D11InputLayout* pInputLayout); \
+    void    (UMESHU_STDCALL *IASetVertexBuffers)(UmeshuID3D11DeviceContext* self, UINT startSlot, UINT numBuffers, UmeshuID3D11Buffer* const* ppVertexBuffers, const UINT* pStrides, const UINT* pOffsets); \
+    void    (UMESHU_STDCALL *IASetIndexBuffer)(UmeshuID3D11DeviceContext* self, UmeshuID3D11Buffer* pIndexBuffer, UINT format, UINT offset); \
+    void    (UMESHU_STDCALL *DrawIndexedInstanced)(UmeshuID3D11DeviceContext* self, UINT indexCountPerInstance, UINT instanceCount, UINT startIndexLocation, INT baseVertexLocation, UINT startInstanceLocation); \
+    void    (UMESHU_STDCALL *DrawInstanced)(UmeshuID3D11DeviceContext* self, UINT vertexCountPerInstance, UINT instanceCount, UINT startVertexLocation, UINT startInstanceLocation); \
+    void    (UMESHU_STDCALL *GSSetConstantBuffers)(UmeshuID3D11DeviceContext* self, UINT startSlot, UINT numBuffers, UmeshuID3D11Buffer* const* ppConstantBuffers); \
+    void    (UMESHU_STDCALL *GSSetShader)(UmeshuID3D11DeviceContext* self, void* pShader, void* const* ppClassInstances, UINT numClassInstances); \
+    void    (UMESHU_STDCALL *IASetPrimitiveTopology)(UmeshuID3D11DeviceContext* self, UINT topology); \
+    void    (UMESHU_STDCALL *VSSetShaderResources)(UmeshuID3D11DeviceContext* self, UINT startSlot, UINT numViews, void* const* ppShaderResourceViews); \
+    void    (UMESHU_STDCALL *VSSetSamplers)(UmeshuID3D11DeviceContext* self, UINT startSlot, UINT numSamplers, void* const* ppSamplers); \
+    /* 20..39 */ \
+    void    (UMESHU_STDCALL *Begin)(UmeshuID3D11DeviceContext* self, UmeshuID3D11Query* pAsync); \
+    void    (UMESHU_STDCALL *End)(UmeshuID3D11DeviceContext* self, UmeshuID3D11Query* pAsync); \
+    HRESULT (UMESHU_STDCALL *GetData)(UmeshuID3D11DeviceContext* self, UmeshuID3D11Query* pAsync, void* pData, UINT dataSize, UINT getDataFlags); \
+    void    (UMESHU_STDCALL *SetPredication)(UmeshuID3D11DeviceContext* self, void* pPredicate, BOOL predicateValue); \
+    void    (UMESHU_STDCALL *GSSetShaderResources)(UmeshuID3D11DeviceContext* self, UINT startSlot, UINT numViews, void* const* ppShaderResourceViews); \
+    void    (UMESHU_STDCALL *GSSetSamplers)(UmeshuID3D11DeviceContext* self, UINT startSlot, UINT numSamplers, void* const* ppSamplers); \
+    void    (UMESHU_STDCALL *OMSetRenderTargets)(UmeshuID3D11DeviceContext* self, UINT numViews, UmeshuID3D11RenderTargetView* const* ppRenderTargetViews, UmeshuID3D11DepthStencilView* pDepthStencilView); \
+    void    (UMESHU_STDCALL *OMSetRenderTargetsAndUnorderedAccessViews)(UmeshuID3D11DeviceContext* self, UINT numRTVs, UmeshuID3D11RenderTargetView* const* ppRenderTargetViews, UmeshuID3D11DepthStencilView* pDepthStencilView, UINT uavStartSlot, UINT numUAVs, void* const* ppUnorderedAccessViews, const UINT* pUAVInitialCounts); \
+    void    (UMESHU_STDCALL *OMSetBlendState)(UmeshuID3D11DeviceContext* self, UmeshuID3D11BlendState* pBlendState, const FLOAT blendFactor[4], UINT sampleMask); \
+    void    (UMESHU_STDCALL *OMSetDepthStencilState)(UmeshuID3D11DeviceContext* self, UmeshuID3D11DepthStencilState* pDepthStencilState, UINT stencilRef); \
+    void    (UMESHU_STDCALL *SOSetTargets)(UmeshuID3D11DeviceContext* self, UINT numBuffers, UmeshuID3D11Buffer* const* ppSOTargets, const UINT* pOffsets); \
+    void    (UMESHU_STDCALL *DrawAuto)(UmeshuID3D11DeviceContext* self); \
+    void    (UMESHU_STDCALL *DrawIndexedInstancedIndirect)(UmeshuID3D11DeviceContext* self, UmeshuID3D11Buffer* pBufferForArgs, UINT alignedByteOffsetForArgs); \
+    void    (UMESHU_STDCALL *DrawInstancedIndirect)(UmeshuID3D11DeviceContext* self, UmeshuID3D11Buffer* pBufferForArgs, UINT alignedByteOffsetForArgs); \
+    void    (UMESHU_STDCALL *Dispatch)(UmeshuID3D11DeviceContext* self, UINT threadGroupCountX, UINT threadGroupCountY, UINT threadGroupCountZ); \
+    void    (UMESHU_STDCALL *DispatchIndirect)(UmeshuID3D11DeviceContext* self, UmeshuID3D11Buffer* pBufferForArgs, UINT alignedByteOffsetForArgs); \
+    void    (UMESHU_STDCALL *RSSetState)(UmeshuID3D11DeviceContext* self, UmeshuID3D11RasterizerState* pRasterizerState); \
+    void    (UMESHU_STDCALL *RSSetViewports)(UmeshuID3D11DeviceContext* self, UINT numViewports, const UMESHU_D3D11_VIEWPORT* pViewports); \
+    void    (UMESHU_STDCALL *RSSetScissorRects)(UmeshuID3D11DeviceContext* self, UINT numRects, const RECT* pRects); \
+    void    (UMESHU_STDCALL *CopySubresourceRegion)(UmeshuID3D11DeviceContext* self, UmeshuID3D11Resource* pDstResource, UINT dstSubresource, UINT dstX, UINT dstY, UINT dstZ, UmeshuID3D11Resource* pSrcResource, UINT srcSubresource, const UMESHU_D3D11_BOX* pSrcBox); \
+    /* 40..63 */ \
+    void    (UMESHU_STDCALL *CopyResource)(UmeshuID3D11DeviceContext* self, UmeshuID3D11Resource* pDstResource, UmeshuID3D11Resource* pSrcResource); \
+    void    (UMESHU_STDCALL *UpdateSubresource)(UmeshuID3D11DeviceContext* self, UmeshuID3D11Resource* pDstResource, UINT dstSubresource, const UMESHU_D3D11_BOX* pDstBox, const void* pSrcData, UINT srcRowPitch, UINT srcDepthPitch); \
+    void    (UMESHU_STDCALL *CopyStructureCount)(UmeshuID3D11DeviceContext* self, UmeshuID3D11Buffer* pDstBuffer, UINT dstAlignedByteOffset, void* pSrcView); \
+    void    (UMESHU_STDCALL *ClearRenderTargetView)(UmeshuID3D11DeviceContext* self, UmeshuID3D11RenderTargetView* pRenderTargetView, const FLOAT colorRGBA[4]); \
+    void    (UMESHU_STDCALL *ClearUnorderedAccessViewUint)(UmeshuID3D11DeviceContext* self, void* pUnorderedAccessView, const UINT values[4]); \
+    void    (UMESHU_STDCALL *ClearUnorderedAccessViewFloat)(UmeshuID3D11DeviceContext* self, void* pUnorderedAccessView, const FLOAT values[4]); \
+    void    (UMESHU_STDCALL *ClearDepthStencilView)(UmeshuID3D11DeviceContext* self, UmeshuID3D11DepthStencilView* pDepthStencilView, UINT clearFlags, FLOAT depth, UINT8 stencil); \
+    void    (UMESHU_STDCALL *GenerateMips)(UmeshuID3D11DeviceContext* self, UmeshuID3D11ShaderResourceView* pShaderResourceView); \
+    void    (UMESHU_STDCALL *SetResourceMinLOD)(UmeshuID3D11DeviceContext* self, UmeshuID3D11Resource* pResource, FLOAT minLOD); \
+    FLOAT   (UMESHU_STDCALL *GetResourceMinLOD)(UmeshuID3D11DeviceContext* self, UmeshuID3D11Resource* pResource); \
+    void    (UMESHU_STDCALL *ResolveSubresource)(UmeshuID3D11DeviceContext* self, UmeshuID3D11Resource* pDstResource, UINT dstSubresource, UmeshuID3D11Resource* pSrcResource, UINT srcSubresource, UINT format); \
+    void    (UMESHU_STDCALL *ExecuteCommandList)(UmeshuID3D11DeviceContext* self, UmeshuID3D11CommandList* pCommandList, BOOL restoreContextState); \
+    void    (UMESHU_STDCALL *HSSetShaderResources)(UmeshuID3D11DeviceContext* self, UINT startSlot, UINT numViews, void* const* ppSRVs); \
+    void    (UMESHU_STDCALL *HSSetShader)(UmeshuID3D11DeviceContext* self, void* pHullShader, void* const* ppClassInstances, UINT numClassInstances); \
+    void    (UMESHU_STDCALL *HSSetSamplers)(UmeshuID3D11DeviceContext* self, UINT startSlot, UINT numSamplers, void* const* ppSamplers); \
+    void    (UMESHU_STDCALL *HSSetConstantBuffers)(UmeshuID3D11DeviceContext* self, UINT startSlot, UINT numBuffers, UmeshuID3D11Buffer* const* ppConstantBuffers); \
+    void    (UMESHU_STDCALL *DSSetShaderResources)(UmeshuID3D11DeviceContext* self, UINT startSlot, UINT numViews, void* const* ppSRVs); \
+    void    (UMESHU_STDCALL *DSSetShader)(UmeshuID3D11DeviceContext* self, void* pDomainShader, void* const* ppClassInstances, UINT numClassInstances); \
+    void    (UMESHU_STDCALL *DSSetSamplers)(UmeshuID3D11DeviceContext* self, UINT startSlot, UINT numSamplers, void* const* ppSamplers); \
+    void    (UMESHU_STDCALL *DSSetConstantBuffers)(UmeshuID3D11DeviceContext* self, UINT startSlot, UINT numBuffers, UmeshuID3D11Buffer* const* ppConstantBuffers); \
+    void    (UMESHU_STDCALL *CSSetShaderResources)(UmeshuID3D11DeviceContext* self, UINT startSlot, UINT numViews, void* const* ppSRVs); \
+    void    (UMESHU_STDCALL *CSSetUnorderedAccessViews)(UmeshuID3D11DeviceContext* self, UINT startSlot, UINT numUAVs, void* const* ppUAVs, const UINT* pUAVInitialCounts); \
+    void    (UMESHU_STDCALL *CSSetShader)(UmeshuID3D11DeviceContext* self, void* pComputeShader, void* const* ppClassInstances, UINT numClassInstances); \
+    void    (UMESHU_STDCALL *CSSetSamplers)(UmeshuID3D11DeviceContext* self, UINT startSlot, UINT numSamplers, void* const* ppSamplers); \
+    void    (UMESHU_STDCALL *CSSetConstantBuffers)(UmeshuID3D11DeviceContext* self, UINT startSlot, UINT numBuffers, UmeshuID3D11Buffer* const* ppConstantBuffers); \
+    /* 64..101: Getters (placeholders preserving exact COM slot indices) */ \
+    void*   _reserved_getters[38]; \
+    /* 102..106 */ \
+    void    (UMESHU_STDCALL *ClearState)(UmeshuID3D11DeviceContext* self); \
+    void    (UMESHU_STDCALL *Flush)(UmeshuID3D11DeviceContext* self); \
+    UINT    (UMESHU_STDCALL *GetType)(UmeshuID3D11DeviceContext* self); \
+    UINT    (UMESHU_STDCALL *GetContextFlags)(UmeshuID3D11DeviceContext* self); \
+    HRESULT (UMESHU_STDCALL *FinishCommandList)(UmeshuID3D11DeviceContext* self, BOOL restoreDeferredContextState, UmeshuID3D11CommandList** ppCommandList);
 
 typedef struct UmeshuID3D11DeviceContextVtbl {
-    UMESHU_ID3D11DEVICECHILD_METHODS(UmeshuID3D11DeviceContext)
-    /* 0..19 */
-    void    (UMESHU_STDCALL *VSSetConstantBuffers)(UmeshuID3D11DeviceContext* self, UINT startSlot, UINT numBuffers, UmeshuID3D11Buffer* const* ppConstantBuffers);
-    void    (UMESHU_STDCALL *PSSetShaderResources)(UmeshuID3D11DeviceContext* self, UINT startSlot, UINT numViews, UmeshuID3D11ShaderResourceView* const* ppShaderResourceViews);
-    void    (UMESHU_STDCALL *PSSetShader)(UmeshuID3D11DeviceContext* self, UmeshuID3D11PixelShader* pPixelShader, void* const* ppClassInstances, UINT numClassInstances);
-    void    (UMESHU_STDCALL *PSSetSamplers)(UmeshuID3D11DeviceContext* self, UINT startSlot, UINT numSamplers, UmeshuID3D11SamplerState* const* ppSamplers);
-    void    (UMESHU_STDCALL *VSSetShader)(UmeshuID3D11DeviceContext* self, UmeshuID3D11VertexShader* pVertexShader, void* const* ppClassInstances, UINT numClassInstances);
-    void    (UMESHU_STDCALL *DrawIndexed)(UmeshuID3D11DeviceContext* self, UINT indexCount, UINT startIndexLocation, INT baseVertexLocation);
-    void    (UMESHU_STDCALL *Draw)(UmeshuID3D11DeviceContext* self, UINT vertexCount, UINT startVertexLocation);
-    HRESULT (UMESHU_STDCALL *Map)(UmeshuID3D11DeviceContext* self, UmeshuID3D11Resource* pResource, UINT subresource, UINT mapType, UINT mapFlags, UMESHU_D3D11_MAPPED_SUBRESOURCE* pMappedResource);
-    void    (UMESHU_STDCALL *Unmap)(UmeshuID3D11DeviceContext* self, UmeshuID3D11Resource* pResource, UINT subresource);
-    void    (UMESHU_STDCALL *PSSetConstantBuffers)(UmeshuID3D11DeviceContext* self, UINT startSlot, UINT numBuffers, UmeshuID3D11Buffer* const* ppConstantBuffers);
-    void    (UMESHU_STDCALL *IASetInputLayout)(UmeshuID3D11DeviceContext* self, UmeshuID3D11InputLayout* pInputLayout);
-    void    (UMESHU_STDCALL *IASetVertexBuffers)(UmeshuID3D11DeviceContext* self, UINT startSlot, UINT numBuffers, UmeshuID3D11Buffer* const* ppVertexBuffers, const UINT* pStrides, const UINT* pOffsets);
-    void    (UMESHU_STDCALL *IASetIndexBuffer)(UmeshuID3D11DeviceContext* self, UmeshuID3D11Buffer* pIndexBuffer, UINT format, UINT offset);
-    void    (UMESHU_STDCALL *DrawIndexedInstanced)(UmeshuID3D11DeviceContext* self, UINT indexCountPerInstance, UINT instanceCount, UINT startIndexLocation, INT baseVertexLocation, UINT startInstanceLocation);
-    void    (UMESHU_STDCALL *DrawInstanced)(UmeshuID3D11DeviceContext* self, UINT vertexCountPerInstance, UINT instanceCount, UINT startVertexLocation, UINT startInstanceLocation);
-    void    (UMESHU_STDCALL *GSSetConstantBuffers)(UmeshuID3D11DeviceContext* self, UINT startSlot, UINT numBuffers, UmeshuID3D11Buffer* const* ppConstantBuffers);
-    void    (UMESHU_STDCALL *GSSetShader)(UmeshuID3D11DeviceContext* self, void* pShader, void* const* ppClassInstances, UINT numClassInstances);
-    void    (UMESHU_STDCALL *IASetPrimitiveTopology)(UmeshuID3D11DeviceContext* self, UINT topology);
-    void    (UMESHU_STDCALL *VSSetShaderResources)(UmeshuID3D11DeviceContext* self, UINT startSlot, UINT numViews, void* const* ppShaderResourceViews);
-    void    (UMESHU_STDCALL *VSSetSamplers)(UmeshuID3D11DeviceContext* self, UINT startSlot, UINT numSamplers, void* const* ppSamplers);
-    /* 20..39 */
-    void    (UMESHU_STDCALL *Begin)(UmeshuID3D11DeviceContext* self, UmeshuID3D11Query* pAsync);
-    void    (UMESHU_STDCALL *End)(UmeshuID3D11DeviceContext* self, UmeshuID3D11Query* pAsync);
-    HRESULT (UMESHU_STDCALL *GetData)(UmeshuID3D11DeviceContext* self, UmeshuID3D11Query* pAsync, void* pData, UINT dataSize, UINT getDataFlags);
-    void    (UMESHU_STDCALL *SetPredication)(UmeshuID3D11DeviceContext* self, void* pPredicate, BOOL predicateValue);
-    void    (UMESHU_STDCALL *GSSetShaderResources)(UmeshuID3D11DeviceContext* self, UINT startSlot, UINT numViews, void* const* ppShaderResourceViews);
-    void    (UMESHU_STDCALL *GSSetSamplers)(UmeshuID3D11DeviceContext* self, UINT startSlot, UINT numSamplers, void* const* ppSamplers);
-    void    (UMESHU_STDCALL *OMSetRenderTargets)(UmeshuID3D11DeviceContext* self, UINT numViews, UmeshuID3D11RenderTargetView* const* ppRenderTargetViews, UmeshuID3D11DepthStencilView* pDepthStencilView);
-    void    (UMESHU_STDCALL *OMSetRenderTargetsAndUnorderedAccessViews)(UmeshuID3D11DeviceContext* self, UINT numRTVs, UmeshuID3D11RenderTargetView* const* ppRenderTargetViews, UmeshuID3D11DepthStencilView* pDepthStencilView, UINT uavStartSlot, UINT numUAVs, void* const* ppUnorderedAccessViews, const UINT* pUAVInitialCounts);
-    void    (UMESHU_STDCALL *OMSetBlendState)(UmeshuID3D11DeviceContext* self, UmeshuID3D11BlendState* pBlendState, const FLOAT blendFactor[4], UINT sampleMask);
-    void    (UMESHU_STDCALL *OMSetDepthStencilState)(UmeshuID3D11DeviceContext* self, UmeshuID3D11DepthStencilState* pDepthStencilState, UINT stencilRef);
-    void    (UMESHU_STDCALL *SOSetTargets)(UmeshuID3D11DeviceContext* self, UINT numBuffers, UmeshuID3D11Buffer* const* ppSOTargets, const UINT* pOffsets);
-    void    (UMESHU_STDCALL *DrawAuto)(UmeshuID3D11DeviceContext* self);
-    void    (UMESHU_STDCALL *DrawIndexedInstancedIndirect)(UmeshuID3D11DeviceContext* self, UmeshuID3D11Buffer* pBufferForArgs, UINT alignedByteOffsetForArgs);
-    void    (UMESHU_STDCALL *DrawInstancedIndirect)(UmeshuID3D11DeviceContext* self, UmeshuID3D11Buffer* pBufferForArgs, UINT alignedByteOffsetForArgs);
-    void    (UMESHU_STDCALL *Dispatch)(UmeshuID3D11DeviceContext* self, UINT threadGroupCountX, UINT threadGroupCountY, UINT threadGroupCountZ);
-    void    (UMESHU_STDCALL *DispatchIndirect)(UmeshuID3D11DeviceContext* self, UmeshuID3D11Buffer* pBufferForArgs, UINT alignedByteOffsetForArgs);
-    void    (UMESHU_STDCALL *RSSetState)(UmeshuID3D11DeviceContext* self, UmeshuID3D11RasterizerState* pRasterizerState);
-    void    (UMESHU_STDCALL *RSSetViewports)(UmeshuID3D11DeviceContext* self, UINT numViewports, const UMESHU_D3D11_VIEWPORT* pViewports);
-    void    (UMESHU_STDCALL *RSSetScissorRects)(UmeshuID3D11DeviceContext* self, UINT numRects, const RECT* pRects);
-    void    (UMESHU_STDCALL *CopySubresourceRegion)(UmeshuID3D11DeviceContext* self, UmeshuID3D11Resource* pDstResource, UINT dstSubresource, UINT dstX, UINT dstY, UINT dstZ, UmeshuID3D11Resource* pSrcResource, UINT srcSubresource, const UMESHU_D3D11_BOX* pSrcBox);
-    /* 40..63 */
-    void    (UMESHU_STDCALL *CopyResource)(UmeshuID3D11DeviceContext* self, UmeshuID3D11Resource* pDstResource, UmeshuID3D11Resource* pSrcResource);
-    void    (UMESHU_STDCALL *UpdateSubresource)(UmeshuID3D11DeviceContext* self, UmeshuID3D11Resource* pDstResource, UINT dstSubresource, const UMESHU_D3D11_BOX* pDstBox, const void* pSrcData, UINT srcRowPitch, UINT srcDepthPitch);
-    void    (UMESHU_STDCALL *CopyStructureCount)(UmeshuID3D11DeviceContext* self, UmeshuID3D11Buffer* pDstBuffer, UINT dstAlignedByteOffset, void* pSrcView);
-    void    (UMESHU_STDCALL *ClearRenderTargetView)(UmeshuID3D11DeviceContext* self, UmeshuID3D11RenderTargetView* pRenderTargetView, const FLOAT colorRGBA[4]);
-    void    (UMESHU_STDCALL *ClearUnorderedAccessViewUint)(UmeshuID3D11DeviceContext* self, void* pUnorderedAccessView, const UINT values[4]);
-    void    (UMESHU_STDCALL *ClearUnorderedAccessViewFloat)(UmeshuID3D11DeviceContext* self, void* pUnorderedAccessView, const FLOAT values[4]);
-    void    (UMESHU_STDCALL *ClearDepthStencilView)(UmeshuID3D11DeviceContext* self, UmeshuID3D11DepthStencilView* pDepthStencilView, UINT clearFlags, FLOAT depth, UINT8 stencil);
-    void    (UMESHU_STDCALL *GenerateMips)(UmeshuID3D11DeviceContext* self, UmeshuID3D11ShaderResourceView* pShaderResourceView);
-    void    (UMESHU_STDCALL *SetResourceMinLOD)(UmeshuID3D11DeviceContext* self, UmeshuID3D11Resource* pResource, FLOAT minLOD);
-    FLOAT   (UMESHU_STDCALL *GetResourceMinLOD)(UmeshuID3D11DeviceContext* self, UmeshuID3D11Resource* pResource);
-    void    (UMESHU_STDCALL *ResolveSubresource)(UmeshuID3D11DeviceContext* self, UmeshuID3D11Resource* pDstResource, UINT dstSubresource, UmeshuID3D11Resource* pSrcResource, UINT srcSubresource, UINT format);
-    void    (UMESHU_STDCALL *ExecuteCommandList)(UmeshuID3D11DeviceContext* self, UmeshuID3D11CommandList* pCommandList, BOOL restoreContextState);
-    void    (UMESHU_STDCALL *HSSetShaderResources)(UmeshuID3D11DeviceContext* self, UINT startSlot, UINT numViews, void* const* ppSRVs);
-    void    (UMESHU_STDCALL *HSSetShader)(UmeshuID3D11DeviceContext* self, void* pHullShader, void* const* ppClassInstances, UINT numClassInstances);
-    void    (UMESHU_STDCALL *HSSetSamplers)(UmeshuID3D11DeviceContext* self, UINT startSlot, UINT numSamplers, void* const* ppSamplers);
-    void    (UMESHU_STDCALL *HSSetConstantBuffers)(UmeshuID3D11DeviceContext* self, UINT startSlot, UINT numBuffers, UmeshuID3D11Buffer* const* ppConstantBuffers);
-    void    (UMESHU_STDCALL *DSSetShaderResources)(UmeshuID3D11DeviceContext* self, UINT startSlot, UINT numViews, void* const* ppSRVs);
-    void    (UMESHU_STDCALL *DSSetShader)(UmeshuID3D11DeviceContext* self, void* pDomainShader, void* const* ppClassInstances, UINT numClassInstances);
-    void    (UMESHU_STDCALL *DSSetSamplers)(UmeshuID3D11DeviceContext* self, UINT startSlot, UINT numSamplers, void* const* ppSamplers);
-    void    (UMESHU_STDCALL *DSSetConstantBuffers)(UmeshuID3D11DeviceContext* self, UINT startSlot, UINT numBuffers, UmeshuID3D11Buffer* const* ppConstantBuffers);
-    void    (UMESHU_STDCALL *CSSetShaderResources)(UmeshuID3D11DeviceContext* self, UINT startSlot, UINT numViews, void* const* ppSRVs);
-    void    (UMESHU_STDCALL *CSSetUnorderedAccessViews)(UmeshuID3D11DeviceContext* self, UINT startSlot, UINT numUAVs, void* const* ppUAVs, const UINT* pUAVInitialCounts);
-    void    (UMESHU_STDCALL *CSSetShader)(UmeshuID3D11DeviceContext* self, void* pComputeShader, void* const* ppClassInstances, UINT numClassInstances);
-    void    (UMESHU_STDCALL *CSSetSamplers)(UmeshuID3D11DeviceContext* self, UINT startSlot, UINT numSamplers, void* const* ppSamplers);
-    void    (UMESHU_STDCALL *CSSetConstantBuffers)(UmeshuID3D11DeviceContext* self, UINT startSlot, UINT numBuffers, UmeshuID3D11Buffer* const* ppConstantBuffers);
-    /* 64..101: Getters (placeholders preserving exact COM slot indices) */
-    void*   _reserved_getters[38];
-    /* 102..106 */
-    void    (UMESHU_STDCALL *ClearState)(UmeshuID3D11DeviceContext* self);
-    void    (UMESHU_STDCALL *Flush)(UmeshuID3D11DeviceContext* self);
-    UINT    (UMESHU_STDCALL *GetType)(UmeshuID3D11DeviceContext* self);
-    UINT    (UMESHU_STDCALL *GetContextFlags)(UmeshuID3D11DeviceContext* self);
-    HRESULT (UMESHU_STDCALL *FinishCommandList)(UmeshuID3D11DeviceContext* self, BOOL restoreDeferredContextState, UmeshuID3D11CommandList** ppCommandList);
+    UMESHU_ID3D11DEVICECONTEXT_METHODS
 } UmeshuID3D11DeviceContextVtbl;
-struct UmeshuID3D11DeviceContext { const UmeshuID3D11DeviceContextVtbl* lpVtbl; };
+
+typedef struct UmeshuID3D11DeviceContext1Vtbl {
+    UMESHU_ID3D11DEVICECONTEXT_METHODS
+    /* ID3D11DeviceContext1 */
+    void (UMESHU_STDCALL *CopySubresourceRegion1)(UmeshuID3D11DeviceContext1*, UmeshuID3D11Resource*, UINT,
+        UINT, UINT, UINT, UmeshuID3D11Resource*, UINT, const UMESHU_D3D11_BOX*, UINT);
+    void (UMESHU_STDCALL *UpdateSubresource1)(UmeshuID3D11DeviceContext1*, UmeshuID3D11Resource*, UINT,
+        const UMESHU_D3D11_BOX*, const void*, UINT, UINT, UINT);
+    void (UMESHU_STDCALL *DiscardResource)(UmeshuID3D11DeviceContext1*, UmeshuID3D11Resource*);
+    void (UMESHU_STDCALL *DiscardView)(UmeshuID3D11DeviceContext1*, void*);
+    void (UMESHU_STDCALL *VSSetConstantBuffers1)(UmeshuID3D11DeviceContext1*, UINT, UINT, UmeshuID3D11Buffer* const*, const UINT*, const UINT*);
+    void (UMESHU_STDCALL *HSSetConstantBuffers1)(UmeshuID3D11DeviceContext1*, UINT, UINT, UmeshuID3D11Buffer* const*, const UINT*, const UINT*);
+    void (UMESHU_STDCALL *DSSetConstantBuffers1)(UmeshuID3D11DeviceContext1*, UINT, UINT, UmeshuID3D11Buffer* const*, const UINT*, const UINT*);
+    void (UMESHU_STDCALL *GSSetConstantBuffers1)(UmeshuID3D11DeviceContext1*, UINT, UINT, UmeshuID3D11Buffer* const*, const UINT*, const UINT*);
+    void (UMESHU_STDCALL *PSSetConstantBuffers1)(UmeshuID3D11DeviceContext1*, UINT, UINT, UmeshuID3D11Buffer* const*, const UINT*, const UINT*);
+    void (UMESHU_STDCALL *CSSetConstantBuffers1)(UmeshuID3D11DeviceContext1*, UINT, UINT, UmeshuID3D11Buffer* const*, const UINT*, const UINT*);
+    void (UMESHU_STDCALL *VSGetConstantBuffers1)(UmeshuID3D11DeviceContext1*, UINT, UINT, UmeshuID3D11Buffer**, UINT*, UINT*);
+    void (UMESHU_STDCALL *HSGetConstantBuffers1)(UmeshuID3D11DeviceContext1*, UINT, UINT, UmeshuID3D11Buffer**, UINT*, UINT*);
+    void (UMESHU_STDCALL *DSGetConstantBuffers1)(UmeshuID3D11DeviceContext1*, UINT, UINT, UmeshuID3D11Buffer**, UINT*, UINT*);
+    void (UMESHU_STDCALL *GSGetConstantBuffers1)(UmeshuID3D11DeviceContext1*, UINT, UINT, UmeshuID3D11Buffer**, UINT*, UINT*);
+    void (UMESHU_STDCALL *PSGetConstantBuffers1)(UmeshuID3D11DeviceContext1*, UINT, UINT, UmeshuID3D11Buffer**, UINT*, UINT*);
+    void (UMESHU_STDCALL *CSGetConstantBuffers1)(UmeshuID3D11DeviceContext1*, UINT, UINT, UmeshuID3D11Buffer**, UINT*, UINT*);
+    void (UMESHU_STDCALL *SwapDeviceContextState)(UmeshuID3D11DeviceContext1*, UmeshuID3DDeviceContextState*, UmeshuID3DDeviceContextState**);
+    void (UMESHU_STDCALL *ClearView)(UmeshuID3D11DeviceContext1*, void*, const FLOAT*, const RECT*, UINT);
+    void (UMESHU_STDCALL *DiscardView1)(UmeshuID3D11DeviceContext1*, void*, const RECT*, UINT);
+} UmeshuID3D11DeviceContext1Vtbl;
+#undef UMESHU_ID3D11DEVICECONTEXT_METHODS
+struct UmeshuID3D11DeviceContext { const UmeshuID3D11DeviceContext1Vtbl* lpVtbl; };
 
 /* Public DLL entry points (matched in dxgi.def and d3d11.def) */
 HRESULT UMESHU_STDCALL CreateDXGIFactory(UmeshuRefIID riid, void** ppFactory);

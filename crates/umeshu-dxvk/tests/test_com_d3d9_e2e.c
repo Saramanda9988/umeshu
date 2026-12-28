@@ -22,6 +22,8 @@
  */
 
 #include "proxy_common.h"
+#include "umeshu_dxvk_d3d9_abi.h"
+#include <time.h>
 #include "umeshu_dxvk_d3d9_defs.h"
 
 #include <assert.h>
@@ -42,6 +44,147 @@ static uint32_t fnv1a_32(const uint8_t* data, size_t len) {
         h *= 16777619u;
     }
     return h;
+}
+
+static void test_planar_lock(UmeshuIDirect3DDevice9* dev, UINT format, UINT height) {
+    UmeshuIDirect3DSurface9* surface = NULL;
+    assert(dev->lpVtbl->CreateOffscreenPlainSurface(dev, 64, height, format, UMESHU_D3DPOOL_DEFAULT,
+                                                   &surface, NULL) == S_OK);
+    const UINT chroma = (height + 1) / 2;
+    const UINT luma_bytes = height * 64;
+    const UINT size = (height + chroma) * 64;
+    umeshu_d3d9_lock_rect_params_t p = {0};
+    p.object = umeshu_proxy_get_handle(surface, UMESHU_DXVK_KIND_D3D9_SURFACE);
+    p.force_bounce = 1;
+    assert(umeshu_proxy_call(UMESHU_DXVK_OP_D3D9_SURF_LOCK_RECT, &p, sizeof(p)) == E_OUTOFMEMORY);
+    assert(p.pitch == 64 && p.required_bytes == size && p.used_bounce && !p.direct_ptr);
+
+    UMESHU_D3DLOCKED_RECT lock;
+    assert(surface->lpVtbl->LockRect(surface, &lock, NULL, UMESHU_D3DLOCK_DISCARD) == S_OK);
+    assert(lock.Pitch == 64 && size > 4096);
+    BYTE* expected = malloc(size);
+    assert(expected);
+    for (UINT i = 0; i < size; ++i) expected[i] = (BYTE)(i * 37u + i / 97u);
+    memcpy(lock.pBits, expected, size);
+    assert(surface->lpVtbl->UnlockRect(surface) == S_OK);
+
+    /* Clear the guest cache to ensure a stale bounce allocation cannot pass. */
+    umeshu_bounce_release_for_resource(p.object);
+    RECT full = {0, 0, 64, (LONG)height};
+    assert(surface->lpVtbl->LockRect(surface, &lock, &full, UMESHU_D3DLOCK_READONLY) == S_OK);
+    assert(!memcmp(lock.pBits, expected, size));
+    memset(lock.pBits, 0, size);
+    assert(surface->lpVtbl->UnlockRect(surface) == S_OK);
+
+    RECT rect = {4, 6, 12, 10};
+    assert(surface->lpVtbl->LockRect(surface, &lock, &rect, 0) == S_OK);
+    BYTE* bits = lock.pBits;
+    for (UINT y = 0; y < 4; ++y) {
+        BYTE* row = expected + (6 + y) * 64 + 4;
+        assert(!memcmp(bits + y * 64, row, 8));
+        memset(row, 0x22, 8);
+    }
+    memset(bits, 0x22, 4 * 64);
+    for (UINT plane = 0; plane < (format == UMESHU_D3DFMT_NV12 ? 1u : 2u); ++plane) {
+        UINT stride = format == UMESHU_D3DFMT_NV12 ? 64 : 32;
+        for (UINT y = 0; y < 2; ++y) {
+            BYTE* row = expected + luma_bytes + (plane * chroma + 3 + y) * stride + stride / 16;
+            BYTE* part = bits + 4 * 64 + (plane * 2 + y) * stride;
+            assert(!memcmp(row, part, stride / 8));
+            memset(row, 0xab + plane, stride / 8);
+            memset(part, 0xab + plane, stride);
+        }
+    }
+    assert(surface->lpVtbl->UnlockRect(surface) == S_OK);
+    umeshu_bounce_release_for_resource(p.object);
+    assert(surface->lpVtbl->LockRect(surface, &lock, NULL, UMESHU_D3DLOCK_READONLY) == S_OK);
+    assert(!memcmp(lock.pBits, expected, size));
+    assert(surface->lpVtbl->UnlockRect(surface) == S_OK);
+    rect.left = 3;
+    assert(surface->lpVtbl->LockRect(surface, &lock, &rect, 0) == UMESHU_D3DERR_INVALIDCALL);
+    assert(!lock.pBits);
+    free(expected);
+    assert(surface->lpVtbl->Release(surface) == 0);
+}
+
+static void test_evr(UmeshuIDirect3DDevice9* dev, UMESHU_D3DPRESENT_PARAMETERS pp) {
+    UmeshuIDirect3DSwapChain9* sc = NULL;
+    pp.hDeviceWindow = (HWND)(uintptr_t)0x9876;
+    assert(dev->lpVtbl->CreateAdditionalSwapChain(dev, &pp, &sc) == S_OK);
+    UmeshuIDirect3DSurface9* back = NULL;
+    assert(sc->lpVtbl->GetBackBuffer(sc, 0, UMESHU_D3DBACKBUFFER_TYPE_MONO, &back) == S_OK);
+    test_planar_lock(dev, UMESHU_D3DFMT_NV12, 64);
+    test_planar_lock(dev, UMESHU_D3DFMT_YV12, 64);
+    test_planar_lock(dev, UMESHU_D3DFMT_I420, 65);
+    test_planar_lock(dev, UMESHU_D3DFMT_IYUV, 65);
+    const UINT imc[] = {UMESHU_D3DFMT_IMC1, UMESHU_D3DFMT_IMC2, UMESHU_D3DFMT_IMC3, UMESHU_D3DFMT_IMC4};
+    for (unsigned i = 0; i < 4; ++i) {
+        UmeshuIDirect3DSurface9* surf = NULL;
+        assert(dev->lpVtbl->CreateOffscreenPlainSurface(dev, 62, 66, imc[i], UMESHU_D3DPOOL_DEFAULT,
+                                                       &surf, NULL) == S_OK);
+        umeshu_d3d9_lock_rect_params_t p = {0};
+        p.object = umeshu_proxy_get_handle(surf, UMESHU_DXVK_KIND_D3D9_SURFACE);
+        p.force_bounce = 1;
+        assert(umeshu_proxy_call(UMESHU_DXVK_OP_D3D9_SURF_LOCK_RECT, &p, sizeof(p)) == E_OUTOFMEMORY);
+        assert(p.pitch == 64 && p.required_bytes == 64 * (i % 2 ? 66 + 33 : 80 + 48 + 33));
+        surf->lpVtbl->Release(surf);
+    }
+    UmeshuIDirect3DTexture9* video = NULL;
+    assert(dev->lpVtbl->CreateTexture(dev, 64, 64, 1, 0, UMESHU_D3DFMT_NV12,
+                                      UMESHU_D3DPOOL_DEFAULT, &video, NULL) == S_OK);
+    UMESHU_D3DLOCKED_RECT lr;
+    assert(video->lpVtbl->LockRect(video, 0, &lr, NULL, 0) == S_OK && lr.Pitch == 64);
+    memset(lr.pBits, 0x14, 4096);
+    memset((BYTE*)lr.pBits + 4096, 0x87, 2048);
+    assert(video->lpVtbl->UnlockRect(video, 0) == S_OK);
+    UmeshuIDirect3DSurface9* level = NULL;
+    assert(video->lpVtbl->GetSurfaceLevel(video, 0, &level) == S_OK);
+    assert(level->lpVtbl->LockRect(level, &lr, NULL, UMESHU_D3DLOCK_READONLY) == S_OK);
+    assert(((BYTE*)lr.pBits)[4095] == 0x14 && ((BYTE*)lr.pBits)[6143] == 0x87);
+    assert(level->lpVtbl->UnlockRect(level) == S_OK);
+    assert(dev->lpVtbl->StretchRect(dev, level, NULL, back, NULL, UMESHU_D3DTEXF_NONE) == S_OK);
+    assert(sc->lpVtbl->Present(sc, NULL, NULL, NULL, NULL, 0) == S_OK);
+    level->lpVtbl->Release(level);
+    video->lpVtbl->Release(video);
+    back->lpVtbl->Release(back);
+    sc->lpVtbl->Release(sc);
+}
+
+static void test_mips(UmeshuIDirect3DDevice9* dev) {
+    UmeshuIDirect3DTexture9* tex = NULL;
+    assert(dev->lpVtbl->CreateTexture(dev, 4, 4, 0, UMESHU_D3DUSAGE_AUTOGENMIPMAP,
+        UMESHU_D3DFMT_A8R8G8B8, UMESHU_D3DPOOL_DEFAULT, &tex, NULL) == S_OK);
+    assert(tex->lpVtbl->SetAutoGenFilterType(tex, UMESHU_D3DTEXF_POINT) == S_OK);
+    assert(tex->lpVtbl->SetAutoGenFilterType(tex, UMESHU_D3DTEXF_NONE) == UMESHU_D3DERR_INVALIDCALL);
+    assert(tex->lpVtbl->GetAutoGenFilterType(tex) == UMESHU_D3DTEXF_POINT);
+    UMESHU_D3DLOCKED_RECT lr;
+    assert(tex->lpVtbl->LockRect(tex, 0, &lr, NULL, 0) == S_OK);
+    memset(lr.pBits, 0xdf, 4 * lr.Pitch);
+    assert(tex->lpVtbl->UnlockRect(tex, 0) == S_OK);
+    tex->lpVtbl->GenerateMipSubLevels(tex);
+    assert(tex->lpVtbl->LockRect(tex, 2, &lr, NULL, UMESHU_D3DLOCK_READONLY) == S_OK);
+    assert(((BYTE*)lr.pBits)[0] == 0xdf);
+    assert(tex->lpVtbl->UnlockRect(tex, 2) == S_OK);
+    tex->lpVtbl->Release(tex);
+}
+
+static void test_fullscreen_ex(UMESHU_D3DPRESENT_PARAMETERS pp) {
+    UmeshuIDirect3D9Ex* d = NULL;
+    UmeshuIDirect3DDevice9Ex* dev = NULL;
+    assert(Direct3DCreate9Ex(UMESHU_D3D_SDK_VERSION, &d) == S_OK);
+    pp.Windowed = FALSE;
+    pp.FullScreen_RefreshRateInHz = 60;
+    UMESHU_D3DDISPLAYMODEEX dm = {sizeof(dm), pp.BackBufferWidth, pp.BackBufferHeight, 60, pp.BackBufferFormat, 1};
+    assert(d->lpVtbl->CreateDeviceEx(d, 0, UMESHU_D3DDEVTYPE_HAL, pp.hDeviceWindow, 0, &pp, &dm, &dev) == S_OK);
+    assert(dev->lpVtbl->ResetEx(dev, &pp, &dm) == S_OK);
+    assert(dev->lpVtbl->WaitForVBlank(dev, 1) == UMESHU_D3DERR_INVALIDCALL);
+    struct timespec start, end;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    for (unsigned i = 0; i < 2; i++) assert(dev->lpVtbl->WaitForVBlank(dev, 0) == S_OK);
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    assert((end.tv_sec - start.tv_sec) * 1000000000LL + end.tv_nsec - start.tv_nsec >= 10000000);
+    dev->lpVtbl->Release(dev);
+    d->lpVtbl->Release(d);
 }
 
 int main(void) {
@@ -94,6 +237,10 @@ int main(void) {
     UmeshuIUnknown* unk = NULL;
     assert(dev->lpVtbl->QueryInterface(dev, &UMESHU_IID_IUnknown, (void**)&unk) == S_OK);
     assert(unk->lpVtbl->Release(unk) == 1u);
+
+    test_evr(dev, pp);
+    test_mips(dev);
+    test_fullscreen_ex(pp);
 
     /* 3. CreateVertexBuffer + Lock/Unlock via forced bounce buffer */
     UmeshuIDirect3DVertexBuffer9* vb = NULL;
@@ -203,6 +350,39 @@ int main(void) {
 
     /* 9. Present + release backbuffer + Reset + second Present */
     assert(dev->lpVtbl->Present(dev, NULL, NULL, NULL, NULL) == UMESHU_D3D_OK);
+
+    UmeshuIDirect3DSwapChain9 *a = NULL, *b = NULL;
+    assert(dev->lpVtbl->GetSwapChain(dev, 0, &a) == S_OK);
+    assert(dev->lpVtbl->GetSwapChain(dev, 0, &b) == S_OK && a == b);
+    assert(a->lpVtbl->QueryInterface(a, &UMESHU_IID_IUnknown, (void**)&unk) == S_OK);
+    assert((void*)unk == (void*)b);
+    unk->lpVtbl->Release(unk);
+    assert(a->lpVtbl->Release(a) == 1);
+    UMESHU_D3DRASTER_STATUS rs;
+    assert(dev->lpVtbl->GetRasterStatus(dev, 99, &rs) == UMESHU_D3DERR_INVALIDCALL);
+    for (unsigned i = 0; i < 50; ++i) {
+        assert(b->lpVtbl->GetRasterStatus(b, &rs) == S_OK);
+        if (!rs.InVBlank) break;
+        struct timespec delay = {0, 1000000};
+        nanosleep(&delay, NULL);
+    }
+    assert(!rs.InVBlank && rs.ScanLine < 720);
+    assert(dev->lpVtbl->GetRasterStatus(dev, 0, &rs) == S_OK);
+    assert(rs.InVBlank ? rs.ScanLine == 0 : rs.ScanLine < 720);
+    assert(dev->lpVtbl->GetFrontBufferData(dev, 99, sys_surf) == UMESHU_D3DERR_INVALIDCALL);
+    for (int i = 0; i < 2; ++i) {
+        assert(sys_surf->lpVtbl->LockRect(sys_surf, &lr, NULL, 0) == S_OK);
+        memset(lr.pBits, 0, lr.Pitch * height);
+        sys_surf->lpVtbl->UnlockRect(sys_surf);
+        assert((i ? b->lpVtbl->GetFrontBufferData(b, sys_surf) :
+                    dev->lpVtbl->GetFrontBufferData(dev, 0, sys_surf)) == S_OK);
+        assert(sys_surf->lpVtbl->LockRect(sys_surf, &lr, NULL, UMESHU_D3DLOCK_READONLY) == S_OK);
+        assert(fnv1a_32(lr.pBits, lr.Pitch * height) == checksum);
+        sys_surf->lpVtbl->UnlockRect(sys_surf);
+    }
+    assert(b->lpVtbl->Release(b) == 0);
+    assert(dev->lpVtbl->GetSwapChain(dev, 0, &a) == S_OK);
+    assert(a->lpVtbl->Release(a) == 0);
 
     assert(backbuffer->lpVtbl->Release(backbuffer) == 0u);
     backbuffer = NULL;
@@ -356,7 +536,7 @@ int main(void) {
     assert(stats.live_handles == 0);
     assert(stats.created_total == stats.destroyed_total);
     assert(stats.map_bounce_count >= 2);
-    assert(stats.present_count == 2);
+    assert(stats.present_count == 3);
     assert(stats.draw_count == 1);
 
     printf("test_com_d3d9_e2e: OK (checksum=0x%08x, center_rgba=%u,%u,%u,%u, created=%llu, destroyed=%llu, bounce_maps=%llu)\n",

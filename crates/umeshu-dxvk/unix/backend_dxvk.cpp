@@ -244,6 +244,14 @@ void releaseComObject(void* ptr) {
     unk->lpVtbl->Release(unk);
 }
 
+template<typename T>
+auto queryCom(void* ptr, UmeshuRefIID iid) {
+    auto* unknown = static_cast<UmeshuIUnknown*>(ptr);
+    void* result = nullptr;
+    if (FAILED(unknown->lpVtbl->QueryInterface(unknown, iid, &result))) result = nullptr;
+    return std::unique_ptr<T, decltype(&releaseComObject)>(static_cast<T*>(result), releaseComObject);
+}
+
 void copyWideToUtf16(const wchar_t* src, uint16_t* dst, size_t count) {
     for (size_t i = 0; i < count; i++) {
         dst[i] = static_cast<uint16_t>(src[i] & 0xFFFFu);
@@ -1471,6 +1479,111 @@ public:
                 return S_OK;
             }
 
+            case UMESHU_DXVK_OP_DXGI_QUERY_D3D11_DEVICE: {
+                auto* p = static_cast<umeshu_dxgi_query_device_params_t*>(raw_params);
+                auto d = handles.lookup(p->device10, UMESHU_DXVK_KIND_D3D10_DEVICE);
+                if (!d) return E_INVALIDARG;
+                auto dev = queryCom<UmeshuID3D11Device>(d->ptr, &UMESHU_IID_ID3D11Device);
+                if (dev) {
+                    p->out_device = handles.insert(UMESHU_DXVK_KIND_D3D11_DEVICE, dev.release(), releaseComObject);
+                } else {
+                    // A D3D10-only driver can still supply the DXGI device tear-off.
+                    if (!queryCom<UmeshuIDXGIDevice1>(d->ptr, &UMESHU_IID_IDXGIDevice)) return E_NOINTERFACE;
+                    if (!handles.addRef(p->device10)) return E_INVALIDARG;
+                    p->out_device = p->device10;
+                }
+                return p->out_device ? S_OK : E_OUTOFMEMORY;
+            }
+
+            case UMESHU_DXVK_OP_DXGI_SURFACE_GET_DESC:
+            case UMESHU_DXVK_OP_DXGI_SURFACE_GET_DEVICE:
+            case UMESHU_DXVK_OP_DXGI_SURFACE_GET_PARENT: {
+                auto* p = static_cast<umeshu_dxgi_surface_info_params_t*>(raw_params);
+                auto t = handles.lookup(p->texture, UMESHU_DXVK_KIND_D3D11_TEXTURE2D);
+                if (!t) return E_INVALIDARG;
+                auto surface = queryCom<UmeshuIDXGISurface>(t->ptr, &UMESHU_IID_IDXGISurface);
+                if (!surface) return E_NOINTERFACE;
+                if (opcode == UMESHU_DXVK_OP_DXGI_SURFACE_GET_DESC) {
+                    UMESHU_DXGI_SURFACE_DESC desc{};
+                    HRESULT hr = surface->lpVtbl->GetDesc(surface.get(), &desc);
+                    if (FAILED(hr)) return hr;
+                    p->width = desc.Width;
+                    p->height = desc.Height;
+                    p->format = desc.Format;
+                    p->sample_count = desc.SampleDesc.Count;
+                    p->sample_quality = desc.SampleDesc.Quality;
+                    return S_OK;
+                }
+                auto d = handles.lookup(p->device, UMESHU_DXVK_KIND_D3D11_DEVICE);
+                if (!d) return E_INVALIDARG;
+                auto device = queryCom<UmeshuIUnknown>(d->ptr, &UMESHU_IID_IUnknown);
+                void* owner = nullptr;
+                auto get_owner = opcode == UMESHU_DXVK_OP_DXGI_SURFACE_GET_DEVICE ?
+                    surface->lpVtbl->GetDevice : surface->lpVtbl->GetParent;
+                HRESULT hr = get_owner(surface.get(), &UMESHU_IID_IUnknown, &owner);
+                if (FAILED(hr)) return hr;
+                const bool matches = owner && owner == device.get();
+                releaseComObject(owner);
+                return matches ? S_OK : E_NOINTERFACE;
+            }
+
+            case UMESHU_DXVK_OP_DXGI_SURFACE_GET_DC:
+            case UMESHU_DXVK_OP_DXGI_SURFACE_RELEASE_DC: {
+                auto* p = static_cast<umeshu_dxgi_surface_dc_params_t*>(raw_params);
+                auto t = handles.lookup(p->texture, UMESHU_DXVK_KIND_D3D11_TEXTURE2D);
+                if (!t) return E_INVALIDARG;
+                auto surface = queryCom<UmeshuIDXGISurface1>(t->ptr, &UMESHU_IID_IDXGISurface1);
+                if (!surface) return E_NOINTERFACE;
+                if (opcode == UMESHU_DXVK_OP_DXGI_SURFACE_RELEASE_DC) {
+                    RECT dirty{p->dirty_rect[0], p->dirty_rect[1], p->dirty_rect[2], p->dirty_rect[3]};
+                    return surface->lpVtbl->ReleaseDC(surface.get(), p->has_dirty_rect ? &dirty : nullptr);
+                }
+                HDC dc = nullptr;
+                HRESULT hr = surface->lpVtbl->GetDC(surface.get(), p->discard, &dc);
+                if (FAILED(hr)) return hr;
+                const uintptr_t value = reinterpret_cast<uintptr_t>(dc);
+                if (!value || value > UINT32_MAX) {
+                    surface->lpVtbl->ReleaseDC(surface.get(), nullptr);
+                    return DXGI_ERROR_UNSUPPORTED;
+                }
+                p->out_dc = static_cast<uint32_t>(value);
+                return hr;
+            }
+
+            case UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_CONTEXT_STATE: {
+                auto* p = static_cast<umeshu_d3d11_create_context_state_params_t*>(raw_params);
+                auto d = handles.lookup(p->device, UMESHU_DXVK_KIND_D3D11_DEVICE);
+                if (!d || !p->count || p->count > 8) return E_INVALIDARG;
+                auto dev = queryCom<UmeshuID3D11Device1>(d->ptr, &UMESHU_IID_ID3D11Device1);
+                if (!dev) return E_NOINTERFACE;
+                GUID iid;
+                std::memcpy(&iid, p->emulated_iid, sizeof(iid));
+                UmeshuID3DDeviceContextState* state = nullptr;
+                HRESULT hr = dev->lpVtbl->CreateDeviceContextState(dev.get(), p->flags, p->levels, p->count,
+                                                                   p->sdk_version, &iid, &p->chosen_level, &state);
+                if (FAILED(hr)) return hr;
+                p->out_state = handles.insert(UMESHU_DXVK_KIND_D3D11_CONTEXT_STATE, state, releaseComObject);
+                return p->out_state ? S_OK : E_OUTOFMEMORY;
+            }
+
+            case UMESHU_DXVK_OP_D3D11_CTX_SWAP_STATE: {
+                auto* p = static_cast<umeshu_d3d11_swap_state_params_t*>(raw_params);
+                auto c = handles.lookup(p->context, UMESHU_DXVK_KIND_D3D11_CONTEXT);
+                auto state = handles.lookup(p->state, UMESHU_DXVK_KIND_D3D11_CONTEXT_STATE);
+                if (!c || (p->state && !state)) return E_INVALIDARG;
+                auto ctx = queryCom<UmeshuID3D11DeviceContext1>(c->ptr, &UMESHU_IID_ID3D11DeviceContext1);
+                if (!ctx) return E_NOINTERFACE;
+                UmeshuID3DDeviceContextState* old = nullptr;
+                ctx->lpVtbl->SwapDeviceContextState(ctx.get(),
+                    state ? static_cast<UmeshuID3DDeviceContextState*>(state->ptr) : nullptr,
+                    p->want_previous ? &old : nullptr);
+                if (old) {
+                    p->previous = handles.insert(UMESHU_DXVK_KIND_D3D11_CONTEXT_STATE, old, releaseComObject);
+                    if (!p->previous) return E_OUTOFMEMORY;
+                }
+                return S_OK;
+            }
+
             case UMESHU_DXVK_OP_D3D11_DEVICE_GET_FEATURE_LEVEL: {
                 auto* p = static_cast<umeshu_d3d11_device_query_u32_params_t*>(raw_params);
                 auto d = handles.lookup(p->device, UMESHU_DXVK_KIND_D3D11_DEVICE);
@@ -1494,8 +1607,9 @@ public:
             case UMESHU_DXVK_OP_D3D11_DEVICE_GET_ADAPTER: {
                 auto* p = static_cast<umeshu_dxgi_get_parent_params_t*>(raw_params);
                 auto d = handles.lookup(p->child, UMESHU_DXVK_KIND_D3D11_DEVICE);
+                if (!d) d = handles.lookup(p->child, UMESHU_DXVK_KIND_D3D10_DEVICE);
                 if (!d) return E_INVALIDARG;
-                auto* dev = static_cast<UmeshuID3D11Device*>(d->ptr);
+                auto* dev = static_cast<UmeshuIUnknown*>(d->ptr);
                 void* dxgi_dev_raw = nullptr;
                 HRESULT hr = dev->lpVtbl->QueryInterface(dev, &UMESHU_IID_IDXGIDevice, &dxgi_dev_raw);
                 if (FAILED(hr) || !dxgi_dev_raw) return hr;
@@ -2335,6 +2449,7 @@ public:
                 return S_OK;
             }
 
+            case UMESHU_DXVK_OP_DXGI_SURFACE_MAP:
             case UMESHU_DXVK_OP_D3D11_CTX_MAP: {
                 auto* p = static_cast<umeshu_d3d11_ctx_map_params_t*>(raw_params);
                 auto c = handles.lookup(p->context, UMESHU_DXVK_KIND_D3D11_CONTEXT);
@@ -2344,8 +2459,25 @@ public:
                 auto* res = static_cast<UmeshuID3D11Resource*>(r->ptr);
 
                 UMESHU_D3D11_MAPPED_SUBRESOURCE mapped{};
-                HRESULT hr = ctx->lpVtbl->Map(ctx, res, p->subresource, p->map_type, p->map_flags, &mapped);
-                if (FAILED(hr)) return hr;
+                const bool is_surface = opcode == UMESHU_DXVK_OP_DXGI_SURFACE_MAP;
+                std::unique_ptr<UmeshuIDXGISurface, decltype(&releaseComObject)> surface(nullptr, releaseComObject);
+                if (is_surface) {
+                    if (r->kind != UMESHU_DXVK_KIND_D3D11_TEXTURE2D || p->subresource) return E_INVALIDARG;
+                    surface = queryCom<UmeshuIDXGISurface>(r->ptr, &UMESHU_IID_IDXGISurface);
+                    if (!surface) return E_NOINTERFACE;
+                    UMESHU_DXGI_MAPPED_RECT rect{};
+                    HRESULT hr = surface->lpVtbl->Map(surface.get(), &rect, p->map_flags);
+                    if (FAILED(hr)) return hr;
+                    if (rect.Pitch <= 0 || !rect.pBits) {
+                        surface->lpVtbl->Unmap(surface.get());
+                        return DXGI_ERROR_UNSUPPORTED;
+                    }
+                    mapped.pData = rect.pBits;
+                    mapped.RowPitch = rect.Pitch;
+                } else {
+                    HRESULT hr = ctx->lpVtbl->Map(ctx, res, p->subresource, p->map_type, p->map_flags, &mapped);
+                    if (FAILED(hr)) return hr;
+                }
 
                 uint64_t byte_size = computeSubresourceBytes(r.get(), p->subresource, mapped.RowPitch, mapped.DepthPitch);
                 p->required_bytes = byte_size;
@@ -2353,7 +2485,7 @@ public:
                 p->depth_pitch = mapped.DepthPitch;
 
                 const uintptr_t va = reinterpret_cast<uintptr_t>(mapped.pData);
-                const bool fits_32bit = (static_cast<uint64_t>(va) < 0x100000000ULL) && (p->force_bounce == 0);
+                const bool fits_32bit = va <= UINT32_MAX && byte_size <= (1ull << 32) - va && !p->force_bounce;
                 if (fits_32bit) {
                     p->direct_ptr = static_cast<uint64_t>(va);
                     p->used_bounce = 0;
@@ -2372,7 +2504,8 @@ public:
                 }
 
                 if (p->bounce_ptr == 0 || p->bounce_capacity < byte_size) {
-                    ctx->lpVtbl->Unmap(ctx, res, p->subresource);
+                    if (surface) surface->lpVtbl->Unmap(surface.get());
+                    else ctx->lpVtbl->Unmap(ctx, res, p->subresource);
                     p->direct_ptr = 0;
                     p->used_bounce = 1;
                     return E_OUTOFMEMORY;
@@ -2434,6 +2567,7 @@ public:
                 return S_OK;
             }
 
+            case UMESHU_DXVK_OP_DXGI_SURFACE_UNMAP:
             case UMESHU_DXVK_OP_D3D11_CTX_UNMAP: {
                 auto* p = static_cast<umeshu_d3d11_ctx_unmap_params_t*>(raw_params);
                 auto c = handles.lookup(p->context, UMESHU_DXVK_KIND_D3D11_CONTEXT);
@@ -2441,6 +2575,12 @@ public:
                 if (!c || !r) return E_INVALIDARG;
                 auto* ctx = static_cast<UmeshuID3D11DeviceContext*>(c->ptr);
                 auto* res = static_cast<UmeshuID3D11Resource*>(r->ptr);
+                std::unique_ptr<UmeshuIDXGISurface, decltype(&releaseComObject)> surface(nullptr, releaseComObject);
+                if (opcode == UMESHU_DXVK_OP_DXGI_SURFACE_UNMAP) {
+                    if (r->kind != UMESHU_DXVK_KIND_D3D11_TEXTURE2D || p->subresource) return E_INVALIDARG;
+                    surface = queryCom<UmeshuIDXGISurface>(r->ptr, &UMESHU_IID_IDXGISurface);
+                    if (!surface) return E_NOINTERFACE;
+                }
                 ActiveDxvkMap am{};
                 bool found = false;
                 {
@@ -2540,6 +2680,7 @@ public:
                         }
                     }
                 }
+                if (surface) return found ? surface->lpVtbl->Unmap(surface.get()) : DXGI_ERROR_INVALID_CALL;
                 ctx->lpVtbl->Unmap(ctx, res, p->subresource);
                 return S_OK;
             }

@@ -246,7 +246,11 @@ static ULONG UMESHU_STDCALL sc_addref(UmeshuIDXGISwapChain1* self) {
     return (ULONG)umeshu_proxy_inc_ref(&((ProxyDxgiSwapChain*)self)->base.refcount);
 }
 static ULONG UMESHU_STDCALL sc_release(UmeshuIDXGISwapChain1* self) {
-    return umeshu_proxy_release_base(&((ProxyDxgiSwapChain*)self)->base);
+    UmeshuProxyBase* sc = &((ProxyDxgiSwapChain*)self)->base;
+    UmeshuIUnknown* owner = sc->owner_device;
+    ULONG refs = umeshu_proxy_release_base(sc);
+    if (!refs && owner) owner->lpVtbl->Release(owner);
+    return refs;
 }
 static HRESULT UMESHU_STDCALL sc_set_priv(UmeshuIDXGISwapChain1* s, UmeshuRefIID n, UINT sz, const void* d) { (void)s;(void)n;(void)sz;(void)d; return S_OK; }
 static HRESULT UMESHU_STDCALL sc_set_privi(UmeshuIDXGISwapChain1* s, UmeshuRefIID n, const void* u) { (void)s;(void)n;(void)u; return S_OK; }
@@ -322,13 +326,17 @@ static HRESULT UMESHU_STDCALL sc_get_buffer(UmeshuIDXGISwapChain1* self, UINT bu
     HRESULT hr = umeshu_proxy_call(UMESHU_DXVK_OP_DXGI_SWAPCHAIN_GET_BUFFER, &p, (uint32_t)sizeof(p));
     if (FAILED(hr) || p.out_texture2d == UMESHU_DXVK_HANDLE_INVALID) return hr;
 
-    UmeshuID3D11Texture2D* tex = wrap_texture2d_cross_dll(p.out_texture2d, (UmeshuID3D11Device*)sc->base.owner_device);
+    UmeshuIUnknown* owner = sc->base.owner_device;
+    UmeshuID3D11Device* device = NULL;
+    if (owner) hr = owner->lpVtbl->QueryInterface(owner, &UMESHU_IID_ID3D11Device, (void**)&device);
+    UmeshuID3D11Texture2D* tex = SUCCEEDED(hr) ? wrap_texture2d_cross_dll(p.out_texture2d, device) : NULL;
+    if (device) device->lpVtbl->Release(device);
     if (!tex) {
         umeshu_dxvk_ref_params_t rel;
         memset(&rel, 0, sizeof(rel));
         rel.handle = p.out_texture2d;
         umeshu_proxy_call(UMESHU_DXVK_OP_RELEASE, &rel, (uint32_t)sizeof(rel));
-        return E_OUTOFMEMORY;
+        return FAILED(hr) ? hr : E_OUTOFMEMORY;
     }
     hr = tex->lpVtbl->QueryInterface(tex, riid, ppSurface);
     tex->lpVtbl->Release(tex);
@@ -509,6 +517,7 @@ UMESHU_DLL_EXPORT UmeshuIDXGISwapChain* umeshu_wrap_dxgi_swapchain(
     sc->base.refcount = 1;
     sc->base.handle = handle;
     sc->base.owner_device = device;
+    if (device) device->lpVtbl->AddRef(device);
     return (UmeshuIDXGISwapChain*)sc;
 }
 

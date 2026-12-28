@@ -18,7 +18,6 @@ extern "C" {
 #endif
 
 #if !defined(_WIN32)
-typedef void* HDC;
 typedef const WCHAR* LPCWSTR;
 
 typedef struct UmeshuPoint {
@@ -119,6 +118,14 @@ typedef DWORD UMESHU_D3DCOLOR;
 #define UMESHU_D3DFMT_R32F                     114u
 #define UMESHU_D3DFMT_A16B16G16R16F            113u
 #define UMESHU_D3DFMT_A32B32G32R32F            116u
+#define UMESHU_D3DFMT_NV12                     0x3231564Eu
+#define UMESHU_D3DFMT_YV12                     0x32315659u
+#define UMESHU_D3DFMT_I420                     0x30323449u
+#define UMESHU_D3DFMT_IYUV                     0x56555949u
+#define UMESHU_D3DFMT_IMC1                     0x31434D49u
+#define UMESHU_D3DFMT_IMC2                     0x32434D49u
+#define UMESHU_D3DFMT_IMC3                     0x33434D49u
+#define UMESHU_D3DFMT_IMC4                     0x34434D49u
 #define UMESHU_D3DFMT_DXT1                     0x31545844u
 #define UMESHU_D3DFMT_DXT2                     0x32545844u
 #define UMESHU_D3DFMT_DXT3                     0x33545844u

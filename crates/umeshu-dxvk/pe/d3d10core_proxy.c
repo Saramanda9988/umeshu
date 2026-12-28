@@ -7,6 +7,7 @@
 
 typedef struct ProxyD3d10Object {
     UmeshuProxyBase base;
+    UmeshuID3D11Device* interop;
     UINT flags;
     UINT feature_level;
     UINT eviction_priority;
@@ -66,8 +67,23 @@ static ULONG UMESHU_STDCALL common10_addref(void* self) {
     return (ULONG)umeshu_proxy_inc_ref(&((ProxyD3d10Object*)self)->base.refcount);
 }
 
+static void destroy_interop(UmeshuID3D11Device* inner) {
+    if (!inner) return;
+    /* Detach the controlling unknown before dropping the private reference. */
+    ((UmeshuProxyBase*)inner)->owner_device = NULL;
+    inner->lpVtbl->Release(inner);
+}
+
 static ULONG UMESHU_STDCALL common10_release(void* self) {
-    return umeshu_proxy_release_base(&((ProxyD3d10Object*)self)->base);
+    ProxyD3d10Object* obj = self;
+    if (obj->base.kind != UMESHU_DXVK_KIND_D3D10_DEVICE) return umeshu_proxy_release_base(&obj->base);
+    ULONG refs = (ULONG)umeshu_proxy_dec_ref(&obj->base.refcount);
+    if (!refs) {
+        destroy_interop(obj->interop);
+        release_raw_handle10(obj->base.handle);
+        free(obj);
+    }
+    return refs;
 }
 
 static void UMESHU_STDCALL child10_get_device(void* self, UmeshuID3D10Device** ppDevice) {
@@ -505,6 +521,34 @@ static void umeshu_d3d10_register_wrapper_ctor(void) {
 
 /* ---------- ID3D10Device / ID3D10Device1 ---------- */
 
+static HRESULT dev10_interop(ProxyD3d10Object* dev, UmeshuRefIID iid, void** out) {
+    UmeshuID3D11Device* inner = __atomic_load_n(&dev->interop, __ATOMIC_ACQUIRE);
+    if (!inner) {
+#if defined(_WIN32) && !defined(UMESHU_DXVK_HOST_TEST)
+        typedef UmeshuID3D11Device* (__cdecl *wrap_fn)(UmeshuIUnknown*, umeshu_dxvk_handle_t, UINT, UINT);
+        HMODULE mod = GetModuleHandleA("d3d11.dll");
+        if (!mod) mod = LoadLibraryA("d3d11.dll");
+        wrap_fn wrap = mod ? (wrap_fn)(void*)GetProcAddress(mod, "umeshu_wrap_d3d11_device") : NULL;
+        if (!wrap) return E_NOINTERFACE;
+#else
+        UmeshuID3D11Device* (*wrap)(UmeshuIUnknown*, umeshu_dxvk_handle_t, UINT, UINT) = umeshu_wrap_d3d11_device;
+#endif
+        umeshu_dxgi_query_device_params_t p = {0};
+        p.device10 = dev->base.handle;
+        p.flags = dev->flags;
+        p.feature_level = dev->feature_level;
+        HRESULT hr = umeshu_proxy_call(UMESHU_DXVK_OP_DXGI_QUERY_D3D11_DEVICE, &p, sizeof(p));
+        if (FAILED(hr) || !p.out_device) return FAILED(hr) ? hr : E_NOINTERFACE;
+        UmeshuID3D11Device* candidate = wrap((UmeshuIUnknown*)dev, p.out_device, dev->flags, dev->feature_level);
+        if (!candidate) { release_raw_handle10(p.out_device); return E_OUTOFMEMORY; }
+        if (__atomic_compare_exchange_n(&dev->interop, &inner, candidate, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            inner = candidate;
+        else
+            destroy_interop(candidate);
+    }
+    return inner->lpVtbl->QueryInterface(inner, iid, out);
+}
+
 static HRESULT UMESHU_STDCALL dev10_qi(UmeshuID3D10Device1* self, UmeshuRefIID riid, void** ppv) {
     if (!ppv) return E_POINTER;
     *ppv = NULL;
@@ -515,6 +559,10 @@ static HRESULT UMESHU_STDCALL dev10_qi(UmeshuID3D10Device1* self, UmeshuRefIID r
         common10_addref(self);
         return S_OK;
     }
+    if (umeshu_guid_eq(riid, &UMESHU_IID_IDXGIDevice) || umeshu_guid_eq(riid, &UMESHU_IID_IDXGIDevice1) ||
+        umeshu_guid_eq(riid, &UMESHU_IID_IDXGIObject) || umeshu_guid_eq(riid, &UMESHU_IID_ID3D11Device) ||
+        umeshu_guid_eq(riid, &UMESHU_IID_ID3D11Device1))
+        return dev10_interop((ProxyD3d10Object*)self, riid, ppv);
     return E_NOINTERFACE;
 }
 

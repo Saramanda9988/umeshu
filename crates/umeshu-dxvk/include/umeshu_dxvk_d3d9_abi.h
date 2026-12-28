@@ -44,6 +44,9 @@ enum umeshu_dxvk_d3d9_opcode {
     UMESHU_DXVK_OP_D3D9_DEV_CREATE_ADD_SWAPCHAIN     = 0x0519u,
     UMESHU_DXVK_OP_D3D9_DEV_GET_SWAPCHAIN            = 0x051Au,
     UMESHU_DXVK_OP_D3D9_DEV_GET_NUM_SWAPCHAINS       = 0x051Bu,
+    UMESHU_DXVK_OP_D3D9_DEV_GET_FRONT_BUFFER         = 0x051Cu,
+    UMESHU_DXVK_OP_D3D9_DEV_GET_RASTER_STATUS        = 0x051Du,
+    UMESHU_DXVK_OP_D3D9_DEV_WAIT_VBLANK              = 0x051Eu,
 
     /* Scene, clear, fixed-function, state blocks, textures & samplers */
     UMESHU_DXVK_OP_D3D9_DEV_BEGIN_SCENE              = 0x0520u,
@@ -111,6 +114,8 @@ enum umeshu_dxvk_d3d9_opcode {
     UMESHU_DXVK_OP_D3D9_SC_PRESENT                   = 0x0570u,
     UMESHU_DXVK_OP_D3D9_SC_GET_BACK_BUFFER           = 0x0571u,
     UMESHU_DXVK_OP_D3D9_SC_GET_PRESENT_PARAMS        = 0x0572u,
+    UMESHU_DXVK_OP_D3D9_SC_GET_FRONT_BUFFER          = 0x0573u,
+    UMESHU_DXVK_OP_D3D9_SC_GET_RASTER_STATUS         = 0x0574u,
 
     /* IDirect3DSurface9 */
     UMESHU_DXVK_OP_D3D9_SURF_GET_DESC                = 0x0578u,
@@ -124,6 +129,8 @@ enum umeshu_dxvk_d3d9_opcode {
     UMESHU_DXVK_OP_D3D9_TEX_LOCK_RECT                = 0x0583u,
     UMESHU_DXVK_OP_D3D9_TEX_UNLOCK_RECT              = 0x0584u,
     UMESHU_DXVK_OP_D3D9_TEX_ADD_DIRTY_RECT           = 0x0585u,
+    UMESHU_DXVK_OP_D3D9_TEX_SET_AUTOGEN_FILTER       = 0x0586u,
+    UMESHU_DXVK_OP_D3D9_TEX_GENERATE_MIPS            = 0x0587u,
 
     /* IDirect3DVertexBuffer9 & IDirect3DIndexBuffer9 */
     UMESHU_DXVK_OP_D3D9_BUF_LOCK                     = 0x0588u,
@@ -435,6 +442,26 @@ typedef struct umeshu_d3d9_dev_handle_out_params {
     uint32_t reserved;
     umeshu_dxvk_handle_t out_handle;
 } umeshu_d3d9_dev_handle_out_params_t;
+
+typedef struct umeshu_d3d9_front_buffer_params {
+    umeshu_dxvk_call_header_t hdr;
+    umeshu_dxvk_handle_t object;
+    umeshu_dxvk_handle_t destination;
+    uint32_t swapchain_index;
+    uint32_t reserved;
+} umeshu_d3d9_front_buffer_params_t;
+
+typedef struct umeshu_d3d9_raster_params {
+    umeshu_dxvk_call_header_t hdr;
+    umeshu_dxvk_handle_t object;
+    uint32_t swapchain_index;
+    uint32_t in_vblank;
+    uint32_t scan_line;
+    uint32_t reserved;
+} umeshu_d3d9_raster_params_t;
+
+UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_d3d9_front_buffer_params_t) == 40, "front buffer params");
+UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_d3d9_raster_params_t) == 40, "raster params");
 
 typedef struct umeshu_d3d9_dev_display_mode_params {
     umeshu_dxvk_call_header_t hdr;

@@ -43,6 +43,133 @@ static uint32_t fnv1a_32(const uint8_t* data, size_t len) {
     return h;
 }
 
+_Static_assert(sizeof(UmeshuID3D11Device1Vtbl) == 50 * sizeof(void*), "Device1 slots");
+_Static_assert(offsetof(UmeshuID3D11Device1Vtbl, GetImmediateContext1) == sizeof(UmeshuID3D11DeviceVtbl), "Device1 prefix");
+_Static_assert(offsetof(UmeshuID3D11Device1Vtbl, CreateDeviceContextState) == 47 * sizeof(void*), "CreateDeviceContextState");
+_Static_assert(sizeof(UmeshuID3D11DeviceContext1Vtbl) == 134 * sizeof(void*), "Context1 slots");
+_Static_assert(offsetof(UmeshuID3D11DeviceContext1Vtbl, SwapDeviceContextState) == 131 * sizeof(void*), "SwapDeviceContextState");
+_Static_assert(sizeof(UmeshuIDXGISurfaceVtbl) == 11 * sizeof(void*), "Surface slots");
+_Static_assert(sizeof(UmeshuIDXGISurface1Vtbl) == 13 * sizeof(void*), "Surface1 slots");
+_Static_assert(offsetof(UmeshuIDXGISurface1Vtbl, GetDesc) == 8 * sizeof(void*), "surface desc");
+_Static_assert(offsetof(UmeshuIDXGISurface1Vtbl, GetDC) == 11 * sizeof(void*), "surface DC");
+_Static_assert(sizeof(UMESHU_DXGI_SURFACE_DESC) == 20, "DXGI surface desc");
+_Static_assert(offsetof(UMESHU_DXGI_MAPPED_RECT, pBits) == sizeof(void*), "mapped bits");
+
+static void test_direct2d_interop(UmeshuID3D11Device* device, UmeshuIDXGISwapChain* swapchain) {
+    umeshu_dxvk_call_header_t truncated = {0};
+    assert(umeshu_proxy_call(UMESHU_DXVK_OP_DXGI_SURFACE_MAP, &truncated, sizeof(truncated)) == E_INVALIDARG);
+    UmeshuIDXGISurface1* back = NULL;
+    assert(swapchain->lpVtbl->GetBuffer(swapchain, 0, &UMESHU_IID_IDXGISurface1, (void**)&back) == S_OK);
+    UMESHU_DXGI_SURFACE_DESC desc;
+    assert(back->lpVtbl->GetDesc(back, &desc) == S_OK);
+    assert(desc.Width && desc.Height && desc.SampleDesc.Count == 1);
+    UmeshuIDXGIDevice1* dxgi = NULL;
+    assert(back->lpVtbl->GetDevice(back, &UMESHU_IID_IDXGIDevice, (void**)&dxgi) == S_OK);
+    UmeshuID3D11Device1* dev = NULL;
+    assert(dxgi->lpVtbl->QueryInterface(dxgi, &UMESHU_IID_ID3D11Device1, (void**)&dev) == S_OK);
+    assert(dev == device);
+    dxgi->lpVtbl->Release(dxgi);
+    UmeshuIUnknown* parent = NULL;
+    assert(back->lpVtbl->GetParent(back, &UMESHU_IID_IUnknown, (void**)&parent) == S_OK);
+    assert((void*)parent == (void*)device);
+    parent->lpVtbl->Release(parent);
+    UmeshuID3D11Texture2D* tex = NULL;
+    assert(back->lpVtbl->QueryInterface(back, &UMESHU_IID_ID3D11Texture2D, (void**)&tex) == S_OK);
+    UmeshuIDXGISurface* surface = NULL;
+    assert(tex->lpVtbl->QueryInterface(tex, &UMESHU_IID_IDXGISurface, (void**)&surface) == S_OK);
+    assert(surface == back);
+    UmeshuIUnknown* identity = NULL;
+    assert(surface->lpVtbl->QueryInterface(surface, &UMESHU_IID_IUnknown, (void**)&identity) == S_OK);
+    assert((void*)identity == (void*)tex);
+    identity->lpVtbl->Release(identity);
+    tex->lpVtbl->Release(tex);
+    surface->lpVtbl->Release(surface);
+    HDC dc = NULL;
+    assert(back->lpVtbl->GetDC(back, FALSE, &dc) == DXGI_ERROR_INVALID_CALL && !dc);
+    assert(back->lpVtbl->Release(back) == 0);
+
+    UINT level = UMESHU_D3D_FEATURE_LEVEL_10_0, chosen = 0;
+    UmeshuID3DDeviceContextState *state = NULL, *previous = NULL;
+    assert(dev->lpVtbl->CreateDeviceContextState(dev, 0, &level, 1, UMESHU_D3D11_SDK_VERSION,
+        &UMESHU_IID_ID3D11Device1, &chosen, &state) == S_OK);
+    assert(chosen == level && state);
+    UmeshuID3D11DeviceContext1* ctx = NULL;
+    dev->lpVtbl->GetImmediateContext1(dev, &ctx);
+    assert(ctx);
+    UmeshuID3D11DeviceContext1* same = NULL;
+    assert(ctx->lpVtbl->QueryInterface(ctx, &UMESHU_IID_ID3D11DeviceContext1, (void**)&same) == S_OK && same == ctx);
+    same->lpVtbl->Release(same);
+    UMESHU_D3D11_VIEWPORT viewport = {0, 0, 55, 44, 0, 1};
+    ctx->lpVtbl->RSSetViewports(ctx, 1, &viewport);
+    ctx->lpVtbl->SwapDeviceContextState(ctx, state, &previous);
+    assert(previous);
+    typedef void (UMESHU_STDCALL *GetViewports)(UmeshuID3D11DeviceContext*, UINT*, UMESHU_D3D11_VIEWPORT*);
+    GetViewports get_viewports = (GetViewports)ctx->lpVtbl->_reserved_getters[87 - 64];
+    UINT count = 1;
+    get_viewports(ctx, &count, NULL);
+    assert(count == 0);
+    UmeshuID3DDeviceContextState* returned = NULL;
+    ctx->lpVtbl->SwapDeviceContextState(ctx, previous, &returned);
+    assert(returned == state);
+    returned->lpVtbl->Release(returned);
+    count = 1;
+    UMESHU_D3D11_VIEWPORT restored;
+    get_viewports(ctx, &count, &restored);
+    assert(count == 1 && restored.Width == 55 && restored.Height == 44);
+    previous->lpVtbl->Release(previous);
+    state->lpVtbl->Release(state);
+    ctx->lpVtbl->Release(ctx);
+    assert(dev->lpVtbl->CreateDeferredContext1(dev, 0, &ctx) == S_OK && ctx);
+    ctx->lpVtbl->Release(ctx);
+    void* unsupported = device;
+    assert(dev->lpVtbl->CreateBlendState1(dev, NULL, &unsupported) == E_NOTIMPL && !unsupported);
+
+    UMESHU_D3D11_TEXTURE2D_DESC td = {0};
+    td.Width = 128;
+    td.Height = 32;
+    td.MipLevels = td.ArraySize = td.SampleDesc.Count = 1;
+    td.Format = UMESHU_DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.Usage = UMESHU_D3D11_USAGE_STAGING;
+    td.CPUAccessFlags = UMESHU_D3D11_CPU_ACCESS_READ | UMESHU_D3D11_CPU_ACCESS_WRITE;
+    assert(dev->lpVtbl->CreateTexture2D(dev, &td, NULL, &tex) == S_OK);
+    assert(tex->lpVtbl->QueryInterface(tex, &UMESHU_IID_IDXGISurface1, (void**)&surface) == S_OK);
+    const umeshu_dxvk_handle_t handle = umeshu_proxy_get_handle(tex, UMESHU_DXVK_KIND_D3D11_TEXTURE2D);
+    assert(tex->lpVtbl->Release(tex) == 1);
+    UMESHU_DXGI_MAPPED_RECT mapped, duplicate;
+    assert(surface->lpVtbl->Map(surface, &mapped, 0) == DXGI_ERROR_INVALID_CALL);
+    assert(surface->lpVtbl->Map(surface, &mapped, UMESHU_DXGI_MAP_WRITE) == S_OK);
+    assert(mapped.Pitch == 512 && mapped.pBits);
+    assert(surface->lpVtbl->Map(surface, &duplicate, UMESHU_DXGI_MAP_READ) == DXGI_ERROR_INVALID_CALL);
+    memset(mapped.pBits, 0x61, mapped.Pitch * td.Height);
+    assert(surface->lpVtbl->Unmap(surface) == S_OK);
+    assert(surface->lpVtbl->Unmap(surface) == DXGI_ERROR_INVALID_CALL);
+    umeshu_bounce_release_for_resource(handle);
+    assert(surface->lpVtbl->Map(surface, &mapped, UMESHU_DXGI_MAP_READ) == S_OK);
+    assert(mapped.pBits[0] == 0x61 && mapped.pBits[mapped.Pitch * td.Height - 1] == 0x61);
+    assert(surface->lpVtbl->Unmap(surface) == S_OK);
+    assert(surface->lpVtbl->Release(surface) == 0);
+
+    td.Usage = UMESHU_D3D11_USAGE_DEFAULT;
+    td.CPUAccessFlags = 0;
+    td.BindFlags = UMESHU_D3D11_BIND_RENDER_TARGET;
+    td.MiscFlags = UMESHU_D3D11_RESOURCE_MISC_GDI_COMPATIBLE;
+    assert(dev->lpVtbl->CreateTexture2D(dev, &td, NULL, &tex) == S_OK);
+    assert(tex->lpVtbl->QueryInterface(tex, &UMESHU_IID_IDXGISurface1, (void**)&surface) == S_OK);
+    assert(surface->lpVtbl->GetDC(surface, TRUE, &dc) == S_OK && dc);
+    assert(surface->lpVtbl->GetDC(surface, TRUE, &dc) == DXGI_ERROR_INVALID_CALL && !dc);
+    RECT dirty = {0, 0, 10, 10};
+    assert(surface->lpVtbl->ReleaseDC(surface, &dirty) == S_OK);
+    assert(surface->lpVtbl->ReleaseDC(surface, NULL) == DXGI_ERROR_INVALID_CALL);
+    surface->lpVtbl->Release(surface);
+    tex->lpVtbl->Release(tex);
+    td.MiscFlags = 0;
+    td.MipLevels = 2;
+    assert(dev->lpVtbl->CreateTexture2D(dev, &td, NULL, &tex) == S_OK);
+    assert(tex->lpVtbl->QueryInterface(tex, &UMESHU_IID_IDXGISurface, (void**)&surface) == E_NOINTERFACE && !surface);
+    tex->lpVtbl->Release(tex);
+    dev->lpVtbl->Release(dev);
+}
+
 int main(void) {
     setenv("UMESHU_DXVK_NATIVE_BACKEND", "mock", 1);
     setenv("UMESHU_DXVK_FORCE_BOUNCE", "1", 1);
@@ -113,7 +240,9 @@ int main(void) {
     /* Verify QueryInterface & AddRef/Release refcounting */
     UmeshuIUnknown* unk = NULL;
     assert(device->lpVtbl->QueryInterface(device, &UMESHU_IID_IUnknown, (void**)&unk) == S_OK);
-    assert(unk->lpVtbl->Release(unk) == 1);
+    assert(unk->lpVtbl->Release(unk) == 3); /* device, immediate context and swapchain */
+
+    test_direct2d_interop(device, swapchain);
 
     /* 4. Create dynamic vertex buffer and upload triangle via Map/Unmap bounce buffer */
     UMESHU_D3D11_BUFFER_DESC vbd;

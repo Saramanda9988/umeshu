@@ -7,6 +7,21 @@
 #include <stdio.h>
 #include <string.h>
 
+_Static_assert(sizeof(umeshu_dxgi_surface_info_params_t) == 56, "surface info");
+_Static_assert(offsetof(umeshu_dxgi_surface_info_params_t, device) == 24, "surface owner");
+_Static_assert(sizeof(umeshu_dxgi_surface_dc_params_t) == 56, "DXGI surface DC size");
+_Static_assert(offsetof(umeshu_dxgi_surface_dc_params_t, out_dc) == 48, "DC offset");
+_Static_assert(sizeof(umeshu_dxgi_query_device_params_t) == 40, "DXGI device query size");
+_Static_assert(offsetof(umeshu_dxgi_query_device_params_t, out_device) == 32, "device handle");
+_Static_assert(sizeof(umeshu_d3d11_create_context_state_params_t) == 96, "context state size");
+_Static_assert(offsetof(umeshu_d3d11_create_context_state_params_t, out_state) == 88, "state handle");
+_Static_assert(sizeof(umeshu_d3d11_swap_state_params_t) == 48, "swap state size");
+_Static_assert(offsetof(umeshu_d3d11_swap_state_params_t, previous) == 32, "previous handle");
+_Static_assert(sizeof(umeshu_d3d9_front_buffer_params_t) == 40, "front buffer size");
+_Static_assert(offsetof(umeshu_d3d9_front_buffer_params_t, destination) == 24, "front buffer destination");
+_Static_assert(sizeof(umeshu_d3d9_raster_params_t) == 40, "raster size");
+_Static_assert(offsetof(umeshu_d3d9_raster_params_t, scan_line) == 32, "scan line offset");
+
 int main(void) {
     /* Handle packing / unpacking roundtrip across all API families */
     const uint32_t kinds[] = {

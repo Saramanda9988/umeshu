@@ -1,3 +1,4 @@
+#include "d3d9_common.hpp"
 #include "backend_iface.hpp"
 #include "umeshu_dxvk_d3d9_abi.h"
 #include "umeshu_dxvk_d3d9_defs.h"
@@ -36,6 +37,8 @@ std::shared_ptr<T> lookupShared(HandleTable& handles, umeshu_dxvk_handle_t h, ui
 }
 
 uint32_t d3d9BytesPerPixel(uint32_t fmt) {
+    if (isPlanar420(fmt)) return 1u;
+    if (isBlockCompressedFormat(fmt)) return 0u;
     switch (fmt) {
         case UMESHU_D3DFMT_A8:
         case UMESHU_D3DFMT_L8:
@@ -46,6 +49,7 @@ uint32_t d3d9BytesPerPixel(uint32_t fmt) {
         case UMESHU_D3DFMT_A4R4G4B4:
         case UMESHU_D3DFMT_A8L8:
         case UMESHU_D3DFMT_D16:
+        case UMESHU_D3DFMT_D15S1:
         case UMESHU_D3DFMT_D16_LOCKABLE:
             return 2u;
         case UMESHU_D3DFMT_R8G8B8:
@@ -172,7 +176,9 @@ struct MockD3D9Surface {
         desc.multi_sample_type = ms;
         desc.multi_sample_quality = msq;
         row_pitch = desc.width * d3d9BytesPerPixel(desc.format);
-        pixels.assign(static_cast<size_t>(row_pitch) * desc.height, 0u);
+        if (isPlanar420(desc.format)) row_pitch = (row_pitch + 3u) & ~3u;
+        if (isBlockCompressedFormat(desc.format)) row_pitch = computeD3D9RowBytes(desc.format, desc.width, 0);
+        pixels.assign(computeLockedRectLayout(desc.format, desc.width, desc.height, row_pitch, nullptr).required_bytes, 0u);
     }
 };
 
@@ -182,6 +188,7 @@ struct MockD3D9Texture {
     uint32_t format = UMESHU_D3DFMT_A8R8G8B8;
     uint32_t usage = 0;
     uint32_t pool = UMESHU_D3DPOOL_DEFAULT;
+    uint32_t filter = UMESHU_D3DTEXF_LINEAR;
     bool full_dirty = true;
     std::vector<umeshu_d3d9_rect_t> dirty_rects;
     std::vector<std::shared_ptr<MockD3D9Surface>> levels;
@@ -208,6 +215,7 @@ struct MockD3D9Shader {
 struct MockD3D9SwapChain {
     umeshu_d3d9_present_params_t pp{};
     std::shared_ptr<MockD3D9Surface> backbuffer;
+    std::vector<uint8_t> front;
     uint32_t present_count = 0;
 };
 
@@ -243,14 +251,6 @@ struct MockD3D9Query {
     uint32_t pixels_drawn = 0;
 };
 
-struct MockD3D9ActiveLock {
-    uint8_t* host_ptr = nullptr;
-    uint64_t bounce_ptr = 0;
-    uint64_t byte_size = 0;
-    uint32_t flags = 0;
-    bool used_bounce = false;
-};
-
 struct MockD3D9Device {
     std::shared_ptr<MockD3D9Interface> parent;
     uint32_t adapter = 0;
@@ -281,7 +281,7 @@ struct MockD3D9Device {
 
 struct MockD3D9LockTable {
     std::mutex mutex;
-    std::unordered_map<uint64_t, MockD3D9ActiveLock> locks;
+    std::unordered_map<uint64_t, ActiveD3D9Lock> locks;
 };
 
 MockD3D9LockTable& mockLocks() {
@@ -536,12 +536,20 @@ void drawTrianglesFromStream(
     }
 }
 
+std::shared_ptr<MockD3D9SwapChain> lookupSwapChain(
+    HandleTable& handles, umeshu_dxvk_handle_t object, uint32_t index, bool from_chain) {
+    if (from_chain) return lookupShared<MockD3D9SwapChain>(handles, object, UMESHU_DXVK_KIND_D3D9_SWAPCHAIN);
+    auto dev = lookupShared<MockD3D9Device>(handles, object, UMESHU_DXVK_KIND_D3D9_DEVICE);
+    return dev && index < dev->swapchains.size() ? dev->swapchains[index] : nullptr;
+}
+
 void initSwapChainFromPP(MockD3D9SwapChain& sc, umeshu_d3d9_present_params_t& pp) {
     if (pp.back_buffer_width == 0)  pp.back_buffer_width  = pp.client_width  ? pp.client_width  : 640u;
     if (pp.back_buffer_height == 0) pp.back_buffer_height = pp.client_height ? pp.client_height : 480u;
     if (pp.back_buffer_format == UMESHU_D3DFMT_UNKNOWN) pp.back_buffer_format = UMESHU_D3DFMT_A8R8G8B8;
     if (pp.back_buffer_count == 0)  pp.back_buffer_count = 1u;
     sc.pp = pp;
+    sc.front.clear();
     sc.backbuffer = std::make_shared<MockD3D9Surface>();
     sc.backbuffer->allocate(
         pp.back_buffer_width, pp.back_buffer_height, pp.back_buffer_format,
@@ -556,55 +564,24 @@ int32_t lockMockSurfaceRect(
     umeshu_d3d9_lock_rect_params_t* p,
     BackendCounters& counters)
 {
-    uint32_t bpp = d3d9BytesPerPixel(surf.desc.format);
-    int32_t rx = 0, ry = 0;
-    uint32_t rh = surf.desc.height;
-    if (p->has_rect) {
-        rx = std::max(0, std::min(p->rect.left, static_cast<int32_t>(surf.desc.width)));
-        ry = std::max(0, std::min(p->rect.top, static_cast<int32_t>(surf.desc.height)));
-        int32_t rb = std::max(ry, std::min(p->rect.bottom, static_cast<int32_t>(surf.desc.height)));
-        rh = static_cast<uint32_t>(rb - ry);
+    const auto layout = computeLockedRectLayout(surf.desc.format, surf.desc.width, surf.desc.height,
+                                                surf.row_pitch, p->has_rect ? &p->rect : nullptr);
+    if (!layout.required_bytes) return UMESHU_D3DERR_INVALIDCALL;
+    uint8_t* bits = surf.pixels.data();
+    if (p->has_rect && !isPlanar420(surf.desc.format)) {
+        const uint32_t block = isBlockCompressedFormat(surf.desc.format) ? 4u : 1u;
+        if (p->rect.left % block || p->rect.top % block) return UMESHU_D3DERR_INVALIDCALL;
+        bits += size_t(p->rect.top / block) * surf.row_pitch
+              + computeD3D9RowBytes(surf.desc.format, p->rect.left, p->rect.left * d3d9BytesPerPixel(surf.desc.format));
     }
-    const size_t byte_offset = static_cast<size_t>(ry) * surf.row_pitch + static_cast<size_t>(rx) * bpp;
-    uint8_t* base_ptr = surf.pixels.empty() ? nullptr : (surf.pixels.data() + byte_offset);
-    const uint64_t req = static_cast<uint64_t>(surf.row_pitch) * rh;
-
-    p->pitch = static_cast<int32_t>(surf.row_pitch);
-    p->required_bytes = req;
-
-    const uintptr_t va = reinterpret_cast<uintptr_t>(base_ptr);
-    const bool fits_32bit = (static_cast<uint64_t>(va) < 0x100000000ULL) && (p->force_bounce == 0);
-    if (fits_32bit) {
-        p->direct_ptr = static_cast<uint64_t>(va);
-        p->used_bounce = 0;
-        {
-            auto& tbl = mockLocks();
-            std::lock_guard<std::mutex> lock(tbl.mutex);
-            tbl.locks[mockLockKey(handle, level)] = MockD3D9ActiveLock{base_ptr, 0, req, p->flags, false};
-        }
-        counters.map_direct.fetch_add(1, std::memory_order_relaxed);
-        return UMESHU_D3D_OK;
-    }
-
-    if (p->bounce_ptr == 0 || p->bounce_capacity < req) {
-        p->direct_ptr = 0;
-        p->used_bounce = 1;
-        return E_OUTOFMEMORY;
-    }
-
-    void* guest_dst = reinterpret_cast<void*>(static_cast<uintptr_t>(p->bounce_ptr));
-    if (!(p->flags & UMESHU_D3DLOCK_DISCARD) && req > 0 && base_ptr) {
-        std::memcpy(guest_dst, base_ptr, static_cast<size_t>(req));
-    }
-    p->direct_ptr = 0;
-    p->used_bounce = 1;
-    {
-        auto& tbl = mockLocks();
-        std::lock_guard<std::mutex> lock(tbl.mutex);
-        tbl.locks[mockLockKey(handle, level)] = MockD3D9ActiveLock{base_ptr, p->bounce_ptr, req, p->flags, true};
-    }
-    counters.map_bounce.fetch_add(1, std::memory_order_relaxed);
-    return UMESHU_D3D_OK;
+    auto& tbl = mockLocks();
+    std::lock_guard<std::mutex> lock(tbl.mutex);
+    const auto key = mockLockKey(handle, level);
+    if (tbl.locks.count(key)) return UMESHU_D3DERR_INVALIDCALL;
+    ActiveD3D9Lock active{};
+    HRESULT hr = prepareD3D9Lock(*p, bits, surf.row_pitch, layout, active, counters);
+    if (SUCCEEDED(hr)) tbl.locks[key] = active;
+    return hr;
 }
 
 void unlockMockKey(umeshu_dxvk_handle_t handle, uint32_t level) {
@@ -612,12 +589,7 @@ void unlockMockKey(umeshu_dxvk_handle_t handle, uint32_t level) {
     std::lock_guard<std::mutex> lock(tbl.mutex);
     auto it = tbl.locks.find(mockLockKey(handle, level));
     if (it != tbl.locks.end()) {
-        const MockD3D9ActiveLock al = it->second;
-        if (al.used_bounce && !(al.flags & UMESHU_D3DLOCK_READONLY) &&
-            al.bounce_ptr && al.host_ptr && al.byte_size > 0) {
-            const void* src = reinterpret_cast<const void*>(static_cast<uintptr_t>(al.bounce_ptr));
-            std::memcpy(al.host_ptr, src, static_cast<size_t>(al.byte_size));
-        }
+        it->second.copyBack();
         tbl.locks.erase(it);
     }
 }
@@ -808,6 +780,32 @@ int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles
             return UMESHU_D3D_OK;
         }
 
+        case UMESHU_DXVK_OP_D3D9_DEV_GET_RASTER_STATUS:
+        case UMESHU_DXVK_OP_D3D9_SC_GET_RASTER_STATUS:
+        case UMESHU_DXVK_OP_D3D9_DEV_WAIT_VBLANK: {
+            auto* p = static_cast<umeshu_d3d9_raster_params_t*>(raw_params);
+            auto sc = lookupSwapChain(handles, p->object, p->swapchain_index,
+                                      opcode == UMESHU_DXVK_OP_D3D9_SC_GET_RASTER_STATUS);
+            if (!sc) return UMESHU_D3DERR_INVALIDCALL;
+            return d3d9RasterStatus(*p, sc->pp.windowed ? 720 : sc->pp.back_buffer_height,
+                                    sc->pp.fullscreen_refresh_rate_hz, opcode == UMESHU_DXVK_OP_D3D9_DEV_WAIT_VBLANK);
+        }
+
+        case UMESHU_DXVK_OP_D3D9_SC_GET_FRONT_BUFFER:
+        case UMESHU_DXVK_OP_D3D9_DEV_GET_FRONT_BUFFER: {
+            auto* p = static_cast<umeshu_d3d9_front_buffer_params_t*>(raw_params);
+            auto sc = lookupSwapChain(handles, p->object, p->swapchain_index,
+                                      opcode == UMESHU_DXVK_OP_D3D9_SC_GET_FRONT_BUFFER);
+            if (!sc) return UMESHU_D3DERR_INVALIDCALL;
+            auto dst = lookupShared<MockD3D9Surface>(handles, p->destination, UMESHU_DXVK_KIND_D3D9_SURFACE);
+            if (!dst || dst->desc.pool != UMESHU_D3DPOOL_SYSTEMMEM ||
+                dst->desc.width != sc->pp.back_buffer_width || dst->desc.height != sc->pp.back_buffer_height ||
+                dst->pixels.size() != sc->backbuffer->pixels.size()) return UMESHU_D3DERR_INVALIDCALL;
+            const auto& frame = sc->front.empty() ? sc->backbuffer->pixels : sc->front;
+            std::memcpy(dst->pixels.data(), frame.data(), frame.size());
+            return UMESHU_D3D_OK;
+        }
+
         case UMESHU_DXVK_OP_D3D9_DEV_GET_DISPLAY_MODE: {
             auto* p = static_cast<umeshu_d3d9_dev_display_mode_params_t*>(raw_params);
             auto dev = lookupShared<MockD3D9Device>(handles, p->device, UMESHU_DXVK_KIND_D3D9_DEVICE);
@@ -855,6 +853,7 @@ int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles
             auto* p = static_cast<umeshu_d3d9_present_call_params_t*>(raw_params);
             auto dev = lookupShared<MockD3D9Device>(handles, p->object, UMESHU_DXVK_KIND_D3D9_DEVICE);
             if (!dev || dev->swapchains.empty()) return UMESHU_D3DERR_INVALIDCALL;
+            dev->swapchains[0]->front = dev->swapchains[0]->backbuffer->pixels;
             dev->swapchains[0]->present_count++;
             counters.present.fetch_add(1, std::memory_order_relaxed);
             return UMESHU_D3D_OK;
@@ -1218,7 +1217,17 @@ int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles
                 const uint32_t bpp = d3d9BytesPerPixel(s0.desc.format);
                 const int32_t max_w = static_cast<int32_t>(std::min(s0.desc.width, d0.desc.width));
                 const int32_t max_h = static_cast<int32_t>(std::min(s0.desc.height, d0.desc.height));
-                if (bpp == d3d9BytesPerPixel(d0.desc.format) && bpp > 0) {
+                if (isPlanar420(s0.desc.format)) {
+                    if (s0.desc.format != d0.desc.format || s0.desc.width != d0.desc.width ||
+                        s0.desc.height != d0.desc.height) return UMESHU_D3DERR_INVALIDCALL;
+                    for (const auto& r : src->dirty_rects) {
+                        auto layout = computeLockedRectLayout(s0.desc.format, s0.desc.width, s0.desc.height,
+                                                              s0.row_pitch, &r);
+                        if (!layout.required_bytes) return UMESHU_D3DERR_INVALIDCALL;
+                        for (auto& plane : layout.planes) plane.guest_offset = plane.native_offset;
+                        copyD3D9RectRows(s0.pixels.data(), d0.pixels.data(), layout, false);
+                    }
+                } else if (bpp == d3d9BytesPerPixel(d0.desc.format) && bpp > 0) {
                     for (const auto& r : src->dirty_rects) {
                         const int32_t x1 = std::max(0, std::min(r.left, max_w));
                         const int32_t y1 = std::max(0, std::min(r.top, max_h));
@@ -1585,6 +1594,7 @@ int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles
             auto* p = static_cast<umeshu_d3d9_present_call_params_t*>(raw_params);
             auto sc = lookupShared<MockD3D9SwapChain>(handles, p->object, UMESHU_DXVK_KIND_D3D9_SWAPCHAIN);
             if (!sc) return UMESHU_D3DERR_INVALIDCALL;
+            sc->front = sc->backbuffer->pixels;
             sc->present_count++;
             counters.present.fetch_add(1, std::memory_order_relaxed);
             return UMESHU_D3D_OK;
@@ -1633,6 +1643,40 @@ int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles
         }
 
         /* ---------- IDirect3DTexture9 ---------- */
+
+        case UMESHU_DXVK_OP_D3D9_TEX_SET_AUTOGEN_FILTER: {
+            auto* p = static_cast<umeshu_d3d9_dev_u32_out_params_t*>(raw_params);
+            auto tex = lookupShared<MockD3D9Texture>(handles, p->device, UMESHU_DXVK_KIND_D3D9_TEXTURE);
+            if (!tex) return UMESHU_D3DERR_INVALIDCALL;
+            if (p->in_value != UMESHU_D3DTEXF_POINT && p->in_value != UMESHU_D3DTEXF_LINEAR)
+                return UMESHU_D3DERR_INVALIDCALL;
+            tex->filter = p->in_value;
+            return UMESHU_D3D_OK;
+        }
+
+        case UMESHU_DXVK_OP_D3D9_TEX_GENERATE_MIPS: {
+            auto* p = static_cast<umeshu_d3d9_dev_simple_params_t*>(raw_params);
+            auto tex = lookupShared<MockD3D9Texture>(handles, p->device, UMESHU_DXVK_KIND_D3D9_TEXTURE);
+            if (!tex) return UMESHU_D3DERR_INVALIDCALL;
+            if (isPlanar420(tex->format) || isBlockCompressedFormat(tex->format)) return UMESHU_D3DERR_INVALIDCALL;
+            const uint32_t bpp = d3d9BytesPerPixel(tex->format);
+            for (size_t i = 1; i < tex->levels.size(); ++i) {
+                const auto& src = *tex->levels[i - 1];
+                auto& dst = *tex->levels[i];
+                for (uint32_t y = 0; y < dst.desc.height; ++y) {
+                    for (uint32_t x = 0; x < dst.desc.width; ++x) {
+                        const auto* pixel = src.pixels.data() + 2 * (y * src.row_pitch + x * bpp);
+                        auto* out = dst.pixels.data() + y * dst.row_pitch + x * bpp;
+                        const auto dx = src.desc.width > 1 ? bpp : 0;
+                        const auto dy = src.desc.height > 1 ? src.row_pitch : 0;
+                        for (uint32_t c = 0; c < bpp; ++c)
+                            out[c] = tex->filter == UMESHU_D3DTEXF_POINT ? pixel[c] :
+                                (pixel[c] + pixel[c + dx] + pixel[c + dy] + pixel[c + dx + dy] + 2) / 4;
+                    }
+                }
+            }
+            return UMESHU_D3D_OK;
+        }
 
         case UMESHU_DXVK_OP_D3D9_TEX_GET_LEVEL_COUNT: {
             auto* p = static_cast<umeshu_d3d9_dev_u32_out_params_t*>(raw_params);
@@ -1723,7 +1767,7 @@ int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles
                 {
                     auto& tbl = mockLocks();
                     std::lock_guard<std::mutex> lock(tbl.mutex);
-                    tbl.locks[mockLockKey(p->buffer, 0)] = MockD3D9ActiveLock{host_ptr, 0, req, p->flags, false};
+                    tbl.locks[mockLockKey(p->buffer, 0)] = ActiveD3D9Lock{host_ptr, 0, req, p->flags, false};
                 }
                 counters.map_direct.fetch_add(1, std::memory_order_relaxed);
                 return UMESHU_D3D_OK;
@@ -1744,7 +1788,7 @@ int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles
             {
                 auto& tbl = mockLocks();
                 std::lock_guard<std::mutex> lock(tbl.mutex);
-                tbl.locks[mockLockKey(p->buffer, 0)] = MockD3D9ActiveLock{host_ptr, p->bounce_ptr, req, p->flags, true};
+                tbl.locks[mockLockKey(p->buffer, 0)] = ActiveD3D9Lock{host_ptr, p->bounce_ptr, req, p->flags, true};
             }
             counters.map_bounce.fetch_add(1, std::memory_order_relaxed);
             return UMESHU_D3D_OK;

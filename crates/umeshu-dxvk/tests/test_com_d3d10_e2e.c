@@ -87,7 +87,38 @@ int main(void) {
     assert(device->lpVtbl->QueryInterface(device, &UMESHU_IID_ID3D10Device1, (void**)&device1) == S_OK);
     assert(device1 != NULL);
     assert(device1->lpVtbl->GetFeatureLevel(device1) == UMESHU_D3D10_FEATURE_LEVEL_10_0);
-    assert(device1->lpVtbl->Release(device1) == 1);
+    assert(device1->lpVtbl->Release(device1) == 2); /* device and swapchain */
+
+    /* D3D10, DXGI and D3D11 share a controlling IUnknown. */
+    UmeshuIDXGIDevice1 *dxgi = NULL, *dxgi1 = NULL;
+    UmeshuID3D11Device1 *dev11 = NULL, *dev11_1 = NULL;
+    UmeshuIUnknown* identity = NULL;
+    assert(device->lpVtbl->QueryInterface(device, &UMESHU_IID_IDXGIDevice, (void**)&dxgi) == S_OK);
+    assert(device->lpVtbl->QueryInterface(device, &UMESHU_IID_IDXGIDevice1, (void**)&dxgi1) == S_OK);
+    assert(dxgi1 == dxgi);
+    UmeshuIDXGIAdapter1* parent = NULL;
+    assert(dxgi->lpVtbl->GetAdapter(dxgi, &parent) == S_OK);
+    parent->lpVtbl->Release(parent);
+    assert(device->lpVtbl->QueryInterface(device, &UMESHU_IID_ID3D11Device, (void**)&dev11) == S_OK);
+    assert(dxgi1->lpVtbl->QueryInterface(dxgi1, &UMESHU_IID_ID3D11Device1, (void**)&dev11_1) == S_OK);
+    assert(dev11 == dev11_1 && dev11->lpVtbl->GetFeatureLevel(dev11) == UMESHU_D3D_FEATURE_LEVEL_10_0);
+    assert(dev11->lpVtbl->QueryInterface(dev11, &UMESHU_IID_IUnknown, (void**)&identity) == S_OK);
+    assert((void*)identity == (void*)device);
+    identity->lpVtbl->Release(identity);
+    UmeshuIDXGISurface* surface = NULL;
+    assert(swapchain->lpVtbl->GetBuffer(swapchain, 0, &UMESHU_IID_IDXGISurface, (void**)&surface) == S_OK);
+    UmeshuID3D11Resource* resource = NULL;
+    assert(surface->lpVtbl->QueryInterface(surface, &UMESHU_IID_ID3D11Resource, (void**)&resource) == S_OK);
+    UmeshuID3D11Device* owner = NULL;
+    resource->lpVtbl->GetDevice(resource, &owner);
+    assert(owner == dev11);
+    owner->lpVtbl->Release(owner);
+    resource->lpVtbl->Release(resource);
+    surface->lpVtbl->Release(surface);
+    dxgi1->lpVtbl->Release(dxgi1);
+    dxgi->lpVtbl->Release(dxgi);
+    dev11_1->lpVtbl->Release(dev11_1);
+    assert(dev11->lpVtbl->Release(dev11) == 2);
 
     UINT fmt_support = 0;
     assert(device->lpVtbl->CheckFormatSupport(device, UMESHU_DXGI_FORMAT_R8G8B8A8_UNORM, &fmt_support) == S_OK);

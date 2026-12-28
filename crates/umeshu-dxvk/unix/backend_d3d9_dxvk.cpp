@@ -1,3 +1,4 @@
+#include "d3d9_common.hpp"
 #include "backend_iface.hpp"
 #include "umeshu_dxvk_d3d9_abi.h"
 #include "umeshu_dxvk_d3d9_defs.h"
@@ -18,17 +19,6 @@ namespace {
 
 using PfnDirect3DCreate9   = UmeshuIDirect3D9* (*)(UINT);
 using PfnDirect3DCreate9Ex = HRESULT (*)(UINT, UmeshuIDirect3D9Ex**);
-
-struct ActiveD3D9Lock {
-    void*    mapped_va   = nullptr;
-    uint64_t bounce_ptr  = 0;
-    uint64_t byte_size   = 0;
-    uint32_t pitch       = 0;
-    uint32_t row_bytes   = 0;
-    uint32_t rows        = 0;
-    uint32_t flags       = 0;
-    bool     used_bounce = false;
-};
 
 struct D3D9DxvkRuntime {
     std::once_flag       load_once;
@@ -137,108 +127,6 @@ void fromNativeSurfaceDesc(const UMESHU_D3DSURFACE_DESC& in, umeshu_d3d9_surface
     out.multi_sample_quality = in.MultiSampleQuality;
     out.width = in.Width;
     out.height = in.Height;
-}
-
-bool isBlockCompressedFormat(uint32_t fmt) {
-    return fmt == UMESHU_D3DFMT_DXT1 || fmt == UMESHU_D3DFMT_DXT2 ||
-           fmt == UMESHU_D3DFMT_DXT3 || fmt == UMESHU_D3DFMT_DXT4 ||
-           fmt == UMESHU_D3DFMT_DXT5;
-}
-
-uint32_t computeD3D9RowBytes(uint32_t fmt, uint32_t width, uint32_t fallback_pitch) {
-    switch (fmt) {
-        case UMESHU_D3DFMT_DXT1:
-            return ((width + 3u) / 4u) * 8u;
-        case UMESHU_D3DFMT_DXT2:
-        case UMESHU_D3DFMT_DXT3:
-        case UMESHU_D3DFMT_DXT4:
-        case UMESHU_D3DFMT_DXT5:
-            return ((width + 3u) / 4u) * 16u;
-        case UMESHU_D3DFMT_A8:
-        case UMESHU_D3DFMT_L8:
-            return width;
-        case UMESHU_D3DFMT_R5G6B5:
-        case UMESHU_D3DFMT_X1R5G5B5:
-        case UMESHU_D3DFMT_A1R5G5B5:
-        case UMESHU_D3DFMT_A4R4G4B4:
-        case UMESHU_D3DFMT_A8L8:
-        case UMESHU_D3DFMT_D16_LOCKABLE:
-        case UMESHU_D3DFMT_D16:
-        case UMESHU_D3DFMT_D15S1:
-            return width * 2u;
-        case UMESHU_D3DFMT_R8G8B8:
-            return width * 3u;
-        case UMESHU_D3DFMT_A8R8G8B8:
-        case UMESHU_D3DFMT_X8R8G8B8:
-        case UMESHU_D3DFMT_A2B10G10R10:
-        case UMESHU_D3DFMT_A8B8G8R8:
-        case UMESHU_D3DFMT_X8B8G8R8:
-        case UMESHU_D3DFMT_G16R16:
-        case UMESHU_D3DFMT_A2R10G10B10:
-        case UMESHU_D3DFMT_D32:
-        case UMESHU_D3DFMT_D24S8:
-        case UMESHU_D3DFMT_D24X8:
-        case UMESHU_D3DFMT_D24X4S4:
-        case UMESHU_D3DFMT_R32F:
-            return width * 4u;
-        case UMESHU_D3DFMT_A16B16G16R16:
-        case UMESHU_D3DFMT_A16B16G16R16F:
-            return width * 8u;
-        case UMESHU_D3DFMT_A32B32G32R32F:
-            return width * 16u;
-        default:
-            return fallback_pitch;
-    }
-}
-
-struct D3D9RectCopyLayout {
-    uint32_t pitch;
-    uint32_t row_bytes;
-    uint32_t rows;
-    uint64_t required_bytes;
-};
-
-D3D9RectCopyLayout computeLockedRectLayout(
-    const UMESHU_D3DSURFACE_DESC& desc, int32_t pitch, const umeshu_d3d9_rect_t* rect)
-{
-    D3D9RectCopyLayout out{0, 0, 0, 0};
-    if (pitch <= 0) return out;
-    uint32_t w = desc.Width;
-    uint32_t h = desc.Height;
-    if (rect) {
-        if (rect->right > rect->left) {
-            w = static_cast<uint32_t>(rect->right - rect->left);
-        }
-        if (rect->bottom > rect->top) {
-            h = static_cast<uint32_t>(rect->bottom - rect->top);
-        }
-    }
-    const uint32_t u_pitch = static_cast<uint32_t>(pitch);
-    const uint32_t rows = isBlockCompressedFormat(desc.Format) ? ((h + 3u) / 4u) : h;
-    const uint32_t row_bytes = rect
-        ? std::min(computeD3D9RowBytes(desc.Format, w, u_pitch), u_pitch)
-        : u_pitch;
-    out.pitch = u_pitch;
-    out.row_bytes = row_bytes;
-    out.rows = rows;
-    out.required_bytes = static_cast<uint64_t>(u_pitch) * rows;
-    return out;
-}
-
-void copyD3D9RectRows(void* dst_base, const void* src_base, uint32_t pitch, uint32_t row_bytes, uint32_t rows) {
-    if (!dst_base || !src_base || pitch == 0 || row_bytes == 0 || rows == 0) return;
-    const uint32_t copy_w = std::min(row_bytes, pitch);
-    if (copy_w == pitch) {
-        std::memcpy(dst_base, src_base, static_cast<size_t>(pitch) * rows);
-        return;
-    }
-    auto* dst = static_cast<uint8_t*>(dst_base);
-    const auto* src = static_cast<const uint8_t*>(src_base);
-    for (uint32_t y = 0; y < rows; y++) {
-        std::memcpy(dst + static_cast<size_t>(y) * pitch,
-                    src + static_cast<size_t>(y) * pitch,
-                    copy_w);
-    }
 }
 
 void hintPresentWindowSize(uint64_t focus_window, const umeshu_d3d9_present_params_t& pp) {
@@ -495,6 +383,45 @@ int32_t dispatchD3D9Dxvk(uint32_t opcode, void* raw_params, HandleTable& handles
             if (FAILED(hr)) return hr;
             std::memcpy(&p->out_caps, &caps, sizeof(caps));
             return UMESHU_D3D_OK;
+        }
+
+        case UMESHU_DXVK_OP_D3D9_DEV_GET_RASTER_STATUS:
+        case UMESHU_DXVK_OP_D3D9_SC_GET_RASTER_STATUS:
+        case UMESHU_DXVK_OP_D3D9_DEV_WAIT_VBLANK: {
+            auto* p = static_cast<umeshu_d3d9_raster_params_t*>(raw_params);
+            UMESHU_D3DDISPLAYMODE mode{};
+            HRESULT hr;
+            if (opcode == UMESHU_DXVK_OP_D3D9_SC_GET_RASTER_STATUS) {
+                auto s = handles.lookup(p->object, UMESHU_DXVK_KIND_D3D9_SWAPCHAIN);
+                if (!s) return UMESHU_D3DERR_INVALIDCALL;
+                auto* sc = static_cast<UmeshuIDirect3DSwapChain9*>(s->ptr);
+                hr = sc->lpVtbl->GetDisplayMode(sc, &mode);
+            } else {
+                auto d = handles.lookup(p->object, UMESHU_DXVK_KIND_D3D9_DEVICE);
+                if (!d) return UMESHU_D3DERR_INVALIDCALL;
+                auto* dev = static_cast<UmeshuIDirect3DDevice9*>(d->ptr);
+                hr = dev->lpVtbl->GetDisplayMode(dev, p->swapchain_index, &mode);
+            }
+            if (FAILED(hr)) return hr;
+            return d3d9RasterStatus(*p, mode.Height, mode.RefreshRate, opcode == UMESHU_DXVK_OP_D3D9_DEV_WAIT_VBLANK);
+        }
+
+        case UMESHU_DXVK_OP_D3D9_SC_GET_FRONT_BUFFER:
+        case UMESHU_DXVK_OP_D3D9_DEV_GET_FRONT_BUFFER: {
+            auto* p = static_cast<umeshu_d3d9_front_buffer_params_t*>(raw_params);
+            auto dst = handles.lookup(p->destination, UMESHU_DXVK_KIND_D3D9_SURFACE);
+            if (!dst) return UMESHU_D3DERR_INVALIDCALL;
+            auto* surf = static_cast<UmeshuIDirect3DSurface9*>(dst->ptr);
+            if (opcode == UMESHU_DXVK_OP_D3D9_SC_GET_FRONT_BUFFER) {
+                auto s = handles.lookup(p->object, UMESHU_DXVK_KIND_D3D9_SWAPCHAIN);
+                if (!s) return UMESHU_D3DERR_INVALIDCALL;
+                auto* sc = static_cast<UmeshuIDirect3DSwapChain9*>(s->ptr);
+                return sc->lpVtbl->GetFrontBufferData(sc, surf);
+            }
+            auto d = handles.lookup(p->object, UMESHU_DXVK_KIND_D3D9_DEVICE);
+            if (!d) return UMESHU_D3DERR_INVALIDCALL;
+            auto* dev = static_cast<UmeshuIDirect3DDevice9*>(d->ptr);
+            return dev->lpVtbl->GetFrontBufferData(dev, p->swapchain_index, surf);
         }
 
         case UMESHU_DXVK_OP_D3D9_DEV_GET_DISPLAY_MODE: {
@@ -1312,46 +1239,19 @@ int32_t dispatchD3D9Dxvk(uint32_t opcode, void* raw_params, HandleTable& handles
             RECT r{};
             if (p->has_rect) toNativeRect(p->rect, r);
             UMESHU_D3DLOCKED_RECT lr{};
-            HRESULT hr = surf->lpVtbl->LockRect(surf, &lr, p->has_rect ? &r : nullptr, p->flags);
+            HRESULT hr = surf->lpVtbl->LockRect(surf, &lr, p->has_rect && !isPlanar420(desc.Format) ? &r : nullptr, p->flags);
             if (FAILED(hr)) return hr;
 
-            const D3D9RectCopyLayout layout = computeLockedRectLayout(desc, lr.Pitch, p->has_rect ? &p->rect : nullptr);
-            p->pitch = lr.Pitch;
-            p->required_bytes = layout.required_bytes;
-
-            const uintptr_t va = reinterpret_cast<uintptr_t>(lr.pBits);
-            const bool fits_32bit = (static_cast<uint64_t>(va) < 0x100000000ULL) && (p->force_bounce == 0);
-            if (fits_32bit) {
-                p->direct_ptr = static_cast<uint64_t>(va);
-                p->used_bounce = 0;
-                {
-                    std::lock_guard<std::mutex> lock(rt.mutex);
-                    rt.active_locks[d3d9LockKey(p->object, 0)] =
-                        ActiveD3D9Lock{lr.pBits, 0, layout.required_bytes, layout.pitch, layout.row_bytes, layout.rows, p->flags, false};
-                }
-                counters.map_direct.fetch_add(1, std::memory_order_relaxed);
-                return UMESHU_D3D_OK;
-            }
-
-            if (p->bounce_ptr == 0 || p->bounce_capacity < layout.required_bytes) {
+            const auto layout = computeLockedRectLayout(desc.Format, desc.Width, desc.Height, lr.Pitch,
+                                                        p->has_rect ? &p->rect : nullptr);
+            ActiveD3D9Lock active{};
+            hr = prepareD3D9Lock(*p, lr.pBits, lr.Pitch, layout, active, counters);
+            if (FAILED(hr)) {
                 surf->lpVtbl->UnlockRect(surf);
-                p->direct_ptr = 0;
-                p->used_bounce = 1;
-                return E_OUTOFMEMORY;
+                return hr;
             }
-
-            void* guest_dst = reinterpret_cast<void*>(static_cast<uintptr_t>(p->bounce_ptr));
-            if (!(p->flags & UMESHU_D3DLOCK_DISCARD) && layout.rows > 0 && layout.row_bytes > 0 && lr.pBits) {
-                copyD3D9RectRows(guest_dst, lr.pBits, layout.pitch, layout.row_bytes, layout.rows);
-            }
-            p->direct_ptr = 0;
-            p->used_bounce = 1;
-            {
-                std::lock_guard<std::mutex> lock(rt.mutex);
-                rt.active_locks[d3d9LockKey(p->object, 0)] =
-                    ActiveD3D9Lock{lr.pBits, p->bounce_ptr, layout.required_bytes, layout.pitch, layout.row_bytes, layout.rows, p->flags, true};
-            }
-            counters.map_bounce.fetch_add(1, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lock(rt.mutex);
+            rt.active_locks[d3d9LockKey(p->object, 0)] = active;
             return UMESHU_D3D_OK;
         }
 
@@ -1363,12 +1263,7 @@ int32_t dispatchD3D9Dxvk(uint32_t opcode, void* raw_params, HandleTable& handles
                 std::lock_guard<std::mutex> lock(rt.mutex);
                 auto it = rt.active_locks.find(d3d9LockKey(p->object, 0));
                 if (it != rt.active_locks.end()) {
-                    const ActiveD3D9Lock al = it->second;
-                    if (al.used_bounce && !(al.flags & UMESHU_D3DLOCK_READONLY) &&
-                        al.bounce_ptr && al.mapped_va && al.rows > 0 && al.row_bytes > 0) {
-                        const void* src = reinterpret_cast<const void*>(static_cast<uintptr_t>(al.bounce_ptr));
-                        copyD3D9RectRows(al.mapped_va, src, al.pitch, al.row_bytes, al.rows);
-                    }
+                    it->second.copyBack();
                     rt.active_locks.erase(it);
                 }
             }
@@ -1377,6 +1272,23 @@ int32_t dispatchD3D9Dxvk(uint32_t opcode, void* raw_params, HandleTable& handles
         }
 
         /* ---------- IDirect3DTexture9 ---------- */
+
+        case UMESHU_DXVK_OP_D3D9_TEX_SET_AUTOGEN_FILTER: {
+            auto* p = static_cast<umeshu_d3d9_dev_u32_out_params_t*>(raw_params);
+            auto t = handles.lookup(p->device, UMESHU_DXVK_KIND_D3D9_TEXTURE);
+            if (!t) return UMESHU_D3DERR_INVALIDCALL;
+            auto* tex = static_cast<UmeshuIDirect3DTexture9*>(t->ptr);
+            return tex->lpVtbl->SetAutoGenFilterType(tex, p->in_value);
+        }
+
+        case UMESHU_DXVK_OP_D3D9_TEX_GENERATE_MIPS: {
+            auto* p = static_cast<umeshu_d3d9_dev_simple_params_t*>(raw_params);
+            auto t = handles.lookup(p->device, UMESHU_DXVK_KIND_D3D9_TEXTURE);
+            if (!t) return UMESHU_D3DERR_INVALIDCALL;
+            auto* tex = static_cast<UmeshuIDirect3DTexture9*>(t->ptr);
+            tex->lpVtbl->GenerateMipSubLevels(tex);
+            return UMESHU_D3D_OK;
+        }
 
         case UMESHU_DXVK_OP_D3D9_TEX_GET_LEVEL_COUNT: {
             auto* p = static_cast<umeshu_d3d9_dev_u32_out_params_t*>(raw_params);
@@ -1423,46 +1335,19 @@ int32_t dispatchD3D9Dxvk(uint32_t opcode, void* raw_params, HandleTable& handles
             RECT r{};
             if (p->has_rect) toNativeRect(p->rect, r);
             UMESHU_D3DLOCKED_RECT lr{};
-            HRESULT hr = tex->lpVtbl->LockRect(tex, p->level, &lr, p->has_rect ? &r : nullptr, p->flags);
+            HRESULT hr = tex->lpVtbl->LockRect(tex, p->level, &lr, p->has_rect && !isPlanar420(desc.Format) ? &r : nullptr, p->flags);
             if (FAILED(hr)) return hr;
 
-            const D3D9RectCopyLayout layout = computeLockedRectLayout(desc, lr.Pitch, p->has_rect ? &p->rect : nullptr);
-            p->pitch = lr.Pitch;
-            p->required_bytes = layout.required_bytes;
-
-            const uintptr_t va = reinterpret_cast<uintptr_t>(lr.pBits);
-            const bool fits_32bit = (static_cast<uint64_t>(va) < 0x100000000ULL) && (p->force_bounce == 0);
-            if (fits_32bit) {
-                p->direct_ptr = static_cast<uint64_t>(va);
-                p->used_bounce = 0;
-                {
-                    std::lock_guard<std::mutex> lock(rt.mutex);
-                    rt.active_locks[d3d9LockKey(p->object, p->level)] =
-                        ActiveD3D9Lock{lr.pBits, 0, layout.required_bytes, layout.pitch, layout.row_bytes, layout.rows, p->flags, false};
-                }
-                counters.map_direct.fetch_add(1, std::memory_order_relaxed);
-                return UMESHU_D3D_OK;
-            }
-
-            if (p->bounce_ptr == 0 || p->bounce_capacity < layout.required_bytes) {
+            const auto layout = computeLockedRectLayout(desc.Format, desc.Width, desc.Height, lr.Pitch,
+                                                        p->has_rect ? &p->rect : nullptr);
+            ActiveD3D9Lock active{};
+            hr = prepareD3D9Lock(*p, lr.pBits, lr.Pitch, layout, active, counters);
+            if (FAILED(hr)) {
                 tex->lpVtbl->UnlockRect(tex, p->level);
-                p->direct_ptr = 0;
-                p->used_bounce = 1;
-                return E_OUTOFMEMORY;
+                return hr;
             }
-
-            void* guest_dst = reinterpret_cast<void*>(static_cast<uintptr_t>(p->bounce_ptr));
-            if (!(p->flags & UMESHU_D3DLOCK_DISCARD) && layout.rows > 0 && layout.row_bytes > 0 && lr.pBits) {
-                copyD3D9RectRows(guest_dst, lr.pBits, layout.pitch, layout.row_bytes, layout.rows);
-            }
-            p->direct_ptr = 0;
-            p->used_bounce = 1;
-            {
-                std::lock_guard<std::mutex> lock(rt.mutex);
-                rt.active_locks[d3d9LockKey(p->object, p->level)] =
-                    ActiveD3D9Lock{lr.pBits, p->bounce_ptr, layout.required_bytes, layout.pitch, layout.row_bytes, layout.rows, p->flags, true};
-            }
-            counters.map_bounce.fetch_add(1, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lock(rt.mutex);
+            rt.active_locks[d3d9LockKey(p->object, p->level)] = active;
             return UMESHU_D3D_OK;
         }
 
@@ -1474,12 +1359,7 @@ int32_t dispatchD3D9Dxvk(uint32_t opcode, void* raw_params, HandleTable& handles
                 std::lock_guard<std::mutex> lock(rt.mutex);
                 auto it = rt.active_locks.find(d3d9LockKey(p->object, p->level));
                 if (it != rt.active_locks.end()) {
-                    const ActiveD3D9Lock al = it->second;
-                    if (al.used_bounce && !(al.flags & UMESHU_D3DLOCK_READONLY) &&
-                        al.bounce_ptr && al.mapped_va && al.rows > 0 && al.row_bytes > 0) {
-                        const void* src = reinterpret_cast<const void*>(static_cast<uintptr_t>(al.bounce_ptr));
-                        copyD3D9RectRows(al.mapped_va, src, al.pitch, al.row_bytes, al.rows);
-                    }
+                    it->second.copyBack();
                     rt.active_locks.erase(it);
                 }
             }
@@ -1537,7 +1417,7 @@ int32_t dispatchD3D9Dxvk(uint32_t opcode, void* raw_params, HandleTable& handles
                 {
                     std::lock_guard<std::mutex> lock(rt.mutex);
                     rt.active_locks[d3d9LockKey(p->buffer, 0)] =
-                        ActiveD3D9Lock{mapped_va, 0, req, 0, 0, 0, p->flags, false};
+                        ActiveD3D9Lock{mapped_va, 0, req, p->flags, false};
                 }
                 counters.map_direct.fetch_add(1, std::memory_order_relaxed);
                 return UMESHU_D3D_OK;
@@ -1565,7 +1445,7 @@ int32_t dispatchD3D9Dxvk(uint32_t opcode, void* raw_params, HandleTable& handles
             {
                 std::lock_guard<std::mutex> lock(rt.mutex);
                 rt.active_locks[d3d9LockKey(p->buffer, 0)] =
-                    ActiveD3D9Lock{mapped_va, p->bounce_ptr, req, 0, 0, 0, p->flags, true};
+                    ActiveD3D9Lock{mapped_va, p->bounce_ptr, req, p->flags, true};
             }
             counters.map_bounce.fetch_add(1, std::memory_order_relaxed);
             return UMESHU_D3D_OK;
@@ -1581,12 +1461,7 @@ int32_t dispatchD3D9Dxvk(uint32_t opcode, void* raw_params, HandleTable& handles
                 std::lock_guard<std::mutex> lock(rt.mutex);
                 auto it = rt.active_locks.find(d3d9LockKey(p->object, 0));
                 if (it != rt.active_locks.end()) {
-                    const ActiveD3D9Lock al = it->second;
-                    if (al.used_bounce && !(al.flags & UMESHU_D3DLOCK_READONLY) &&
-                        al.bounce_ptr && al.mapped_va && al.byte_size > 0) {
-                        const void* src = reinterpret_cast<const void*>(static_cast<uintptr_t>(al.bounce_ptr));
-                        std::memcpy(al.mapped_va, src, static_cast<size_t>(al.byte_size));
-                    }
+                    it->second.copyBack();
                     rt.active_locks.erase(it);
                 }
             }
