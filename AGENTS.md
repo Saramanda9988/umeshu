@@ -1,5 +1,6 @@
 # Umeshu Agent 地图
 
+> 最后更新：2026-12-29 01:56 +08:00
 > 这是一份**地图**，不是手册。先读这里，按任务所属领域按需跳转 [docs/dev/](docs/dev/) 下的专题约束文档。
 
 ## 项目概况
@@ -38,14 +39,16 @@ Umeshu 是主要面向 ARM64 平台的 Proton-like Windows 兼容层（基于 Wi
 
 ## 核心约束（每次任务都适用）
 
-1. **以合理性为先的收敛改动**：不做无意义的无关改写或格式化，但在发现重复逻辑、职责错位或抽象不足时，应主动抽离通用实现、提出并实施必要重构，不要为了凑“最小 diff”而堆叠临时补丁；涉及较大重构、跨模块调整或破坏性契约变更时，先与用户讨论确认。
-2. **先搜再设计**：新增类型、函数、C ABI 符号或模块前，先通过 [docs/dev/anchors.md](docs/dev/anchors.md) 与源码确认现有实现，优先复用或扩展，确有必要时合理抽象。
-3. **上游源码管理（MUST）**：Wine（`https://github.com/Saramanda9988/wine`，分支 `umeshu-11.0`）与 Mesa（`https://github.com/Saramanda9988/mesa`，分支 `umeshu-26.3.0`）在独立 fork 中维护并通过 git submodule 固定在 `upstream/wine` 与 `upstream/mesa`（裁剪模块分别通过 `configure` / Meson 开关进行，不直接删除上游源码目录）；FEX、DXVK、cnc-ddraw、FreeType、FFmpeg 不修改上游源码本身，改动以补丁形式放在 `upstream/<名称>/patches/`，并在 `upstream/versions.toml` 中固定版本。
-4. **游戏进程内铁律（MUST）**：运行在游戏进程内的代码（`umeshu-sync`、`umeshu_vk_loader`、Wine 驱动等）不安装信号处理器、不引入带运行时的依赖；`umeshu-sync` 不分配内存。
-5. **跨进程协议唯一真源（MUST）**：跨进程消息只在 `umeshu-protocol` 中定义，Rust 与 C 头文件保持严格同步；不兼容的改动递增 `PROTOCOL_VERSION`。
-6. **不写回游戏目录（MUST）**：任何规划器、宿主或执行器都不得向用户的 `gameDir` 写回生成配置、补丁或临时文件。
-7. **提交信息格式（MUST）**：使用 `<操作>(<模块>): 具体信息` 模板（如 `feat` / `fix` / `perf` / `refactor` / `ci` / `docs` / `chore` / `test`；多模块用逗号分隔，例如 `fix(launch): ...`、`chore(wine): ...`、`docs(agents): ...`），不要省略操作类型直接写 `模块: ...`。
-8. **依赖与桌面可测性（SHOULD）**：新增依赖前说明理由；与 Android 无关的逻辑（如 `umeshu-profile`、`umeshu-launch`）保持可在桌面上直接测试。
+1. **忠于 Windows 原生表现（SHOULD）**：核心原则是尽量忠实还原 Windows 原生行为与时序语义；排查兼容性、性能优化或适配汉化补丁时，优先走符合 Windows 契约的通用实现，避免以违背 Windows 表现的方式堆砌硬编码特判或人为扭曲行为。
+2. **以合理性为先的收敛改动**：不做无意义的无关改写或格式化，但在发现重复逻辑、职责错位或抽象不足时，应主动抽离通用实现、提出并实施必要重构，不要为了凑“最小 diff”而堆叠临时补丁；涉及较大重构、跨模块调整或破坏性契约变更时，先与用户讨论确认。
+3. **双端非通用逻辑同步修改（MUST）**：对于未能收敛到跨平台共享层的非通用逻辑（如 Android 与 macOS 各自的平台宿主、窗口/输入/合成器、驱动桥接或平台专属分支），修改一端时必须排查另一端是否存在同类问题并同步修复；若因平台架构差异确实不适用，须在汇报中明确说明。
+4. **先搜再设计**：新增类型、函数、C ABI 符号或模块前，先通过 [docs/dev/anchors.md](docs/dev/anchors.md) 与源码确认现有实现，优先复用或扩展，确有必要时合理抽象。
+5. **上游源码管理（MUST）**：Wine（`https://github.com/Saramanda9988/wine`，分支 `umeshu-11.0`）与 Mesa（`https://github.com/Saramanda9988/mesa`，分支 `umeshu-26.3.0`）在独立 fork 中维护并通过 git submodule 固定在 `upstream/wine` 与 `upstream/mesa`（裁剪模块分别通过 `configure` / Meson 开关进行，不直接删除上游源码目录）；FEX、DXVK、cnc-ddraw、FreeType、FFmpeg 不修改上游源码本身，改动以补丁形式放在 `upstream/<名称>/patches/`，并在 `upstream/versions.toml` 中固定版本。
+6. **游戏进程内铁律（MUST）**：运行在游戏进程内的代码（`umeshu-sync`、`umeshu_vk_loader`、Wine 驱动等）不安装信号处理器、不引入带运行时的依赖；`umeshu-sync` 不分配内存。
+7. **跨进程协议唯一真源（MUST）**：跨进程消息只在 `umeshu-protocol` 中定义，Rust 与 C 头文件保持严格同步；不兼容的改动递增 `PROTOCOL_VERSION`。
+8. **不写回游戏目录（MUST）**：任何规划器、宿主或执行器都不得向用户的 `gameDir` 写回生成配置、补丁或临时文件。
+9. **提交信息格式（MUST）**：使用 `<操作>(<模块>): 具体信息` 模板（如 `feat` / `fix` / `perf` / `refactor` / `ci` / `docs` / `chore` / `test`；多模块用逗号分隔，例如 `fix(launch): ...`、`chore(wine): ...`、`docs(agents): ...`），不要省略操作类型直接写 `模块: ...`。
+10. **依赖与桌面可测性（SHOULD）**：新增依赖前说明理由；与 Android 无关的逻辑（如 `umeshu-profile`、`umeshu-launch`）保持可在桌面上直接测试。
 
 ---
 

@@ -1,5 +1,7 @@
 # Umeshu for macOS
 
+> Last updated: 2026-12-29 01:55 +08:00
+
 Build on Apple Silicon with macOS 14 or later, Apple Clang, Rust and Make. The player also needs Vulkan headers from `brew install vulkan-headers` or `VULKAN_SDK/include`. Run these commands from the repository root.
 
 ```sh
@@ -26,7 +28,7 @@ window.contentView = view;
 
 Keep the host alive until the producer stops. Call `umeshu_macos_host_free(host)` on the main thread. For an existing view or offscreen rendering, pass a dedicated content layer to `umeshu_macos_host_attach_layer`, then supply backing pixels and scale with `umeshu_macos_host_set_view_size`.
 
-Submit complete RGBA frames or accessible nonplanar BGRA or RGBA IOSurfaces. Keep input unchanged until presentation returns. The compositor compares 8×8 tiles, maintains four BGRA output surfaces and submits only changed frames by default. The CPU fallback uses the same damage planner. Without IOSurface services it presents a Core Graphics bitmap.
+Submit complete RGBA frames or accessible nonplanar BGRA or RGBA IOSurfaces. Keep input unchanged until presentation returns. The compositor compares 8×8 tiles with adaptive passthrough, maintains four BGRA output surfaces, submits only changed frames by default, and supports de-dithering (`umeshu_macos_host_set_dedither_enabled`), retro display styles (`umeshu_macos_host_set_display_style`: `none` / `crt` / `lcd` / `warm_paper`), and cross-thread held-input release (`umeshu_macos_host_release_held_inputs` / `-[UmeshuMetalView releaseHeldInputs]`). The CPU fallback uses the same damage planner and effects. Without IOSurface services it presents a Core Graphics bitmap.
 
 ## Launch the player
 
@@ -42,7 +44,7 @@ player=target/macos-platform/UmeshuPlayer.app/Contents/MacOS/umeshu-player
 
 The build packages the backend and display layer. Supply a complete ARM64 Wine, FEX, DXVK and MoltenVK runtime with its own `display/` directory for games. An explicit runtime takes precedence over `UMESHU_RUNTIME_DIR`. The player also searches bundle resources and a `runtime/` beside the binary or app. With `--game-dir`, relative executables resolve inside that directory.
 
-The Game menu and floating controls update a per-session file for `VK_LAYER_UMESHU_display`. That layer performs 2× upscaling and checks settings at most once per second. The host displays the received resolution. Quitting requests a backend stop and waits for Wine cleanup.
+The Game menu and floating controls update a per-session file (`umeshu_macos_write_display_config_ex`: `upscaler`, `dedup`, `damage_overlay`, `dedither`, `style`) for `VK_LAYER_UMESHU_display`. That layer performs 2× upscaling and effects, checking settings at most once per second. The host displays the received resolution. Quitting requests a backend stop and waits for Wine cleanup.
 
 ## Producer contract and verification
 

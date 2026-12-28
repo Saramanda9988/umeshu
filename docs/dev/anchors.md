@@ -1,5 +1,6 @@
 # 关键文件落点（Anchors）
 
+> 最后更新：2026-12-29 01:55 +08:00
 > 路径均相对仓库根目录。先查本表定位职责，再读对应领域规范与源码。
 
 ## Rust Workspace（`crates/`）
@@ -10,17 +11,17 @@
 | 游戏目录扫描、PE/引擎/编码/光盘镜像识别、配置迁移 | `crates/umeshu-profile/src/`（`detect.rs`、`types.rs`、`migrate.rs`） | [core-and-host.md](core-and-host.md) |
 | 统一字体解析（SFNT/TTC）、Windows/VN/Unity 别名目录、轻量 TTC 虚拟别名合成与字体注册表规划 | `crates/umeshu-font/src/`（`sfnt.rs`、`catalog.rs`、`ttc.rs`、`plan.rs`） | [core-and-host.md](core-and-host.md) |
 | 跨平台启动规划、图形通路、字体/区域/驱动适配、覆盖合并、校验与 Schema | `crates/umeshu-launch/src/`（`lib.rs`、`graphics/`、`fonts.rs`、`locale.rs`、`overrides.rs`、`validate.rs`、`schema.rs`） | [core-and-host.md](core-and-host.md) |
-| 宿主会话、视口/触控几何、`PrefixStore`、离线注册表、模板/暂存与共享模块链接 | `crates/umeshu-host/src/`（`session.rs`、`geometry.rs`、`prefix_store.rs`、`wine_registry.rs`、`prefix_ops.rs`、`prefix_links.rs`、`transport.rs`、`paths.rs`） | [core-and-host.md](core-and-host.md) |
+| 宿主会话、视口/触控几何、`PrefixStore`、离线注册表、模板/暂存、共享模块链接、受管光盘挂载与 GM.DLS | `crates/umeshu-host/src/`（`session.rs`、`geometry.rs`、`prefix_store.rs`、`wine_registry.rs`、`prefix_ops.rs`、`prefix_links.rs`、`disc_image.rs`、`gm_dls.rs`、`transport.rs`、`paths.rs`） | [core-and-host.md](core-and-host.md) |
 | 宿主 C ABI 头文件 | `crates/umeshu-host/include/umeshu_host.h` | [core-and-host.md](core-and-host.md) |
 | macOS 桌面后端 CLI 与 NDJSON 常驻服务（`umeshu-backend`） | `crates/umeshu-cli/src/`（`main.rs`、`rpc.rs`、`runner.rs`、`probe.rs`、`store.rs`、`overrides.rs`、`registry.rs`） | [core-and-host.md](core-and-host.md) |
 | 跨进程 v2 线协议（Rust + C 头文件 + 握手测试） | `crates/umeshu-protocol/src/lib.rs`、`crates/umeshu-protocol/include/umeshu_protocol.h` | [protocol-and-inproc.md](protocol-and-inproc.md) |
-| 零堆分配跨进程用户态 `ntsync`（`memfd` + futex） | `crates/umeshu-sync/src/`、`crates/umeshu-sync/include/umeshu_sync.h` | [protocol-and-inproc.md](protocol-and-inproc.md) |
+| 零堆分配跨进程用户态 `ntsync` 与共享内存一次性等待定时器（ABI v2：`memfd` + futex） | `crates/umeshu-sync/src/`（含 `timer.rs`）、`crates/umeshu-sync/include/umeshu_sync.h`、`crates/umeshu-sync/tests/timer_abi.{c,rs}` | [protocol-and-inproc.md](protocol-and-inproc.md) |
 | 原生 DirectSound 混音、NEON 重采样与归一化 | `crates/umeshu-audio/src/`、`crates/umeshu-audio/include/umeshu_audio.h` | [protocol-and-inproc.md](protocol-and-inproc.md) |
 | 原生 SoundFont MIDI 合成（OxiSynth + 有界队列） | `crates/umeshu-midi/src/`、`crates/umeshu-midi/include/umeshu_midi.h` | [protocol-and-inproc.md](protocol-and-inproc.md) |
-| 原生 ARM64 视频解码（`AMediaCodec`/AHB）与色彩转换 | `crates/umeshu-media/src/`、`crates/umeshu-media/include/umeshu_media.h` | [protocol-and-inproc.md](protocol-and-inproc.md) |
-| 分块变化跟踪、帧规划、SPIR-V 着色器、Vulkan 显示核心与 Present Layer | `crates/umeshu-display/src/`、`crates/umeshu-display/shaders/`、`crates/umeshu-display/cpp/`、`crates/umeshu-display/include/umeshu_display.h` | [graphics-and-display.md](graphics-and-display.md) |
+| 原生 ARM64 视频解码（`AMediaCodec`/AHB）与 NEON 色彩转换 | `crates/umeshu-media/src/`（含 `color.rs`）、`crates/umeshu-media/include/umeshu_media.h` | [protocol-and-inproc.md](protocol-and-inproc.md) |
+| 8×8 分块变化跟踪、多区域脏区债务、去抖动/复古风格着色器、Vulkan 显示核心与 Present Layer | `crates/umeshu-display/src/`、`crates/umeshu-display/shaders/`、`crates/umeshu-display/cpp/`（含 `damage_regions.hpp`）、`crates/umeshu-display/include/umeshu_display.h` | [graphics-and-display.md](graphics-and-display.md) |
 | 原生 ARM64 OpenGL（EGL/Zink）桥接、WGL 状态机与帧率控制 | `crates/umeshu-gl/src/`、`crates/umeshu-gl/include/umeshu_gl.h` | [graphics-and-display.md](graphics-and-display.md) |
-| 32 位 x86 COM 代理、Wine builtin PE 桥接与 ARM64 原生 DXVK Unix 后端 | `crates/umeshu-dxvk/`（`src/lib.rs`、`include/`、`pe/`、`unix/`、`tests/`） | [graphics-and-display.md](graphics-and-display.md) |
+| 32 位 x86 D3D8–D3D11/DXGI/Direct2D 互操作 COM 代理、Wine builtin PE 桥接与 ARM64 原生 DXVK Unix 后端 | `crates/umeshu-dxvk/`（`src/lib.rs`、`include/`、`pe/`、`unix/`、`tests/`） | [graphics-and-display.md](graphics-and-display.md) |
 
 ## 平台宿主
 
@@ -43,8 +44,9 @@
 | 上游组件版本、提交号、校验和与许可清单 | `upstream/versions.toml` | [upstream-and-build.md](upstream-and-build.md) |
 | 上游补丁目录（DXVK / FreeType / FFmpeg 等） | `upstream/<名称>/patches/` | [upstream-and-build.md](upstream-and-build.md) |
 | 宿主与 Wine 统一验证入口 | `tools/verify.py` | [workflow.md](workflow.md) |
-| Android / macOS 构建、打包与设备报告采集脚本 | `tools/build_android.py`、`tools/build_macos.py`、`tools/build_prefix_template.py` | [upstream-and-build.md](upstream-and-build.md) |
+| Android / macOS 构建、打包、共享 FFmpeg 配置与设备报告采集脚本 | `tools/build_android.py`、`tools/build_macos.py`、`tools/build_prefix_template.py`、`tools/ffmpeg_config.py` | [upstream-and-build.md](upstream-and-build.md) |
 | 上游拉取与 pin 校验、Wine 裁剪与 NLS 同步、着色器编译生成 | `tools/upstream.py`、`tools/wine_prune.py`、`tools/compile_display_shaders.py` | [upstream-and-build.md](upstream-and-build.md) |
+| 真机差异对比与 PC 只读游戏串流调试工具 | `tools/diff_compare.py`、`tools/pc_game_bridge.py` | [workflow.md](workflow.md) |
 | Python 单元校验、PE/GDI/DXVK/MIDI/运行时包探针 | `tests/` | [workflow.md](workflow.md) |
 | 宿主验证与发布打包 | `.github/workflows/host.yml`、`.github/workflows/release.yml` | [upstream-and-build.md](upstream-and-build.md) |
 | 框架绑定验证 | `.github/workflows/` 下的 `flutter.yml`、`mygo.yml`、`react-native.yml` | [platforms-and-bindings.md](platforms-and-bindings.md) |

@@ -1,5 +1,6 @@
 # 跨进程协议与进程内组件规范
 
+> 最后更新：2026-12-29 01:55 +08:00
 > 覆盖范围：`crates/umeshu-protocol`、`crates/umeshu-sync`、`crates/umeshu-audio`、`crates/umeshu-midi`、`crates/umeshu-media`。
 > 本文件只约束安全边界、ABI 同步与进程内铁律，文件落点见 [anchors.md](anchors.md)。
 
@@ -20,12 +21,13 @@
 - MUST 线协议结构使用固定宽度整数与显式填充，确保 32/64 位与 C/Rust 布局完全一致，并由 `tests/c_handshake.rs` 与 `tests/handshake.c` 校验。
 - MUST 任何不兼容的线协议布局、语义或常量改动都必须递增 `UMESHU_PROTOCOL_VERSION`（当前为 `2`）；仅兼容扩展既有保留位或新增向后兼容事件时需明确验证旧客户端行为。
 
-## `umeshu-sync`（用户态 `ntsync`）
+## `umeshu-sync`（用户态 `ntsync` 与共享内存定时器）
 
 - MUST 零堆分配：运行路径禁止任何动态内存分配（仅依赖 `libc` 的原始系统调用与共享 `memfd` + futex）。
-- MUST 不修改 Wine `server/protocol.def`，通过运行时 `dlopen("libumeshu_sync.so")` 接入 `wineserver` 与 `ntdll.so`。
-- MUST 正确处理多对象原子等待（`WaitAll` / `WaitAny`）、互斥体持有者异常退出遗弃（`EOWNERDEAD`）以及异常进程退出后的状态清理，不得产生跨会话死锁或句柄泄漏。
-- MUST 保持环境变量开关契约：宿主机存在 `/dev/ntsync` 时默认优先使用内核驱动，`UMESHU_SYNC=0` 回退经典 wineserver 等待，`UMESHU_SYNC=1` 强制启用用户态实现。
+- MUST 不修改 Wine `server/protocol.def`，通过运行时 `dlopen("libumeshu_sync.so")` 接入 `wineserver` 与 `ntdll.so`；当前 C ABI 为 **v2**（`UMESHU_NTSYNC_ABI_VERSION = 2`）、共享内存布局为 **Arena v4**，要求 `wineserver`、`ntdll.so` 与 `libumeshu_sync.so` 来自同一次构建并由 `tests/timer_abi.{c,rs}` 校验布局。
+- MUST 严守两级锁顺序（`Arena.lock` → 升序 `ObjectSlot.lock`），正确处理多对象原子等待（`WaitAll` / `WaitAny`）、互斥体持有者异常退出遗弃（`EOWNERDEAD`，含过期后仍须保留已交接的遗弃互斥体所有权）、共享内存一次性等待定时器（`KIND_TIMER` 按需到期、`SLOT_RECHECK` 防丢唤醒、与服务端周期/APC/绝对定时器的 `SERVER_OWNER` ↔ `LOCAL_ARMED` 原子交接）以及异常进程退出后的状态清理，不得产生跨会话死锁或句柄泄漏。
+- MUST 遵循 Windows 一致的定时器精度边界：普通（非 `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`）相对等待定时器低于 1 ms 的非零间隔统一钳位至 `1.0 ms`（`umeshu-sync` 本地快路径与 Wine `server/timer.c` 慢路径保持一致），`0` 立即到期、绝对时间与 `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`（`NtCreateTimer2`）保持不钳位。
+- MUST 保持环境变量开关契约：宿主机存在 `/dev/ntsync` 时默认优先使用内核驱动，`UMESHU_SYNC=0` 在 `wineserver` 与 `ntdll` 双侧严格生效并回退经典 wineserver 等待，`UMESHU_SYNC=1` 强制启用用户态实现。
 
 ## `umeshu-audio`（原生 DirectSound 音频处理）
 
@@ -42,6 +44,6 @@
 
 ## `umeshu-media`（原生视频解码与色彩转换）
 
-- MUST 严格隔离 Android 平台解码代码（`#[cfg(target_os = "android")]` 下的 `AMediaCodec` / 零拷贝 AHB）与平台无关的码流解析、色彩空间转换与音频辅助模块，保证非 Android 部分可在桌面完整测试。
+- MUST 严格隔离 Android 平台解码代码（`#[cfg(target_os = "android")]` 下的 `AMediaCodec` / 零拷贝 AHB）与平台无关的码流解析、色彩空间转换（含 ARM64 NEON YUV420→RGBA32 快路径及标量桌面回退）与音频辅助模块，保证非 Android 部分可在桌面完整测试。
 - MUST 保持与 Wine `winedmo` / `winegstreamer` Unix 桥接（`HAVE_UMESHU_MEDIA`）的 C ABI 契约稳定，不要求宿主引入完整 Android GStreamer 运行时。
 - MUST 硬件解码或零拷贝路径不可用时向调用方返回清晰状态以便回退至裁剪版 FFmpeg 软件路径，不得静默输出花屏或泄露 AHB / MediaCodec 句柄。

@@ -1,5 +1,7 @@
 # 游戏管理器接入 Umeshu
 
+> 最后更新：2026-12-29 01:55 +08:00
+
 游戏管理器保存游戏库、用户设置和所选后端。Umeshu 识别 Windows 主程序，依据游戏特征与设备能力生成 `LaunchPlan`，为每款游戏准备 Wine prefix，并报告会话状态。管理器应分别记录后端标识、协议版本和游戏位数。协议版本相同的后端仍可能具备不同的组件。
 
 | 接入方式 | 管理器与后端如何通信 | 游戏画面与数据归属 |
@@ -112,7 +114,7 @@ fun updateDisplay(handle: GameHandle) =
     handle.updateLiveSettings(LiveSettingsPatch(frameRateCap = 45, scaling = ScalingMode.INTEGER))
 ```
 
-`applyOverrides` 会验证合并后的计划。`launch` 异步准备 prefix 并返回句柄。管理器通过 `UmeshuHooks`（支持 `onDetected`、`beforePrefixInit`、`afterPrefixInit`、`beforeLaunch`、`afterLaunch`、`onLifecycle`、`onFrame`、`onExit`）介入准备流程并更新界面。`LiveSettingsPatch` 当前支持运行期热调整 `scaling`（`fit` / `integer` / `stretch`）、`touchMode`（`direct` / `trackpad`）、`fastForwardMode`（`hold` / `toggle`）与 `frameRateCap`（取决于计划中的控制文件，当前 DXVK + Turnip 路径默认支持），界面应检查 `updateLiveSettings` 返回的 `Result`。用户退出时调用 `handle.stop()`。旧版配置可通过 `rt.migrateLegacyProfile(json)` 迁移。管理器释放运行时实例时调用 `rt.close()`。
+`applyOverrides` 会验证合并后的计划。`launch` 异步准备 prefix 并返回句柄。管理器通过 `UmeshuHooks`（支持 `onDetected`、`beforePrefixInit`、`afterPrefixInit`、`beforeLaunch`、`afterLaunch`、`onLifecycle`、`onFrame`、`onExit`）介入准备流程并更新界面。`LiveSettingsPatch` 当前支持运行期热调整 `scaling`（`fit` / `integer` / `stretch` / `fill`）、`touchMode`（`direct` / `trackpad`）、`fastForwardMode`（`hold` / `toggle`）与 `frameRateCap`（取决于计划中的控制文件，当前 DXVK + Turnip 路径默认支持），界面应检查 `updateLiveSettings` 返回的 `Result`。用户退出时调用 `handle.stop()`。旧版配置可通过 `rt.migrateLegacyProfile(json)` 迁移。管理器释放运行时实例时调用 `rt.close()`。
 
 **Prefix 管理。** `rt.prefixes.listPrefixes()` 返回各 prefix 的标识、初始化状态和大小。`getPrefix(id)` 查看单项，`discoverSaveDirs(id)` 返回可供备份的存档目录，`listLogDirs()` 枚举日志。游戏退出并备份存档后，`resetPrefix(id).getOrThrow()` 清空内容并保留空目录供下次启动初始化。`deletePrefix(id).getOrThrow()` 删除整个目录。这些方法均属于 `rt.prefixes`。
 
@@ -212,7 +214,7 @@ val launch = Intent("io.umeshu.action.LAUNCH_GAME").setPackage(service.packageNa
 launcher.launch(launch)
 ```
 
-也可交由 Activity 规划，此时传入游戏目录，以字符串 `io.umeshu.extra.SETTINGS_JSON` 和 `io.umeshu.extra.OVERRIDES_JSON` 提供设置与声明式修改，省略 `io.umeshu.extra.LAUNCH_PLAN_JSON`。运行期间向同一个 `sessionId` 调用 `updateLiveSettingsJson(sessionId, """{"frame_rate_cap":45,"scaling":"integer"}""")`。帧率值为 0 时解除限制，指定上限时可取 15 至 120。缩放支持 `fit`、`integer` 和 `stretch`。管理器可用 `stopSessionJson(sessionId)` 请求结束，读取 Activity 结果中的以下字段。
+也可交由 Activity 规划，此时传入游戏目录，以字符串 `io.umeshu.extra.SETTINGS_JSON` 和 `io.umeshu.extra.OVERRIDES_JSON` 提供设置与声明式修改，省略 `io.umeshu.extra.LAUNCH_PLAN_JSON`。运行期间向同一个 `sessionId` 调用 `updateLiveSettingsJson(sessionId, """{"frame_rate_cap":45,"scaling":"integer"}""")`。帧率值为 0 时解除限制，指定上限时可取 15 至 120。缩放支持 `fit`、`integer`、`stretch` 和 `fill`。管理器可用 `stopSessionJson(sessionId)` 请求结束，读取 Activity 结果中的以下字段。
 
 | 结果 extra | 用途 |
 | --- | --- |
@@ -231,7 +233,7 @@ Activity 完成时，结果 Intent 同时带有 `io.umeshu.extra.SESSION_ID` 与
 
 `platforms/macos/umeshu/` 提供两种接入方式，分别对应 `platforms/android/umeshu/` 的嵌入式 AAR 和基于该模块构建的独立插件 APK。解压 `umeshu-desktop-macos-arm64-<tag>.tar.gz` 后，从 `manifest.json` 读取相对于归档根目录的 `framework`、`player_app`、`backend` 和 `runtime`。
 
-**嵌入模式。** 将 `frameworks/UmeshuRuntime.framework` 连同同目录的 `libumeshu_host.dylib` 和 `libumeshu_display.dylib` 嵌入管理器的 `Contents/Frameworks/`，保留框架内部的符号链接。通过 `umeshu_macos.h` 的 C ABI 调用 `umeshu_macos_host_new` 创建宿主，在主线程调用 `umeshu_macos_host_create_view` 创建 `UmeshuMetalView` 并加入窗口。结束会话时先停止外部调用，再在主线程调用 `umeshu_macos_host_free`。
+**嵌入模式。** 将 `frameworks/UmeshuRuntime.framework` 连同同目录的 `libumeshu_host.dylib` 和 `libumeshu_display.dylib` 嵌入管理器的 `Contents/Frameworks/`，保留框架内部的符号链接。通过 `umeshu_macos.h` 的 C ABI 调用 `umeshu_macos_host_new` 创建宿主，在主线程调用 `umeshu_macos_host_create_view` 创建 `UmeshuMetalView` 并加入窗口。支持运行期调节去抖动（`umeshu_macos_host_set_dedither_enabled`）、复古显示风格（`umeshu_macos_host_set_display_style`）以及跨线程同步释放按住按键与快进（`umeshu_macos_host_release_held_inputs`）。结束会话时先停止外部调用，再在主线程调用 `umeshu_macos_host_free`。
 
 **独立插件模式。** 用户可从 Finder 打开 `UmeshuPlayer.app`。管理器也可启动 `UmeshuPlayer.app/Contents/MacOS/umeshu-player`，通过 `--help` 查看当前版本的启动参数。播放器提供原生菜单栏与悬浮 HUD。管理器可另行调用 `bin/umeshu-backend` 查询游戏特征和组件状态。
 
@@ -263,7 +265,7 @@ python3 tools/build_macos.py bundle \
 | --- | --- |
 | `wine/` | 原生 ARM64 Wine 的 `bin/wine`、`bin/wineserver` 和配套库，使用 `winemac.drv` 管理窗口，使用 `winecoreaudio.drv` 输出音频 |
 | `fex/` | WoW64 使用 `libwow64fex.dll` 执行 x86 代码，ARM64EC 使用 `libarm64ecfex.dll` 执行 x64 代码 |
-| `dxvk/` | `x32/` 供 x86 游戏使用，`arm64ec/` 供 x64 游戏使用。两者均包含 `d3d9.dll`、`d3d11.dll` 和 `dxgi.dll` |
+| `dxvk/` | `x32/` 供 x86 游戏使用，`arm64ec/` 供 x64 游戏使用。核心包含 `d3d9.dll`、`d3d11.dll` 和 `dxgi.dll`，并按需探测可选 `d3d8.dll`、`d3d10.dll`、`d3d10_1.dll`、`d3d10core.dll` |
 | `cnc-ddraw/` | `ddraw.dll` 为旧版 DirectDraw 游戏提供兼容支持 |
 | `moltenvk/` | `MoltenVK_icd.json` 与 `libMoltenVK.dylib` 将 Vulkan 调用映射到 Metal |
 | `display/` | `libumeshu_display.dylib` 提供帧规划。清单 `umeshu_display_layer.json` 指向 Vulkan Present Layer `libumeshu_display_vk_layer.dylib` |
@@ -272,15 +274,17 @@ python3 tools/build_macos.py bundle \
 
 检查 DXVK 启动计划的 `prepare --dry-run` 报告，确认 `VK_ICD_FILENAMES` 和 `VK_DRIVER_FILES` 指向包内的 `moltenvk/MoltenVK_icd.json`。启用静止帧跳过或 2 倍增量超分辨率处理时，`VK_LAYER_PATH` 应指向 `display/`，`VK_INSTANCE_LAYERS` 应包含 `VK_LAYER_UMESHU_display`。
 
-**运行时调整显示设置。** 在启动游戏前，将游戏进程的 `UMESHU_DISPLAY_CONFIG_FILE` 设为当前会话配置文件的绝对文件名。MoltenVK 上的 `VK_LAYER_UMESHU_display` 在获取交换链图像时检查该文件，每秒最多一次。文件每行包含一个设置，例如以下配置启用静止帧跳过和 FSR1。
+**运行时调整显示设置。** 在启动游戏前，将游戏进程的 `UMESHU_DISPLAY_CONFIG_FILE` 设为当前会话配置文件的绝对文件名。MoltenVK 上的 `VK_LAYER_UMESHU_display` 在获取交换链图像时检查该文件，每秒最多一次。文件每行包含一个设置，例如以下配置启用静止帧跳过、FSR1、去抖动与 CRT 风格：
 
 ```ini
 dedup=true
 upscaler=fsr1
 damage_overlay=false
+dedither=1
+style=crt
 ```
 
-游戏运行期间，将 `upscaler` 修改为 `anime4k_fast` 即可切换滤镜。将 `damage_overlay` 设为 `true` 可标记画面变化区域。框架宿主也可通过 `umeshu_macos_write_display_config` 更新该文件。
+游戏运行期间，将 `upscaler` 修改为 `anime4k_fast` 即可切换滤镜，`dedither` 支持 `0`/`1`，`style` 支持 `none`/`crt`/`lcd`/`warm_paper`，将 `damage_overlay` 设为 `true` 可标记画面变化区域。框架宿主也可通过 `umeshu_macos_write_display_config` 或扩展接口 `umeshu_macos_write_display_config_ex` 更新该文件。
 
 ### 后端命令与会话控制
 
