@@ -13,6 +13,8 @@ static const char help[] = R"(Usage: umeshu-player [--game-dir DIR] [--exe PATH]
   --icon PATH             Dock icon
   --codepage auto|932|936|950|utf8
   --upscaler off|fsr1|anime4k_fast
+  --dedither              Enable adaptive de-dithering before upscaling
+  --style none|crt|lcd|warm_paper
   --scaling fit|integer|stretch|fill
   --fps N                 0 or 15..120
   --damage-overlay        Highlight changing tiles
@@ -25,6 +27,9 @@ With no game argument the player opens a file chooser.
 
 static NSArray *filters() {
     return @[ @"off", @"fsr1", @"anime4k_fast" ];
+}
+static NSArray *styles() {
+    return @[ @"none", @"crt", @"lcd", @"warm_paper" ];
 }
 static NSArray *scales() {
     return @[ @"fit", @"integer", @"stretch", @"fill" ];
@@ -39,16 +44,17 @@ static NSMutableDictionary *parse(NSArray<NSString *> *args) {
            @"height" : @600,
            @"scaling" : @"fit",
            @"codepage" : @"auto",
+           @"style" : @"none",
            @"upscaler" : @"off"} mutableCopy];
     NSArray *strings = @[
         @"game-dir", @"exe", @"runtime-dir", @"backend", @"prefix-root", @"prefix-id", @"title", @"icon",
-        @"codepage", @"upscaler", @"scaling"
+        @"codepage", @"upscaler", @"scaling", @"style"
     ];
     for (NSUInteger i = 1; i < args.count; ++i) {
         NSString *arg = args[i];
         if (![arg hasPrefix:@"--"]) return nil;
         NSString *key = [arg substringFromIndex:2];
-        if ([@[ @"self-test", @"damage-overlay", @"fast-forward-toggle" ] containsObject:key]) {
+        if ([@[ @"self-test", @"damage-overlay", @"fast-forward-toggle", @"dedither" ] containsObject:key]) {
             opts[key] = @YES;
             continue;
         }
@@ -67,6 +73,7 @@ static NSMutableDictionary *parse(NSArray<NSString *> *args) {
         } else return nil;
     }
     if (![filters() containsObject:opts[@"upscaler"]] || ![scales() containsObject:opts[@"scaling"]] ||
+        ![styles() containsObject:opts[@"style"]] ||
         (![opts[@"codepage"] isEqual:@"auto"] && !locales()[opts[@"codepage"]]))
         return nil;
     return opts;
@@ -127,9 +134,14 @@ static int selfTest() {
     bool live = dir && !umeshu_macos_write_display_config(config.fileSystemRepresentation, 0, 1, 0) &&
                 matches(@"upscaler=off\ndedup=1\ndamage_overlay=0\n") &&
                 !umeshu_macos_write_display_config(config.fileSystemRepresentation, 2, 0, 1) &&
-                matches(@"upscaler=anime4k_fast\ndedup=0\ndamage_overlay=1\n");
+                matches(@"upscaler=anime4k_fast\ndedup=0\ndamage_overlay=1\n") &&
+                !umeshu_macos_write_display_config_ex(config.fileSystemRepresentation, 0, 1, 0, 1,
+                                                      UMESHU_DISPLAY_STYLE_WARM_PAPER) &&
+                matches(@"upscaler=off\ndedup=1\ndamage_overlay=0\ndedither=1\nstyle=warm_paper\n");
     umeshu_macos_stats s{};
-    ok = ok && live && umeshu_macos_host_get_stats(host, &s) && s.full_frames == 1 &&
+    ok = ok && live && umeshu_macos_host_set_dedither_enabled(host, 1) &&
+         umeshu_macos_host_set_display_style(host, UMESHU_DISPLAY_STYLE_WARM_PAPER) && present() == 0 &&
+         umeshu_macos_host_get_stats(host, &s) && s.full_frames == 3 &&
          s.incremental_frames == 1 && s.deduplicated_frames >= 1;
     umeshu_macos_host_free(host);
     if (dir) [NSFileManager.defaultManager removeItemAtPath:dir error:nil];
@@ -149,7 +161,7 @@ static int selfTest() {
     return ok ? 0 : 1;
 }
 
-@interface Player : NSObject <NSApplicationDelegate, NSWindowDelegate>
+@interface Player : NSObject <NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate>
 @property(nonatomic, strong) NSMutableDictionary *options;
 @property(nonatomic) int status;
 - (void)fast:(BOOL)enabled;
@@ -170,14 +182,15 @@ static int selfTest() {
 @implementation Player {
     UmeshuMacHost *_host;
     NSWindow *_window;
+    UmeshuMetalView *_gameView;
     NSString *_dir, *_config;
     NSPipe *_control;
     NSTask *_task;
-    NSMenu *_upscalers, *_scaling;
-    NSMenuItem *_damageItem, *_dedupItem, *_fastItem;
+    NSMenu *_upscalers, *_scaling, *_styles;
+    NSMenuItem *_damageItem, *_dedupItem, *_deditherItem, *_fastItem;
     FastButton *_fastButton;
-    NSUInteger _mode, _scale;
-    BOOL _hud, _dedup, _fast, _running, _quitting;
+    NSUInteger _mode, _scale, _style;
+    BOOL _hud, _dedup, _dedither, _running, _quitting;
     uint32_t _epoch;
 }
 
@@ -198,14 +211,19 @@ static int selfTest() {
         item.state = item.tag == NSInteger(_mode);
     for (NSMenuItem *item in _scaling.itemArray)
         item.state = item.tag == NSInteger(_scale);
+    for (NSMenuItem *item in _styles.itemArray)
+        item.state = item.tag == NSInteger(_style);
+    _deditherItem.state = _dedither;
     _dedupItem.state = _dedup;
     _damageItem.state = _hud;
-    _fastItem.state = _fast;
-    _fastButton.contentTintColor = _fast ? NSColor.systemYellowColor : NSColor.whiteColor;
+    BOOL fast = _gameView.fastForwardHeld;
+    _fastItem.state = fast;
+    _fastButton.contentTintColor = fast ? NSColor.systemYellowColor : NSColor.whiteColor;
 }
 
 - (BOOL)applyDisplay {
-    int rc = umeshu_macos_write_display_config(_config.fileSystemRepresentation, uint32_t(_mode), _dedup, _hud);
+    int rc = umeshu_macos_write_display_config_ex(_config.fileSystemRepresentation, uint32_t(_mode),
+                                                 _dedup, _hud, _dedither, uint32_t(_style));
     if (rc) {
         fprintf(stderr, "display.conf: %s\n", strerror(-rc));
         NSBeep();
@@ -214,6 +232,8 @@ static int selfTest() {
     umeshu_macos_host_set_upscaler_mode(_host, uint32_t(_mode));
     umeshu_macos_host_set_damage_overlay(_host, _hud);
     umeshu_macos_host_set_dedup_enabled(_host, _dedup);
+    umeshu_macos_host_set_dedither_enabled(_host, _dedither);
+    umeshu_macos_host_set_display_style(_host, uint32_t(_style));
     [self refresh];
     return YES;
 }
@@ -222,6 +242,15 @@ static int selfTest() {
     NSUInteger before = _mode;
     _mode = sender.tag;
     if (![self applyDisplay]) _mode = before;
+}
+- (void)style:(NSMenuItem *)sender {
+    NSUInteger before = _style;
+    _style = sender.tag;
+    if (![self applyDisplay]) _style = before;
+}
+- (void)dedither:(id)sender {
+    _dedither = !_dedither;
+    if (![self applyDisplay]) _dedither = !_dedither;
 }
 - (void)scale:(NSMenuItem *)sender {
     _scale = sender.tag;
@@ -237,15 +266,19 @@ static int selfTest() {
     if (![self applyDisplay]) _dedup = !_dedup;
 }
 - (void)fast:(BOOL)enabled {
-    if (_fast == enabled) return;
-    _fast = enabled;
-    umeshu_macos_host_send_input(_host, enabled ? UMESHU_INPUT_KEY_DOWN : UMESHU_INPUT_KEY_UP, 0, 0, 0x11, 0);
+    _gameView.fastForwardHeld = enabled;
     [self refresh];
 }
 - (void)toggleFast:(id)sender {
-    [self fast:!_fast];
+    [self fast:!_gameView.fastForwardHeld];
+}
+- (void)menuWillOpen:(NSMenu *)menu {
+    umeshu_macos_host_release_held_inputs(_host);
+    [self refresh];
 }
 - (void)showOptions:(NSButton *)button {
+    umeshu_macos_host_release_held_inputs(_host);
+    [self refresh];
     NSMenu *menu = [[NSApp.mainMenu itemAtIndex:1].submenu copy];
     [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, NSHeight(button.bounds)) inView:button];
 }
@@ -258,6 +291,8 @@ static int selfTest() {
     NSMenu *app = [self submenu:@"UmeshuPlayer" parent:bar];
     [self item:@"Quit UmeshuPlayer…" menu:app action:@selector(quit:) key:@"q"];
     NSMenu *game = [self submenu:@"Game" parent:bar];
+    game.delegate = self;
+    app.delegate = self;
     _upscalers = [self submenu:@"Upscaler" parent:game];
     _scaling = [self submenu:@"Scaling" parent:game];
     for (NSInteger i = 0; i < 3; ++i) {
@@ -267,6 +302,11 @@ static int selfTest() {
     for (NSString *name in scales())
         [self item:name.capitalizedString menu:_scaling action:@selector(scale:) key:@""].tag =
             [scales() indexOfObject:name];
+    _deditherItem = [self item:@"Adaptive De-Dither" menu:game action:@selector(dedither:) key:@""];
+    _styles = [self submenu:@"Display Style" parent:game];
+    NSArray *labelsByStyle = @[ @"None", @"Trinitron CRT", @"CCFL LCD", @"Warm Paper" ];
+    for (NSUInteger i = 0; i < labelsByStyle.count; ++i)
+        [self item:labelsByStyle[i] menu:_styles action:@selector(style:) key:@""].tag = i;
     _dedupItem = [self item:@"Skip Unchanged Frames" menu:game action:@selector(deduplicate:) key:@"d"];
     _damageItem = [self item:@"Damage HUD" menu:game action:@selector(damage:) key:@"h"];
     [game addItem:NSMenuItem.separatorItem];
@@ -294,6 +334,7 @@ static int selfTest() {
         NSButton *b = buttons[i];
         b.frame = NSMakeRect(6 + i * 36, 2, 36, 32);
         b.bordered = NO;
+        b.refusesFirstResponder = YES;
         b.imagePosition = NSImageOnly;
         b.image = [NSImage imageWithSystemSymbolName:icons[i] accessibilityDescription:labels[i]];
         b.contentTintColor = NSColor.whiteColor;
@@ -395,6 +436,8 @@ static int selfTest() {
     }
     uint32_t w = [_options[@"width"] unsignedIntValue], h = [_options[@"height"] unsignedIntValue];
     _mode = [filters() indexOfObject:_options[@"upscaler"]];
+    _style = [styles() indexOfObject:_options[@"style"]];
+    _dedither = [_options[@"dedither"] boolValue];
     _scale = [scales() indexOfObject:_options[@"scaling"]];
     _hud = [_options[@"damage-overlay"] boolValue];
     _dedup = YES;
@@ -422,7 +465,8 @@ static int selfTest() {
         NSImage *icon = [[NSImage alloc] initWithContentsOfFile:absolute(_options[@"icon"])];
         if (icon) NSApp.applicationIconImage = icon;
     }
-    _window.contentView = (__bridge_transfer UmeshuMetalView *)umeshu_macos_host_create_view(_host, w, h);
+    _gameView = (__bridge_transfer UmeshuMetalView *)umeshu_macos_host_create_view(_host, w, h);
+    _window.contentView = _gameView;
     [self controls];
     [_window center];
     [_window makeKeyAndOrderFront:self];
@@ -434,9 +478,13 @@ static int selfTest() {
     if (_host) umeshu_macos_host_send_lifecycle(_host, UMESHU_LIFECYCLE_RESUME_FOREGROUND, ++_epoch);
 }
 - (void)applicationWillResignActive:(NSNotification *)note {
-    [self fast:NO];
+    umeshu_macos_host_release_held_inputs(_host);
+    [self refresh];
     if (_host && !_quitting)
         umeshu_macos_host_send_lifecycle(_host, UMESHU_LIFECYCLE_PREPARE_BACKGROUND, ++_epoch);
+}
+- (void)windowDidResignKey:(NSNotification *)notification {
+    [self fast:NO];
 }
 - (BOOL)windowShouldClose:(NSWindow *)sender {
     [NSApp terminate:self];
@@ -450,10 +498,11 @@ static int selfTest() {
     alert.informativeText = @"Any unsaved progress will be lost.";
     [alert addButtonWithTitle:@"Quit"];
     [alert addButtonWithTitle:@"Cancel"];
+    umeshu_macos_host_release_held_inputs(_host);
+    [self refresh];
     if ([alert runModal] != NSAlertFirstButtonReturn) return NSTerminateCancel;
     if (!_running) return NSTerminateNow;
     _quitting = YES;
-    [self fast:NO];
     umeshu_macos_host_send_lifecycle(_host, UMESHU_LIFECYCLE_REQUEST_SHUTDOWN, ++_epoch);
     // The backend owns the Wine child, prefix lock and wineserver cleanup.
     NSError *error = nil;

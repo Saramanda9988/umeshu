@@ -3,9 +3,11 @@
 #include <algorithm>
 #import <QuartzCore/QuartzCore.h>
 #import <IOSurface/IOSurface.h>
+#import <IOKit/hidsystem/IOLLEvent.h>
 #import <Metal/Metal.h>
 #include "umeshu_socket.h"
 #include <cassert>
+#include <thread>
 #include <vector>
 
 static umeshu_macos_stats stats(UmeshuMacHost *host) {
@@ -103,6 +105,137 @@ static void fillTest() {
 
 extern size_t testDamage(UmeshuMacHost *, bool, umeshu_display_rect *, uint32_t *);
 extern void testForceCpu(UmeshuMacHost *);
+
+static void configTest() {
+    char directory[] = "/tmp/umeshu-display.XXXXXX";
+    assert(mkdtemp(directory));
+    NSString *file = [@(directory) stringByAppendingPathComponent:@"display.conf"];
+    const char *path = file.fileSystemRepresentation;
+    auto contents = [&] {
+        return [NSString stringWithContentsOfFile:file encoding:NSUTF8StringEncoding error:nil];
+    };
+    assert(!umeshu_macos_write_display_config(path, 1, 1, 0));
+    assert([contents() isEqual:@"upscaler=fsr1\ndedup=1\ndamage_overlay=0\n"]);
+    NSArray *names = @[@"none", @"crt", @"lcd", @"warm_paper"];
+    for (uint32_t i = 0; i < names.count; ++i) {
+        assert(!umeshu_macos_write_display_config_ex(path, 2, 0, 1, i % 2, i));
+        NSString *expected = [NSString stringWithFormat:
+            @"upscaler=anime4k_fast\ndedup=0\ndamage_overlay=1\ndedither=%u\nstyle=%@\n", i % 2, names[i]];
+        assert([contents() isEqual:expected]);
+    }
+    NSString *last = contents();
+    assert(umeshu_macos_write_display_config_ex(path, 3, 1, 0, 0, 0) == -EINVAL);
+    assert(umeshu_macos_write_display_config_ex(path, 0, 1, 0, 1, 4) == -EINVAL);
+    assert(umeshu_macos_write_display_config_ex(nullptr, 0, 1, 0, 0, 0) == -EINVAL);
+    assert([contents() isEqual:last]);
+    assert(!unlink(path) && !rmdir(directory));
+    puts("legacy and extended display.conf passed");
+}
+
+static void effectsTest(bool cpu) {
+    constexpr unsigned w = 83, h = 45;
+    auto host = umeshu_macos_host_new(w, h);
+    if (cpu) testForceCpu(host);
+    CALayer *layer = [CALayer layer];
+    assert(umeshu_macos_host_attach_layer(host, (__bridge void *)layer));
+    assert(!umeshu_macos_host_set_display_style(host, 4));
+    assert(!umeshu_macos_host_set_dedither_enabled(host, 2));
+    auto present = [&](const uint32_t *p, unsigned width, unsigned height) {
+        return umeshu_macos_host_present_rgba(host, reinterpret_cast<const uint8_t *>(p),
+                                              width, height, width, nullptr, 0);
+    };
+    uint32_t tiny[] = {0xff0000ff, 0xffff0000, 0xffff0000, 0xff0000ff};
+    assert(present(tiny, 2, 2) == 1);
+    assert(umeshu_macos_host_set_dedither_enabled(host, 1));
+    for (auto p : snapshot(layer, 2, 2)) assertNear(p, 0xff800080);
+    assert(!present(tiny, 2, 2));
+    tiny[0] = 0x7f0000ff;
+    assert(present(tiny, 2, 2) == 1 && pixel(layer, 0, 0) == 0x7fff0000);
+
+    std::vector<uint32_t> pixels(w*h, 0xffc08040);
+    for (unsigned y = 0; y < h; ++y)
+        for (unsigned x = 32; x < w; ++x)
+            pixels[y*w+x] = x < 48 ? 0xff101010 : (x+y)%2 ? 0xff404040 : 0xffc0c0c0;
+    auto submit = [&] { return present(pixels.data(), w, h); };
+    assert(submit() == 1 && !submit());
+    assert(pixel(layer, 31, 22) == 0xff4080c0 && pixel(layer, 32, 22) == 0xff101010);
+    // RGB reference values at (0,0), (1,1), (2,2), after unorm conversion.
+    constexpr uint32_t samples[][3] = {
+        {0xff4080c0, 0xff4080c0, 0xff4080c0},
+        {0xff497fb7, 0xff3b80a5, 0xff417fcd},
+        {0xff4383c5, 0xff4580c5, 0xff4380bb},
+        {0xff43789f, 0xff43789f, 0xff43789f},
+    };
+    for (auto mode : {UMESHU_DISPLAY_UPSCALER_OFF, UMESHU_DISPLAY_UPSCALER_FSR1,
+                      UMESHU_DISPLAY_UPSCALER_ANIME4K_FAST}) {
+        assert(umeshu_macos_host_set_upscaler_mode(host, mode));
+        unsigned scale = mode ? 2 : 1;
+        auto image = [&] { return snapshot(layer, w*scale, h*scale); };
+        auto clean = image();
+        assertNear(clean.back(), 0xff808080);
+        for (uint32_t style : {UMESHU_DISPLAY_STYLE_CRT, UMESHU_DISPLAY_STYLE_LCD,
+                               UMESHU_DISPLAY_STYLE_WARM_PAPER, UMESHU_DISPLAY_STYLE_NONE}) {
+            auto frames = stats(host).full_frames;
+            assert(umeshu_macos_host_set_display_style(host, style));
+            assert(umeshu_macos_host_set_display_style(host, style));
+            assert(stats(host).full_frames == frames + 1 && !submit());
+            auto styled = image();
+            for (unsigned i = 0; i < 3; ++i) assertNear(styled[i*w*scale+i], samples[style][i]);
+            if (!style) assert(styled == clean);
+
+            // Cross a tile boundary. The neighbouring checker phase must be
+            // recomputed from raw pixels, including after all slots rotate.
+            for (int i = 0; i < 6; ++i) {
+                pixels[16*w+64] ^= 0xffffff;
+                auto incremental = stats(host).incremental_frames;
+                assert(submit() == 1 && stats(host).incremental_frames == incremental + 1);
+                assert(stats(host).last_dirty_tiles == 1);
+                umeshu_display_rect damage[UMESHU_DISPLAY_MAX_DAMAGE_RECTS];
+                uint32_t groups = 0;
+                assert(testDamage(host, false, damage, &groups) == 1);
+                assert(damage[0].x == 56*scale && damage[0].width == 24*scale);
+                if (stats(host).metal_active) assert(groups == 9);
+                if (i == 0) {
+                    auto partial = image();
+                    assert(partial[16*scale*w*scale+63*scale] != styled[16*scale*w*scale+63*scale]);
+                    assert(umeshu_macos_host_set_dedither_enabled(host, 0));
+                    assert(umeshu_macos_host_set_dedither_enabled(host, 1));
+                    assert(image() == partial);
+                }
+                assert(!submit());
+            }
+            assert(image() == styled);
+        }
+    }
+
+    assert(umeshu_macos_host_set_upscaler_mode(host, 0));
+    // A sustained full-screen animation normally enters Metal passthrough.
+    // Each effect alone must keep the raw comparison active.
+    auto animate = [&] {
+        for (int i = 0; i < 10; ++i) {
+            for (auto &p : pixels) p ^= 0xffffff;
+            assert(submit() == 1);
+        }
+    };
+    animate();
+    assert(!submit() && pixel(layer, w-1, h-1) == 0xff808080);
+    assert(umeshu_macos_host_set_dedither_enabled(host, 0));
+    assert(pixel(layer, w-1, h-1) == pixels.back());
+    assert(umeshu_macos_host_set_display_style(host, UMESHU_DISPLAY_STYLE_CRT));
+    animate();
+    assert(!submit());
+    assertNear(pixel(layer, 0, 0), samples[1][0]);
+    assert(umeshu_macos_host_set_display_style(host, UMESHU_DISPLAY_STYLE_NONE));
+    animate();
+    assert(stats(host).metal_active == (!cpu && bool(MTLCreateSystemDefaultDevice())));
+    assert(submit() == int(stats(host).metal_active));
+    // Switch effects on again while Metal is bypassing the differencer.
+    assert(umeshu_macos_host_set_dedither_enabled(host, 1));
+    if (stats(host).metal_active) assert(submit() == 1);
+    assert(!submit() && pixel(layer, w-1, h-1) == 0xff808080);
+    printf("de-dithering, styles and retained tiles passed (Metal %u)\n", stats(host).metal_active);
+    umeshu_macos_host_free(host);
+}
 
 static void cornerTest(uint32_t mode) {
     constexpr unsigned w = 83, h = 45; // 11 columns, 66 tiles, no row padding.
@@ -228,6 +361,16 @@ static void videoTest(bool cpu) {
     assert(present() == 1 && filter() == UMESHU_DISPLAY_UPSCALER_ANIME4K_FAST);
     assert(umeshu_macos_host_set_upscaler_mode(host, 0));
     assert(umeshu_macos_host_set_video_hint(host, 1) && !filter());
+    assert(umeshu_macos_host_set_upscaler_mode(host, UMESHU_DISPLAY_UPSCALER_FSR1));
+    assert(umeshu_macos_host_set_video_hint(host, 1));
+    assert(umeshu_macos_host_set_dedither_enabled(host, 1));
+    assert(umeshu_macos_host_set_display_style(host, UMESHU_DISPLAY_STYLE_LCD));
+    for (unsigned y = 0; y < h; ++y)
+        for (unsigned x = 0; x < w; ++x)
+            pixels[y*w+x] = (x+y)%2 ? 0xffe0a060 : 0xffa06020;
+    assert(filter() == UMESHU_DISPLAY_UPSCALER_BILINEAR && present() == 1 && !present());
+    assertNear(pixel(layer, 0, 0), 0xff4383c5);
+    assertNear(pixel(layer, 1, 1), 0xff4580c5);
     assert(stats(host).metal_active == (!cpu && bool(MTLCreateSystemDefaultDevice())));
     umeshu_macos_host_free(host);
 }
@@ -326,6 +469,131 @@ static void waitFrame(UmeshuMacHost *host, uint64_t expected) {
 }
 
 extern uint64_t testSocketEvents(UmeshuMacHost *);
+
+static void keyboardTest(UmeshuMacHost *host, int fd) {
+    auto view = (__bridge_transfer UmeshuMetalView *)umeshu_macos_host_create_view(host, 64, 64);
+    auto event = [](unsigned short code, NSEventType type, NSEventModifierFlags flags = 0, bool repeat = false) {
+        return [NSEvent keyEventWithType:type location:NSZeroPoint modifierFlags:flags timestamp:0
+                            windowNumber:0 context:nil characters:@"" charactersIgnoringModifiers:@""
+                               isARepeat:repeat keyCode:code];
+    };
+    auto expect = [&](uint8_t kind, uint32_t vk) {
+        auto input = receive<umeshu_input_event_payload>(fd, UMESHU_MSG_INPUT_EVENT);
+        assert(input.kind == kind && input.code == vk && input.window_id == 7);
+    };
+    auto quiet = [&] {
+        pollfd client{fd, POLLIN, 0};
+        assert(poll(&client, 1, 0) == 0);
+    };
+    [view keyDown:event(6, NSEventTypeKeyDown)];
+    expect(UMESHU_INPUT_KEY_DOWN, 'Z');
+    [view keyDown:event(6, NSEventTypeKeyDown)];
+    quiet();
+    [view keyDown:event(6, NSEventTypeKeyDown, 0, true)];
+    expect(UMESHU_INPUT_KEY_DOWN, 'Z');
+    assert([view resignFirstResponder]);
+    expect(UMESHU_INPUT_KEY_UP, 'Z');
+    [view keyUp:event(6, NSEventTypeKeyUp)];
+    [view keyDown:event(6, NSEventTypeKeyDown, 0, true)];
+    quiet();
+    auto flags = [&](unsigned short code, NSEventModifierFlags mask) {
+        [view flagsChanged:event(code, NSEventTypeFlagsChanged, mask)];
+    };
+    auto modifiers = [&](unsigned short left, unsigned short right, NSEventModifierFlags mask, uint32_t vk) {
+        flags(left, mask);
+        expect(UMESHU_INPUT_KEY_DOWN, vk);
+        flags(right, mask);
+        flags(left, mask);
+        quiet();
+        flags(right, 0);
+        expect(UMESHU_INPUT_KEY_UP, vk);
+    };
+    modifiers(56, 60, NSEventModifierFlagShift, 16);
+    modifiers(58, 61, NSEventModifierFlagOption, 18);
+    modifiers(59, 62, NSEventModifierFlagControl, 17);
+    auto leftShift = NSEventModifierFlagShift | NX_DEVICELSHIFTKEYMASK;
+    flags(56, leftShift);
+    expect(UMESHU_INPUT_KEY_DOWN, 16);
+    flags(56, leftShift);
+    flags(60, leftShift | NX_DEVICERSHIFTKEYMASK);
+    flags(60, leftShift);
+    quiet();
+    flags(56, 0);
+    expect(UMESHU_INPUT_KEY_UP, 16);
+
+    flags(59, NSEventModifierFlagControl);
+    expect(UMESHU_INPUT_KEY_DOWN, 17);
+    view.fastForwardHeld = YES;
+    flags(59, 0);
+    quiet();
+    assert(view.fastForwardHeld);
+    view.fastForwardHeld = NO;
+    expect(UMESHU_INPUT_KEY_UP, 17);
+    view.fastForwardHeld = YES;
+    expect(UMESHU_INPUT_KEY_DOWN, 17);
+    flags(62, NSEventModifierFlagControl);
+    view.fastForwardHeld = NO;
+    quiet();
+    flags(62, 0);
+    expect(UMESHU_INPUT_KEY_UP, 17);
+
+    [view keyDown:event(36, NSEventTypeKeyDown)];
+    [view keyDown:event(76, NSEventTypeKeyDown)];
+    expect(UMESHU_INPUT_KEY_DOWN, 13);
+    quiet();
+    std::thread([host] { umeshu_macos_host_release_held_inputs(host); }).join();
+    expect(UMESHU_INPUT_KEY_UP, 13);
+    umeshu_macos_host_release_held_inputs(host);
+    [view keyUp:event(36, NSEventTypeKeyUp)];
+    [view keyUp:event(76, NSEventTypeKeyUp)];
+    quiet();
+
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    // Only notification identity matters here. Exercise window changes even
+    // without a WindowServer connection in the headless test process.
+    id first = [NSObject new], second = [NSObject new];
+    [view viewWillMoveToWindow:first];
+    [view keyDown:event(123, NSEventTypeKeyDown)];
+    expect(UMESHU_INPUT_KEY_DOWN, 37);
+    [center postNotificationName:NSWindowDidResignKeyNotification object:second];
+    quiet();
+    [center postNotificationName:NSWindowDidResignKeyNotification object:first];
+    expect(UMESHU_INPUT_KEY_UP, 37);
+    [view keyDown:event(36, NSEventTypeKeyDown)];
+    expect(UMESHU_INPUT_KEY_DOWN, 13);
+    [view viewWillMoveToWindow:second];
+    expect(UMESHU_INPUT_KEY_UP, 13);
+    flags(56, NSEventModifierFlagShift);
+    expect(UMESHU_INPUT_KEY_DOWN, 16);
+    flags(60, NSEventModifierFlagShift);
+    [center postNotificationName:NSWindowDidResignKeyNotification object:first];
+    quiet();
+    [center postNotificationName:NSWindowDidResignKeyNotification object:second];
+    expect(UMESHU_INPUT_KEY_UP, 16);
+    view.fastForwardHeld = YES;
+    expect(UMESHU_INPUT_KEY_DOWN, 17);
+    flags(62, NSEventModifierFlagControl);
+    [center postNotificationName:NSApplicationWillResignActiveNotification object:nil];
+    expect(UMESHU_INPUT_KEY_UP, 17);
+    assert(!view.fastForwardHeld);
+    flags(62, 0);
+    [view keyDown:event(6, NSEventTypeKeyDown)];
+    expect(UMESHU_INPUT_KEY_DOWN, 'Z');
+    umeshu_macos_host_release_held_inputs(host);
+    expect(UMESHU_INPUT_KEY_UP, 'Z');
+    [view keyDown:event(6, NSEventTypeKeyDown)];
+    expect(UMESHU_INPUT_KEY_DOWN, 'Z');
+    [view viewWillMoveToWindow:nil];
+    expect(UMESHU_INPUT_KEY_UP, 'Z');
+    [view keyDown:event(6, NSEventTypeKeyDown)];
+    expect(UMESHU_INPUT_KEY_DOWN, 'Z');
+    [center postNotificationName:NSWindowDidResignKeyNotification object:second];
+    quiet();
+    [view releaseHeldInputs];
+    expect(UMESHU_INPUT_KEY_UP, 'Z');
+    quiet();
+    puts("physical keys, fast-forward and focus release passed");
+}
 
 static void socketTest(UmeshuMacHost *host, CALayer *layer, IOSurfaceRef surface) {
     char dir[] = "/tmp/umeshu-host.XXXXXX";
@@ -550,6 +818,7 @@ static void socketTest(UmeshuMacHost *host, CALayer *layer, IOSurfaceRef surface
     close(pending);
     waitEvent();
     expectInput(fd, 7, UMESHU_INPUT_KEY_UP, 0, 0);
+    keyboardTest(host, fd);
     assert(!umeshu_macos_host_send_lifecycle(host, UMESHU_LIFECYCLE_REQUEST_SHUTDOWN, 42));
     for (int client : {vk, fd})
         assert(receive<umeshu_lifecycle_cmd_payload>(client, UMESHU_MSG_LIFECYCLE_CMD).epoch == 42);
@@ -565,6 +834,9 @@ static void socketTest(UmeshuMacHost *host, CALayer *layer, IOSurfaceRef surface
 int main() {
     @autoreleasepool {
         fillTest();
+        configTest();
+        effectsTest(false);
+        if (MTLCreateSystemDefaultDevice()) effectsTest(true);
         cornerTest(UMESHU_DISPLAY_UPSCALER_OFF);
         cornerTest(UMESHU_DISPLAY_UPSCALER_ANIME4K_FAST);
         videoTest(false);

@@ -40,6 +40,10 @@ UMESHU_MAC_API int32_t umeshu_macos_host_set_view_size(UmeshuMacHost *host, uint
 UMESHU_MAC_API int32_t umeshu_macos_host_set_scaling_mode(UmeshuMacHost *host, uint32_t mode,
     int32_t *out_rect4);
 UMESHU_MAC_API int32_t umeshu_macos_host_set_upscaler_mode(UmeshuMacHost *host, uint32_t mode);
+/* Effects default to 0 and UMESHU_DISPLAY_STYLE_NONE. Enable de-dithering
+ * with 1. Changing either setting redraws the retained input if available. */
+UMESHU_MAC_API int32_t umeshu_macos_host_set_dedither_enabled(UmeshuMacHost *host, int32_t enabled);
+UMESHU_MAC_API int32_t umeshu_macos_host_set_display_style(UmeshuMacHost *host, uint32_t style);
 /* HD playback may temporarily use bilinear 2x. The configured mode is preserved. */
 UMESHU_MAC_API int32_t umeshu_macos_host_set_video_hint(UmeshuMacHost *host, int32_t active);
 UMESHU_MAC_API uint32_t umeshu_macos_host_get_effective_upscaler(const UmeshuMacHost *host);
@@ -60,12 +64,16 @@ UMESHU_MAC_API int32_t umeshu_macos_host_present_iosurface(UmeshuMacHost *host, 
 UMESHU_MAC_API int32_t umeshu_macos_host_start_socket(UmeshuMacHost *host, const char *socket_path,
     uint32_t display_w, uint32_t display_h, uint32_t max_refresh_mhz);
 UMESHU_MAC_API void umeshu_macos_host_stop_socket(UmeshuMacHost *host);
+/* Synchronously release view keys and fast-forward from any thread. */
+UMESHU_MAC_API void umeshu_macos_host_release_held_inputs(UmeshuMacHost *host);
 UMESHU_MAC_API int32_t umeshu_macos_host_send_input(UmeshuMacHost *host, uint8_t kind,
     int32_t x, int32_t y, uint32_t code, int32_t value);
 UMESHU_MAC_API int32_t umeshu_macos_host_send_lifecycle(UmeshuMacHost *host, uint32_t command, uint32_t epoch);
 UMESHU_MAC_API int32_t umeshu_macos_host_get_stats(const UmeshuMacHost *host, struct umeshu_macos_stats *out_stats);
 UMESHU_MAC_API int32_t umeshu_macos_write_display_config(const char *path, uint32_t upscaler_mode,
     int32_t dedup_enabled, int32_t damage_overlay);
+UMESHU_MAC_API int32_t umeshu_macos_write_display_config_ex(const char *path, uint32_t upscaler_mode,
+    int32_t dedup_enabled, int32_t damage_overlay, int32_t dedither_enabled, uint32_t display_style);
 
 #ifdef __cplusplus
 }
@@ -75,6 +83,9 @@ UMESHU_MAC_API int32_t umeshu_macos_write_display_config(const char *path, uint3
 #import <AppKit/AppKit.h>
 UMESHU_MAC_API
 @interface UmeshuMetalView : NSView
+/* Shares VK_CONTROL with both physical Control keys. */
+@property(nonatomic) BOOL fastForwardHeld;
+- (void)releaseHeldInputs;
 @end
 #endif
 #undef UMESHU_MAC_API
@@ -90,6 +101,9 @@ struct UmeshuMacHost {
     std::mutex socket_mutex;
     std::shared_ptr<HostServer> server;
     uint32_t generation = 0;
+    static constexpr uint16_t fastButton = 128;
+    void key(uint16_t source, uint8_t vk, bool down, bool repeat = false, bool toggle = false);
+    bool fastForwardHeld();
     void resize_content(uint32_t w, uint32_t h);
 };
 #endif

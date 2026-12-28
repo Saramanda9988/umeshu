@@ -101,6 +101,28 @@ struct HostServer {
     uint64_t swapchain_window = 0;
     umeshu_lifecycle_cmd_payload lifecycle{};
 
+    // Protected by mutex. Keep the original recipient across popup/focus changes.
+    struct HeldKey {
+        Peer *peer = nullptr;
+        uint64_t window = 0;
+        unsigned count = 0;
+
+        bool send(uint8_t kind, uint32_t vk) const {
+            return !peer->send(UMESHU_MSG_INPUT_EVENT, umeshu_input_event_payload{window, 0, 0, vk, 0, kind, {}});
+        }
+    };
+    std::array<uint8_t, UmeshuMacHost::fastButton + 1> sources{};
+    std::array<HeldKey, 256> held{};
+
+    void releaseKeys() {
+        std::lock_guard lock(mutex);
+        for (unsigned vk = 0; vk < held.size(); ++vk) {
+            if (held[vk].count) held[vk].send(UMESHU_INPUT_KEY_UP, vk);
+        }
+        held = {};
+        sources.fill(0);
+    }
+
     ~HostServer() {
         if (worker.joinable()) {
             while (write(wake[1], "!", 1) < 0 && errno == EINTR) {
@@ -357,6 +379,10 @@ struct HostServer {
                     if (popup_peer == &p) clearPopup();
                     if (swapchain_peer == &p) swapchain_peer = nullptr;
                     releasePrimary(p);
+                    for (auto &vk : sources)
+                        if (held[vk].peer == &p) vk = 0;
+                    for (auto &key : held)
+                        if (key.peer == &p) key = {};
                     peers.erase(peers.begin() + (i - 2));
 #ifdef UMESHU_MACOS_TEST
                     ++events;
@@ -413,7 +439,51 @@ int32_t umeshu_macos_host_start_socket(UmeshuMacHost *host, const char *path, ui
 void umeshu_macos_host_stop_socket(UmeshuMacHost *host) {
     if (!host) return;
     std::lock_guard lock(host->socket_mutex);
+    if (host->server) host->server->releaseKeys();
     host->server.reset();
+}
+
+void umeshu_macos_host_release_held_inputs(UmeshuMacHost *host) {
+    if (!host) return;
+    std::lock_guard control(host->socket_mutex);
+    if (host->server) host->server->releaseKeys();
+}
+
+bool UmeshuMacHost::fastForwardHeld() {
+    std::lock_guard control(socket_mutex);
+    if (!server) return false;
+    std::lock_guard lock(server->mutex);
+    return server->sources[fastButton] != 0;
+}
+
+void UmeshuMacHost::key(uint16_t source, uint8_t vk, bool down, bool repeat, bool toggle) {
+    std::lock_guard control(socket_mutex);
+    if (!server || source > fastButton || (down && !vk)) return;
+    std::lock_guard lock(server->mutex);
+    auto &pressed = server->sources[source];
+    if (toggle && pressed) down = false;
+    if (!down) {
+        if (!pressed) return;
+        auto &key = server->held[pressed];
+        if (!--key.count) {
+            key.send(UMESHU_INPUT_KEY_UP, pressed);
+            key = {};
+        }
+        pressed = 0;
+    } else if (pressed) {
+        if (repeat) server->held[pressed].send(UMESHU_INPUT_KEY_DOWN, pressed);
+    } else if (!repeat) {
+        auto &key = server->held[vk];
+        if (!key.count) {
+            key.peer = server->inputTarget(UMESHU_INPUT_KEY_DOWN, 0, 0, key.window);
+            if (!key.peer || !key.send(UMESHU_INPUT_KEY_DOWN, vk)) {
+                key = {};
+                return;
+            }
+        }
+        ++key.count;
+        pressed = vk;
+    }
 }
 
 int32_t umeshu_macos_host_send_input(UmeshuMacHost *host, uint8_t kind, int32_t x, int32_t y, uint32_t code,
@@ -447,7 +517,8 @@ int32_t umeshu_macos_host_send_lifecycle(UmeshuMacHost *host, uint32_t cmd, uint
     return result;
 }
 
-int32_t umeshu_macos_write_display_config(const char *path, uint32_t mode, int32_t dedup, int32_t hud) {
+static int32_t writeDisplayConfig(const char *path, uint32_t mode, int32_t dedup, int32_t hud,
+                                  int32_t dedither, const char *style) {
     static const char *names[] = {"off", "fsr1", "anime4k_fast"};
     if (!path || !*path || mode >= std::size(names)) return -EINVAL;
     char tmp[PATH_MAX];
@@ -456,8 +527,20 @@ int32_t umeshu_macos_write_display_config(const char *path, uint32_t mode, int32
     if (fd < 0) return -errno;
     int rc =
         dprintf(fd, "upscaler=%s\ndedup=%d\ndamage_overlay=%d\n", names[mode], !!dedup, !!hud) < 0 ? -errno : 0;
+    if (!rc && style && dprintf(fd, "dedither=%d\nstyle=%s\n", !!dedither, style) < 0) rc = -errno;
     if (close(fd) && !rc) rc = -errno;
     if (!rc && rename(tmp, path)) rc = -errno;
     if (rc) unlink(tmp);
     return rc;
+}
+
+int32_t umeshu_macos_write_display_config(const char *path, uint32_t mode, int32_t dedup, int32_t hud) {
+    return writeDisplayConfig(path, mode, dedup, hud, 0, nullptr);
+}
+
+int32_t umeshu_macos_write_display_config_ex(const char *path, uint32_t mode, int32_t dedup, int32_t hud,
+                                             int32_t dedither, uint32_t style) {
+    static const char *styles[] = {"none", "crt", "lcd", "warm_paper"};
+    if (style >= std::size(styles)) return -EINVAL;
+    return writeDisplayConfig(path, mode, dedup, hud, dedither, styles[style]);
 }

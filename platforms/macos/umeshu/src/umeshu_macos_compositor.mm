@@ -1,6 +1,7 @@
 #include "umeshu_macos.h"
 #include "umeshu_macos_cpu.hpp"
 #import <IOSurface/IOSurface.h>
+#import <IOKit/hidsystem/IOLLEvent.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #include <algorithm>
@@ -68,11 +69,88 @@ float4 readEdge(Source src, int2 p) {
 }
 
 // A full dispatch uses a 2D grid. Sparse dispatches share one compact
-// list of expanded input tiles across both passes.
+// list of expanded input tiles across all passes.
 uint2 tileOrigin(uint2 group, device const uint *tiles, uint cols) {
     if (!cols) return group;
     uint index = tiles[group.x];
     return uint2(index % cols, index / cols);
+}
+
+float4 reflected(Source src, int2 p) {
+    int2 last = int2(src.get_width(), src.get_height()) - 1;
+    return src.read(uint2(last - int2(abs(last - int2(abs(p))))));
+}
+
+float peak(float4 v) {
+    return max(max(v.x, v.y), max(v.z, v.w));
+}
+
+float4 resolveDither(Source src, int2 p) {
+    float4 c = src.read(uint2(p));
+    if (src.get_width() < 2u || src.get_height() < 2u) return c;
+    float4 n = reflected(src, p + int2(0,-1));
+    float4 s = reflected(src, p + int2(0,1));
+    float4 w = reflected(src, p + int2(-1,0));
+    float4 e = reflected(src, p + int2(1,0));
+    float4 other = (n + s + w + e) * 0.25f;
+    float contrast = peak(float4(abs(c.rgb - other.rgb), 0.0f));
+    if (contrast <= 1.0f/255.0f || abs(other.a - c.a) > 0.5f/255.0f) return c;
+    float error = peak(max(max(abs(n - other), abs(s - other)), max(abs(w - other), abs(e - other))));
+    if (error >= 0.25f * contrast) return c;
+    float4 nw = reflected(src, p + int2(-1,-1));
+    float4 ne = reflected(src, p + int2(1,-1));
+    float4 sw = reflected(src, p + int2(-1,1));
+    float4 se = reflected(src, p + int2(1,1));
+    error = max(error, peak(max(max(abs(nw - c), abs(ne - c)), max(abs(sw - c), abs(se - c)))));
+    if (error >= 0.25f * contrast) return c;
+    // Confirm repetition beyond the diagonals to reject thin X strokes.
+    if (p.x >= 2) error = max(error, peak(abs(reflected(src, p + int2(-2,0)) - c)));
+    if (p.y >= 2) error = max(error, peak(abs(reflected(src, p + int2(0,-2)) - c)));
+    if (p.x+2 < int(src.get_width())) error = max(error, peak(abs(reflected(src, p + int2(2,0)) - c)));
+    if (p.y+2 < int(src.get_height())) error = max(error, peak(abs(reflected(src, p + int2(0,2)) - c)));
+    float confidence = 1.0f - smoothstep(0.05f, 0.25f, error / contrast);
+    confidence *= smoothstep(1.0f/255.0f, 5.0f/255.0f, contrast);
+    return float4(mix(c.rgb, other.rgb, float3(0.5f * confidence)), c.a);
+}
+
+kernel void dedither_tiles(Source src [[texture(0)]],
+        texture2d<float, access::write> dst [[texture(1)]],
+        device const uint *tiles [[buffer(0)]], constant uint &cols [[buffer(1)]],
+        uint2 group [[threadgroup_position_in_grid]], uint2 tid [[thread_position_in_threadgroup]]) {
+    uint2 q = tileOrigin(group, tiles, cols) * 8u + tid;
+    if (q.x < dst.get_width() && q.y < dst.get_height()) dst.write(resolveDither(src, int2(q)), q);
+}
+
+float3 treatment(float3 rgb, uint2 p, uint style) {
+    if (style == 1u) {
+        float3 grille(0.955f);
+        grille[p.x % 3u] = 1.07f;
+        float scan = (p.y & 1u) == 0u ? 1.035f : 0.935f;
+        return rgb * grille * scan * float3(1.025f, 1.0f, 0.965f);
+    }
+    if (style == 2u) {
+        float3 backlight = rgb * float3(0.935f, 0.95f, 0.965f) + float3(0.034f, 0.038f, 0.045f);
+        float3 subpixel(1.0f);
+        subpixel[p.x % 3u] = 0.972f;
+        return backlight * subpixel * (p.y % 3u == 2u ? 0.976f : 1.0f);
+    }
+    if (style == 3u) {
+        float3 paper(0.955f, 0.902f, 0.807f), ink(0.047f, 0.039f, 0.032f);
+        return mix(ink, paper, rgb + 0.12f * rgb * (1.0f - rgb) * (2.0f * rgb - 1.0f));
+    }
+    return rgb;
+}
+
+kernel void display_style_tiles(Source src [[texture(0)]],
+        texture2d<float, access::read_write> dst [[texture(1)]],
+        device const uint *tiles [[buffer(0)]], constant uint &cols [[buffer(1)]],
+        constant uint &style [[buffer(2)]], uint2 group [[threadgroup_position_in_grid]],
+        uint2 tid [[thread_position_in_threadgroup]], uint2 side [[threads_per_threadgroup]]) {
+    uint2 p = tileOrigin(group, tiles, cols) * side + tid;
+    if (p.x >= dst.get_width() || p.y >= dst.get_height()) return;
+    // Only 2x has freshly upscaled pixels in the destination.
+    float4 c = side.x == 8u ? src.read(p) : dst.read(p);
+    dst.write(float4(treatment(c.rgb, p, style), c.a), p);
 }
 
 // FidelityFX FSR 1.0 EASU uses twice the green-weighted luma.
@@ -380,11 +458,19 @@ struct Surface {
     }
 };
 
+struct Effects {
+    bool dedither = false;
+    uint32_t style = UMESHU_DISPLAY_STYLE_NONE;
+    bool active() const { return dedither || style != UMESHU_DISPLAY_STYLE_NONE; }
+};
+
 struct Metal {
     id<MTLDevice> device = nil;
     id<MTLCommandQueue> queue = nil;
     id<MTLComputePipelineState> diff = nil, copy = nil, expand = nil, snapshot = nil;
     id<MTLComputePipelineState> bilinear = nil, overlay = nil;
+    id<MTLComputePipelineState> dedither = nil, displayStyle = nil;
+    id<MTLTexture> filtered = nil;
     id<MTLTexture> prev_input_texture = nil, upload = nil;
     id<MTLTexture> retained_upscaled = nil, intermediate = nil;
     id<MTLComputePipelineState> easu = nil, rcas = nil, luma = nil, anime = nil;
@@ -403,6 +489,8 @@ struct Metal {
         copy = pipeline(@"present_copy");
         expand = pipeline(@"expand_tiles");
         snapshot = pipeline(@"snapshot_tiles");
+        dedither = pipeline(@"dedither_tiles");
+        displayStyle = pipeline(@"display_style_tiles");
         bilinear = pipeline(@"bilinear_2x");
         overlay = pipeline(@"overlay_tiles");
         easu = pipeline(@"fsr1_easu_2x");
@@ -411,7 +499,8 @@ struct Metal {
         anime = pipeline(@"anime4k_fast_upscale_2x");
         queue = [device newCommandQueue];
         if (error) NSLog(@"Umeshu Metal: %@", error);
-        return diff && copy && expand && snapshot && bilinear && overlay && easu && rcas && luma && anime && queue;
+        return diff && copy && expand && snapshot && dedither && displayStyle && bilinear && overlay &&
+               easu && rcas && luma && anime && queue;
     }
 
     id<MTLTexture> texture(uint32_t w, uint32_t h, MTLPixelFormat format, MTLTextureUsage usage,
@@ -428,7 +517,7 @@ struct Metal {
         return [device newTextureWithDescriptor:desc];
     }
 
-    bool prepare(uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, uint32_t mode, size_t count) {
+    bool prepare(uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, uint32_t mode, Effects fx, size_t count) {
         constexpr auto rw = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
         if (!prev_input_texture) {
             prev_input_texture = texture(w, h, MTLPixelFormatRGBA8Unorm, rw);
@@ -440,14 +529,14 @@ struct Metal {
         }
         if (!prev_input_texture || !mask || !active || !indirect) return false;
         if (!retained_upscaled) {
-            // At 1x the clean snapshot is already the presentation source.
-            retained_upscaled = mode ? texture(ow, oh, MTLPixelFormatRGBA8Unorm, rw) : prev_input_texture;
+            filtered = fx.dedither ? texture(w, h, MTLPixelFormatRGBA8Unorm, rw) : prev_input_texture;
+            retained_upscaled = (mode || fx.style) ? texture(ow, oh, MTLPixelFormatRGBA8Unorm, rw) : filtered;
             if (mode == UMESHU_DISPLAY_UPSCALER_FSR1)
                 intermediate = texture(ow, oh, MTLPixelFormatRGBA8Unorm, rw);
             else if (mode == UMESHU_DISPLAY_UPSCALER_ANIME4K_FAST)
                 intermediate = texture(w, h, MTLPixelFormatRGBA16Float, rw);
         }
-        return retained_upscaled && (!mode || intermediate);
+        return filtered && retained_upscaled && (!mode || intermediate);
     }
 
     bool finish(id<MTLCommandBuffer> cmd) {
@@ -507,7 +596,7 @@ struct Metal {
     }
 
     bool render(id<MTLTexture> input, const Surface &slot, const umeshu_display_decision &plan,
-                uint32_t cols, uint32_t rows, uint32_t mode, bool hud,
+                uint32_t cols, uint32_t rows, uint32_t mode, Effects fx, bool hud,
                 const Regions &copies, const Regions &damage) {
         const bool full = plan.action == UMESHU_DISPLAY_ACTION_FULL_FRAME;
         const uint32_t side = tile * plan.scale_factor;
@@ -529,6 +618,7 @@ struct Metal {
             if (src) [enc setTexture:src atIndex:0];
             [enc setTexture:dst atIndex:1];
             if (pipeline == anime) [enc setTexture:intermediate atIndex:2];
+            if (pipeline == displayStyle) [enc setBytes:&fx.style length:sizeof(fx.style) atIndex:2];
             [enc setBuffer:active offset:0 atIndex:0];
             [enc setBytes:&sparseCols length:sizeof(sparseCols) atIndex:1];
             auto threads = MTLSizeMake(groupSide, groupSide, 1);
@@ -540,15 +630,17 @@ struct Metal {
         };
         if (full || damage.count) {
             if (input && !pass(snapshot, input, prev_input_texture, tile)) return false;
+            if (fx.dedither && !pass(dedither, prev_input_texture, filtered, tile)) return false;
             if (mode == UMESHU_DISPLAY_UPSCALER_BILINEAR) {
-                if (!pass(bilinear, prev_input_texture, retained_upscaled, side)) return false;
+                if (!pass(bilinear, filtered, retained_upscaled, side)) return false;
             } else if (mode == UMESHU_DISPLAY_UPSCALER_FSR1) {
-                if (!pass(easu, prev_input_texture, intermediate, side) ||
+                if (!pass(easu, filtered, intermediate, side) ||
                     !pass(rcas, intermediate, retained_upscaled, side)) return false;
             } else if (mode == UMESHU_DISPLAY_UPSCALER_ANIME4K_FAST) {
-                if (!pass(luma, prev_input_texture, intermediate, tile) ||
-                    !pass(anime, prev_input_texture, retained_upscaled, side)) return false;
+                if (!pass(luma, filtered, intermediate, tile) ||
+                    !pass(anime, filtered, retained_upscaled, side)) return false;
             }
+            if (fx.style && !pass(displayStyle, filtered, retained_upscaled, side)) return false;
         }
 
         // The retained image is clean. Only slot debt and this slot's previous
@@ -588,6 +680,7 @@ struct Compositor {
     int32_t rect[4]{};
     double scale = 1;
     bool hud = false, dedup = true, valid = false, bitmap = false;
+    Effects effects;
     static constexpr uint32_t kChangedThreshold = 8;
     static constexpr uint32_t kReprobeInterval = 30;
     uint32_t consecutive_high_coverage_frames = 0;
@@ -617,9 +710,12 @@ struct Compositor {
         passthrough_frames = 0;
     }
 
+    bool passthroughEligible(bool retained) const {
+        return mode == UMESHU_DISPLAY_UPSCALER_OFF && !effects.active() && !hud && stats.metal_active && !retained;
+    }
+
     bool shouldPassthrough(bool retained) const {
-        return mode == UMESHU_DISPLAY_UPSCALER_OFF && !hud && stats.metal_active && !retained &&
-               consecutive_high_coverage_frames >= kChangedThreshold;
+        return passthroughEligible(retained) && consecutive_high_coverage_frames >= kChangedThreshold;
     }
 
     void invalidate() {
@@ -630,8 +726,29 @@ struct Compositor {
 
     void resetOutputs() {
         pool = {};
-        gpu.retained_upscaled = gpu.intermediate = nil;
+        gpu.retained_upscaled = gpu.intermediate = gpu.filtered = nil;
         cpu = {};
+    }
+
+    bool refreshOutputs() {
+        resetAdaptiveDedup();
+        resetOutputs();
+        if (!valid) return true;
+        @autoreleasepool {
+            try {
+                return present({}, stats.content_width, stats.content_height, true) == 1;
+            } catch (const std::bad_alloc &) {
+                invalidate();
+                return false;
+            }
+        }
+    }
+
+    bool setEffects(Effects next) {
+        if (next.dedither == effects.dedither && next.style == effects.style) return true;
+        if (!umeshu_display_damage_tracker_set_effects(tracker, next.dedither, next.style)) return false;
+        effects = next;
+        return refreshOutputs();
     }
 
     void resize(uint32_t w, uint32_t h) {
@@ -700,13 +817,13 @@ struct Compositor {
         return true;
     }
 
-    uint32_t bilinearPixel(uint32_t x, uint32_t y) const {
+    uint32_t bilinearPixel(const uint32_t *source, uint32_t x, uint32_t y) const {
         uint32_t w = stats.content_width, h = stats.content_height;
         uint32_t i = x / 2, j = y / 2;
         uint32_t u = x % 2 ? std::min(i + 1, w - 1) : i - (i > 0);
         uint32_t v = y % 2 ? std::min(j + 1, h - 1) : j - (j > 0);
-        uint32_t a = previous[j * w + i], b = previous[j * w + u];
-        uint32_t c = previous[v * w + i], d = previous[v * w + u];
+        uint32_t a = source[j * w + i], b = source[j * w + u];
+        uint32_t c = source[v * w + i], d = source[v * w + u];
         // Two independent 16-bit lanes per operation, including alpha.
         auto blend = [&](unsigned shift) {
             constexpr uint32_t lanes = 0x00ff00ff;
@@ -732,9 +849,11 @@ struct Compositor {
                uint32_t effective, const umeshu_display_decision &plan) {
         const bool full = plan.action == UMESHU_DISPLAY_ACTION_FULL_FRAME;
         const uint32_t *source = previous.data();
+        Regions updates = damage;
+        if (full) updates.full(w, h);
+        if (effects.dedither)
+            source = cpu.dedither(source, stats.content_width, stats.content_height, plan.scale_factor, updates);
         if (effective == UMESHU_DISPLAY_UPSCALER_FSR1 || effective == UMESHU_DISPLAY_UPSCALER_ANIME4K_FAST) {
-            Regions updates = damage;
-            if (full) updates.full(w, h);
             source = cpu.render(source, stats.content_width, stats.content_height,
                                 effective == UMESHU_DISPLAY_UPSCALER_FSR1, updates);
         }
@@ -758,10 +877,13 @@ struct Compositor {
             for (unsigned y = r.y; y < r.y + r.height; ++y) {
                 uint32_t *out = row(y);
                 if (effective == UMESHU_DISPLAY_UPSCALER_BILINEAR) {
-                    for (unsigned x = r.x; x < r.x + r.width; ++x) out[x] = bilinearPixel(x, y);
+                    for (unsigned x = r.x; x < r.x + r.width; ++x) out[x] = bilinearPixel(source, x, y);
                 } else {
                     memcpy(out + r.x, source + y * w + r.x, r.width * 4);
                 }
+                if (effects.style)
+                    for (unsigned x = r.x; x < r.x + r.width; ++x)
+                        out[x] = cpu.displayStyle(out[x], x, y, effects.style);
             }
         };
         if (dst) {
@@ -824,7 +946,7 @@ struct Compositor {
         const bool was_valid = valid;
         id<MTLTexture> input = nil;
         if (stats.metal_active) {
-            if (!gpu.prepare(w, h, ow, oh, mode, cols * rows)) return fallback(in, w, h, retained);
+            if (!gpu.prepare(w, h, ow, oh, mode, effects, cols * rows)) return fallback(in, w, h, retained);
             if (!retained) {
                 input = importMetal(in, w, h);
                 if (!input) return fallback(in, w, h, false);
@@ -894,7 +1016,7 @@ struct Compositor {
             if (!slot.texture)
                 slot.texture = gpu.texture(ow, oh, MTLPixelFormatBGRA8Unorm, MTLTextureUsageShaderWrite,
                                            slot.ref());
-            if (!slot.texture || !gpu.render(input, slot, plan, cols, rows, effective, hud, copies, damage))
+            if (!slot.texture || !gpu.render(input, slot, plan, cols, rows, effective, effects, hud, copies, damage))
                 return fallback(in, w, h, retained);
         }
         id image = stats.metal_active ? slot.image : cpuCopy(slot, copies, damage, ow, oh, effective, plan);
@@ -906,7 +1028,7 @@ struct Compositor {
         }
         valid = true;
         passthrough_slot = (plan.output_slot + 1) % slots;
-        if (mode == UMESHU_DISPLAY_UPSCALER_OFF && !hud && stats.metal_active && !retained) {
+        if (passthroughEligible(retained)) {
             const bool high_coverage = was_valid && plan.dirty_tiles > 0 &&
                 (plan.action == UMESHU_DISPLAY_ACTION_FULL_FRAME ||
                  uint64_t(plan.dirty_tiles) * 2 >= uint64_t(plan.total_tiles));
@@ -963,6 +1085,7 @@ void UmeshuMacHost::resize_content(uint32_t w, uint32_t h) {
 
 int32_t umeshu_macos_host_attach_layer(UmeshuMacHost *host, void *layer) {
     if (!host || !layer || ![(__bridge id)layer isKindOfClass:CALayer.class]) return 0;
+    umeshu_macos_host_release_held_inputs(host);
     auto &c = *host->display;
     std::lock_guard lock(c.mutex);
     c.view.host = nullptr;
@@ -1015,19 +1138,21 @@ int32_t umeshu_macos_host_set_upscaler_mode(UmeshuMacHost *host, uint32_t mode) 
     if (c.mode == mode) return 1;
     if (!umeshu_display_damage_tracker_set_upscaler(c.tracker, mode)) return 0;
     c.mode = mode;
-    c.resetAdaptiveDedup();
-    c.resetOutputs();
-    if (c.valid) {
-        @autoreleasepool {
-            try {
-                return c.present({}, c.stats.content_width, c.stats.content_height, true) == 1;
-            } catch (const std::bad_alloc &) {
-                c.invalidate();
-                return 0;
-            }
-        }
-    }
-    return 1;
+    return c.refreshOutputs();
+}
+
+int32_t umeshu_macos_host_set_dedither_enabled(UmeshuMacHost *host, int32_t enabled) {
+    if (!host || enabled < 0 || enabled > 1) return 0;
+    auto &c = *host->display;
+    std::lock_guard lock(c.mutex);
+    return c.setEffects({bool(enabled), c.effects.style});
+}
+
+int32_t umeshu_macos_host_set_display_style(UmeshuMacHost *host, uint32_t style) {
+    if (!host) return 0;
+    auto &c = *host->display;
+    std::lock_guard lock(c.mutex);
+    return c.setEffects({c.effects.dedither, style});
 }
 
 int32_t umeshu_macos_host_set_video_hint(UmeshuMacHost *host, int32_t active) {
@@ -1112,6 +1237,44 @@ int32_t umeshu_macos_host_present_iosurface(UmeshuMacHost *host, uint32_t sid, u
 }
 
 @implementation UmeshuMetalView
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (self)
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(focusLost:)
+            name:NSApplicationWillResignActiveNotification object:nil];
+    return self;
+}
+- (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+    umeshu_macos_host_release_held_inputs(_host);
+}
+- (void)releaseHeldInputs {
+    umeshu_macos_host_release_held_inputs(_host);
+}
+- (BOOL)fastForwardHeld {
+    return _host && _host->fastForwardHeld();
+}
+- (void)setFastForwardHeld:(BOOL)held {
+    if (_host) _host->key(UmeshuMacHost::fastButton, 0x11, held);
+}
+- (void)focusLost:(NSNotification *)notification {
+    [self releaseHeldInputs];
+}
+- (BOOL)resignFirstResponder {
+    [self releaseHeldInputs];
+    return [super resignFirstResponder];
+}
+- (void)viewWillMoveToWindow:(NSWindow *)window {
+    if (!window || window != self.window) {
+        [self releaseHeldInputs];
+        NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+        [center removeObserver:self name:NSWindowDidResignKeyNotification object:nil];
+        if (window)
+            [center addObserver:self selector:@selector(focusLost:) name:NSWindowDidResignKeyNotification
+                         object:window];
+    }
+    [super viewWillMoveToWindow:window];
+}
 - (BOOL)isFlipped {
     return YES;
 }
@@ -1195,7 +1358,7 @@ int32_t umeshu_macos_host_present_iosurface(UmeshuMacHost *host, uint32_t sid, u
     [self pointer:e kind:UMESHU_INPUT_MOUSE_WHEEL];
 }
 
-- (void)key:(NSEvent *)e down:(BOOL)down {
+- (void)key:(NSEvent *)e down:(BOOL)down toggle:(BOOL)toggle {
     // macOS hardware key positions to Windows virtual-key codes.
     static const uint8_t vk[] = {
         'A', 'S',  'D', 'F',  'H',  'G',  'Z',  'X', 'C',  'V',  0,   'B',  'Q',  'W', 'E',  'R', 'Y', 'T', '1',
@@ -1205,35 +1368,43 @@ int32_t umeshu_macos_host_present_iosurface(UmeshuMacHost *host, uint32_t sid, u
         13,  0,    109, 0,    0,    0,    96,   97,  98,   99,   100, 101,  102,  103, 0,    104, 105, 0,   0,
         0,   116,  117, 118,  114,  119,  120,  0,   122,  0,    0,   0,    0,    0,   121,  0,   123, 0,   0,
         45,  36,   33,  46,   115,  35,   113,  34,  112,  37,   39,  40,   38};
-    if (e.keyCode < sizeof(vk) && vk[e.keyCode])
-        umeshu_macos_host_send_input(_host, down ? UMESHU_INPUT_KEY_DOWN : UMESHU_INPUT_KEY_UP, 0, 0,
-                                     vk[e.keyCode], 0);
+    if (_host && e.keyCode < sizeof(vk) && vk[e.keyCode])
+        _host->key(e.keyCode, vk[e.keyCode], down, e.type == NSEventTypeKeyDown && e.isARepeat, toggle);
 }
 - (void)keyDown:(NSEvent *)e {
-    [self key:e down:YES];
+    [self key:e down:YES toggle:NO];
 }
 - (void)keyUp:(NSEvent *)e {
-    [self key:e down:NO];
+    [self key:e down:NO toggle:NO];
 }
 - (void)flagsChanged:(NSEvent *)e {
-    NSEventModifierFlags mask;
-    switch (e.keyCode) {
-    case 56:
-    case 60:
-        mask = NSEventModifierFlagShift;
-        break;
-    case 58:
-    case 61:
-        mask = NSEventModifierFlagOption;
-        break;
-    case 59:
-    case 62:
-        mask = NSEventModifierFlagControl;
-        break;
-    default:
+    static const struct {
+        uint16_t left, right;
+        NSEventModifierFlags mask, leftMask, rightMask;
+    } pairs[] = {
+        {56, 60, NSEventModifierFlagShift, NX_DEVICELSHIFTKEYMASK, NX_DEVICERSHIFTKEYMASK},
+        {58, 61, NSEventModifierFlagOption, NX_DEVICELALTKEYMASK, NX_DEVICERALTKEYMASK},
+        {59, 62, NSEventModifierFlagControl, NX_DEVICELCTLKEYMASK, NX_DEVICERCTLKEYMASK},
+    };
+    for (auto pair : pairs) {
+        if (e.keyCode != pair.left && e.keyCode != pair.right) continue;
+        // Some keyboards supply only the aggregate flag. In that case the
+        // event toggles this side while the other side can remain pressed.
+        auto flags = e.modifierFlags;
+        bool sided = flags & (pair.leftMask | pair.rightMask);
+        auto side = e.keyCode == pair.left ? pair.leftMask : pair.rightMask;
+        if (!sided && !(flags & pair.mask)) {
+            // An aggregate release also clears a missed transition on the
+            // opposite side (for example while a menu owned the keyboard).
+            if (_host) {
+                _host->key(pair.left, 0, false);
+                _host->key(pair.right, 0, false);
+            }
+            return;
+        }
+        [self key:e down:(flags & (sided ? side : pair.mask)) != 0 toggle:!sided];
         return;
     }
-    [self key:e down:(e.modifierFlags & mask) != 0];
 }
 @end
 

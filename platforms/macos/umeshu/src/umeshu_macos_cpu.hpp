@@ -1,18 +1,18 @@
 #pragma once
 
+#include "umeshu_display.h"
 #include <simd/simd.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <vector>
 
-// Software counterparts of the two Metal filter pairs. Keep the intermediate
-// across frames: the second pass samples neighbours outside the current region.
+// Retain intermediate pixels across frames for filters sampling beyond damage.
 class CpuUpscaler {
     using Vec2 = simd_float2;
     using Vec3 = simd_float3;
     using Color = simd_float4;
-    std::vector<uint32_t> easu;
+    std::vector<uint32_t> filtered, easu;
     std::vector<simd_half4> gradients;
     std::vector<uint32_t> output;
     int w = 0, h = 0;
@@ -28,6 +28,38 @@ class CpuUpscaler {
     static uint32_t pack(Color c) {
         auto bytes = __builtin_convertvector(simd_clamp(c, 0.f, 1.f) * 255.f + 0.5f, simd_uint4);
         return (bytes.w << 24) | (bytes.x << 16) | (bytes.y << 8) | bytes.z;
+    }
+
+    uint32_t resolve(const uint32_t *src, int x, int y) const {
+        uint32_t pixel = src[y*w + x];
+        if (w < 2 || h < 2) return pixel;
+        auto sample = [&](int dx, int dy) {
+            // Mirror the outer tap to preserve checkerboard phase.
+            int i = w - 1 - std::abs(w - 1 - std::abs(x + dx));
+            int j = h - 1 - std::abs(h - 1 - std::abs(y + dy));
+            return unpack(src[j*w + i]);
+        };
+        Color c = unpack(pixel);
+        Color n = sample(0,-1), s = sample(0,1), l = sample(-1,0), r = sample(1,0);
+        Color other = (n + s + l + r) * 0.25f;
+        float contrast = simd_reduce_max(simd_abs(c.xyz - other.xyz));
+        if (contrast <= 1.f/255 || std::abs(other.w - c.w) > 0.5f/255) return pixel;
+        auto difference = [](Color a, Color b) { return simd_reduce_max(simd_abs(a - b)); };
+        float error = std::max({difference(n, other), difference(s, other),
+                                difference(l, other), difference(r, other)});
+        if (error >= 0.25f * contrast) return pixel;
+        for (int dy : {-1, 1})
+            for (int dx : {-1, 1})
+                error = std::max(error, difference(sample(dx, dy), c));
+        if (error >= 0.25f * contrast) return pixel;
+        if (x >= 2) error = std::max(error, difference(sample(-2,0), c));
+        if (y >= 2) error = std::max(error, difference(sample(0,-2), c));
+        if (x+2 < w) error = std::max(error, difference(sample(2,0), c));
+        if (y+2 < h) error = std::max(error, difference(sample(0,2), c));
+        float confidence = 1.f - simd_smoothstep(0.05f, 0.25f, error / contrast);
+        confidence *= simd_smoothstep(1.f/255, 5.f/255, contrast);
+        c.xyz = simd_mix(c.xyz, other.xyz, 0.5f * confidence);
+        return pack(c);
     }
 
     static Vec2 fraction(int x, int y) {
@@ -137,6 +169,38 @@ class CpuUpscaler {
     }
 
 public:
+    template <class Regions>
+    const uint32_t *dedither(const uint32_t *src, int width, int height, unsigned scale, const Regions &damage) {
+        w = width;
+        h = height;
+        filtered.resize(w * h);
+        for (auto r : damage)
+            for (unsigned y = r.y / scale; y < (r.y + r.height) / scale; ++y)
+                for (unsigned x = r.x / scale; x < (r.x + r.width) / scale; ++x)
+                    filtered[y*w + x] = resolve(src, x, y);
+        return filtered.data();
+    }
+
+    static uint32_t displayStyle(uint32_t pixel, unsigned x, unsigned y, uint32_t style) {
+        Color c = unpack(pixel);
+        Vec3 rgb = c.xyz;
+        if (style == UMESHU_DISPLAY_STYLE_CRT) {
+            Vec3 grille = 0.955f;
+            grille[x % 3] = 1.07f;
+            float scan = y % 2 ? 0.935f : 1.035f;
+            c.xyz = rgb * grille * scan * Vec3{1.025f, 1.f, 0.965f};
+        } else if (style == UMESHU_DISPLAY_STYLE_LCD) {
+            Vec3 backlight = rgb * Vec3{0.935f, 0.95f, 0.965f} + Vec3{0.034f, 0.038f, 0.045f};
+            Vec3 subpixel = 1.f;
+            subpixel[x % 3] = 0.972f;
+            c.xyz = backlight * subpixel * (y % 3 == 2 ? 0.976f : 1.f);
+        } else if (style == UMESHU_DISPLAY_STYLE_WARM_PAPER) {
+            Vec3 paper{0.955f, 0.902f, 0.807f}, ink{0.047f, 0.039f, 0.032f};
+            c.xyz = simd_mix(ink, paper, rgb + 0.12f * rgb * (1.f - rgb) * (2.f * rgb - 1.f));
+        }
+        return pack(c);
+    }
+
     template <class Regions>
     const uint32_t *render(const uint32_t *src, int width, int height, bool fsr, const Regions &damage) {
         w = width;
