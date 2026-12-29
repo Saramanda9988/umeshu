@@ -66,10 +66,7 @@ class UmeshuSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
     private var softKeyboardVisible = false
     private var activeMouseButton = 0
 
-    // Android devices and Enter variants may share a VK. A null owner denotes
-    // the fast-forward control. Keep the VK actually pressed until the last release.
-    private data class HeldKey(val vk: Int, val downTime: Long)
-    private val heldKeys = mutableMapOf<Pair<Int, Int>?, HeldKey>()
+    private val heldKeys = HeldKeyTracker(::canDispatchInput, ::sendKeyEvent)
 
     private val inputController = TouchInputController(
         mapPoint = { vx, vy ->
@@ -91,7 +88,7 @@ class UmeshuSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
             }
         },
         emitKey = { vk, down ->
-            if (down) pressKey(null, vk, 0L) else releaseKey(null)
+            if (down) heldKeys.pressKey(null, vk, 0L) else heldKeys.releaseKey(null)
         },
         scheduleDelayed = { delayMs, action -> postDelayed(action, delayMs) },
         cancelDelayed = { action -> removeCallbacks(action) },
@@ -272,11 +269,7 @@ class UmeshuSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
         }
         activeMouseButton = 0
         inputController.releaseAll()
-        if (heldKeys.isNotEmpty()) {
-            val keys = heldKeys.values.map { it.vk }.distinct()
-            heldKeys.clear()
-            for (vk in keys) sendKeyEvent(vk, false)
-        }
+        heldKeys.releaseAll()
         if (snapshot.fastForwardActive) {
             snapshot = snapshot.copy(fastForwardActive = false)
         }
@@ -575,19 +568,19 @@ class UmeshuSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
     }
 
     fun sendKeyEvent(win32Vk: Int, down: Boolean): Boolean {
-        if (session == 0L || !foreground || snapshot.deliveryMode == null || win32Vk !in 1..255) return false
+        if (!canDispatchInput() || win32Vk !in 1..255) return false
         return Host.nativeSendInputEvent(session, if (down) P.INPUT_KEY_DOWN else P.INPUT_KEY_UP,
             0, 0, win32Vk, if (down) 1 else 0) == 0
     }
 
     fun sendUnicodeChar(codePoint: Int): Boolean {
-        if (session == 0L || !foreground || snapshot.deliveryMode == null) return false
+        if (!canDispatchInput()) return false
         if (codePoint <= 0 || codePoint > 0x10FFFF || codePoint in 0xD800..0xDFFF) return false
         return Host.nativeSendInputEvent(session, P.INPUT_UNICODE_CHAR, 0, 0, codePoint, 1) == 0
     }
 
     fun sendText(text: CharSequence): Boolean {
-        if (text.isEmpty() || session == 0L || !foreground || snapshot.deliveryMode == null) return false
+        if (text.isEmpty() || !canDispatchInput()) return false
         var sentAny = false
         var i = 0
         while (i < text.length) {
@@ -644,36 +637,12 @@ class UmeshuSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
         }
     }
 
-    // Win32 resolves a generic modifier to its left-hand key by default.
-    private fun keyIdentity(vk: Int): Int = when (vk) {
-        0x10 -> 0xA0
-        0x11 -> 0xA2
-        0x12 -> 0xA4
-        else -> vk
-    }
-
-    private fun pressKey(owner: Pair<Int, Int>?, vk: Int, downTime: Long): Boolean {
-        val shared = heldKeys.values.firstOrNull { keyIdentity(it.vk) == keyIdentity(vk) }
-        if (shared == null && !sendKeyEvent(vk, true)) return false
-        heldKeys[owner] = HeldKey(shared?.vk ?: vk, downTime)
-        return true
-    }
-
-    private fun releaseKey(owner: Pair<Int, Int>?, downTime: Long = 0L): Boolean {
-        val held = heldKeys[owner] ?: return true
-        if (downTime < held.downTime) return true
-        heldKeys.remove(owner)
-        return heldKeys.values.any { it.vk == held.vk } || sendKeyEvent(held.vk, false)
-    }
-
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         val vk = virtualKey(keyCode)
         if (vk != 0) {
             val owner = event.deviceId to keyCode
-            if (event.repeatCount == 0) return pressKey(owner, vk, event.downTime)
-            // A repeat after focus loss must never start a fresh press.
-            val held = heldKeys[owner] ?: return true
-            return event.downTime < held.downTime || sendKeyEvent(held.vk, true)
+            if (event.repeatCount == 0) return heldKeys.pressKey(owner, vk, event.downTime)
+            return heldKeys.repeatKey(owner, event.downTime)
         }
         val cp = event.unicodeChar
         if (cp > 0 && (cp and KeyCharacterMap.COMBINING_ACCENT) == 0 &&
@@ -685,7 +654,7 @@ class UmeshuSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
         val vk = virtualKey(keyCode)
-        if (vk != 0) return releaseKey(event.deviceId to keyCode, event.downTime)
+        if (vk != 0) return heldKeys.releaseKey(event.deviceId to keyCode, event.downTime)
         return super.onKeyUp(keyCode, event)
     }
 

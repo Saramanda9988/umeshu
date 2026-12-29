@@ -169,6 +169,13 @@ struct Session {
     std::shared_ptr<Peer> peer; // Legacy accept/poll API.
     std::vector<std::shared_ptr<Peer>> peers;
     std::shared_ptr<Peer> primary_peer;
+    // Protected by mutex. A disconnected recipient can still have a pending key-up.
+    struct HeldKey {
+        std::weak_ptr<Peer> peer;
+        uint64_t window_id = 0;
+        bool awaiting_up = false;
+    };
+    std::array<HeldKey, 256> held_keys{};
     // Back to front. Structural changes take mutex then render_mutex. Layer state
     // uses render_mutex alone and input reads only geometry under mutex.
     std::list<HostWindow> windows;
@@ -306,7 +313,7 @@ std::shared_ptr<Peer> find_input_peer(const Session &s, uint32_t preferred_pid,
     return nullptr;
 }
 
-int route_input(Session &s, umeshu_input_event_payload event) {
+std::shared_ptr<Peer> resolve_input_target(Session &s, umeshu_input_event_payload &event) {
     const bool pointer = event.kind <= UMESHU_INPUT_MOUSE_WHEEL;
     const uint32_t active_pid = uint32_t(s.stat_pid.load(std::memory_order_relaxed));
     const bool primary_matches_peer = s.primary && s.primary_peer &&
@@ -341,8 +348,7 @@ int route_input(Session &s, umeshu_input_event_payload event) {
             event.x = int32_t(std::clamp<int64_t>(event.x - client_offset(s, *target, true), INT_MIN, INT_MAX));
             event.y = int32_t(std::clamp<int64_t>(event.y - client_offset(s, *target, false), INT_MIN, INT_MAX));
         }
-        auto peer = peer_accepts_input(*target->owner) ? target->owner : find_input_peer(s, target->owner->pid);
-        return peer ? send_to(*peer, UMESHU_MSG_INPUT_EVENT, event) : 0;
+        return peer_accepts_input(*target->owner) ? target->owner : find_input_peer(s, target->owner->pid);
     }
     std::shared_ptr<Peer> peer;
     if (s.primary_peer && (!s.primary || s.primary->owner->pid == s.primary_peer->pid || s.primary_peer->pid == active_pid)) {
@@ -365,7 +371,28 @@ int route_input(Session &s, umeshu_input_event_payload event) {
             static_cast<long long>(s.stat_width.load(std::memory_order_relaxed)),
             static_cast<long long>(s.stat_height.load(std::memory_order_relaxed)));
     }
-    return peer ? send_to(*peer, UMESHU_MSG_INPUT_EVENT, event) : 0;
+    return peer;
+}
+
+// Called under s.mutex, including the send and any change to the recorded recipient.
+int route_input(Session &s, umeshu_input_event_payload event) {
+    const bool down = event.kind == UMESHU_INPUT_KEY_DOWN;
+    auto *held = (down || event.kind == UMESHU_INPUT_KEY_UP) && event.code < s.held_keys.size()
+        ? &s.held_keys[event.code] : nullptr;
+    if (held && held->awaiting_up) {
+        auto peer = held->peer.lock();
+        const bool live = peer && std::find(s.peers.begin(), s.peers.end(), peer) != s.peers.end();
+        if (live) event.window_id = held->window_id;
+        if (!down) *held = {};
+        if (live) return send_to(*peer, UMESHU_MSG_INPUT_EVENT, event);
+        if (!down) return 0;
+    }
+
+    auto peer = resolve_input_target(s, event);
+    if (!peer) return -ENOTCONN;
+    int rc = send_to(*peer, UMESHU_MSG_INPUT_EVENT, event);
+    if (!rc && down && held) *held = {peer, event.window_id, true};
+    return rc;
 }
 
 // All writers use the session mutex, including initial state replay.
@@ -1505,6 +1532,12 @@ void host_loop_main(Session &s) {
             if (status < 0 || disconnected || (!peer->pid && umeshu_sock_now_ms() >= peer->handshake_deadline)) {
                 std::lock_guard lock(s.mutex);
                 if (s.primary_peer == peer) s.primary_peer.reset();
+                for (auto &held : s.held_keys) {
+                    if (held.peer.lock() != peer) continue;
+                    // Kotlin still owns the press. Consume its release instead of retargeting it.
+                    held.peer.reset();
+                    held.window_id = 0;
+                }
                 s.peers.erase(std::remove(s.peers.begin(), s.peers.end(), peer), s.peers.end());
                 s.stat_peers.store(int64_t(s.peers.size()), std::memory_order_relaxed);
                 {
@@ -1637,6 +1670,7 @@ extern "C" JNIEXPORT void JNICALL HOST(nativeDestroyHostSession)(JNIEnv *, jobje
     {
         std::lock_guard lock(s->mutex);
         s->closed = true;
+        s->held_keys = {};
         if (s->wake_pipe[1] >= 0) {
             while (write(s->wake_pipe[1], "x", 1) < 0 && errno == EINTR) {}
         }

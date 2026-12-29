@@ -409,7 +409,7 @@ class MainActivity : Activity() {
         hudOverlay.visibility = if (hudEnabled && !open) View.VISIBLE else View.GONE
         syncBackCallback(open)
         if (open) {
-            surfaceView.setFastForwardActive(false)
+            surfaceView.releaseHeldInputs()
             surfaceView.hideSoftKeyboard()
             window.insetsController?.show(WindowInsets.Type.systemBars())
             updateTelemetry()
