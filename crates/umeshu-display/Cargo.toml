@@ -11,6 +11,3 @@ crate-type = ["cdylib", "rlib"]
 
 [lints]
 workspace = true
-
-[dependencies]
-umeshu-profile = { path = "../umeshu-profile" }

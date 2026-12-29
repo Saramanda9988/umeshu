@@ -5,6 +5,7 @@
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 #include <vulkan/vk_layer.h>
+#include "adaptive_passthrough.hpp"
 #include "all_display_shaders_spv.h"
 #include "umeshu_vk_display_core.hpp"
 
@@ -672,6 +673,55 @@ struct Swap {
 void expect(std::initializer_list<std::string> calls) {
     assert(dispatches == std::vector<std::string>(calls));
 }
+
+void passthrough_tests() {
+    using Mode = umeshu_display::AdaptivePassthrough::Mode;
+    umeshu_display::AdaptivePassthrough state;
+    unsigned discards = 0;
+    auto begin = [&](Mode mode = Mode::Adaptive) {
+        return state.begin(mode, [&] { ++discards; });
+    };
+    auto observe = [&](uint32_t action, uint32_t dirty, bool measured = true) {
+        assert(!begin());
+        umeshu_display_decision plan{};
+        plan.action = action;
+        plan.dirty_tiles = dirty;
+        plan.total_tiles = UINT32_MAX;
+        state.observe(plan, measured);
+    };
+    auto seven = [&] {
+        for (int i = 0; i < 7; ++i)
+            observe(UMESHU_DISPLAY_ACTION_INCREMENTAL, UINT32_MAX / 2 + 1);
+    };
+
+    seven();
+    observe(UMESHU_DISPLAY_ACTION_INCREMENTAL, UINT32_MAX / 2);
+    seven();
+    observe(UMESHU_DISPLAY_ACTION_SKIP, 0);
+    seven();
+    observe(UMESHU_DISPLAY_ACTION_FULL_FRAME, 0);
+    seven();
+    observe(UMESHU_DISPLAY_ACTION_FULL_FRAME, UINT32_MAX, false);
+    seven();
+    observe(UMESHU_DISPLAY_ACTION_FULL_FRAME, 1);
+    assert(discards == 0);
+    for (int i = 1; i <= 30; ++i) {
+        assert(begin());
+        assert(discards == (i == 30 ? 2u : 1u));
+    }
+    assert(!begin());
+    seven();
+    state.reset();
+    seven();
+    assert(!begin(Mode::Disabled));
+    seven();
+    for (int i = 0; i < 35; ++i) assert(begin(Mode::Forced));
+    assert(discards == 3 && !begin());
+    seven();
+    assert(!begin());
+    std::puts("PASS measured coverage, interruptions, invalidation, reprobe and forced bypass");
+}
+
 void region_tests() {
     using umeshu_display::DamageRegions;
     DamageRegions regions;
@@ -777,6 +827,18 @@ void single_pass(uint32_t mode) {
     core.set_video_hint(true);
     record();
     expect({"dedither", "fsr1_easu", "display_style"});
+    // Effects require an output even with a video hint. Removing them
+    // permits forced passthrough before Android imports the next buffer.
+    assert(!core.should_passthrough(1280, 48) && core.has_retained_input());
+    core.set_effects(false, UMESHU_DISPLAY_STYLE_NONE);
+    core.set_upscaler_mode(UMESHU_DISPLAY_UPSCALER_OFF);
+    assert(core.should_passthrough(1280, 48) && !core.has_retained_input());
+    core.set_video_hint(false);
+    assert(!core.should_passthrough(1280, 48) && !core.can_run_diff());
+    core.set_dedup_enabled(false);
+    assert(core.should_passthrough(640, 48));
+    core.set_damage_overlay(true);
+    assert(!core.should_passthrough(640, 48));
     drop(expected_cmd);
     expected_cmd = {};
     DestroyImageView(device, view, nullptr);
@@ -787,6 +849,7 @@ void single_pass(uint32_t mode) {
 
 int main() {
     start();
+    passthrough_tests();
     region_tests();
     single_pass(UMESHU_DISPLAY_UPSCALER_FSR1);
     single_pass(UMESHU_DISPLAY_UPSCALER_ANIME4K_FAST);
@@ -926,6 +989,34 @@ int main() {
     fail_swap = true;
     { Swap s(0); OK(s.frame(42)); }
     unsetenv("UMESHU_DISPLAY_UPSCALER");
+    {
+        Swap s(1);
+        OK(s.frame(0));
+        // A color change alone marks just one of the mock's 48 tiles.
+        for (int color = 1; color <= 10; ++color) {
+            OK(s.frame(color));
+            expect({"tile_diff"});
+        }
+        OK(s.frame(10));
+        assert(presented == 11 && copies.empty());
+
+        for (unsigned i = 0; i < 24; ++i) dirty_indices.push_back(i);
+        for (int color = 11; color <= 18; ++color) {
+            OK(s.frame(color));
+            expect({"tile_diff"});
+        }
+        dirty_indices.clear();
+        for (int i = 0; i < 30; ++i) {
+            OK(s.frame(19));
+            assert(dispatches.empty() && copies.size() == 1 && copies.front().width == 64);
+        }
+        OK(s.frame(19)); // Refresh both the reference and the swapchain image.
+        assert(dispatches.empty() && copies.size() == 2 && copies.front().width == 64);
+        OK(s.frame(19));
+        expect({"tile_diff"});
+        assert(copies.empty() && presented == 50);
+        std::puts("PASS sparse updates, half-screen animation, passthrough and static reprobe");
+    }
     {
         Swap s(1);
         std::set<uint32_t> held;

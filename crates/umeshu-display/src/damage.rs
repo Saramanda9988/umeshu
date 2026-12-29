@@ -3,8 +3,7 @@
 use crate::bypass::UpscalerBypassController;
 pub use crate::regions::MAX_DAMAGE_RECTS;
 use crate::regions::Regions;
-use crate::{DisplayEffects, DisplayStyle};
-use umeshu_profile::UpscalerMode;
+use crate::{DisplayEffects, DisplayStyle, UpscalerMode};
 
 /// 正方形分块的边长，单位为输入像素。
 pub const TILE_SIZE: u32 = 8;

@@ -197,9 +197,6 @@ dependencies = [
 [[package]]
 name = "umeshu-display"
 version = "0.1.0"
-dependencies = [
- "umeshu-profile",
-]
 
 [[package]]
 name = "umeshu-dxvk"

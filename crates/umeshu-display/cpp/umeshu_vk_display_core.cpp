@@ -1,4 +1,5 @@
 #include "umeshu_vk_display_core.hpp"
+#include "adaptive_passthrough.hpp"
 #include "all_display_shaders_spv.h"
 
 #include <algorithm>
@@ -318,11 +319,12 @@ struct Pipeline {
 struct VkDisplayCore::Impl {
     explicit Impl(uint32_t slots) : tracker(slots) {}
     DamageTracker tracker;
+    AdaptivePassthrough passthrough;
     uint32_t upscaler_mode_ = UMESHU_DISPLAY_UPSCALER_OFF;
     uint32_t style_ = UMESHU_DISPLAY_STYLE_NONE;
     bool dedither_ = false;
     bool needs_output() const { return upscaler_mode_ || damage_overlay_ || dedither_ || style_; }
-    bool damage_overlay_ = false, dedup_enabled_ = true;
+    bool damage_overlay_ = false, dedup_enabled_ = true, video_hint_ = false;
     bool prev_input_valid_ = false, force_full = true, outputs_dirty = true;
     uint32_t width = 0, height = 0, out_w = 0, out_h = 0, tiles_x = 0, tiles_y = 0;
 
@@ -603,6 +605,7 @@ void VkDisplayCore::Impl::rebuild(uint32_t w, uint32_t h, bool resized) {
     tracker.configure(w, h, upscaler_mode_, dedup_enabled_, out_w, out_h);
     require(out_w <= limits.maxImageDimension2D && out_h <= limits.maxImageDimension2D, "output too large");
     free_outputs();
+    passthrough.reset();
     invalidate(resized);
     if (resized) {
         free_inputs();
@@ -699,7 +702,23 @@ DamageRegions VkDisplayCore::plan_input_regions(const Decision &p) const {
 }
 
 void VkDisplayCore::invalidate(bool discard_input) {
-    if (impl_) impl_->invalidate(discard_input);
+    if (impl_) {
+        impl_->passthrough.reset();
+        impl_->invalidate(discard_input);
+    }
+}
+
+bool VkDisplayCore::should_passthrough(uint32_t width, uint32_t height) {
+    if (!impl_) return false;
+    using Mode = AdaptivePassthrough::Mode;
+    auto &s = *impl_;
+    auto mode = Mode::Disabled;
+    if (!s.needs_output()) {
+        // Forced bypass can skip importing and configuring images altogether.
+        if (!s.dedup_enabled_ || s.video_hint_) mode = Mode::Forced;
+        else if (s.width == width && s.height == height) mode = Mode::Adaptive;
+    }
+    return s.passthrough.begin(mode, [&] { s.invalidate(true); });
 }
 
 void VkDisplayCore::set_upscaler_mode(uint32_t mode) {
@@ -729,7 +748,9 @@ void VkDisplayCore::set_damage_overlay(bool enabled) {
 }
 
 void VkDisplayCore::set_video_hint(bool active) {
-    if (!impl_) return;
+    if (!impl_ || impl_->video_hint_ == active) return;
+    impl_->video_hint_ = active;
+    impl_->passthrough.reset();
     const auto before = impl_->tracker.effective();
     impl_->tracker.video_hint(active);
     if (impl_->tracker.effective() != before) invalidate();
@@ -737,6 +758,7 @@ void VkDisplayCore::set_video_hint(bool active) {
 
 void VkDisplayCore::set_dedup_enabled(bool enabled) {
     if (impl_ && impl_->dedup_enabled_ != enabled) {
+        impl_->passthrough.reset();
         impl_->dedup_enabled_ = enabled;
         impl_->tracker.set_dedup(enabled);
     }
@@ -919,7 +941,9 @@ Decision VkDisplayCore::plan_from_diff(bool ran_diff) {
     DiffHeader header{s.tiles_x * s.tiles_y, 0, 0, s.tiles_x - 1, s.tiles_y - 1, 0, {}};
     if (ran_diff) std::memcpy(&header, s.diff_state_buf_.mapped, sizeof(header));
     const auto *bits = static_cast<const uint32_t *>(s.diff_state_buf_.mapped) + sizeof(header) / 4;
-    return s.tracker.plan(header, ran_diff ? bits : nullptr, (s.diff_state_buf_.size - sizeof(header)) / 4);
+    auto plan = s.tracker.plan(header, ran_diff ? bits : nullptr, (s.diff_state_buf_.size - sizeof(header)) / 4);
+    s.passthrough.observe(plan, ran_diff);
+    return plan;
 }
 
 Decision VkDisplayCore::plan_from_dirty_rects(const Rect *rects, uint32_t rect_count) {

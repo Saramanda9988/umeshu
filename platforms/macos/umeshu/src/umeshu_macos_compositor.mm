@@ -1,5 +1,6 @@
 #include "umeshu_macos.h"
 #include "umeshu_macos_cpu.hpp"
+#include "adaptive_passthrough.hpp"
 #import <IOSurface/IOSurface.h>
 #import <IOKit/hidsystem/IOLLEvent.h>
 #import <Metal/Metal.h>
@@ -681,10 +682,7 @@ struct Compositor {
     double scale = 1;
     bool hud = false, dedup = true, valid = false, bitmap = false;
     Effects effects;
-    static constexpr uint32_t kChangedThreshold = 8;
-    static constexpr uint32_t kReprobeInterval = 30;
-    uint32_t consecutive_high_coverage_frames = 0;
-    uint32_t passthrough_frames = 0;
+    umeshu_display::AdaptivePassthrough passthrough;
     uint32_t passthrough_slot = 0;
     CALayer *layer = nil;
     __weak UmeshuMetalView *view = nil;
@@ -705,23 +703,14 @@ struct Compositor {
         umeshu_host_session_free(session);
     }
 
-    void resetAdaptiveDedup() {
-        consecutive_high_coverage_frames = 0;
-        passthrough_frames = 0;
-    }
-
-    bool passthroughEligible(bool retained) const {
-        return mode == UMESHU_DISPLAY_UPSCALER_OFF && !effects.active() && !hud && stats.metal_active && !retained;
-    }
-
-    bool shouldPassthrough(bool retained) const {
-        return passthroughEligible(retained) && consecutive_high_coverage_frames >= kChangedThreshold;
+    void discardInput() {
+        valid = false;
+        umeshu_display_damage_tracker_invalidate(tracker);
     }
 
     void invalidate() {
-        valid = false;
-        resetAdaptiveDedup();
-        umeshu_display_damage_tracker_invalidate(tracker);
+        passthrough.reset();
+        discardInput();
     }
 
     void resetOutputs() {
@@ -731,7 +720,7 @@ struct Compositor {
     }
 
     bool refreshOutputs() {
-        resetAdaptiveDedup();
+        passthrough.reset();
         resetOutputs();
         if (!valid) return true;
         @autoreleasepool {
@@ -761,7 +750,7 @@ struct Compositor {
         resetOutputs();
         gpu.prev_input_texture = gpu.upload = nil;
         valid = false;
-        resetAdaptiveDedup();
+        passthrough.reset();
     }
 
     void commit(id image = nil) {
@@ -943,14 +932,18 @@ struct Compositor {
             }
         }
         const uint32_t cols = (w + 7) / 8, rows = (h + 7) / 8;
-        const bool was_valid = valid;
+        using Mode = umeshu_display::AdaptivePassthrough::Mode;
+        // Metal keeps a snapshot for paused redraws even with dedup disabled.
+        const bool eligible = stats.metal_active && !retained && !mode && !effects.active() && !hud;
+        const bool bypass = passthrough.begin(eligible ? Mode::Adaptive : Mode::Disabled,
+                                               [this] { discardInput(); });
         id<MTLTexture> input = nil;
         if (stats.metal_active) {
             if (!gpu.prepare(w, h, ow, oh, mode, effects, cols * rows)) return fallback(in, w, h, retained);
             if (!retained) {
                 input = importMetal(in, w, h);
                 if (!input) return fallback(in, w, h, false);
-                if (shouldPassthrough(retained)) {
+                if (bypass) {
                     auto &slot = pool[passthrough_slot];
                     if (IOSurfaceIsInUse(slot.ref()) && !slot.allocate(ow, oh))
                         return fallback(in, w, h, false);
@@ -961,16 +954,11 @@ struct Compositor {
                         return fallback(in, w, h, false);
                     passthrough_slot = (passthrough_slot + 1) % slots;
                     slot.borders = Regions{};
-                    if (valid) {
-                        valid = false;
-                        umeshu_display_damage_tracker_invalidate(tracker);
-                    }
                     commit(slot.image);
                     stats.last_dirty_tiles = cols * rows;
                     stats.last_total_tiles = cols * rows;
                     ++stats.presented_frames;
                     ++stats.full_frames;
-                    if (dedup && ++passthrough_frames >= kReprobeInterval) resetAdaptiveDedup();
                     return 1;
                 }
                 if (valid && !gpu.compare(input, cols, rows)) return fallback(in, w, h, false);
@@ -993,8 +981,8 @@ struct Compositor {
         }
         stats.last_dirty_tiles = plan.dirty_tiles;
         stats.last_total_tiles = plan.total_tiles;
+        passthrough.observe(plan, valid && !retained);
         if (plan.action == UMESHU_DISPLAY_ACTION_SKIP) {
-            resetAdaptiveDedup();
             ++stats.deduplicated_frames;
             return 0;
         }
@@ -1028,13 +1016,6 @@ struct Compositor {
         }
         valid = true;
         passthrough_slot = (plan.output_slot + 1) % slots;
-        if (passthroughEligible(retained)) {
-            const bool high_coverage = was_valid && plan.dirty_tiles > 0 &&
-                (plan.action == UMESHU_DISPLAY_ACTION_FULL_FRAME ||
-                 uint64_t(plan.dirty_tiles) * 2 >= uint64_t(plan.total_tiles));
-            if (high_coverage) ++consecutive_high_coverage_frames;
-            else consecutive_high_coverage_frames = 0;
-        }
         commit(image);
         ++stats.presented_frames;
         if (plan.action == UMESHU_DISPLAY_ACTION_INCREMENTAL) ++stats.incremental_frames;
@@ -1159,7 +1140,7 @@ int32_t umeshu_macos_host_set_video_hint(UmeshuMacHost *host, int32_t active) {
     if (!host) return 0;
     auto &c = *host->display;
     std::lock_guard lock(c.mutex);
-    c.resetAdaptiveDedup();
+    c.passthrough.reset();
     return umeshu_display_set_video_hint(c.tracker, active);
 }
 
@@ -1175,7 +1156,7 @@ int32_t umeshu_macos_host_set_damage_overlay(UmeshuMacHost *host, int32_t enable
     std::lock_guard lock(c.mutex);
     if (c.hud != bool(enabled)) {
         c.hud = enabled;
-        c.resetAdaptiveDedup();
+        c.passthrough.reset();
         return umeshu_display_damage_tracker_set_retained_output(c.tracker, c.hud);
     }
     return 1;
@@ -1187,7 +1168,7 @@ int32_t umeshu_macos_host_set_dedup_enabled(UmeshuMacHost *host, int32_t enabled
     std::lock_guard lock(c.mutex);
     if (c.dedup != bool(enabled)) {
         c.dedup = enabled;
-        c.resetAdaptiveDedup();
+        c.passthrough.reset();
     }
     return umeshu_display_damage_tracker_set_dedup(c.tracker, enabled);
 }

@@ -3,8 +3,7 @@
 use crate::damage::{
     DamageStats, DispatchAction, FrameDecision, OutputPoolDamageTracker, PixelRect, TILE_SIZE,
 };
-use crate::{DisplayEffects, DisplayStyle};
-use umeshu_profile::UpscalerMode;
+use crate::{DisplayEffects, DisplayStyle, UpscalerMode};
 
 /// 差分分块边长。
 pub const UMESHU_DISPLAY_TILE_SIZE: u32 = TILE_SIZE;

@@ -33,6 +33,9 @@ public:
     void set_video_hint(bool active);
     void invalidate(bool discard_input = false);
     bool has_retained_input() const;
+    // Before importing a live frame, bypass comparison and rendering when
+    // eligible. Never call for paused redraws or explicit CPU damage.
+    bool should_passthrough(uint32_t width, uint32_t height);
     bool can_run_diff() const;
     bool outputs_need_recreate() const;
     void clear_outputs_dirty();

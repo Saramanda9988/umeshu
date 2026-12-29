@@ -4,17 +4,18 @@ endif
 OUT := ../../../target/display-cpp
 LIB := libumeshu_display_vk_layer.dylib
 SOURCES := umeshu_vk_layer.cpp umeshu_vk_display_core.cpp
-HEADERS := damage_regions.hpp umeshu_vk_display_core.hpp ../include/umeshu_display.h $(wildcard ../shaders/*_spv.h)
+HEADERS := damage_regions.hpp umeshu_vk_display_core.hpp ../include/umeshu_display.h \
+           ../include/adaptive_passthrough.hpp $(wildcard ../shaders/*_spv.h)
 HEADER_DIRS := $(addsuffix /include,$(VULKAN_SDK) /opt/homebrew /usr/local /usr)
 INCLUDE := $(firstword $(foreach dir,$(HEADER_DIRS),\
     $(if $(and $(wildcard $(dir)/vulkan/vulkan.h),$(wildcard $(dir)/vulkan/vk_layer.h)),$(dir))))
 FLAGS := -std=c++17 -O2 -Wall -Wextra -Werror -fPIC -fvisibility=hidden -I../include -I../shaders $(addprefix -I,$(INCLUDE))
 ifeq ($(USE_RUST_DISPLAY),1)
-RUST_LIB_DIR ?= ../../../target/release
-RUST := -DUMESHU_HAS_RUST_DISPLAY -L$(RUST_LIB_DIR) -lumeshu_display
+macos-layer: RUST_LIB_DIR ?= ../../../target/release
+RUST = -DUMESHU_HAS_RUST_DISPLAY -L$(RUST_LIB_DIR) -lumeshu_display
 endif
 
-.PHONY: macos-layer host-test clean
+.PHONY: macos-layer host-test host-test-rust clean
 macos-layer: $(SOURCES) $(HEADERS) umeshu_display_layer.json | $(OUT)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(FLAGS) -shared -install_name @rpath/$(LIB) $(SOURCES) $(RUST) $(LDFLAGS) -o $(OUT)/$(LIB)
 	cp umeshu_display_layer.json $(OUT)/
@@ -32,10 +33,36 @@ $(TEST_HEADERS): test_vk_layer.cpp | $(OUT)
 	printf '#include "vulkan.h"\n' > $(@D)/vk_layer.h
 endif
 
-host-test: $(SOURCES) $(HEADERS) test_vk_layer.cpp $(TEST_HEADERS) | $(OUT)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(TEST_FLAGS) $(FLAGS) -pthread $(SOURCES) test_vk_layer.cpp $(RUST) $(LDFLAGS) -o $(OUT)/test_vk_layer
+TEST_BUILD = $(CXX) $(CPPFLAGS) $(CXXFLAGS) $(TEST_FLAGS) $(FLAGS) -pthread $(SOURCES) test_vk_layer.cpp
+host-test host-test-rust: $(SOURCES) $(HEADERS) test_vk_layer.cpp $(TEST_HEADERS) | $(OUT)
+
+host-test:
+	$(TEST_BUILD) $(LDFLAGS) -o $(OUT)/test_vk_layer
 	cd $(OUT) && ./test_vk_layer
+
+ifeq ($(shell uname -s),Darwin)
+TEST_LIB := libumeshu_display.dylib
+TEST_RPATH := @executable_path/rust
+else
+TEST_LIB := libumeshu_display.so
+TEST_RPATH := $$ORIGIN/rust
+endif
+
+# Cargo's Darwin install name can be absolute. Relocate a private copy so
+# running the test never changes Cargo artifacts or loads a stale deps build.
+host-test-rust: RUST_LIB_DIR ?= ../../../target/debug
+host-test-rust:
+	mkdir -p $(OUT)/rust
+	cp "$(RUST_LIB_DIR)/$(TEST_LIB)" $(OUT)/rust/
+ifeq ($(shell uname -s),Darwin)
+	install_name_tool -id @rpath/$(TEST_LIB) $(OUT)/rust/$(TEST_LIB)
+	codesign --force --sign - $(OUT)/rust/$(TEST_LIB)
+endif
+	$(TEST_BUILD) -DUMESHU_HAS_RUST_DISPLAY -L$(OUT)/rust -lumeshu_display \
+	    -Wl,-rpath,'$(TEST_RPATH)' $(LDFLAGS) -o $(OUT)/test_vk_layer_rust
+	cd $(OUT) && ./test_vk_layer_rust
 
 clean:
 	$(RM) $(OUT)/$(LIB) $(OUT)/umeshu_display_layer.json $(OUT)/test_vk_layer
+	$(RM) $(OUT)/test_vk_layer_rust $(OUT)/rust/$(TEST_LIB)
 	$(RM) $(OUT)/mock/vulkan/vulkan.h $(OUT)/mock/vulkan/vk_layer.h
