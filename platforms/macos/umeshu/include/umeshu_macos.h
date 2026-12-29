@@ -24,6 +24,11 @@ struct umeshu_macos_stats {
     uint32_t metal_active;
 };
 
+/* Keep the C API's existing unspecified nullability independent of AppKit. */
+#ifdef __OBJC__
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wnullability-completeness"
+#endif
 UMESHU_MAC_API UmeshuMacHost *umeshu_macos_host_new(uint32_t content_w, uint32_t content_h);
 /* Stop external callers first. Free on the main thread when using an AppKit view. */
 UMESHU_MAC_API void umeshu_macos_host_free(UmeshuMacHost *host);
@@ -64,6 +69,12 @@ UMESHU_MAC_API int32_t umeshu_macos_host_present_iosurface(UmeshuMacHost *host, 
 UMESHU_MAC_API int32_t umeshu_macos_host_start_socket(UmeshuMacHost *host, const char *socket_path,
     uint32_t display_w, uint32_t display_h, uint32_t max_refresh_mhz);
 UMESHU_MAC_API void umeshu_macos_host_stop_socket(UmeshuMacHost *host);
+/* Pass NULL to clear. Changes are reported on the caller or socket worker
+ * thread without host locks. The callback may query fastForwardHeld or call
+ * release_held_inputs. Keep context alive until in-flight callbacks return.
+ * Stop the socket from outside the worker thread. */
+UMESHU_MAC_API void umeshu_macos_host_set_fast_forward_callback(UmeshuMacHost *host,
+    void (*callback)(void *context, int32_t held), void *context);
 /* Synchronously release view keys and fast-forward from any thread. */
 UMESHU_MAC_API void umeshu_macos_host_release_held_inputs(UmeshuMacHost *host);
 UMESHU_MAC_API int32_t umeshu_macos_host_send_input(UmeshuMacHost *host, uint8_t kind,
@@ -80,11 +91,15 @@ UMESHU_MAC_API int32_t umeshu_macos_write_display_config_ex(const char *path, ui
 #endif
 
 #ifdef __OBJC__
+#pragma clang diagnostic pop
 #import <AppKit/AppKit.h>
 UMESHU_MAC_API
 @interface UmeshuMetalView : NSView
 /* Shares VK_CONTROL with both physical Control keys. */
 @property(nonatomic) BOOL fastForwardHeld;
+/* Independent of the C callback. Runs synchronously on the main thread for
+ * main-thread changes, asynchronously on the main queue otherwise. */
+@property(nonatomic, copy, nullable) void (^onFastForwardChanged)(BOOL held);
 - (void)releaseHeldInputs;
 @end
 #endif
@@ -97,6 +112,11 @@ UMESHU_MAC_API
 struct Compositor;
 struct HostServer;
 struct UmeshuMacHost {
+    // Outlive display so its destructor can detach the view.
+    std::mutex callback_mutex;
+    void (*_Nullable fast_forward_callback)(void *_Nullable, int32_t) = nullptr;
+    void *_Nullable fast_forward_context = nullptr;
+    void (^_Nullable fast_forward_view)(BOOL) = nil;
     std::unique_ptr<Compositor> display;
     std::mutex socket_mutex;
     std::shared_ptr<HostServer> server;
@@ -104,6 +124,7 @@ struct UmeshuMacHost {
     static constexpr uint16_t fastButton = 128;
     void key(uint16_t source, uint8_t vk, bool down, bool repeat = false, bool toggle = false);
     bool fastForwardHeld();
+    void notifyFastForward(bool held);
     void resize_content(uint32_t w, uint32_t h);
 };
 #endif

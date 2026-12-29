@@ -114,13 +114,20 @@ struct HostServer {
     std::array<uint8_t, UmeshuMacHost::fastButton + 1> sources{};
     std::array<HeldKey, 256> held{};
 
-    void releaseKeys() {
+    bool fastForwardHeld() const {
+        return sources[UmeshuMacHost::fastButton] != 0;
+    }
+
+    // Return the transition to the caller so it can notify after unlocking.
+    bool releaseKeys() {
         std::lock_guard lock(mutex);
+        bool released = fastForwardHeld();
         for (unsigned vk = 0; vk < held.size(); ++vk) {
             if (held[vk].count) held[vk].send(UMESHU_INPUT_KEY_UP, vk);
         }
         held = {};
         sources.fill(0);
+        return released;
     }
 
     ~HostServer() {
@@ -375,7 +382,8 @@ struct HostServer {
                     }
                 } else if (fds[i].revents) drop = true;
                 if (drop || (!p.pid && umeshu_sock_now_ms() >= p.deadline)) {
-                    std::lock_guard lock(mutex);
+                    std::unique_lock lock(mutex);
+                    bool wasHeld = fastForwardHeld();
                     if (popup_peer == &p) clearPopup();
                     if (swapchain_peer == &p) swapchain_peer = nullptr;
                     releasePrimary(p);
@@ -384,6 +392,13 @@ struct HostServer {
                     for (auto &key : held)
                         if (key.peer == &p) key = {};
                     peers.erase(peers.begin() + (i - 2));
+                    bool released = wasHeld && !fastForwardHeld();
+                    lock.unlock();
+                    if (released) {
+                        @autoreleasepool {
+                            host->notifyFastForward(false);
+                        }
+                    }
 #ifdef UMESHU_MACOS_TEST
                     ++events;
 #endif
@@ -438,29 +453,61 @@ int32_t umeshu_macos_host_start_socket(UmeshuMacHost *host, const char *path, ui
 
 void umeshu_macos_host_stop_socket(UmeshuMacHost *host) {
     if (!host) return;
-    std::lock_guard lock(host->socket_mutex);
-    if (host->server) host->server->releaseKeys();
-    host->server.reset();
+    // Detach before joining. A worker callback can re-enter the host while
+    // the server destructor waits for the worker to exit.
+    std::shared_ptr<HostServer> server;
+    {
+        std::lock_guard lock(host->socket_mutex);
+        server = std::move(host->server);
+    }
+    if (server && server->releaseKeys()) host->notifyFastForward(false);
 }
 
 void umeshu_macos_host_release_held_inputs(UmeshuMacHost *host) {
     if (!host) return;
-    std::lock_guard control(host->socket_mutex);
-    if (host->server) host->server->releaseKeys();
+    bool released;
+    {
+        std::lock_guard control(host->socket_mutex);
+        released = host->server && host->server->releaseKeys();
+    }
+    if (released) host->notifyFastForward(false);
+}
+
+void umeshu_macos_host_set_fast_forward_callback(UmeshuMacHost *host, void (*callback)(void *, int32_t),
+                                                 void *context) {
+    if (!host) return;
+    std::lock_guard lock(host->callback_mutex);
+    host->fast_forward_callback = callback;
+    host->fast_forward_context = callback ? context : nullptr;
+}
+
+void UmeshuMacHost::notifyFastForward(bool held) {
+    void (^view)(BOOL);
+    void (*callback)(void *, int32_t);
+    void *context;
+    {
+        std::lock_guard lock(callback_mutex);
+        view = fast_forward_view;
+        callback = fast_forward_callback;
+        context = fast_forward_context;
+    }
+    if (view) view(held);
+    if (callback) callback(context, held);
 }
 
 bool UmeshuMacHost::fastForwardHeld() {
     std::lock_guard control(socket_mutex);
     if (!server) return false;
     std::lock_guard lock(server->mutex);
-    return server->sources[fastButton] != 0;
+    return server->fastForwardHeld();
 }
 
 void UmeshuMacHost::key(uint16_t source, uint8_t vk, bool down, bool repeat, bool toggle) {
-    std::lock_guard control(socket_mutex);
+    std::unique_lock control(socket_mutex);
     if (!server || source > fastButton || (down && !vk)) return;
-    std::lock_guard lock(server->mutex);
+    std::unique_lock lock(server->mutex);
     auto &pressed = server->sources[source];
+    bool wasHeld = pressed != 0;
     if (toggle && pressed) down = false;
     if (!down) {
         if (!pressed) return;
@@ -484,6 +531,11 @@ void UmeshuMacHost::key(uint16_t source, uint8_t vk, bool down, bool repeat, boo
         ++key.count;
         pressed = vk;
     }
+    bool isHeld = pressed != 0;
+    if (source != fastButton || isHeld == wasHeld) return;
+    lock.unlock();
+    control.unlock();
+    notifyFastForward(isHeld);
 }
 
 int32_t umeshu_macos_host_send_input(UmeshuMacHost *host, uint8_t kind, int32_t x, int32_t y, uint32_t code,

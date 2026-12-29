@@ -179,6 +179,28 @@ static int selfTest() {
 }
 @end
 
+struct DisplaySettings {
+    uint32_t mode = 0, style = UMESHU_DISPLAY_STYLE_NONE;
+    BOOL hud = NO, dedup = YES, dedither = NO;
+
+    bool apply(UmeshuMacHost *host) const {
+        // Try every setter even during rollback if one redraw fails.
+        bool ok = true;
+        auto check = [&](int32_t result, const char *setting) {
+            if (!result) {
+                fprintf(stderr, "display: failed to apply %s\n", setting);
+                ok = false;
+            }
+        };
+        check(umeshu_macos_host_set_upscaler_mode(host, mode), "upscaler");
+        check(umeshu_macos_host_set_damage_overlay(host, hud), "damage overlay");
+        check(umeshu_macos_host_set_dedup_enabled(host, dedup), "frame deduplication");
+        check(umeshu_macos_host_set_dedither_enabled(host, dedither), "de-dithering");
+        check(umeshu_macos_host_set_display_style(host, style), "style");
+        return ok;
+    }
+};
+
 @implementation Player {
     UmeshuMacHost *_host;
     NSWindow *_window;
@@ -189,8 +211,9 @@ static int selfTest() {
     NSMenu *_upscalers, *_scaling, *_styles;
     NSMenuItem *_damageItem, *_dedupItem, *_deditherItem, *_fastItem;
     FastButton *_fastButton;
-    NSUInteger _mode, _scale, _style;
-    BOOL _hud, _dedup, _dedither, _running, _quitting;
+    DisplaySettings _display;
+    NSUInteger _scale;
+    BOOL _running, _quitting;
     uint32_t _epoch;
 }
 
@@ -208,77 +231,86 @@ static int selfTest() {
 
 - (void)refresh {
     for (NSMenuItem *item in _upscalers.itemArray)
-        item.state = item.tag == NSInteger(_mode);
+        item.state = item.tag == _display.mode;
     for (NSMenuItem *item in _scaling.itemArray)
         item.state = item.tag == NSInteger(_scale);
     for (NSMenuItem *item in _styles.itemArray)
-        item.state = item.tag == NSInteger(_style);
-    _deditherItem.state = _dedither;
-    _dedupItem.state = _dedup;
-    _damageItem.state = _hud;
+        item.state = item.tag == _display.style;
+    _deditherItem.state = _display.dedither;
+    _dedupItem.state = _display.dedup;
+    _damageItem.state = _display.hud;
     BOOL fast = _gameView.fastForwardHeld;
     _fastItem.state = fast;
     _fastButton.contentTintColor = fast ? NSColor.systemYellowColor : NSColor.whiteColor;
 }
 
-- (BOOL)applyDisplay {
-    int rc = umeshu_macos_write_display_config_ex(_config.fileSystemRepresentation, uint32_t(_mode),
-                                                 _dedup, _hud, _dedither, uint32_t(_style));
-    if (rc) {
+- (BOOL)applyDisplay:(DisplaySettings)next {
+    // Publish display.conf atomically only after the host accepts all settings.
+    if (next.apply(_host)) {
+        int rc = umeshu_macos_write_display_config_ex(_config.fileSystemRepresentation, next.mode,
+                                                     next.dedup, next.hud, next.dedither, next.style);
+        if (!rc) {
+            _display = next;
+            [self refresh];
+            return YES;
+        }
         fprintf(stderr, "display.conf: %s\n", strerror(-rc));
-        NSBeep();
-        return NO;
     }
-    umeshu_macos_host_set_upscaler_mode(_host, uint32_t(_mode));
-    umeshu_macos_host_set_damage_overlay(_host, _hud);
-    umeshu_macos_host_set_dedup_enabled(_host, _dedup);
-    umeshu_macos_host_set_dedither_enabled(_host, _dedither);
-    umeshu_macos_host_set_display_style(_host, uint32_t(_style));
+    if (!_display.apply(_host)) fprintf(stderr, "display: failed to restore previous settings\n");
     [self refresh];
-    return YES;
+    NSBeep();
+    return NO;
 }
 
 - (void)upscale:(NSMenuItem *)sender {
-    NSUInteger before = _mode;
-    _mode = sender.tag;
-    if (![self applyDisplay]) _mode = before;
+    auto next = _display;
+    next.mode = sender.tag;
+    [self applyDisplay:next];
 }
 - (void)style:(NSMenuItem *)sender {
-    NSUInteger before = _style;
-    _style = sender.tag;
-    if (![self applyDisplay]) _style = before;
+    auto next = _display;
+    next.style = sender.tag;
+    [self applyDisplay:next];
 }
 - (void)dedither:(id)sender {
-    _dedither = !_dedither;
-    if (![self applyDisplay]) _dedither = !_dedither;
+    auto next = _display;
+    next.dedither = !next.dedither;
+    [self applyDisplay:next];
+}
+- (BOOL)applyScaling:(NSUInteger)scale {
+    if (!umeshu_macos_host_set_scaling_mode(_host, uint32_t(scale), nullptr)) {
+        fprintf(stderr, "display: failed to apply scaling mode\n");
+        NSBeep();
+        return NO;
+    }
+    _scale = scale;
+    [self refresh];
+    return YES;
 }
 - (void)scale:(NSMenuItem *)sender {
-    _scale = sender.tag;
-    umeshu_macos_host_set_scaling_mode(_host, uint32_t(_scale), nullptr);
-    [self refresh];
+    [self applyScaling:sender.tag];
 }
 - (void)damage:(id)sender {
-    _hud = !_hud;
-    if (![self applyDisplay]) _hud = !_hud;
+    auto next = _display;
+    next.hud = !next.hud;
+    [self applyDisplay:next];
 }
 - (void)deduplicate:(id)sender {
-    _dedup = !_dedup;
-    if (![self applyDisplay]) _dedup = !_dedup;
+    auto next = _display;
+    next.dedup = !next.dedup;
+    [self applyDisplay:next];
 }
 - (void)fast:(BOOL)enabled {
     _gameView.fastForwardHeld = enabled;
-    [self refresh];
 }
 - (void)toggleFast:(id)sender {
     [self fast:!_gameView.fastForwardHeld];
 }
 - (void)menuWillOpen:(NSMenu *)menu {
     umeshu_macos_host_release_held_inputs(_host);
-    [self refresh];
 }
 - (void)showOptions:(NSButton *)button {
     umeshu_macos_host_release_held_inputs(_host);
-    [self refresh];
     NSMenu *menu = [[NSApp.mainMenu itemAtIndex:1].submenu copy];
     [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, NSHeight(button.bounds)) inView:button];
 }
@@ -346,6 +378,10 @@ static int selfTest() {
                                         : nullptr;
         [pill addSubview:b];
     }
+    __weak Player *weakSelf = self;
+    _gameView.onFastForwardChanged = ^(__unused BOOL held) {
+        [weakSelf refresh];
+    };
     [self refresh];
 }
 
@@ -435,24 +471,23 @@ static int selfTest() {
         return;
     }
     uint32_t w = [_options[@"width"] unsignedIntValue], h = [_options[@"height"] unsignedIntValue];
-    _mode = [filters() indexOfObject:_options[@"upscaler"]];
-    _style = [styles() indexOfObject:_options[@"style"]];
-    _dedither = [_options[@"dedither"] boolValue];
-    _scale = [scales() indexOfObject:_options[@"scaling"]];
-    _hud = [_options[@"damage-overlay"] boolValue];
-    _dedup = YES;
+    DisplaySettings initial;
+    initial.mode = [filters() indexOfObject:_options[@"upscaler"]];
+    initial.style = [styles() indexOfObject:_options[@"style"]];
+    initial.dedither = [_options[@"dedither"] boolValue];
+    NSUInteger scale = [scales() indexOfObject:_options[@"scaling"]];
+    initial.hud = [_options[@"damage-overlay"] boolValue];
     _dir = sessionDirectory();
     _config = [_dir stringByAppendingPathComponent:@"display.conf"];
     NSString *socket = [_dir stringByAppendingPathComponent:@"host.sock"];
     _host = umeshu_macos_host_new(w, h);
     int rc = umeshu_macos_host_start_socket(_host, socket.fileSystemRepresentation, w, h, 60000);
-    if (rc || ![self applyDisplay]) {
+    if (rc || ![self applyDisplay:initial] || ![self applyScaling:scale]) {
         if (rc) fprintf(stderr, "host socket: %s\n", strerror(-rc));
         _status = 1;
         [NSApp terminate:self];
         return;
     }
-    umeshu_macos_host_set_scaling_mode(_host, uint32_t(_scale), nullptr);
     _window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, w, h)
                                           styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                                                     NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable
@@ -479,7 +514,6 @@ static int selfTest() {
 }
 - (void)applicationWillResignActive:(NSNotification *)note {
     umeshu_macos_host_release_held_inputs(_host);
-    [self refresh];
     if (_host && !_quitting)
         umeshu_macos_host_send_lifecycle(_host, UMESHU_LIFECYCLE_PREPARE_BACKGROUND, ++_epoch);
 }
@@ -499,7 +533,6 @@ static int selfTest() {
     [alert addButtonWithTitle:@"Quit"];
     [alert addButtonWithTitle:@"Cancel"];
     umeshu_macos_host_release_held_inputs(_host);
-    [self refresh];
     if ([alert runModal] != NSAlertFirstButtonReturn) return NSTerminateCancel;
     if (!_running) return NSTerminateNow;
     _quitting = YES;

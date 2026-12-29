@@ -1237,6 +1237,29 @@ int32_t umeshu_macos_host_present_iosurface(UmeshuMacHost *host, uint32_t sid, u
 }
 
 @implementation UmeshuMetalView
+- (void)setHost:(UmeshuMacHost *)host {
+    if (_host) {
+        std::lock_guard lock(_host->callback_mutex);
+        _host->fast_forward_view = nil;
+    }
+    _host = host;
+    if (!host) return;
+    __weak UmeshuMetalView *weakView = self;
+    std::lock_guard lock(host->callback_mutex);
+    host->fast_forward_view = ^(BOOL held) {
+        // Resolve the weak reference only on main, including for a queued
+        // release that might outlive the view or its attachment.
+        void (^deliver)(void) = ^{
+            UmeshuMetalView *view = weakView;
+            if (view.host != host) return;
+            void (^changed)(BOOL) = view.onFastForwardChanged;
+            if (changed) changed(held);
+        };
+        if (NSThread.isMainThread) deliver();
+        else dispatch_async(dispatch_get_main_queue(), deliver);
+    };
+}
+
 - (instancetype)initWithFrame:(NSRect)frame {
     self = [super initWithFrame:frame];
     if (self)
@@ -1246,7 +1269,9 @@ int32_t umeshu_macos_host_present_iosurface(UmeshuMacHost *host, uint32_t sid, u
 }
 - (void)dealloc {
     [NSNotificationCenter.defaultCenter removeObserver:self];
-    umeshu_macos_host_release_held_inputs(_host);
+    UmeshuMacHost *host = _host;
+    self.host = nullptr;
+    umeshu_macos_host_release_held_inputs(host);
 }
 - (void)releaseHeldInputs {
     umeshu_macos_host_release_held_inputs(_host);

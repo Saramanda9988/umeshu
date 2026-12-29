@@ -381,6 +381,9 @@ static void upscalerTest() {
     CALayer *layer = [CALayer layer];
     assert(umeshu_macos_host_attach_layer(host, (__bridge void *)layer));
     assert(umeshu_macos_host_set_upscaler_mode(host, UMESHU_DISPLAY_UPSCALER_FSR1));
+    assert(umeshu_macos_host_set_upscaler_mode(host, UINT32_MAX) == 0);
+    assert(umeshu_macos_host_set_display_style(host, UINT32_MAX) == 0);
+    assert(umeshu_macos_host_get_effective_upscaler(host) == UMESHU_DISPLAY_UPSCALER_FSR1);
     std::vector<uint32_t> pixels(stride * h, 0xff102030);
     auto present = [&](const umeshu_dirty_rect *hint = nullptr) {
         return umeshu_macos_host_present_rgba(host, reinterpret_cast<const uint8_t *>(pixels.data()),
@@ -469,6 +472,138 @@ static void waitFrame(UmeshuMacHost *host, uint64_t expected) {
 }
 
 extern uint64_t testSocketEvents(UmeshuMacHost *);
+
+static void socketPairs(UmeshuMacHost *host, int &first, int &second, int &third) {
+    std::array<int, 3> peers;
+    int index = 0;
+    for (int *client : {&first, &second, &third}) {
+        int pair[2];
+        assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+        *client = pair[0];
+        peers[index++] = pair[1];
+    }
+    extern void startSocketPairs(UmeshuMacHost *, const std::array<int, 3> &);
+    startSocketPairs(host, peers);
+}
+
+static void drainMainQueue() {
+    __block bool done = false;
+    dispatch_async(dispatch_get_main_queue(), ^{ done = true; });
+    auto deadline = umeshu_sock_deadline(3000);
+    while (!done && umeshu_sock_now_ms() < deadline)
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, true);
+    assert(done);
+}
+
+static void fastForwardTest() {
+    auto host = umeshu_macos_host_new(64, 64);
+    int fd, other, last;
+    socketPairs(host, fd, other, last);
+    auto connectPeer = [](int client) {
+        sendPacket(client, UMESHU_MSG_HANDSHAKE,
+                   umeshu_handshake_payload{uint32_t(getpid()), UMESHU_ROLE_EXTERNAL_RENDERER});
+        receive<umeshu_handshake_ack_payload>(client, UMESHU_MSG_HANDSHAKE_ACK);
+        receive<umeshu_surface_delivered_payload>(client, UMESHU_MSG_SURFACE_DELIVERED);
+    };
+    connectPeer(fd);
+    auto view = (__bridge_transfer UmeshuMetalView *)umeshu_macos_host_create_view(host, 64, 64);
+    struct Observer {
+        UmeshuMacHost *host;
+        __weak UmeshuMetalView *view;
+        unsigned changes = 0;
+        bool main = true;
+    } storage{host, view};
+    auto &observer = storage;
+    umeshu_macos_host_set_fast_forward_callback(host, [](void *context, int32_t held) {
+        auto &state = *static_cast<Observer *>(context);
+        assert(held == int32_t(state.changes % 2 == 0));
+        assert(state.view.fastForwardHeld == held);
+        ++state.changes;
+        state.main = NSThread.isMainThread;
+        if (!held) umeshu_macos_host_release_held_inputs(state.host);
+    }, &observer);
+    __weak UmeshuMetalView *weakView = view;
+    __block unsigned changes = 0;
+    view.onFastForwardChanged = ^(BOOL held) {
+        assert(NSThread.isMainThread && weakView.fastForwardHeld == held);
+        assert(held == (changes % 2 == 0));
+        ++changes;
+    };
+    auto press = ^{
+        unsigned before = changes;
+        view.fastForwardHeld = YES;
+        view.fastForwardHeld = YES;
+        assert(view.fastForwardHeld && changes == before + 1 && observer.changes == changes);
+        assert(observer.main);
+    };
+    auto release = ^(void (^action)(void)) {
+        press();
+        unsigned before = changes;
+        action();
+        action();
+        assert(!view.fastForwardHeld && changes == before + 1 && observer.changes == changes);
+        assert(observer.main);
+    };
+    release(^{ view.fastForwardHeld = NO; });
+    release(^{ [view resignFirstResponder]; });
+    release(^{ [view viewWillMoveToWindow:nil]; });
+    release(^{ umeshu_macos_host_release_held_inputs(host); });
+    release(^{
+        [NSNotificationCenter.defaultCenter postNotificationName:NSApplicationWillResignActiveNotification
+                                                          object:nil];
+    });
+
+    press();
+    close(fd);
+    auto deadline = umeshu_sock_deadline(3000);
+    while (!testSocketEvents(host) && umeshu_sock_now_ms() < deadline) usleep(1000);
+    // The worker publishes the event after its callback has returned.
+    assert(testSocketEvents(host) == 1 && !view.fastForwardHeld && !observer.main);
+    assert(observer.changes == changes + 1);
+    drainMainQueue();
+    assert(observer.changes == changes);
+    view.fastForwardHeld = YES; // No admitted peer.
+    assert(!view.fastForwardHeld && observer.changes == changes);
+
+    connectPeer(other);
+    press();
+    close(last); // Dropping an unrelated peer must preserve the held key.
+    deadline = umeshu_sock_deadline(3000);
+    while (testSocketEvents(host) < 2 && umeshu_sock_now_ms() < deadline) usleep(1000);
+    assert(testSocketEvents(host) == 2 && view.fastForwardHeld && observer.changes == changes);
+    std::thread([host] { umeshu_macos_host_release_held_inputs(host); }).join();
+    assert(observer.changes == changes + 1 && !observer.main);
+    // Replacing the view cancels its queued release without clearing the C observer.
+    unsigned before = observer.changes;
+    @autoreleasepool {
+        auto temporary = (__bridge_transfer UmeshuMetalView *)umeshu_macos_host_create_view(host, 64, 64);
+        observer.view = temporary;
+        drainMainQueue();
+        assert(observer.changes == changes + 1);
+        temporary.onFastForwardChanged = ^(BOOL held) { assert(held); };
+        temporary.fastForwardHeld = YES;
+        assert(observer.changes == before + 1);
+    }
+    // Deallocation releases the key for the C observer only.
+    assert(!observer.view && observer.changes == before + 2);
+    auto replacement = (__bridge_transfer UmeshuMetalView *)umeshu_macos_host_create_view(host, 64, 64);
+    observer.view = replacement;
+    before = observer.changes;
+    __block unsigned stopped = 0;
+    replacement.onFastForwardChanged = ^(BOOL held) {
+        assert(NSThread.isMainThread && held == (stopped == 0));
+        ++stopped;
+    };
+    replacement.fastForwardHeld = YES;
+    umeshu_macos_host_stop_socket(host);
+    assert(stopped == 2 && observer.changes == before + 2 && !replacement.fastForwardHeld);
+    close(other);
+    umeshu_macos_host_set_fast_forward_callback(host, nullptr, nullptr);
+    umeshu_macos_host_free(host);
+    replacement.fastForwardHeld = YES;
+    assert(!replacement.fastForwardHeld && stopped == 2);
+    puts("fast-forward callbacks, peer disconnect and detach passed");
+}
 
 static void keyboardTest(UmeshuMacHost *host, int fd) {
     auto view = (__bridge_transfer UmeshuMetalView *)umeshu_macos_host_create_view(host, 64, 64);
@@ -604,16 +739,7 @@ static void socketTest(UmeshuMacHost *host, CALayer *layer, IOSurfaceRef surface
     int pending, fd, vk;
     if (status == -EPERM || status == -EACCES) {
         fprintf(stderr, "Named socket unavailable (%s), testing Unix socket pairs\n", strerror(-status));
-        std::array<int, 3> peers;
-        int index = 0;
-        for (int *client : {&pending, &fd, &vk}) {
-            int pair[2];
-            assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
-            *client = pair[0];
-            peers[index++] = pair[1];
-        }
-        extern void startSocketPairs(UmeshuMacHost *, const std::array<int, 3> &);
-        startSocketPairs(host, peers);
+        socketPairs(host, pending, fd, vk);
     } else {
         assert(!status);
         pending = umeshu_sock_connect(path);
@@ -835,6 +961,7 @@ int main() {
     @autoreleasepool {
         fillTest();
         configTest();
+        fastForwardTest();
         effectsTest(false);
         if (MTLCreateSystemDefaultDevice()) effectsTest(true);
         cornerTest(UMESHU_DISPLAY_UPSCALER_OFF);
