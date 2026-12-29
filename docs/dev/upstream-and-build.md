@@ -6,7 +6,7 @@
 
 ## 上游源码与版本固定规则
 
-- MUST Wine（`https://github.com/Saramanda9988/wine`，分支 `umeshu-11.0`）与 Mesa（`https://github.com/Saramanda9988/mesa`，分支 `umeshu-26.3.0`）在独立 fork 中维护，并通过 git submodule 固定在 `upstream/wine` 与 `upstream/mesa`；精确提交由主仓 gitlink 决定。
+- MUST Wine（`https://github.com/Saramanda9988/wine`，分支 `umeshu-12.0`）与 Mesa（`https://github.com/Saramanda9988/mesa`，分支 `umeshu-26.3.0`）在独立 fork 中维护，并通过 git submodule 固定在 `upstream/wine` 与 `upstream/mesa`；精确提交由主仓 gitlink 决定。
 - MUST Wine 与 Mesa 的模块裁剪只通过 `configure` / Meson 构建开关与 `tools/wine_prune.py` 白名单进行，MUST NOT 直接删除 `upstream/wine` 或 `upstream/mesa` 中的上游源码目录。
 - MUST FEX、DXVK（含 `dxvk-arm64ec`）、MoltenVK、`cnc-ddraw`、FreeType、FFmpeg、`zstd`、`timgm6mb` 不直接修改上游源码本身，不将完整上游源码提交入主仓；所有改动必须以有序补丁存放于 `upstream/<名称>/patches/`，且版本标签、精确提交号（或 SHA-256）与许可声明统一固定在 `upstream/versions.toml`。
 - MUST 升级任一上游组件时，同时更新 `upstream/versions.toml`、重验 `upstream/<名称>/patches/` 可干净应用，并核对对应第三方许可合规性。
@@ -16,7 +16,7 @@
 
 - MUST 修改 Wine 保留模块列表（含 `winmmbase` 防本地代理递归、`d2d1`/`oleacc`/`xaudio2_8`/`hhctrl`/`winspool.drv` 等兼容必需模块）、NLS 代码页（含 `c_10000.nls`）或伪 DLL 同步规则时，统一维护 `tools/wine_prune.py` 中的白名单，保持自动 `IMPORTS` 传递闭包无悬空依赖。
 - MUST 每次修改裁剪配置或升级 `upstream/wine` 后，必须同时通过 Android 与 macOS 两个目标的裁剪校验（`python3 tools/wine_prune.py verify` 与 `--platform macos verify`，`verify.py host` 在存在 `upstream/wine/configure.ac` 时自动执行）。
-- MUST 保持 `upstream/wine` fork（`umeshu-11.0`）的核心通用运行时行为在 Android 与 macOS 同步演进，不引入仅单端生效的隐式契约漂移（包括 `win32u` 非客户区/字体度量缓存与空消息轮询零超时 `NtDelayExecution`、`NtCreateTimer2` + 普通定时器 1 ms 下限 + `umeshu-sync` ABI v2 定时器交接、`winmmbase` 拆分、`dsdmo` 实时 DSP、以及 `wineaaudio`/`winecoreaudio`/`winegstreamer`/`quartz` 音视频修复）。
+- MUST 保持 `upstream/wine` fork（`umeshu-12.0`）的核心通用运行时行为在 Android 与 macOS 同步演进，不引入仅单端生效的隐式契约漂移（包括 `win32u` 非客户区/字体度量缓存与空消息轮询零超时 `NtDelayExecution`、`NtCreateTimer2` + 普通定时器 1 ms 下限 + `umeshu-sync` ABI v2 定时器交接、`winmmbase` 拆分、`dsdmo` 实时 DSP、以及 `wineaaudio`/`winecoreaudio`/`winegstreamer`/`quartz` 音视频修复）。
 - MUST 遵守各组件体积与优化分级原则：
   - Android PE 映像按 512 字节文件对齐链接，关闭 Win16 与无关语种目录（`--disable-win16`、`--disable-po`）；
   - Wine 默认 `-Os`；FFmpeg 通过共享配置 `tools/ffmpeg_config.py` 同时服务 Android 与 macOS 构建，保留默认解码速度优化并以编解码器/组件白名单控制体积；FreeType / DXVK / Turnip 使用尺寸优先配置；Rust release 使用 `opt-level = "s"` + thin LTO + `strip = "symbols"`；

@@ -48,6 +48,7 @@ DISABLED_DESKTOP_SERVICES: tuple[str, ...] = (
     "MSIServer",
     "Spooler",
     "StiSvc",
+    "SamSs",
     "scardsvr",
     "NDIS",
     "PlugPlay",
@@ -98,7 +99,6 @@ HEADLESS_EXTRA_FLAGS: tuple[str, ...] = (
     "--with-umeshu-media",
     "--without-ffmpeg",
     "--without-vulkan",
-    "--without-unwind",
     "--disable-tests",
     "--disable-wineandroid.drv",
     "--disable-wineaaudio.drv",
@@ -403,12 +403,12 @@ def patch_system_reg_for_arm64(reg: WineRegFile) -> dict[str, int]:
 
     # [VCRuntime.ntarm64] in upstream/wine/loader/wine.inf.in
     vc_arm64 = r"Software\Microsoft\VisualStudio\14.0\VC\Runtimes\arm64"
-    reg.set_dword(vc_arm64, "Bld", 0x00008681)
+    reg.set_dword(vc_arm64, "Bld", 0x00008D97)
     reg.set_dword(vc_arm64, "Installed", 0x00000001)
     reg.set_dword(vc_arm64, "Major", 0x0000000E)
-    reg.set_dword(vc_arm64, "Minor", 0x0000002A)
+    reg.set_dword(vc_arm64, "Minor", 0x00000033)
     reg.set_dword(vc_arm64, "Rbld", 0x00000000)
-    reg.set_str(vc_arm64, "Version", "14.42.34433.0")
+    reg.set_str(vc_arm64, "Version", "14.51.36247.00")
 
     # System environment processor architecture
     reg.set_str(
@@ -637,11 +637,6 @@ def headless_configure_flags() -> list[str]:
     flags: list[str] = list(profile["extra_configure_flags"])
     seen = set(flags)
     for flag in HEADLESS_EXTRA_FLAGS:
-        if flag not in seen:
-            flags.append(flag)
-            seen.add(flag)
-    for name in profile["i386_only_names"]:
-        flag = f"--enable-{name}=i386"
         if flag not in seen:
             flags.append(flag)
             seen.add(flag)

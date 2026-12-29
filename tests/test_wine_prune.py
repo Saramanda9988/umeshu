@@ -53,6 +53,8 @@ class WinePrunePolicyTest(unittest.TestCase):
             self.assertEqual(default, wine_prune.resolve_profile(wine_dir, platform="android"))
             self.assertEqual(set(default["keep_modules"]), android)
             self.assertIn("--without-coreaudio", default["extra_configure_flags"])
+            self.assertIn("--without-va", default["extra_configure_flags"])
+            self.assertNotIn("dlls/winecrt0", default["keep_modules"])
             profile = wine_prune.resolve_profile(wine_dir, platform="macos")
             self.assertEqual(set(profile["keep_modules"]), macos)
             self.assertEqual(set(profile["disabled_modules"]), android - macos)
@@ -99,21 +101,9 @@ class WinePrunePolicyTest(unittest.TestCase):
         }
         self.assertTrue(expected.issubset(seeds), f"missing d3dcompiler modules: {sorted(expected - seeds)}")
 
-        # d3dcompiler_39 is hard-imported by dlls/d3d10; 42/43/46/47 stay full-arch.
-        for full_arch in (
-            "dlls/d3dcompiler_39",
-            "dlls/d3dcompiler_42",
-            "dlls/d3dcompiler_43",
-            "dlls/d3dcompiler_46",
-            "dlls/d3dcompiler_47",
-        ):
-            self.assertNotIn(full_arch, i386_only, f"{full_arch} must remain full-arch")
-
-        expected_i386 = {f"dlls/d3dcompiler_{v}" for v in range(33, 42)} - {"dlls/d3dcompiler_39"}
-        self.assertTrue(
-            expected_i386.issubset(i386_only),
-            f"expected legacy d3dcompiler modules in I386_ONLY_MODULES: {sorted(expected_i386 - i386_only)}",
-        )
+        # Wine 12's d3dx10_33..41 and d3d10 hard-import d3dcompiler_* on 64-bit,
+        # so every d3dcompiler version must remain full-arch.
+        self.assertEqual(sorted(expected & i386_only), [], "d3dcompiler modules must remain full-arch")
 
     def test_dxvk_and_d3dx_core_dlls_full_arch(self) -> None:
         seeds = set(_all_seed_modules())
@@ -147,6 +137,9 @@ class WinePrunePolicyTest(unittest.TestCase):
         macos = wine_prune.resolve_profile(wine_dir, platform="macos")
         self.assertEqual(macos["dangling_forwarders"], [])
         self.assertEqual(macos["missing_wineboot_delayimports"], [])
+        if wine_dir == fork_dir:
+            self.assertEqual(macos["missing_i386_enable_archs"], [])
+            self.assertEqual(profile["missing_i386_enable_archs"], [])
         self.assertIn("dlls/winemac.drv", macos["keep_modules"])
         self.assertIn("dlls/winecoreaudio.drv", macos["keep_modules"])
         self.assertNotIn("dlls/wineandroid.drv", macos["keep_modules"])
@@ -225,6 +218,77 @@ class WinePrunePolicyTest(unittest.TestCase):
                     wine_prune.resolve_profile(wine_dir, allow_missing_fork_modules=True)
                 self.assertIn("dlls/typo", str(ctx.exception))
                 self.assertNotIn("dlls/wineaaudio.drv", str(ctx.exception))
+
+    def test_reports_missing_enable_archs_for_i386_only_module(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wine_dir = Path(tmp)
+            (wine_dir / "configure.ac").write_text(
+                "WINE_CONFIG_MAKEFILE(dlls/legacy_ok)\n"
+                "WINE_CONFIG_MAKEFILE(dlls/legacy_missing)\n",
+                encoding="utf-8",
+            )
+            ok_dir = wine_dir / "dlls" / "legacy_ok"
+            missing_dir = wine_dir / "dlls" / "legacy_missing"
+            ok_dir.mkdir(parents=True)
+            missing_dir.mkdir(parents=True)
+            (ok_dir / "Makefile.in").write_text("MODULE = legacy_ok.dll\nENABLE_ARCHS = i386\n", encoding="utf-8")
+            (missing_dir / "Makefile.in").write_text("MODULE = legacy_missing.dll\n", encoding="utf-8")
+
+            with (
+                mock.patch.dict(
+                    wine_prune.SEED_KEEP_GROUPS,
+                    {"test": ("dlls/legacy_ok", "dlls/legacy_missing")},
+                    clear=True,
+                ),
+                mock.patch.object(wine_prune, "I386_ONLY_MODULES", ("dlls/legacy_ok", "dlls/legacy_missing")),
+            ):
+                profile = wine_prune.resolve_profile(wine_dir)
+                self.assertEqual(profile["missing_i386_enable_archs"], ["dlls/legacy_missing"])
+
+    def test_pure_unixlib_module_resolves_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wine_dir = Path(tmp)
+            (wine_dir / "configure.ac").write_text("WINE_CONFIG_MAKEFILE(dlls/wineaaudio.drv)\n", encoding="utf-8")
+            mod_dir = wine_dir / "dlls" / "wineaaudio.drv"
+            mod_dir.mkdir(parents=True)
+            (mod_dir / "Makefile.in").write_text(
+                "UNIXLIB = wineaaudio.so\nSOURCES = aaudio.c\n",
+                encoding="utf-8",
+            )
+            (mod_dir / "aaudio.c").write_text("int ok;\n", encoding="utf-8")
+
+            with (
+                mock.patch.dict(wine_prune.SEED_KEEP_GROUPS, {"platform_drivers": ("dlls/wineaaudio.drv",)}, clear=True),
+                mock.patch.object(wine_prune, "I386_ONLY_MODULES", ()),
+            ):
+                profile = wine_prune.resolve_profile(wine_dir)
+                self.assertEqual(profile["keep_modules"], ["dlls/wineaaudio.drv"])
+                self.assertEqual(profile["kept_unixlibs"], ["wineaaudio.so"])
+                self.assertEqual(profile["dangling_forwarders"], [])
+
+    def test_prune_installed_nls_removes_unused_icudtl_dat(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            install_dir = Path(tmp)
+            nls_dir = install_dir / "share" / "wine" / "nls"
+            nls_dir.mkdir(parents=True)
+            (nls_dir / "locale.nls").write_bytes(b"keep")
+            (nls_dir / "c_037.nls").write_bytes(b"drop")
+            (nls_dir / "icudtl.dat").write_bytes(b"icu-data")
+
+            removed_files, _ = wine_prune.prune_installed_nls(install_dir)
+            self.assertEqual(removed_files, 2)
+            self.assertTrue((nls_dir / "locale.nls").is_file())
+            self.assertFalse((nls_dir / "c_037.nls").exists())
+            self.assertFalse((nls_dir / "icudtl.dat").exists())
+
+            # Preserves icudtl.dat if icu.dll is actually installed.
+            (nls_dir / "icudtl.dat").write_bytes(b"icu-data")
+            icu_dir = install_dir / "lib" / "wine" / "aarch64-windows"
+            icu_dir.mkdir(parents=True)
+            (icu_dir / "icu.dll").write_bytes(b"PE")
+            removed_files, _ = wine_prune.prune_installed_nls(install_dir)
+            self.assertEqual(removed_files, 0)
+            self.assertTrue((nls_dir / "icudtl.dat").is_file())
 
 
 if __name__ == "__main__":

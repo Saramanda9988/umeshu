@@ -8,9 +8,9 @@
 [wine]
 url = "https://github.com/Saramanda9988/wine.git"
 submodule = "upstream/wine"
-branch = "umeshu-11.0"
-version = "wine-11.0"
-upstream_rev = "db11d0fe6a169c457e23d007e20404643d067aa8"
+branch = "umeshu-12.0"
+version = "wine-12.0-rc3"
+upstream_rev = "c8cb72863a2413b76c292ed9f2bd79cfcd1ecb32"
 license = "LGPL-2.1-or-later"
 role = "Android ARM64 与 macOS Apple Silicon 的 Windows 用户态、WoW64 与 ARM64EC 支持，Android 使用 Bionic，macOS 使用原生窗口驱动与 CoreAudio"
 

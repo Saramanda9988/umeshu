@@ -1,7 +1,7 @@
 [submodule "upstream/wine"]
 	path = upstream/wine
 	url = https://github.com/Saramanda9988/wine.git
-	branch = umeshu-11.0
+	branch = umeshu-12.0
 	shallow = true
 [submodule "upstream/mesa"]
 	shallow = true

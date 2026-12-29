@@ -1178,8 +1178,6 @@ for arch in $(printf '%s' "${WINE_ARCHS:-i386,aarch64,arm64ec}" | tr ',' ' '); d
     grep "^${arch}_LDFLAGS = " Makefile | grep -Fq -- "$pe_ldflags"
 done
 disabled_dirs=$(sed -n 's/^DISABLED_SUBDIRS = //p' Makefile | tr ' ' '\n')
-a64_disabled_dirs=$(sed -n 's/^aarch64_DISABLED_SUBDIRS = //p' Makefile | tr ' ' '\n')
-ec_disabled_dirs=$(sed -n 's/^arm64ec_DISABLED_SUBDIRS = //p' Makefile | tr ' ' '\n')
 printf '%s\n' "$disabled_dirs" | grep -Fqx "po"
 for flag in $prune_flags; do
     case "$flag" in
@@ -1187,12 +1185,6 @@ for flag in $prune_flags; do
         --disable-*)
             module=${flag#--disable-}
             printf '%s\n' "$disabled_dirs" | grep -Fqx -e "dlls/$module" -e "programs/$module"
-            ;;
-        --enable-*=i386)
-            module=${flag#--enable-}
-            module=${module%=i386}
-            printf '%s\n' "$a64_disabled_dirs" | grep -Fqx -e "dlls/$module" -e "programs/$module"
-            printf '%s\n' "$ec_disabled_dirs" | grep -Fqx -e "dlls/$module" -e "programs/$module"
             ;;
     esac
 done
@@ -1276,6 +1268,11 @@ def wine_fex_plan(args):
                 profile = wine_prune.resolve_profile()
                 if profile["dangling_forwarders"]:
                     raise RuntimeError(f"Dangling Wine .spec forwarders: {profile['dangling_forwarders']}")
+                if profile["missing_i386_enable_archs"]:
+                    raise RuntimeError(
+                        "I386_ONLY_MODULES missing ENABLE_ARCHS = i386: "
+                        f"{profile['missing_i386_enable_archs']}"
+                    )
             extra_vars = (f"freetype_version={shlex.quote(ft_pin['version'])}\n"
                           + f"freetype_revision={shlex.quote(ft_pin['rev'])}\n"
                           + f"ffmpeg_version={shlex.quote(ff_pin['version'])}\n"

@@ -20,7 +20,7 @@ Umeshu 是主要面向 ARM64 平台的 Proton-like Windows 兼容层（基于 Wi
 | `apps/` | `apps/mobile/`（Android 验证应用）与 `apps/plugin-android/`（独立 AIDL 插件 APK） |
 | `bindings/` | 面向外部框架的绑定包（`flutter/`、`mygo/`、`react-native/`） |
 | `.github/workflows/` | 宿主与各框架绑定按变更文件分别执行检查，`release.yml` 负责发布打包 |
-| `upstream/` | `upstream/wine`（git submodule，fork 分支 `umeshu-11.0`）、`upstream/mesa`（git submodule，fork 分支 `umeshu-26.3.0`）、`upstream/versions.toml` 与其余上游补丁目录 `upstream/<名称>/patches/` |
+| `upstream/` | `upstream/wine`（git submodule，fork 分支 `umeshu-12.0`）、`upstream/mesa`（git submodule，fork 分支 `umeshu-26.3.0`）、`upstream/versions.toml` 与其余上游补丁目录 `upstream/<名称>/patches/` |
 | `tools/` | 验证（`verify.py`）、构建打包（`build_android.py`、`build_macos.py`、`build_prefix_template.py`）、上游同步（`upstream.py`）、Wine 裁剪（`wine_prune.py`）与着色器生成（`compile_display_shaders.py`） |
 | `tests/` | Python 单测、x86/x64 PE/GDI/DXVK 探针、MIDI 与运行时包测试 |
 | `docs/dev/` | 面向 Agent 与贡献者的开发规范（只写约束、规则与边界，不写实现教程） |
@@ -43,7 +43,7 @@ Umeshu 是主要面向 ARM64 平台的 Proton-like Windows 兼容层（基于 Wi
 2. **以合理性为先的收敛改动**：不做无意义的无关改写或格式化，但在发现重复逻辑、职责错位或抽象不足时，应主动抽离通用实现、提出并实施必要重构，不要为了凑“最小 diff”而堆叠临时补丁；涉及较大重构、跨模块调整或破坏性契约变更时，先与用户讨论确认。
 3. **双端非通用逻辑同步修改（MUST）**：对于未能收敛到跨平台共享层的非通用逻辑（如 Android 与 macOS 各自的平台宿主、窗口/输入/合成器、驱动桥接或平台专属分支），修改一端时必须排查另一端是否存在同类问题并同步修复；若因平台架构差异确实不适用，须在汇报中明确说明。
 4. **先搜再设计**：新增类型、函数、C ABI 符号或模块前，先通过 [docs/dev/anchors.md](docs/dev/anchors.md) 与源码确认现有实现，优先复用或扩展，确有必要时合理抽象。
-5. **上游源码管理（MUST）**：Wine（`https://github.com/Saramanda9988/wine`，分支 `umeshu-11.0`）与 Mesa（`https://github.com/Saramanda9988/mesa`，分支 `umeshu-26.3.0`）在独立 fork 中维护并通过 git submodule 固定在 `upstream/wine` 与 `upstream/mesa`（裁剪模块分别通过 `configure` / Meson 开关进行，不直接删除上游源码目录）；FEX、DXVK、cnc-ddraw、FreeType、FFmpeg 不修改上游源码本身，改动以补丁形式放在 `upstream/<名称>/patches/`，并在 `upstream/versions.toml` 中固定版本。
+5. **上游源码管理（MUST）**：Wine（`https://github.com/Saramanda9988/wine`，分支 `umeshu-12.0`）与 Mesa（`https://github.com/Saramanda9988/mesa`，分支 `umeshu-26.3.0`）在独立 fork 中维护并通过 git submodule 固定在 `upstream/wine` 与 `upstream/mesa`（裁剪模块分别通过 `configure` / Meson 开关进行，不直接删除上游源码目录）；FEX、DXVK、cnc-ddraw、FreeType、FFmpeg 不修改上游源码本身，改动以补丁形式放在 `upstream/<名称>/patches/`，并在 `upstream/versions.toml` 中固定版本。
 6. **游戏进程内铁律（MUST）**：运行在游戏进程内的代码（`umeshu-sync`、`umeshu_vk_loader`、Wine 驱动等）不安装信号处理器、不引入带运行时的依赖；`umeshu-sync` 不分配内存。
 7. **跨进程协议唯一真源（MUST）**：跨进程消息只在 `umeshu-protocol` 中定义，Rust 与 C 头文件保持严格同步；不兼容的改动递增 `PROTOCOL_VERSION`。
 8. **不写回游戏目录（MUST）**：任何规划器、宿主或执行器都不得向用户的 `gameDir` 写回生成配置、补丁或临时文件。

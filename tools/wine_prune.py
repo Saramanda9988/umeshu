@@ -38,7 +38,6 @@ SEED_KEEP_GROUPS: dict[str, tuple[str, ...]] = {
         "dlls/hal",
         "dlls/mountmgr.sys",
         "dlls/nsiproxy.sys",
-        "dlls/winecrt0",
     ),
     "win32_gui_fonts_shell_com": (
         "dlls/win32u",
@@ -176,9 +175,10 @@ SEED_KEEP_GROUPS: dict[str, tuple[str, ...]] = {
     ),
     "d3dx_and_d3dcompiler": (
         "dlls/d3dxof",
-        # D3DX9 (all 20 versions in Wine 11.0). d3dx9_24..35 and d3dx9_37..41 are
-        # restricted to i386-only below; d3dx9_36 stays full-arch because
-        # d3dx10_43.spec forwards math/vector/matrix helpers directly to it.
+        # D3DX9 (all 20 versions in Wine 12.0). d3dx9_24..35 and d3dx9_37..41 are
+        # restricted to i386-only via ENABLE_ARCHS = i386 in their Makefile.in;
+        # d3dx9_36 stays full-arch because d3dx10_43.spec forwards math helpers
+        # directly to it.
         "dlls/d3dx9_24",
         "dlls/d3dx9_25",
         "dlls/d3dx9_26",
@@ -211,11 +211,12 @@ SEED_KEEP_GROUPS: dict[str, tuple[str, ...]] = {
         "dlls/d3dx10_41",
         "dlls/d3dx10_42",
         "dlls/d3dx10_43",
-        # D3DX11 (all 2 versions in Wine 11.0).
+        # D3DX11 (all 2 versions in Wine 12.0).
         "dlls/d3dx11_42",
         "dlls/d3dx11_43",
-        # D3DCompiler (all 13 versions in Wine 11.0; 44 and 45 do not exist).
-        # d3dcompiler_39 stays full-arch because dlls/d3d10 hard-imports it.
+        # D3DCompiler (all 13 versions in Wine 12.0; 44 and 45 do not exist).
+        # All versions stay full-arch because Wine 12's d3dx10_33..41 and d3d10
+        # hard-import them on 64-bit.
         "dlls/d3dcompiler_33",
         "dlls/d3dcompiler_34",
         "dlls/d3dcompiler_35",
@@ -338,13 +339,13 @@ FORK_ONLY_MODULES: frozenset[str] = frozenset({
 })
 
 # Legacy VC6-VS2008 C/C++ runtimes and pre-2010 DirectX helper DLLs are only
-# needed by older 32-bit x86 visual novels/games. Building them for i386 only
-# avoids shipping unused hybrid ARM64+ARM64EC PE DLLs.
+# needed by older 32-bit x86 visual novels/games. Wine 12 controls per-module
+# architectures via `ENABLE_ARCHS = i386` in each module's `Makefile.in` (rather
+# than configure `--enable-<mod>=i386`), avoiding unused hybrid ARM64+ARM64EC PE DLLs.
 # Kept full-arch on purpose:
 #   - dlls/d3dx9_36: forwarded to by dlls/d3dx10_43.spec
-#   - dlls/d3dcompiler_39: hard-imported by dlls/d3d10
 #   - dlls/d3dx9_42, dlls/d3dx9_43, dlls/d3dx10_*, dlls/d3dx11_*
-#   - dlls/d3dcompiler_42, dlls/d3dcompiler_43, dlls/d3dcompiler_46, dlls/d3dcompiler_47
+#   - dlls/d3dcompiler_*: hard-imported on 64-bit by dlls/d3dx10_33..41 and dlls/d3d10
 I386_ONLY_MODULES: tuple[str, ...] = (
     "dlls/msvcp60",
     "dlls/msvcp71",
@@ -370,14 +371,6 @@ I386_ONLY_MODULES: tuple[str, ...] = (
     "dlls/d3dx9_39",
     "dlls/d3dx9_40",
     "dlls/d3dx9_41",
-    "dlls/d3dcompiler_33",
-    "dlls/d3dcompiler_34",
-    "dlls/d3dcompiler_35",
-    "dlls/d3dcompiler_36",
-    "dlls/d3dcompiler_37",
-    "dlls/d3dcompiler_38",
-    "dlls/d3dcompiler_40",
-    "dlls/d3dcompiler_41",
 )
 
 # Essential Wine NLS files (locale/collation/normalization + Windows ANSI,
@@ -447,6 +440,7 @@ EXTRA_CONFIGURE_FLAGS: tuple[str, ...] = (
     "--without-udev",
     "--without-usb",
     "--without-v4l2",
+    "--without-va",
     "--without-wayland",
     "--without-x",
 )
@@ -554,6 +548,8 @@ def resolve_profile(
             "module": module_name,
             "imports": _get_var(text, "IMPORTS").split(),
             "delayimports": _get_var(text, "DELAYIMPORTS").split(),
+            "enable_archs": _get_var(text, "ENABLE_ARCHS").split(),
+            "has_makefile": mk.is_file(),
             "unixlib": _get_var(text, "UNIXLIB"),
             "forwarders": _parse_spec_forwarders(d, base, module_name),
             "src_bytes": _effective_source_bytes(d, parent, sources),
@@ -658,6 +654,10 @@ def resolve_profile(
                 broken_64_fwds.append((mod, target))
     if broken_64_fwds:
         raise RuntimeError(f"64-bit kept modules forward to i386-only modules: {broken_64_fwds}")
+    missing_i386_enable_archs = sorted(
+        m for m in i386_only
+        if meta[m]["has_makefile"] and meta[m]["enable_archs"] != ["i386"]
+    )
     i386_only_names = sorted(meta[m]["base"] for m in i386_only)
 
     total_src = sum(meta[m]["src_bytes"] for m in all_mods)
@@ -679,6 +679,7 @@ def resolve_profile(
         "disabled_names": disabled_names,
         "i386_only_modules": sorted(i386_only),
         "i386_only_names": i386_only_names,
+        "missing_i386_enable_archs": missing_i386_enable_archs,
         "keep_nls_files": list(KEEP_NLS_FILES),
         "dangling_forwarders": dangling_forwarders,
         "missing_wineboot_delayimports": sorted(missing_wineboot_delayimports),
@@ -691,8 +692,13 @@ def resolve_profile(
     }
 
 
+def _has_installed_icu(install_dir: Path) -> bool:
+    wine_lib = install_dir / "lib" / "wine"
+    return wine_lib.is_dir() and any(wine_lib.rglob("icu.dll"))
+
+
 def prune_installed_nls(install_dir: Path) -> tuple[int, int]:
-    """Prune non-essential .nls files and sync [NlsFiles] in share/wine/wine.inf."""
+    """Prune non-essential .nls files, unused icudtl.dat, and sync [NlsFiles] in share/wine/wine.inf."""
     keep_set = set(KEEP_NLS_FILES)
     share_wine = install_dir / "share" / "wine"
     nls_dir = share_wine / "nls"
@@ -704,6 +710,10 @@ def prune_installed_nls(install_dir: Path) -> tuple[int, int]:
             if nls.name not in keep_set:
                 nls.unlink()
                 removed_files += 1
+        icudtl = nls_dir / "icudtl.dat"
+        if icudtl.is_file() and not _has_installed_icu(install_dir):
+            icudtl.unlink()
+            removed_files += 1
 
     removed_inf_entries = 0
     if wine_inf.is_file():
@@ -791,6 +801,13 @@ def main() -> int:
                 file=sys.stderr,
             )
             return 1
+        if profile["missing_i386_enable_archs"]:
+            print(
+                "ERROR: I386_ONLY_MODULES missing 'ENABLE_ARCHS = i386' in Makefile.in: "
+                f"{profile['missing_i386_enable_archs']}",
+                file=sys.stderr,
+            )
+            return 1
         print(
             f"OK: {len(profile['keep_modules'])}/{profile['total_modules']} modules kept "
             f"({len(profile['i386_only_modules'])} i386-only), "
@@ -801,8 +818,6 @@ def main() -> int:
     if args.command == "flags":
         for flag in profile["extra_configure_flags"]:
             print(flag)
-        for name in profile["i386_only_names"]:
-            print(f"--enable-{name}=i386")
         for name in profile["disabled_names"]:
             print(f"--disable-{name}")
         return 0

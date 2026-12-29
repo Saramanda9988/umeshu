@@ -255,10 +255,27 @@ if [ -d "$ff_prefix" ]; then
 fi
 python3 "$root/tools/wine_prune.py" --platform macos prune-nls "$prefix"
 test -x "$prefix/bin/wineserver"
-# Wine 11 starts child processes with the architecture-specific loader.
-for loader in "$prefix/bin/wine" "$prefix/lib/wine/aarch64-unix/wine"; do
-    codesign --force --sign "${CODESIGN_IDENTITY:--}" --options runtime \
-        --entitlements "$scripts/wine-entitlements.plist" "$loader"
+# Wine 12 installs the ARM64 macOS loader inside wine.app.
+arm64_loader="$prefix/lib/wine/aarch64-unix/wine.app/Contents/MacOS/wine"
+test -x "$arm64_loader"
+entitlements="$scripts/wine-entitlements.plist"
+if [ -n "${PROVISIONING_PROFILE:-}" ] && [ -f "$src/loader/wine_arm64_entitlements.plist" ]; then
+    entitlements="$work/wine-merged-entitlements.plist"
+    python3 -c '
+import plistlib, sys
+merged = {}
+for path in sys.argv[1:-1]:
+    with open(path, "rb") as fh:
+        merged.update(plistlib.load(fh))
+with open(sys.argv[-1], "wb") as fh:
+    plistlib.dump(merged, fh)
+' "$src/loader/wine_arm64_entitlements.plist" "$scripts/wine-entitlements.plist" "$entitlements"
+fi
+for loader in "$prefix/bin/wine" "$arm64_loader"; do
+    if [ -f "$loader" ] && [ ! -L "$loader" ]; then
+        codesign --force --sign "${CODESIGN_IDENTITY:--}" --options runtime \
+            --entitlements "$entitlements" "$loader"
+    fi
 done
 '''
 

@@ -32,6 +32,7 @@ pub const DISABLED_DESKTOP_SERVICES: &[&str] = &[
     "msiserver",
     "ndis",
     "plugplay",
+    "samss",
     "scardsvr",
     "spooler",
     "stisvc",
@@ -764,7 +765,7 @@ mod tests {
     }
 
     #[test]
-    fn disabled_desktop_services_matches_expected_fourteen() {
+    fn disabled_desktop_services_matches_expected_fifteen() {
         assert_eq!(
             DISABLED_DESKTOP_SERVICES,
             &[
@@ -774,6 +775,7 @@ mod tests {
                 "msiserver",
                 "ndis",
                 "plugplay",
+                "samss",
                 "scardsvr",
                 "spooler",
                 "stisvc",
