@@ -8,7 +8,8 @@
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -154,25 +155,52 @@ impl<K, V> IntoIterator for OrderedMap<K, V> {
 /// 调用期间不得有使用该 prefix 的 `wineserver` 进程。未知根键或无法路由到上述三个
 /// 注册表文件的条目会被跳过；缺失的注册表文件或小节会按 Wine 格式自动创建。
 pub fn apply_entries(prefix: &Path, entries: &[RegistryEntry]) -> io::Result<()> {
-    if entries.is_empty() {
-        return Ok(());
-    }
+    let mutations = entries.iter().map(|entry| {
+        (
+            entry.path.as_str(),
+            Mutation::SetValue {
+                name: entry.name.clone(),
+                value: entry.value.clone(),
+            },
+        )
+    });
+    patch_entries(prefix, mutations, true)
+}
+
+/// Delete each (full registry key path, value name) pair from an offline Wine prefix.
+///
+/// Missing hives, sections and values are skipped. As with [apply_entries], the
+/// caller must ensure no wineserver is using this prefix.
+pub fn delete_values(prefix: &Path, entries: &[(&str, &str)]) -> io::Result<()> {
+    let mutations = entries
+        .iter()
+        .map(|&(path, name)| (path, Mutation::DeleteValue { name: name.into() }));
+    patch_entries(prefix, mutations, false)
+}
+
+fn patch_entries<'a>(
+    prefix: &Path,
+    mutations: impl Iterator<Item = (&'a str, Mutation)>,
+    create_missing_sections: bool,
+) -> io::Result<()> {
     let mut by_hive: OrderedMap<Hive, OrderedMap<String, Vec<Mutation>>> = OrderedMap::new();
-    for entry in entries {
-        let Some(resolved) = resolve_hive_key(&entry.path) else {
+    for (path, mutation) in mutations {
+        let Some(resolved) = resolve_hive_key(path) else {
             continue;
         };
         let sections = by_hive.get_or_insert_with(resolved.hive, OrderedMap::new);
         sections
             .get_or_insert_with(resolved.relative_path, Vec::new)
-            .push(Mutation::SetValue {
-                name: entry.name.clone(),
-                value: entry.value.clone(),
-            });
+            .push(mutation);
     }
     for (hive, sections) in by_hive {
         let file = prefix.join(hive.file_name());
-        patch_hive_file(&file, hive.default_header(), &sections, true)?;
+        patch_hive_file(
+            &file,
+            hive.default_header(),
+            &sections,
+            create_missing_sections,
+        )?;
     }
     Ok(())
 }
@@ -184,9 +212,6 @@ pub fn apply_entries(prefix: &Path, entries: &[RegistryEntry]) -> io::Result<()>
 /// 则直接返回 `Ok(())`。
 pub fn prune_desktop_services(prefix: &Path) -> io::Result<()> {
     let system_reg = prefix.join(Hive::System.file_name());
-    if !system_reg.is_file() {
-        return Ok(());
-    }
     let mut sections: OrderedMap<String, Vec<Mutation>> = OrderedMap::new();
     for &service in DISABLED_DESKTOP_SERVICES {
         sections.insert(
@@ -335,6 +360,22 @@ fn resolve_hive_key(full_path: &str) -> Option<HiveKey> {
     }
 }
 
+/// Check an offline hive before changing any associated prefix state.
+pub(crate) fn hive_exists(file: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(file) {
+        Ok(meta) if meta.is_file() => Ok(true),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "expected a regular Wine registry file at {}",
+                file.display()
+            ),
+        )),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
 fn patch_hive_file(
     file: &Path,
     default_header: &str,
@@ -344,10 +385,19 @@ fn patch_hive_file(
     if mutations_by_path.is_empty() {
         return Ok(());
     }
-    let existing_text = match fs::read_to_string(file) {
-        Ok(text) => text,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => default_header.to_string(),
-        Err(err) => return Err(err),
+    let exists = hive_exists(file)?;
+    let existing_text = if exists {
+        let mut text = String::new();
+        fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(file)?
+            .read_to_string(&mut text)?;
+        text
+    } else if create_missing_sections {
+        default_header.to_string()
+    } else {
+        return Ok(());
     };
     let lines: Vec<&str> = existing_text
         .split('\n')
@@ -400,8 +450,9 @@ fn patch_hive_file(
             let first_line = lines[start_idx];
             if let Some(parsed_name) = parse_value_name(first_line) {
                 let canon_name = canonical_value_name(&parsed_name);
-                if let Some(mut_op) = remaining.remove(&canon_name) {
-                    if let Mutation::SetValue { name, value } = mut_op {
+                if section_mutations.get(&canon_name).is_some() {
+                    if let Some(Mutation::SetValue { name, value }) = remaining.remove(&canon_name)
+                    {
                         section_lines.push(format_value_line(&name, &value));
                     }
                     // DeleteValue 直接丢弃原有行（含续行）。
@@ -466,6 +517,9 @@ fn patch_hive_file(
     let mut rendered = out.join("\n");
     if !rendered.ends_with('\n') {
         rendered.push('\n');
+    }
+    if exists && existing_text == rendered {
+        return Ok(());
     }
     crate::paths::write_atomic(file, rendered.as_bytes())
 }
@@ -730,6 +784,79 @@ mod tests {
                 "winexinput",
             ]
         );
+    }
+
+    #[test]
+    fn delete_values_skips_missing_hives_and_removes_continuations() {
+        let dir = TempDir::new();
+        let hive = dir.path.join("system.reg");
+        fs::write(
+            &hive,
+            concat!(
+                "[Software\\\\Test] 1\n",
+                "\"Remove\"=hex:41,\\\n  00,00\n",
+                "\"remove\"=\"duplicate\"\n",
+                "\"Keep\"=\"value\"\n",
+            ),
+        )
+        .unwrap();
+        let pairs = [
+            (r"HKLM\Software\Test", "REMOVE"),
+            (r"HKLM\Software\Missing", "Remove"),
+            (r"HKCU\Software\Test", "Remove"),
+            (r"HKU\.Default\Test", "Remove"),
+        ];
+        delete_values(&dir.path, &pairs).unwrap();
+        assert_eq!(
+            fs::read_to_string(&hive).unwrap(),
+            "[Software\\\\Test] 1\n\"Keep\"=\"value\"\n"
+        );
+        assert!(!dir.path.join("user.reg").exists());
+        assert!(!dir.path.join("userdef.reg").exists());
+    }
+
+    #[test]
+    fn registry_mutations_refuse_symlinked_hives() {
+        let dir = TempDir::new();
+        let hive = dir.path.join("system.reg");
+        let target = dir.path.join("original");
+        std::os::unix::fs::symlink(&target, &hive).unwrap();
+        for contents in [None, Some("[Test] 1\n\"Name\"=\"keep\"\n")] {
+            if let Some(text) = contents {
+                fs::write(&target, text).unwrap();
+            }
+            assert!(delete_values(&dir.path, &[(r"HKLM\Test", "Name")]).is_err());
+            let entries = [entry(r"HKLM\Test", "Name", RegistryValue::Dword(1))];
+            assert!(apply_entries(&dir.path, &entries).is_err());
+            assert_eq!(fs::read_link(&hive).unwrap(), target);
+            assert_eq!(fs::read_to_string(&target).ok().as_deref(), contents);
+        }
+    }
+
+    #[test]
+    fn identical_apply_keeps_original_hive_inode() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = TempDir::new();
+        let entries = [entry(
+            r"HKLM\Software\Test",
+            "Flag",
+            RegistryValue::Dword(1),
+        )];
+        let hive = dir.path.join("system.reg");
+        apply_entries(&dir.path, &entries).unwrap();
+        let original = fs::read(&hive).unwrap();
+        let crlf = String::from_utf8(original.clone())
+            .unwrap()
+            .replace('\n', "\r\n");
+        fs::write(&hive, crlf).unwrap();
+        apply_entries(&dir.path, &entries).unwrap();
+        assert_eq!(fs::read(&hive).unwrap(), original);
+        let inode = hive.metadata().unwrap().ino();
+        apply_entries(&dir.path, &entries).unwrap();
+        delete_values(&dir.path, &[(r"HKLM\Software\Test", "Absent")]).unwrap();
+        assert_eq!(fs::read(&hive).unwrap(), original);
+        assert_eq!(hive.metadata().unwrap().ino(), inode);
     }
 
     #[test]

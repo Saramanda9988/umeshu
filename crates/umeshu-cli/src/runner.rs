@@ -503,17 +503,17 @@ fn prepare_locked(plan: &LaunchPlan, report: &DryRunReport, log: &Path) -> Resul
     let needs_registry = !plan.registry.is_empty()
         && (init || fs::read_to_string(&fonts).ok().as_deref() != Some(&expected));
     let needs_wine = init || needs_registry || !plan.pre_commands.is_empty();
-    if needs_wine {
-        run_setup(
-            report,
-            &report.env["WINESERVER"],
-            &["-p60"],
-            log,
-            "wineserver-init.log",
-            10,
-        )?;
-    }
     let prepared = (|| -> Result<()> {
+        if needs_wine {
+            run_setup(
+                report,
+                &report.env["WINESERVER"],
+                &["-p60"],
+                log,
+                "wineserver-init.log",
+                10,
+            )?;
+        }
         prefix_ops::prepare_user_and_music(prefix)?;
         if init {
             for file in [&stamp, &fonts, &prefix.join(".update-timestamp")] {
@@ -546,9 +546,11 @@ fn prepare_locked(plan: &LaunchPlan, report: &DryRunReport, log: &Path) -> Resul
             )?;
         }
         prefix_ops::prepare_planned_files(prefix, plan)?;
-        if let Some(disc) = &report.disc_image {
-            // wineboot and regedit can leave a persistent server with cached hives.
+        // Both mounting and unmounting edit system.reg offline.
+        if needs_wine || report.disc_image.is_some() {
             stop_server(report, log)?;
+        }
+        if let Some(disc) = &report.disc_image {
             umeshu_host::disc_image::mount_iso(prefix, disc)?;
         } else {
             umeshu_host::disc_image::unmount_managed_iso(prefix)?;
@@ -565,9 +567,8 @@ fn prepare_locked(plan: &LaunchPlan, report: &DryRunReport, log: &Path) -> Resul
         }
         Ok(())
     })();
-    let stopped = if needs_wine
-        && (report.disc_image.is_none() || !plan.pre_commands.is_empty() || prepared.is_err())
-    {
+    // Pre-commands can restart Wine, and setup can fail before shutdown.
+    let stopped = if needs_wine && (!plan.pre_commands.is_empty() || prepared.is_err()) {
         stop_server(report, log)
     } else {
         Ok(())

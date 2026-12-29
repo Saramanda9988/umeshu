@@ -664,8 +664,72 @@ fn dry_run_and_preparation_share_file_actions_and_registry_stamps() {
     assert_eq!(calls.lines().filter(|s| *s == "wineboot").count(), 1);
     assert_eq!(calls.lines().filter(|s| *s == "regedit").count(), 2);
     assert_eq!(calls.lines().filter(|s| *s == "setup.exe").count(), 3);
+    // Each prepare stops Wine before the disc update and again after setup.exe.
+    assert_eq!(
+        fs::read_to_string(g.prefix().join("server-calls")).unwrap(),
+        "-p60\n-k\n-w\n-k\n-w\n".repeat(3)
+    );
     assert_eq!(fs::read_dir(&g.game).unwrap().count(), 2);
     assert_eq!(fs::read(g.game.join("custom.ttf")).unwrap(), b"font");
+}
+
+#[test]
+fn prepare_waits_for_wineserver_before_removing_stale_disc() {
+    let g = Game::new(0x14c);
+    g.install_tools();
+    let mut plan = g.plan();
+    plan["stage_files"] = json!([]);
+    plan["disc_image"] = Value::Null;
+    g.save_plan(&plan);
+
+    let prefix = g.prefix();
+    let drive = prefix.join("dosdevices/d:");
+    let hive = prefix.join("system.reg");
+    fs::create_dir_all(prefix.join("dosdevices")).unwrap();
+    symlink("../.umeshu-discs/old", &drive).unwrap();
+    let retained = "[Software\\\\Wine\\\\Drives] 123\n\"e:\"=\"network\"\n";
+    fs::write(&hive, format!("{retained}\"d:\"=\"cdrom\"\n")).unwrap();
+    g.script(
+        "wineserver",
+        r#"#!/bin/sh
+set -eu
+echo "$1" >> "$WINEPREFIX/calls"
+if test "$1" = -w; then
+    test -L "$WINEPREFIX/dosdevices/d:"
+    grep -Fxq '"d:"="cdrom"' "$WINEPREFIX/system.reg"
+fi
+"#,
+    );
+
+    g.json(&g.run_args("prepare"));
+    assert_eq!(
+        fs::read_to_string(prefix.join("calls")).unwrap(),
+        "-p60\nwineboot\nregedit\n-k\n-w\n"
+    );
+    assert!(!drive.is_symlink());
+    assert_eq!(fs::read_to_string(hive).unwrap(), retained);
+}
+
+#[test]
+fn prepare_cleans_up_after_wineserver_start_failure() {
+    let g = Game::new(0x14c);
+    g.install_tools();
+    let mut plan = g.plan();
+    plan["stage_files"] = json!([]);
+    g.save_plan(&plan);
+    g.script(
+        "wineserver",
+        r#"#!/bin/sh
+echo "$1" >> "$WINEPREFIX/server-calls"
+test "$1" != -p60
+"#,
+    );
+
+    assert_eq!(g.output(&g.run_args("prepare")).status.code(), Some(1));
+    assert_eq!(
+        fs::read_to_string(g.prefix().join("server-calls")).unwrap(),
+        "-p60\n-k\n-w\n"
+    );
 }
 
 #[test]
