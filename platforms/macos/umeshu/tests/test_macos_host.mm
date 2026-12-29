@@ -233,6 +233,40 @@ static void effectsTest(bool cpu) {
     assert(umeshu_macos_host_set_dedither_enabled(host, 1));
     if (stats(host).metal_active) assert(submit() == 1);
     assert(!submit() && pixel(layer, w-1, h-1) == 0xff808080);
+
+    assert(umeshu_macos_host_set_dedup_enabled(host, 0));
+    auto staticFrames = [&](bool overlay) {
+        // Initialize all four slots, then change one tile and rotate back to it.
+        for (int i = 0; i < 4; ++i) assert(submit() == 1);
+        auto expected = snapshot(layer, w, h);
+        pixels[18*w+18] ^= 0xffffff;
+        assert(submit() == 1 && stats(host).last_dirty_tiles == 1);
+        if (overlay) {
+            assert(pixel(layer, 16, 16) == 0xffff0000);
+            expected[18*w+18] ^= 0xffffff;
+        } else {
+            expected = snapshot(layer, w, h);
+        }
+        const auto before = stats(host);
+        for (unsigned i = 1; i <= 4; ++i) {
+            assert(submit() == 1);
+            const auto s = stats(host);
+            assert(s.full_frames == before.full_frames && s.incremental_frames == before.incremental_frames+i);
+            umeshu_display_rect regions[UMESHU_DISPLAY_MAX_DAMAGE_RECTS];
+            assert(!s.last_dirty_tiles && testDamage(host, false, regions, nullptr) == 0);
+            assert(testDamage(host, true, regions, nullptr) == (i < 4 ? 1u : 0u));
+            assert(snapshot(layer, w, h) == expected);
+        }
+    };
+    staticFrames(false);
+    assert(umeshu_macos_host_set_dedither_enabled(host, 0));
+    assert(umeshu_macos_host_set_display_style(host, UMESHU_DISPLAY_STYLE_LCD));
+    staticFrames(false);
+    assert(umeshu_macos_host_set_display_style(host, UMESHU_DISPLAY_STYLE_NONE));
+    assert(umeshu_macos_host_set_damage_overlay(host, 1) && submit() == 1);
+    assert(pixel(layer, w-1, h-2) == 0xffff0000 && pixel(layer, w-2, h-1) == 0xffff0000);
+    assert(pixel(layer, w-2, h-2) != 0xffff0000);
+    staticFrames(true);
     printf("de-dithering, styles and retained tiles passed (Metal %u)\n", stats(host).metal_active);
     umeshu_macos_host_free(host);
 }

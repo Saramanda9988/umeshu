@@ -1,9 +1,9 @@
 //! 将 GPU 分块差分结果转换为超分辨率计算范围与各输出槽位的拷贝范围。
 
-use crate::DisplayEffects;
 use crate::bypass::UpscalerBypassController;
 pub use crate::regions::MAX_DAMAGE_RECTS;
 use crate::regions::Regions;
+use crate::{DisplayEffects, DisplayStyle};
 use umeshu_profile::UpscalerMode;
 
 /// 正方形分块的边长，单位为输入像素。
@@ -290,6 +290,7 @@ pub struct OutputPoolDamageTracker {
     upscaler: UpscalerMode,
     effects: DisplayEffects,
     dedup_enabled: bool,
+    retained_output: bool,
     retained_valid: bool,
     slots: Vec<OutputSlot>,
     next_slot: usize,
@@ -310,6 +311,7 @@ impl OutputPoolDamageTracker {
             upscaler: UpscalerMode::Off,
             effects: DisplayEffects::default(),
             dedup_enabled: false,
+            retained_output: false,
             retained_valid: false,
             slots: vec![OutputSlot::INVALID; slot_count.clamp(MIN_OUTPUT_SLOTS, MAX_OUTPUT_SLOTS)],
             next_slot: 0,
@@ -359,6 +361,22 @@ impl OutputPoolDamageTracker {
             self.effects = effects;
             self.invalidate_all();
         }
+    }
+
+    /// Request a retained canvas for an external pass such as the damage overlay.
+    /// Scaling and built-in effects already retain their output.
+    pub fn set_retained_output(&mut self, enabled: bool) {
+        if self.retained_output != enabled {
+            self.retained_output = enabled;
+            self.invalidate_all();
+        }
+    }
+
+    fn has_retained_output(&self) -> bool {
+        self.upscaler != UpscalerMode::Off
+            || self.effects.dedither
+            || self.effects.style != DisplayStyle::None
+            || self.retained_output
     }
 
     /// 设置是否跳过静止帧。
@@ -577,7 +595,7 @@ impl OutputPoolDamageTracker {
         let full_output = PixelRect::full(out_w, out_h);
         let pending = std::mem::take(&mut self.pending_dropped_damage);
         let force_full = std::mem::take(&mut self.pending_full) || invalid_bounds;
-        if !self.retained_valid || (unchanged && self.upscaler == UpscalerMode::Off) {
+        if !self.retained_valid || (unchanged && !self.has_retained_output()) {
             // 首帧的所有槽位均需完整拷贝。静止画面直通时仅需提交当前槽位。
             self.retained_valid = true;
             self.slots[slot_idx] = OutputSlot::default();
@@ -765,6 +783,37 @@ mod tests {
         assert!(current.output_damage_rect.is_empty());
         assert_eq!(t.stats().incremental_frames, 4);
         assert_eq!(t.stats().deduplicated_frames, 0);
+    }
+
+    #[test]
+    fn static_native_effects_only_copy_outstanding_slot_damage() {
+        for (dedither, style, overlay) in [
+            (true, DisplayStyle::None, false),
+            (false, DisplayStyle::Lcd, false),
+            (false, DisplayStyle::None, true),
+        ] {
+            let mut t = tracker(2, UpscalerMode::Off, false);
+            t.set_effects(DisplayEffects { dedither, style });
+            t.set_retained_output(overlay);
+            let first = t.plan_frame(0, 0, 0, 0, 0);
+            assert_eq!(first.action, DispatchAction::FullFrame);
+            let cold = t.plan_frame(0, 0, 0, 0, 0);
+            assert_eq!(cold.action, DispatchAction::Incremental);
+            assert!(t.output_damage_rects().is_empty());
+            assert_eq!(cold.output_copy_rect, first.output_copy_rect);
+
+            let changed = t.plan_frame(1, 2, 3, 2, 3);
+            assert!(!changed.output_damage_rect.is_empty());
+            t.set_retained_output(overlay);
+            let stale = t.plan_frame(0, 0, 0, 0, 0);
+            assert_eq!(stale.action, DispatchAction::Incremental);
+            assert!(stale.input_damage.is_empty() && stale.output_damage_rect.is_empty());
+            assert!(t.output_damage_rects().is_empty());
+            assert_eq!(t.output_copy_rects(), &[changed.output_damage_rect]);
+            let current = t.plan_frame(0, 0, 0, 0, 0);
+            assert_eq!(current.action, DispatchAction::Incremental);
+            assert!(t.output_damage_rects().is_empty() && t.output_copy_rects().is_empty());
+        }
     }
 
     #[test]

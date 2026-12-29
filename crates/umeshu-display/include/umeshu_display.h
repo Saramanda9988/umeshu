@@ -68,6 +68,10 @@ int32_t umeshu_display_damage_tracker_set_upscaler(UmeshuDisplayDamageTracker *t
  * all slots. Returns zero for invalid dedither (outside 0..1) or style (0..3). */
 int32_t umeshu_display_damage_tracker_set_effects(UmeshuDisplayDamageTracker *tracker,
                                                  uint32_t dedither, uint32_t style);
+/* Nonzero requests retained output for an external pass such as the overlay.
+ * Defaults to zero. Changing the flag invalidates all slots. */
+int32_t umeshu_display_damage_tracker_set_retained_output(UmeshuDisplayDamageTracker *tracker,
+                                                         int32_t enabled);
 int32_t umeshu_display_damage_tracker_set_dedup(UmeshuDisplayDamageTracker *tracker,
                                                 int32_t dedup_enabled);
 /* 表面重建、视口变化或提交失败后调用。 */

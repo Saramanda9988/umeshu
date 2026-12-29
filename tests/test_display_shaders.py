@@ -154,7 +154,7 @@ vec4 rgba4(vec3 c, float a) { return (vec4){c.x,c.y,c.z,a}; }
 #define vec3(...) rgb3(__VA_ARGS__)
 #define vec4(...) rgba4(__VA_ARGS__)
 #define ivec2(...) (ivec2){__VA_ARGS__}
-struct { int src_w = 7, src_h = 7; unsigned mode = 0; } pc;
+struct { int src_w = 7, src_h = 7; unsigned mode = 0, dst_w, dst_h, scale_factor; } pc;
 vec4 uInput[7][7];
 vec4 texelFetch(vec4 a[][7], ivec2 p, int) {
     assert(p.x >= 0 && p.y >= 0 && p.x < pc.src_w && p.y < pc.src_h);
@@ -170,8 +170,37 @@ float smoothstep(float a, float b, float v) {
 """
         source += kernel("dedither", "vec4 sampleAt")
         source += kernel("display_style", "vec3 treatment")
+        # Run the shader's coordinate and clipping logic up to the image read.
+        overlay = (SHADERS / "damage_overlay.comp").read_text()
+        source += """
+using uint = unsigned;
+#define uvec2(...) (uvec2){__VA_ARGS__}
+void overlayTile(uvec2 tile, uvec2 gl_LocalInvocationID, bool pixels[26][38]) {
+"""
+        source += overlay[overlay.index("uint tile_px"):overlay.index("vec4 pixel = imageLoad")]
+        source += """
+            assert(dst_pos.x < pc.dst_w && dst_pos.y < pc.dst_h);
+            pixels[dst_pos.y][dst_pos.x] = true;
+        }
+    }
+}
+"""
         source += """
 int main() {
+    for (unsigned scale : {1u, 2u}) {
+        pc.scale_factor = scale;
+        pc.dst_w = 19 * scale;
+        pc.dst_h = 13 * scale;
+        bool pixels[26][38] = {};
+        for (unsigned y = 0; y < 16; ++y) for (unsigned x = 0; x < 24; ++x)
+            overlayTile(uvec2(x/8, y/8), uvec2(x%8, y%8), pixels);
+        const unsigned side = 8 * scale;
+        for (unsigned y = 0; y < pc.dst_h; ++y) for (unsigned x = 0; x < pc.dst_w; ++x) {
+            unsigned left = x/side*side, top = y/side*side;
+            unsigned right = std::min(left + side, pc.dst_w), bottom = std::min(top + side, pc.dst_h);
+            assert(pixels[y][x] == (x == left || y == top || x+1 == right || y+1 == bottom));
+        }
+    }
     const vec4 black = {0,0,0,1}, white = {1,1,1,1};
     // Flat fill, vertical and diagonal strokes, hard edge, dot, plus and X.
     for (int pattern = 0; pattern < 7; ++pattern) {

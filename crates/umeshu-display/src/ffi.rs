@@ -123,6 +123,23 @@ pub unsafe extern "C" fn umeshu_display_damage_tracker_set_effects(
     1
 }
 
+/// Request retained output for an external pass. Returns 0 for a null handle.
+///
+/// # Safety
+/// A non-null handle must be valid and exclusively borrowed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_display_damage_tracker_set_retained_output(
+    tracker: *mut UmeshuDisplayDamageTracker,
+    enabled: i32,
+) -> i32 {
+    // SAFETY: The caller grants exclusive access to any non-null tracker.
+    let Some(tracker) = (unsafe { tracker.as_mut() }) else {
+        return 0;
+    };
+    tracker.0.set_retained_output(enabled != 0);
+    1
+}
+
 /// 设置是否跳过静止帧。成功返回 1，空句柄返回 0。
 ///
 /// # Safety

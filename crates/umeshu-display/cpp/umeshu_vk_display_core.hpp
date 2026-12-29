@@ -85,6 +85,8 @@ public:
     // Source images must be transfer-readable. Outputs are acquired for transfer writes.
     void record_update_prev_input(VkCommandBuffer cmd, VkImage current_img,
                                   VkImageLayout current_layout, const umeshu_display_rect &rect);
+    void record_update_prev_input(VkCommandBuffer cmd, VkImage current_img,
+                                  VkImageLayout current_layout, const DamageRegions &regions);
     // The caller supplies the actual acquired image's copy debt and previous
     // overlay. Returns presentation damage including any erased borders.
     DamageRegions record_render_to_output(VkCommandBuffer cmd, VkImage output_img, VkImageView output_view,

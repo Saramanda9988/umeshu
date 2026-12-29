@@ -1176,7 +1176,7 @@ int32_t umeshu_macos_host_set_damage_overlay(UmeshuMacHost *host, int32_t enable
     if (c.hud != bool(enabled)) {
         c.hud = enabled;
         c.resetAdaptiveDedup();
-        umeshu_display_damage_tracker_invalidate(c.tracker);
+        return umeshu_display_damage_tracker_set_retained_output(c.tracker, c.hud);
     }
     return 1;
 }

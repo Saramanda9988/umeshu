@@ -651,8 +651,7 @@ struct Chain {
 
     void render(Image &game, Image &current, Slot &s, umeshu_display_decision p) {
         auto changed = core.plan_regions(false);
-        for (auto r : core.plan_input_regions(p))
-            core.record_update_prev_input(cmd, current.handle, general, r);
+        core.record_update_prev_input(cmd, current.handle, general, core.plan_input_regions(p));
 
         // Real WSI indices need not follow the CPU planner's slot rotation.
         // A fresh planner slot can report full legacy bounds even on sparse frames.

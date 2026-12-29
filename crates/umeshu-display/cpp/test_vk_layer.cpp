@@ -63,6 +63,8 @@ uint32_t bilinear_dispatches = 0;
 std::string pipeline;
 std::vector<std::string> dispatches;
 std::vector<VkExtent3D> copies;
+std::vector<VkImageCopy> input_copies;
+uint32_t input_transitions = 0;
 std::vector<VkImageCopy> swap_copies;
 std::vector<uint32_t> dirty_indices;
 uint32_t style_mode = 0;
@@ -145,8 +147,6 @@ SIMPLE(Buffer)
 SIMPLE(DescriptorPool)
 SIMPLE(DescriptorSetLayout)
 SIMPLE(PipelineLayout)
-DESTROY(Image)
-DESTROY(ImageView)
 DESTROY(ShaderModule)
 DESTROY(Pipeline)
 #undef CREATE
@@ -160,11 +160,28 @@ VkResult CreateImage(VkDevice, const VkImageCreateInfo *ci, Alloc, VkImage *p) {
     pixels[*p] = -1;
     return VK_SUCCESS;
 }
+// Swapchain images are freed with their parent, bypassing DestroyImage.
+void forget_image(VkImage image) {
+    if (raw_reference == image) raw_reference = VK_NULL_HANDLE;
+    if (filtered_input == image) filtered_input = VK_NULL_HANDLE;
+    if (overlay_target == image) overlay_target = VK_NULL_HANDLE;
+    images.erase(image);
+    layouts.erase(image);
+    pixels.erase(image);
+}
+void DestroyImage(VkDevice, VkImage image, Alloc) {
+    forget_image(image);
+    drop(image);
+}
 VkResult CreateImageView(VkDevice, const VkImageViewCreateInfo *ci, Alloc, VkImageView *p) {
     if (fail_view && !--fail_view) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     *p = make<VkImageView>();
     views[*p] = ci->image;
     return VK_SUCCESS;
+}
+void DestroyImageView(VkDevice, VkImageView view, Alloc) {
+    views.erase(view);
+    drop(view);
 }
 void GetImageMemoryRequirements(VkDevice, VkImage, VkMemoryRequirements *r) { *r = {4096, 16, 1}; }
 void GetBufferMemoryRequirements(VkDevice, VkBuffer, VkMemoryRequirements *r) { *r = {4096, 16, 1}; }
@@ -259,6 +276,7 @@ void CmdPipelineBarrier(VkCommandBuffer cmd, VkPipelineStageFlags src, VkPipelin
     if (count && (dst & VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT) && (memory->dstAccessMask & VK_ACCESS_INDIRECT_COMMAND_READ_BIT))
         indirect_visible = true;
     for (uint32_t i = 0; i < n; ++i) {
+        if (!expected_cmd && b[i].image == raw_reference) ++input_transitions;
         if (b[i].newLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
             assert(dst == VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT && b[i].dstAccessMask == VK_ACCESS_SHADER_READ_BIT);
             if (b[i].oldLayout == VK_IMAGE_LAYOUT_GENERAL)
@@ -271,6 +289,10 @@ void CmdPipelineBarrier(VkCommandBuffer cmd, VkPipelineStageFlags src, VkPipelin
 void CmdCopyImage(VkCommandBuffer, VkImage a, VkImageLayout al, VkImage b, VkImageLayout bl,
                   uint32_t n, const VkImageCopy *r) {
     assert(n && n <= UMESHU_DISPLAY_MAX_DAMAGE_RECTS && layouts[a] == al && layouts[b] == bl);
+    if (!expected_cmd && b == raw_reference) {
+        assert(input_copies.empty());
+        input_copies.assign(r, r + n);
+    }
     pixels[b] = pixels[a];
     for (uint32_t i = 0; i < n; ++i) {
         assert(r[i].extent.width && r[i].extent.height);
@@ -408,6 +430,7 @@ VkResult CreateSwapchainKHR(VkDevice, const VkSwapchainCreateInfoKHR *ci, Alloc,
     return VK_SUCCESS;
 }
 void DestroySwapchainKHR(VkDevice, VkSwapchainKHR s, Alloc) {
+    for (auto image : swaps.at(s)) forget_image(image);
     assert(swaps.erase(s));
     drop(s);
 }
@@ -541,6 +564,11 @@ void start() {
     std::puts("PASS loader v2, enumeration and dispatch");
 }
 
+void reset_input_stats() {
+    input_copies.clear();
+    input_transitions = 0;
+}
+
 struct Swap {
     VkSwapchainKHR h{};
     VkImage guest[3]{};
@@ -579,10 +607,15 @@ struct Swap {
     }
     ~Swap() {
         DEVICE(DestroySwapchainKHR)(device, h, nullptr);
+        reset_input_stats();
         drop(available);
         drop(done);
         drop(fence);
-        if (swaps.empty()) assert(live.empty() && signals.empty() && mapped.empty());
+        if (swaps.empty()) {
+            assert(live.empty() && signals.empty() && mapped.empty());
+            assert(images.empty() && layouts.empty() && pixels.empty() && views.empty());
+            assert(!raw_reference && !filtered_input && !overlay_target);
+        }
     }
     VkResult frame(int color, bool use2 = false) {
         uint32_t i = 0;
@@ -601,6 +634,8 @@ struct Swap {
         layouts[guest[i]] = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
         signal(done);
         dispatches.clear();
+        indirect_groups.clear();
+        reset_input_stats();
         copies.clear();
         swap_copies.clear();
         style_mode = 0;
@@ -742,12 +777,11 @@ void single_pass(uint32_t mode) {
     core.set_video_hint(true);
     record();
     expect({"dedither", "fsr1_easu", "display_style"});
-    filtered_input = {};
     drop(expected_cmd);
     expected_cmd = {};
-    drop(view);
-    drop(input);
-    drop(output);
+    DestroyImageView(device, view, nullptr);
+    DestroyImage(device, input, nullptr);
+    DestroyImage(device, output, nullptr);
 }
 } // namespace
 
@@ -783,6 +817,28 @@ int main() {
         assert(copies.back().width == 48 && copies.back().height == 48);
     }
     std::puts("PASS virtual 1x images, 2x FSR1, full -> skip -> incremental, out-of-order WSI");
+    {
+        Swap s(2);
+        OK(s.frame(1));
+        // Two separate 24x24 filter footprints exceed the raw 40x8 strip.
+        dirty_indices = {17, 21};
+        OK(s.frame(2));
+        assert(input_transitions == 2 && input_copies.size() == 1);
+        const auto &strip = input_copies.front();
+        assert(strip.srcOffset.x == 8 && strip.srcOffset.y == 16 &&
+               strip.extent.width == 40 && strip.extent.height == 8);
+        dirty_indices = {0, 47};
+        OK(s.frame(3));
+        assert(input_transitions == 2 && input_copies.size() == 2);
+        std::set<std::pair<int, int>> offsets;
+        for (auto &r : input_copies) {
+            assert(r.extent.width == 16 && r.extent.height == 16);
+            offsets.emplace(r.srcOffset.x, r.srcOffset.y);
+        }
+        assert(offsets.count({0, 0}) && offsets.count({48, 32}));
+        dirty_indices.clear();
+    }
+    std::puts("PASS smaller input cover and one batched reference copy");
     for (auto fmt : {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB}) {
         // WSI returns 2, 0, 2. The third frame owes both corners to image 2,
         // even though the planner's third round-robin slot is still fresh.
@@ -920,6 +976,7 @@ int main() {
                 results[i] = VK_NOT_READY;
             }
             signal(a.done);
+            reset_input_stats();
             OK(DEVICE(QueuePresentKHR)(queue, &batch));
             assert(!signals.count(a.done) && results[0] == VK_SUCCESS && results[1] == VK_SUCCESS);
         }
@@ -935,6 +992,33 @@ int main() {
         assert(presented == 2 && acquired == 2 && !empty_submits && dispatches.empty());
     }
     std::puts("PASS rollback, dedup-only, WSI errors and transparent passthrough");
+    setenv("UMESHU_DISPLAY_DAMAGE_OVERLAY", "on", 1);
+    for (bool direct : {false, true}) {
+        storage = direct;
+        Swap s(1);
+        OK(s.frame(1)); // Image 2 carries a full overlay.
+        OK(s.frame(1)); // Image 0 receives clean pixels.
+        OK(s.frame(1)); // Image 2 must erase the previous overlay.
+        expect({"tile_diff", "tile_expand", "tile_finalize_indirect", "damage_overlay*"});
+        assert(indirect_groups == std::vector<uint32_t>{0});
+        assert(swap_copies.size() == 1 && swap_copies.front().extent.width == 64 &&
+               swap_copies.front().extent.height == 48);
+        OK(s.frame(1));
+        OK(s.frame(1)); // Image 0 is current and has no borders to erase.
+        assert(presented == 5 && copies.empty() && indirect_groups == std::vector<uint32_t>{0});
+        dirty_indices = {47};
+        OK(s.frame(2)); // Image 2 now carries only the bottom-right border.
+        dirty_indices.clear();
+        for (int i = 0; i < 2; ++i) {
+            OK(s.frame(2)); // Update image 0, then restore image 2.
+            assert(indirect_groups == std::vector<uint32_t>{0} && input_copies.empty());
+            assert(swap_copies.size() == 1);
+            const auto &r = swap_copies.front();
+            assert(r.dstOffset.x == 56 && r.dstOffset.y == 40 && r.extent.width == 8 && r.extent.height == 8);
+        }
+    }
+    unsetenv("UMESHU_DISPLAY_DAMAGE_OVERLAY");
+    std::puts("PASS static 1x overlay erasure without redrawing borders");
     {
         char path[] = "layer-config-XXXXXX";
         int fd = mkstemp(path);
@@ -984,6 +1068,12 @@ int main() {
             assert(style_mode == mode && bool(filtered_input) == dedither);
             assert(indirect_groups.back() == (dedither ? 4u : 1u));
             dirty_indices.clear();
+            OK(s.frame(8));
+            assert(indirect_groups == std::vector<uint32_t>(unsigned(dedither) + bool(mode), 0));
+            assert(input_copies.empty() && !input_transitions);
+            const unsigned side = dedither ? 16 : 8;
+            assert(swap_copies.size() == 1 && swap_copies.front().extent.width == side &&
+                   swap_copies.front().extent.height == side);
         } else assert(dispatches.empty());
         assert(!std::remove(path));
         unsetenv("UMESHU_DISPLAY_CONFIG_FILE");

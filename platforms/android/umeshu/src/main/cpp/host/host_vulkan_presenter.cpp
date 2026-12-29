@@ -173,13 +173,12 @@ struct HostVulkanPresenter::Impl {
     void free_inputs();
     void free_staging();
     void stage_rgba(const uint8_t *, uint32_t, const Rect &);
-    template<class F> void for_input_regions(const umeshu_display_decision &p, F apply) {
+    DamageRegions input_regions(const umeshu_display_decision &p) const {
         const auto input = p.action == UMESHU_DISPLAY_ACTION_INCREMENTAL
             ? core.plan_input_regions(p) : DamageRegions(p.input_damage);
         // Align in source coordinates, after undoing any output scale. Stage
         // and upload the identical cover, including partial edge tiles.
-        for (auto r : input.aligned(core.width(), core.height(), granularity.width, granularity.height))
-            apply(r);
+        return input.aligned(core.width(), core.height(), granularity.width, granularity.height);
     }
     void create_image(Image &, uint32_t, uint32_t, VkImageUsageFlags, AHardwareBuffer *);
     AHardwareBuffer *allocate_ahb(const AHardwareBuffer_Desc &);
@@ -802,16 +801,14 @@ PresentOutcome HostVulkanPresenter::Impl::render(umeshu_display_decision p, Imag
     begin(cmd_work);
     const bool update = current && p.input_damage.width && p.input_damage.height;
     if (upload) {
-        for_input_regions(p, [&](const Rect &r) {
+        for (auto r : input_regions(p)) {
             const auto offset = (VkDeviceSize(r.y) * core.width() + r.x) * 4;
             core.record_upload_prev_input(cmd_work, rgba_staging_buf_.buffer, offset, core.width(), r);
-        });
+        }
     } else if (update) {
         transition(cmd_work, *current, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 0, VK_ACCESS_TRANSFER_READ_BIT,
                    VK_QUEUE_FAMILY_FOREIGN_EXT, family);
-        for_input_regions(p, [&](const Rect &r) {
-            core.record_update_prev_input(cmd_work, current->image, current->layout, r);
-        });
+        core.record_update_prev_input(cmd_work, current->image, current->layout, input_regions(p));
     }
 
     auto damage = core.plan_regions(false);
@@ -983,8 +980,9 @@ PresentOutcome HostVulkanPresenter::process_rgba_frame(const uint8_t *rgba_pixel
         impl_->inputs_pinned = impl_->staging_active = true;
         auto p = impl_->core.plan_from_dirty_rects(dirty_rects, dirty_count);
         if (p.action == UMESHU_DISPLAY_ACTION_FULL_FRAME) p.input_damage = {0, 0, width, height};
-        if (p.action != UMESHU_DISPLAY_ACTION_SKIP)
-            impl_->for_input_regions(p, [&](const Rect &r) { impl_->stage_rgba(rgba_pixels, stride_pixels, r); });
+        if (p.action != UMESHU_DISPLAY_ACTION_SKIP) {
+            for (auto r : impl_->input_regions(p)) impl_->stage_rgba(rgba_pixels, stride_pixels, r);
+        }
         return impl_->render(p, nullptr, -1, true);
     } catch (const std::exception &error) {
         fail(error);

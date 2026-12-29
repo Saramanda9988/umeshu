@@ -57,6 +57,9 @@ struct DamageTracker {
     void set_effects(bool dedither, uint32_t style) {
         require(umeshu_display_damage_tracker_set_effects(handle, dedither, style), "configure effects");
     }
+    void set_retained_output(bool enabled) {
+        require(umeshu_display_damage_tracker_set_retained_output(handle, enabled), "configure retained output");
+    }
     void set_dedup(bool enabled) { umeshu_display_damage_tracker_set_dedup(handle, enabled); }
     void configure(uint32_t w, uint32_t h, uint32_t mode, bool dedup, uint32_t &ow, uint32_t &oh) {
         require(umeshu_display_damage_tracker_reconfigure(handle, w, h, mode, dedup) &&
@@ -98,7 +101,8 @@ Rect expand(Rect r, uint32_t px, uint32_t w, uint32_t h) {
 struct DamageTracker {
     uint32_t w = 0, h = 0, mode = 0, next = 0;
     bool valid = false, dedup = true;
-    bool dedither = false;
+    bool dedither = false, retained_output = false;
+    uint32_t style = UMESHU_DISPLAY_STYLE_NONE;
     struct Slot { DamageRegions debt; bool fresh = true; };
     std::vector<Slot> slots;
     explicit DamageTracker(uint32_t count) : slots(count) {}
@@ -110,7 +114,16 @@ struct DamageTracker {
         return regions.size();
     }
 
-    void set_effects(bool enabled, uint32_t) { dedither = enabled; }
+    void set_effects(bool enabled, uint32_t next_style) {
+        dedither = enabled;
+        style = next_style;
+    }
+    void set_retained_output(bool enabled) {
+        if (retained_output != enabled) {
+            retained_output = enabled;
+            invalidate();
+        }
+    }
     void invalidate() {
         damage = copies = {};
         valid = false;
@@ -205,7 +218,7 @@ struct DamageTracker {
         auto &slot = slots[next];
         next = (next + 1) % slots.size();
         const Rect input{0, 0, w, h}, output{0, 0, w * scale, h * scale};
-        if (!valid || (!p.dirty_tiles && !mode)) {
+        if (!valid || (!p.dirty_tiles && !mode && !dedither && !style && !retained_output)) {
             valid = true;
             p.input_damage = p.expanded_input_damage = input;
             damage = copies = DamageRegions(output);
@@ -586,6 +599,7 @@ void VkDisplayCore::Impl::rebuild(uint32_t w, uint32_t h, bool resized) {
     require(w && h && w <= limits.maxImageDimension2D && h <= limits.maxImageDimension2D &&
             groups(w) <= 65535 && groups(h) <= 65535, "invalid input dimensions");
     tracker.set_effects(dedither_, style_);
+    tracker.set_retained_output(damage_overlay_);
     tracker.configure(w, h, upscaler_mode_, dedup_enabled_, out_w, out_h);
     require(out_w <= limits.maxImageDimension2D && out_h <= limits.maxImageDimension2D, "output too large");
     free_outputs();
@@ -671,13 +685,16 @@ DamageRegions VkDisplayCore::plan_regions(bool slot_copy) const {
 }
 
 DamageRegions VkDisplayCore::plan_input_regions(const Decision &p) const {
-    // Complete source frames permit copying the planner's disjoint filter
-    // halos instead of a bounding box spanning clean pixels between them.
+    // Filter halos can cost more than the raw bounding box for nearby tiles.
     const auto regions = plan_regions(false);
     if (regions.size() <= 1 || !p.scale_factor) return DamageRegions(p.input_damage);
     DamageRegions input;
     const auto k = p.scale_factor;
     for (auto r : regions) input.include({r.x / k, r.y / k, r.width / k, r.height / k});
+    const auto bounds_area = uint64_t(p.input_damage.width) * p.input_damage.height;
+    uint64_t area = 0;
+    for (auto r : input) area += uint64_t(r.width) * r.height;
+    if (bounds_area && bounds_area <= area) return DamageRegions(p.input_damage);
     return input;
 }
 
@@ -964,10 +981,15 @@ void VkDisplayCore::record_upload_prev_input(VkCommandBuffer cmd, VkBuffer stagi
 
 void VkDisplayCore::record_update_prev_input(VkCommandBuffer cmd, VkImage current_img,
                                              VkImageLayout current_layout, const Rect &rect) {
-    if (!rect.width || !rect.height) return;
+    record_update_prev_input(cmd, current_img, current_layout, DamageRegions(rect));
+}
+
+void VkDisplayCore::record_update_prev_input(VkCommandBuffer cmd, VkImage current_img,
+                                             VkImageLayout current_layout, const DamageRegions &regions) {
+    if (!regions.size()) return;
     auto &s = *impl_;
     s.update_input(cmd, [&](const Image &prev) {
-        s.copy(cmd, current_img, current_layout, prev.image, prev.layout, DamageRegions(rect));
+        s.copy(cmd, current_img, current_layout, prev.image, prev.layout, regions);
     });
 }
 

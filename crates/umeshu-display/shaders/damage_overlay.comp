@@ -48,11 +48,12 @@ void main() {
     for (uint sy = 0u; sy < pc.scale_factor; ++sy) {
         for (uint sx = 0u; sx < pc.scale_factor; ++sx) {
             uvec2 local = base + uvec2(sx, sy);
-            if (local.x != 0u && local.y != 0u &&
-                local.x != tile_px - 1u && local.y != tile_px - 1u) continue;
-
             uvec2 dst_pos = tile * tile_px + local;
             if (dst_pos.x >= pc.dst_w || dst_pos.y >= pc.dst_h) continue;
+            bool border = local.x == 0u || local.y == 0u ||
+                          local.x == tile_px - 1u || local.y == tile_px - 1u ||
+                          dst_pos.x + 1u == pc.dst_w || dst_pos.y + 1u == pc.dst_h;
+            if (!border) continue;
 
             vec4 pixel = imageLoad(uOutput, ivec2(dst_pos));
             float background = pixel.a * (1.0 - color.a);

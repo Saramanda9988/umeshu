@@ -288,6 +288,25 @@ int main(void) {
     assert(umeshu_display_damage_tracker_set_upscaler(t, UMESHU_DISPLAY_UPSCALER_ANIME4K_FAST));
     assert(umeshu_display_damage_tracker_invalidate(t));
     assert(umeshu_display_damage_tracker_set_upscaler(t, UMESHU_DISPLAY_UPSCALER_OFF));
+    assert(!umeshu_display_damage_tracker_set_retained_output(NULL, 1));
+    assert(umeshu_display_damage_tracker_set_retained_output(t, 1));
+    assert(umeshu_display_damage_tracker_plan_frame(t, 0, 0, 0, 0, 0, &d));
+    assert(d.action == UMESHU_DISPLAY_ACTION_FULL_FRAME);
+    assert(umeshu_display_damage_tracker_plan_frame(t, 0, 0, 0, 0, 0, &d));
+    assert(d.action == UMESHU_DISPLAY_ACTION_INCREMENTAL && d.output_copy_rect.width == 80);
+    assert(umeshu_display_plan_output_damage_rects(t, 0, NULL, 0) == 0);
+    assert(umeshu_display_damage_tracker_plan_frame(t, 1, 2, 3, 2, 3, &d));
+    assert(umeshu_display_damage_tracker_set_retained_output(t, 1));
+    assert(umeshu_display_damage_tracker_plan_frame(t, 0, 0, 0, 0, 0, &d));
+    assert(d.action == UMESHU_DISPLAY_ACTION_INCREMENTAL && !d.output_damage_rect.width);
+    assert(d.output_copy_rect.x == 16 && d.output_copy_rect.y == 24 &&
+           d.output_copy_rect.width == 8 && d.output_copy_rect.height == 8);
+    assert(umeshu_display_damage_tracker_set_dedup(t, 1));
+    assert(umeshu_display_damage_tracker_plan_frame(t, 0, 0, 0, 0, 0, &d));
+    assert(d.action == UMESHU_DISPLAY_ACTION_SKIP);
+    assert(umeshu_display_damage_tracker_set_retained_output(t, 0));
+    assert(umeshu_display_damage_tracker_plan_frame(t, 0, 0, 0, 0, 0, &d));
+    assert(d.action == UMESHU_DISPLAY_ACTION_FULL_FRAME);
     assert(umeshu_display_damage_tracker_reconfigure(t, 1280, 8, UMESHU_DISPLAY_UPSCALER_FSR1, 1));
     assert(umeshu_display_damage_tracker_plan_frame(t, 0, 0, 0, 0, 0, &d));
     uint32_t bits[5] = {1, 0, 0, 0, 1u << 31};
