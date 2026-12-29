@@ -26,7 +26,7 @@
 - MUST 零堆分配：运行路径禁止任何动态内存分配（仅依赖 `libc` 的原始系统调用与共享 `memfd` + futex）。
 - MUST 不修改 Wine `server/protocol.def`，通过运行时 `dlopen("libumeshu_sync.so")` 接入 `wineserver` 与 `ntdll.so`；当前 C ABI 为 **v2**（`UMESHU_NTSYNC_ABI_VERSION = 2`）、共享内存布局为 **Arena v4**，要求 `wineserver`、`ntdll.so` 与 `libumeshu_sync.so` 来自同一次构建并由 `tests/timer_abi.{c,rs}` 校验布局。
 - MUST 严守两级锁顺序（`Arena.lock` → 升序 `ObjectSlot.lock`），正确处理多对象原子等待（`WaitAll` / `WaitAny`）、互斥体持有者异常退出遗弃（`EOWNERDEAD`，含过期后仍须保留已交接的遗弃互斥体所有权）、共享内存一次性等待定时器（`KIND_TIMER` 按需到期、`SLOT_RECHECK` 防丢唤醒、与服务端周期/APC/绝对定时器的 `SERVER_OWNER` ↔ `LOCAL_ARMED` 原子交接）以及异常进程退出后的状态清理，不得产生跨会话死锁或句柄泄漏。
-- MUST 遵循 Windows 一致的定时器精度边界：普通（非 `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`）相对等待定时器低于 1 ms 的非零间隔统一钳位至 `1.0 ms`（`umeshu-sync` 本地快路径与 Wine `server/timer.c` 慢路径保持一致），`0` 立即到期、绝对时间与 `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`（`NtCreateTimer2`）保持不钳位。
+- MUST 遵循 Windows 一致的定时器精度边界：普通（非 `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`）非零相对等待定时器对齐至不早于 `now + delay` 的首个整毫秒（1.0 ms）单调时钟边界，忠实还原 Windows `timeBeginPeriod(1)` 下的 1 ms 系统时钟中断网格并合并同毫秒唤醒（`umeshu-sync` 本地快路径与 Wine `server/timer.c` 慢路径保持一致）；`0` 立即到期、绝对时间与 `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`（`NtCreateTimer2`）保持不对齐。
 - MUST 保持环境变量开关契约：宿主机存在 `/dev/ntsync` 时默认优先使用内核驱动，`UMESHU_SYNC=0` 在 `wineserver` 与 `ntdll` 双侧严格生效并回退经典 wineserver 等待，`UMESHU_SYNC=1` 强制启用用户态实现。
 
 ## `umeshu-audio`（原生 DirectSound 音频处理）

@@ -11,6 +11,19 @@ const LOCAL_ARMED: u32 = 2;
 const SERVER_OWNER: u32 = 4;
 const STANDARD_MIN_NS: u64 = 1_000_000;
 
+/// Align a non-high-resolution relative waitable timer to the first whole
+/// monotonic millisecond at or after `now + delay`, matching Windows' 1 ms
+/// system clock interrupt grid under `timeBeginPeriod(1)`.
+fn align_standard_deadline(now: u64, delay: u64) -> u64 {
+    let target = now.saturating_add(delay);
+    let rem = target % STANDARD_MIN_NS;
+    if rem == 0 {
+        target
+    } else {
+        target.saturating_add(STANDARD_MIN_NS - rem)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Owner {
     LocalIdle,
@@ -82,12 +95,12 @@ impl Timer {
         self.owner = match op {
             Operation::Set(0) | Operation::Cancel => Owner::LocalIdle,
             Operation::Set(delay) => {
-                let delay = if self.high_resolution {
-                    delay
+                let deadline = if self.high_resolution {
+                    now.saturating_add(delay)
                 } else {
-                    delay.max(STANDARD_MIN_NS)
+                    align_standard_deadline(now, delay)
                 };
-                Owner::LocalArmed(now.saturating_add(delay))
+                Owner::LocalArmed(deadline)
             }
             Operation::Claim { armed } | Operation::Signal { periodic: armed } => {
                 if armed {
@@ -230,7 +243,7 @@ mod tests {
     fn stored_deadline_obeys_resolution_and_saturates() {
         let t = TestArena::new();
         let a = t.arena();
-        for (flags, expected) in [(0, 1_000_000), (TIMER_HIGH_RESOLUTION, 500_000)] {
+        for flags in [0, TIMER_HIGH_RESOLUTION] {
             let h = a.create_timer(TimerArgs { flags }).unwrap();
             let (idx, _) = Arena::decode_handle(h).unwrap();
             let before = now_ns(Clock::Monotonic);
@@ -240,11 +253,38 @@ mod tests {
             let (_, ObjState::Timer(timer)) = a.state_locked(h).unwrap() else {
                 panic!()
             };
-            assert!((before + expected..=after + expected).contains(&timer.deadline().unwrap()));
+            let deadline = timer.deadline().unwrap();
+            if flags & TIMER_HIGH_RESOLUTION != 0 {
+                assert!((before + 500_000..=after + 500_000).contains(&deadline));
+            } else {
+                assert_eq!(deadline % STANDARD_MIN_NS, 0);
+                let low = align_standard_deadline(before, 500_000);
+                let high = align_standard_deadline(after, 500_000);
+                assert!((low..=high).contains(&deadline));
+            }
             let mut exact = timer;
             exact.apply(Operation::Set(500_000), 123);
-            assert_eq!(exact.deadline(), Some(123 + expected));
+            if flags & TIMER_HIGH_RESOLUTION != 0 {
+                assert_eq!(exact.deadline(), Some(123 + 500_000));
+            } else {
+                // 123 + 500_000 = 500_123 -> rounds up to first whole ms (1_000_000).
+                assert_eq!(exact.deadline(), Some(1_000_000));
+                // 600_000 + 500_000 = 1_100_000 -> rounds up to 2_000_000 (0.5..1.5 ms, mean 1.0 ms).
+                exact.apply(Operation::Set(500_000), 600_000);
+                assert_eq!(exact.deadline(), Some(2_000_000));
+                // Exact millisecond landing stays on that tick.
+                exact.apply(Operation::Set(500_000), 5_500_000);
+                assert_eq!(exact.deadline(), Some(6_000_000));
+                // Concurrent timers landing within the same ms coalesce onto the same tick.
+                let mut peer = timer;
+                exact.apply(Operation::Set(500_000), 10_600_000);
+                peer.apply(Operation::Set(1_000_000), 10_200_000);
+                assert_eq!(exact.deadline(), Some(12_000_000));
+                assert_eq!(peer.deadline(), Some(12_000_000));
+            }
             exact.apply(Operation::Set(u64::MAX), 123);
+            assert_eq!(exact.deadline(), Some(u64::MAX));
+            exact.apply(Operation::Set(1_000_000), u64::MAX - 10);
             assert_eq!(exact.deadline(), Some(u64::MAX));
         }
     }
@@ -257,7 +297,7 @@ mod tests {
         a.timer_set(h, 500_000_000).unwrap();
         let info = a.timer_query(h).unwrap();
         assert_eq!((info.armed, info.local_armed, info.server_owned), (1, 1, 0));
-        assert!((1..=500_000_000).contains(&info.remaining_ns));
+        assert!((1..=500_000_000 + STANDARD_MIN_NS).contains(&info.remaining_ns));
         assert_eq!(a.timer_cancel(h), Ok(false));
         assert_eq!(a.timer_query(h), Ok(TimerInfo::default()));
         a.timer_set(h, 1).unwrap();
