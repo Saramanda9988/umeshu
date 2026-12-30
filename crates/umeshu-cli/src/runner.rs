@@ -144,10 +144,23 @@ pub fn build_desktop_env(
                 .to_string(),
         );
     }
+    let native_dxvk = plan
+        .env
+        .get("DXVK_WSI_DRIVER")
+        .is_some_and(|v| v == "Umeshu");
     for (key, rel) in &plan.prefix_env_paths {
         let target = resolve_target_in_prefix(prefix, rel)?;
         reject_link(&target)?;
-        vars.insert(key.clone(), target.display().to_string());
+        let dxvk_path = matches!(
+            key.as_str(),
+            "DXVK_CONFIG_FILE" | "DXVK_STATE_CACHE_PATH" | "DXVK_SHADER_CACHE_PATH"
+        );
+        let value = if dxvk_path && !native_dxvk {
+            windows_path(&target)
+        } else {
+            target.display().to_string()
+        };
+        vars.insert(key.clone(), value);
     }
     if plan
         .stage_files
@@ -718,7 +731,9 @@ pub fn launch(
     let (_guard, log) = exec.begin(&report.prefix_dir)?;
     emit(json!({"event":"preparing","prefix_dir":report.prefix_dir,"log_dir":log}))?;
     let run = (|| -> Result<(ExitStatus, bool)> {
-        if !skip_prepare {
+        if skip_prepare {
+            prefix_ops::prepare_dxvk_cache_dirs(&report.prefix_dir, plan)?;
+        } else {
             prepare_locked(plan, &report, &log)?;
         }
         run_setup(

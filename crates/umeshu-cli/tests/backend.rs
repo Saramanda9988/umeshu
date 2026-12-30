@@ -575,6 +575,53 @@ fn plan_stages_all_x32_native_dxvk_proxies_and_overrides_on_arm64() {
 }
 
 #[test]
+fn dxvk_paths_match_the_consumer_and_share_a_prefix_cache() {
+    let g = Game::new(0x14c);
+    g.install_tools();
+    let mut plan = g.plan();
+    plan["write_files"] = json!([{"target_in_prefix":"dxvk.conf","contents":"","overwrite":true}]);
+    plan["prefix_env_paths"] = json!({
+        "DXVK_CONFIG_FILE": "dxvk.conf",
+        "DXVK_STATE_CACHE_PATH": "dxvk-cache",
+        "DXVK_SHADER_CACHE_PATH": "dxvk-cache",
+        "MESA_SHADER_CACHE_DIR": "mesa-cache"
+    });
+    let mut args = g.run_args("launch");
+    args.push("--dry-run");
+    for native in [false, true] {
+        if native {
+            plan["env"]["DXVK_WSI_DRIVER"] = json!("Umeshu");
+        }
+        g.save_plan(&plan);
+        let env = &g.json(&args)["env"];
+        for key in [
+            "DXVK_CONFIG_FILE",
+            "DXVK_STATE_CACHE_PATH",
+            "DXVK_SHADER_CACHE_PATH",
+        ] {
+            let target = g
+                .prefix()
+                .join(plan["prefix_env_paths"][key].as_str().unwrap());
+            let unix = target.to_str().unwrap();
+            let expected = if native {
+                unix.to_owned()
+            } else {
+                format!("Z:{}", unix.replace('/', "\\"))
+            };
+            assert_eq!(env[key], expected);
+        }
+        assert_eq!(
+            env["MESA_SHADER_CACHE_DIR"],
+            g.prefix().join("mesa-cache").to_str().unwrap()
+        );
+        assert!(!g.prefix().exists());
+    }
+    g.json(&g.run_args("prepare"));
+    assert!(g.prefix().join("dxvk-cache").is_dir());
+    assert!(g.prefix().join("dxvk.conf").is_file());
+}
+
+#[test]
 fn dry_run_and_preparation_share_file_actions_and_registry_stamps() {
     let g = Game::new(0x14c);
     g.install_tools();
@@ -930,6 +977,7 @@ fn launch_controls_are_flushed_and_reports_capture_stop_and_guest_output() {
     g.install_tools();
     let mut p = fps_plan(&g);
     p["env"]["WAIT_FOR_STOP"] = json!("yes");
+    p["prefix_env_paths"]["DXVK_SHADER_CACHE_PATH"] = json!("dxvk-cache");
     // The manager prepared this prefix earlier and no longer has the staging media.
     p["stage_files"] = json!([{"asset_id":"dxvk/x32/d3d9.dll","target_in_prefix":"drive_c/windows/syswow64/d3d9.dll","mode":"copy"}]);
     let staged = g.prefix().join("drive_c/windows/syswow64/d3d9.dll");
@@ -950,6 +998,7 @@ fn launch_controls_are_flushed_and_reports_capture_stop_and_guest_output() {
     let mut next = || serde_json::from_str::<Value>(&lines.next().unwrap().unwrap()).unwrap();
     assert_eq!(next()["event"], "preparing");
     assert_eq!(next()["event"], "launched");
+    assert!(g.prefix().join("dxvk-cache").is_dir());
     assert!(
         PrefixStore::new(&g.root.join("prefixes"))
             .unwrap()

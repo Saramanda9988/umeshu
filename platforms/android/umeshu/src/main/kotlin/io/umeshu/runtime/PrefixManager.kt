@@ -68,7 +68,8 @@ internal class PrefixManager(
                 put("UMESHU_VULKAN_DRIVER", turnip.path)
             }
 
-            if (plan.env["DXVK_WSI_DRIVER"] == "Umeshu") {
+            val nativeDxvk = plan.env["DXVK_WSI_DRIVER"] == "Umeshu"
+            if (nativeDxvk) {
                 put("UMESHU_DXVK_NATIVE_DXGI_SO", File(runtime.nativeDir, "libdxvk_dxgi.so").path)
                 put("UMESHU_DXVK_NATIVE_D3D11_SO", File(runtime.nativeDir, "libdxvk_d3d11.so").path)
                 put("UMESHU_DXVK_NATIVE_D3D10CORE_SO", File(runtime.nativeDir, "libdxvk_d3d10core.so").path)
@@ -85,7 +86,9 @@ internal class PrefixManager(
 
             for ((key, relPath) in plan.prefixEnvPaths) {
                 val unixPath = resolveTargetInPrefix(prefix, relPath).path
-                val value = if (key == "DXVK_CONFIG_FILE" || key == "DXVK_STATE_CACHE_PATH") {
+                val dxvkPath = key == "DXVK_CONFIG_FILE" ||
+                    key == "DXVK_STATE_CACHE_PATH" || key == "DXVK_SHADER_CACHE_PATH"
+                val value = if (dxvkPath && !nativeDxvk) {
                     "Z:" + unixPath.replace('/', '\\')
                 } else {
                     unixPath
@@ -243,6 +246,7 @@ internal class PrefixManager(
         }
 
         checkCancelled()
+        // Shared prefix preparation creates the DXVK cache before any pre-commands.
         preparePlannedFiles(prefix, plan)
 
         if (plan.preCommands.isNotEmpty()) {

@@ -80,10 +80,9 @@ pub(crate) fn plan_dxvk(
     env.insert("DXVK_LOG_PATH".to_string(), "none".to_string());
     env.insert("DXVK_LOG_LEVEL".to_string(), "warn".to_string());
     prefix_env_paths.insert("DXVK_CONFIG_FILE".to_string(), "dxvk.conf".to_string());
-    prefix_env_paths.insert(
-        "DXVK_STATE_CACHE_PATH".to_string(),
-        "dxvk-cache".to_string(),
-    );
+    for key in ["DXVK_STATE_CACHE_PATH", "DXVK_SHADER_CACHE_PATH"] {
+        prefix_env_paths.insert(key.to_string(), "dxvk-cache".to_string());
+    }
 
     // Turnip provides live control. macOS and Android system Vulkan use DXVK's limiter.
     let use_turnip = resolve_turnip(settings.turnip, caps, VK_API_VERSION_1_3, &mut warnings);

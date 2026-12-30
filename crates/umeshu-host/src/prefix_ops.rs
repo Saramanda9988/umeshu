@@ -381,6 +381,24 @@ pub fn cleanup_stale_game_fonts(prefix: &Path, stage_files: &[StageFile]) -> io:
     Ok(())
 }
 
+const DXVK_CACHE_KEYS: [&str; 2] = ["DXVK_STATE_CACHE_PATH", "DXVK_SHADER_CACHE_PATH"];
+
+/// Restore DXVK cache directories even when launching a previously prepared prefix.
+pub fn prepare_dxvk_cache_dirs(prefix: &Path, plan: &LaunchPlan) -> io::Result<()> {
+    let mut previous = None;
+    for key in DXVK_CACHE_KEYS {
+        if let Some(rel) = plan.prefix_env_paths.get(key)
+            && previous != Some(rel)
+        {
+            let dir = resolve_target_in_prefix(prefix, rel)?;
+            reject_link(&dir)?;
+            fs::create_dir_all(dir)?;
+            previous = Some(rel);
+        }
+    }
+    Ok(())
+}
+
 /// Ensure directories required by `plan.prefix_env_paths` exist inside `prefix`.
 ///
 /// Paths corresponding to planned files (`write_files`, `stage_files`,
@@ -398,7 +416,11 @@ pub fn prepare_prefix_env_dirs(prefix: &Path, plan: &LaunchPlan) -> io::Result<(
         planned_files.insert(fps_file);
     }
 
-    for rel_path in plan.prefix_env_paths.values() {
+    prepare_dxvk_cache_dirs(prefix, plan)?;
+    for (key, rel_path) in &plan.prefix_env_paths {
+        if DXVK_CACHE_KEYS.contains(&key.as_str()) {
+            continue;
+        }
         let resolved = resolve_target_in_prefix(prefix, rel_path)?;
         reject_link(&resolved)?;
         let is_file = planned_files.contains(rel_path.as_str()) || resolved.is_file();

@@ -1201,12 +1201,9 @@ mod tests {
             p.prefix_env_paths.get("DXVK_CONFIG_FILE").map(String::as_str),
             Some("dxvk.conf")
         );
-        assert_eq!(
-            p.prefix_env_paths
-                .get("DXVK_STATE_CACHE_PATH")
-                .map(String::as_str),
-            Some("dxvk-cache")
-        );
+        for key in ["DXVK_STATE_CACHE_PATH", "DXVK_SHADER_CACHE_PATH"] {
+            assert_eq!(p.prefix_env_paths[key], "dxvk-cache");
+        }
         assert_eq!(
             p.prefix_env_paths
                 .get("MESA_SHADER_CACHE_DIR")
