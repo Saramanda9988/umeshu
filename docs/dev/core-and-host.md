@@ -1,6 +1,6 @@
 # 规划、宿主与桌面后端规范
 
-> 最后更新：2026-12-29 01:55 +08:00
+> 最后更新：2026-12-30 23:20 +08:00
 > 覆盖范围：`crates/umeshu-profile`、`crates/umeshu-font`、`crates/umeshu-launch`、`crates/umeshu-host`、`crates/umeshu-cli`。
 > 本文件只约束模块边界与不变量，文件落点见 [anchors.md](anchors.md)。
 
@@ -20,7 +20,7 @@
 ## `umeshu-font`（字体解析、别名目录、TTC 合成与注册表规划）
 
 - MUST 全仓 OpenType/TrueType/TTC `name` 表解析、Windows/Unity/视觉小说硬编码字体别名目录、轻量虚拟别名 `.ttc` 合成与缓存、Wine 字体注册表规划仅在 `umeshu-font` 中维护唯一真源。
-- MUST `umeshu-font` 规划字体替换时将 `FontSubstitutes` 同步镜像至 `HKCU\Software\Wine\DirectWrite\Replacements`，保证 GDI 与 DirectWrite 字体替换行为一致。
+- MUST `umeshu-font` 规划字体替换时将 `FontSubstitutes` 同步镜像至 `HKCU\Software\Wine\Fonts\Replacements`，保证 GDI 与 DirectWrite 字体替换行为一致。
 - MUST `umeshu-font` 保持纯 Rust、不引入额外外部运行时依赖、不进入游戏进程；共享缓存 `.ttc` 须落在 `prefixes/` 之外（`<umeshu_root>/font-cache/`）或独立 prefix 私有子目录中，避免污染 `PrefixStore` 清点。
 
 ## `umeshu-launch`（启动规划、覆盖与 Schema）
