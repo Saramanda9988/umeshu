@@ -202,8 +202,14 @@ fn prepare_user_dirs(prefix: &Path, user: &str) -> io::Result<()> {
         "Temp",
         "Documents",
         "Desktop",
+        "Downloads",
+        "Music",
+        "Pictures",
+        "Videos",
+        "Saved Games",
         "AppData/Local",
         "AppData/Local/Temp",
+        "AppData/LocalLow",
         "AppData/Roaming",
     ] {
         create_prefix_dir(prefix, &format!("drive_c/users/{user}/{dir}"))?;
@@ -211,12 +217,74 @@ fn prepare_user_dirs(prefix: &Path, user: &str) -> io::Result<()> {
     Ok(())
 }
 
+fn normalize_wine_user(raw: &str) -> Option<&str> {
+    let tail = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    (!tail.is_empty()).then_some(tail)
+}
+
+#[cfg(unix)]
+fn unix_passwd_user() -> Option<String> {
+    use std::ffi::CStr;
+    let uid = unsafe { libc::getuid() };
+    let mut buf_len = match unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) } {
+        n if n > 0 && n <= 65_536 => n as usize,
+        _ => 1024,
+    };
+    loop {
+        let mut pwd = std::mem::MaybeUninit::<libc::passwd>::zeroed();
+        let mut buf = vec![0u8; buf_len];
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE && buf_len < 65_536 {
+            buf_len *= 2;
+            continue;
+        }
+        if rc != 0 || result.is_null() {
+            return None;
+        }
+        let pw_name = unsafe { (*result).pw_name };
+        if pw_name.is_null() {
+            return None;
+        }
+        let name = unsafe { CStr::from_ptr(pw_name) }.to_string_lossy();
+        return (!name.is_empty()).then(|| name.into_owned());
+    }
+}
+
+/// Resolve the Wine user name matching `ntdll/unix/loader.c:set_home_dir()`:
+/// `$USER` if non-empty, otherwise `getpwuid(getuid())->pw_name`, falling back to `"wine"`.
+fn resolve_wine_user(env_user: Option<&str>, passwd_user: Option<&str>) -> String {
+    env_user
+        .and_then(normalize_wine_user)
+        .or_else(|| passwd_user.and_then(normalize_wine_user))
+        .unwrap_or("wine")
+        .to_owned()
+}
+
+fn current_wine_user() -> String {
+    let env_user = std::env::var("USER").ok();
+    #[cfg(unix)]
+    let passwd_user = if env_user.as_deref().and_then(normalize_wine_user).is_some() {
+        None
+    } else {
+        unix_passwd_user()
+    };
+    #[cfg(not(unix))]
+    let passwd_user: Option<String> = None;
+    resolve_wine_user(env_user.as_deref(), passwd_user.as_deref())
+}
+
 /// Ensure the current Wine user has private shell folders and DirectMusic has a default collection.
 pub fn prepare_user_and_music(prefix: &Path) -> io::Result<()> {
-    let user = std::env::var("USER")
-        .ok()
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| "user".into());
+    let user = current_wine_user();
     prepare_user_dirs(prefix, &user)?;
     let target = resolve_target_in_prefix(prefix, GM_DLS)?;
     reject_link(&target)?;
@@ -619,8 +687,14 @@ mod tests {
             "Temp",
             "Documents",
             "Desktop",
+            "Downloads",
+            "Music",
+            "Pictures",
+            "Videos",
+            "Saved Games",
             "AppData/Local",
             "AppData/Local/Temp",
+            "AppData/LocalLow",
             "AppData/Roaming",
         ] {
             assert!(home.join(name).is_dir(), "missing {name}");
@@ -644,6 +718,16 @@ mod tests {
         fs::write(home.join("Desktop"), b"keep").unwrap();
         assert!(prepare_user_dirs(&prefix, "Guest").is_err());
         assert_eq!(fs::read(home.join("Desktop")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn resolves_wine_user_like_ntdll_loader() {
+        assert_eq!(resolve_wine_user(Some("alice"), Some("u0_a489")), "alice");
+        assert_eq!(resolve_wine_user(Some("domain\\bob"), None), "bob");
+        assert_eq!(resolve_wine_user(Some("/path/carol"), None), "carol");
+        assert_eq!(resolve_wine_user(Some(""), Some("u0_a489")), "u0_a489");
+        assert_eq!(resolve_wine_user(None, Some("u0_a489")), "u0_a489");
+        assert_eq!(resolve_wine_user(None, None), "wine");
     }
 
     #[test]

@@ -4,8 +4,10 @@
 
 namespace umeshu_display {
 
-// Per input stream. Only measured, unfiltered frames can establish coverage.
-// A forced bypass (e.g. a Vulkan video hint) lasts until the policy changes.
+// Per input stream. Only measured, unfiltered frames can establish a
+// continuous non-skip streak; bypassing avoids running tile-diff when nothing
+// is being deduplicated. A forced bypass (e.g. a Vulkan video hint) lasts
+// until the policy changes.
 class AdaptivePassthrough {
 public:
     enum class Mode { Disabled, Adaptive, Forced };
@@ -22,7 +24,7 @@ public:
             if (mode == Mode::Forced) discard();
         }
         if (mode == Mode::Forced) return true;
-        if (high_coverage_ < kChangedThreshold) return false;
+        if (changed_streak_ < kChangedThreshold) return false;
         if (bypassed_ == 0) discard();
         if (++bypassed_ == kReprobeInterval) {
             discard();
@@ -34,17 +36,16 @@ public:
     // A forced full refresh reports all tiles dirty even without a comparison.
     void observe(const umeshu_display_decision &plan, bool measured) {
         if (mode_ != Mode::Adaptive) return;
-        const bool high = measured && plan.action != UMESHU_DISPLAY_ACTION_SKIP &&
-            plan.dirty_tiles > 0 && (plan.action == UMESHU_DISPLAY_ACTION_FULL_FRAME ||
-                                     uint64_t(plan.dirty_tiles) * 2 >= plan.total_tiles);
-        high_coverage_ = high ? high_coverage_ + 1 : 0;
+        const bool changed = measured && plan.action != UMESHU_DISPLAY_ACTION_SKIP &&
+            plan.dirty_tiles > 0;
+        changed_streak_ = changed ? changed_streak_ + 1 : 0;
     }
 
 private:
     static constexpr uint32_t kChangedThreshold = 8;
     static constexpr uint32_t kReprobeInterval = 30;
     Mode mode_ = Mode::Disabled;
-    uint32_t high_coverage_ = 0;
+    uint32_t changed_streak_ = 0;
     uint32_t bypassed_ = 0;
 };
 

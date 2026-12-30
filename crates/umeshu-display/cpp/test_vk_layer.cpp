@@ -691,23 +691,35 @@ void passthrough_tests() {
     };
     auto seven = [&] {
         for (int i = 0; i < 7; ++i)
-            observe(UMESHU_DISPLAY_ACTION_INCREMENTAL, UINT32_MAX / 2 + 1);
+            observe(UMESHU_DISPLAY_ACTION_INCREMENTAL, 1);
     };
 
     seven();
-    observe(UMESHU_DISPLAY_ACTION_INCREMENTAL, UINT32_MAX / 2);
-    seven();
     observe(UMESHU_DISPLAY_ACTION_SKIP, 0);
+    seven();
+    observe(UMESHU_DISPLAY_ACTION_SKIP, 1);
+    seven();
+    observe(UMESHU_DISPLAY_ACTION_INCREMENTAL, 0);
     seven();
     observe(UMESHU_DISPLAY_ACTION_FULL_FRAME, 0);
     seven();
     observe(UMESHU_DISPLAY_ACTION_FULL_FRAME, UINT32_MAX, false);
     seven();
-    observe(UMESHU_DISPLAY_ACTION_FULL_FRAME, 1);
+    observe(UMESHU_DISPLAY_ACTION_INCREMENTAL, 1, false);
+    seven();
+    observe(UMESHU_DISPLAY_ACTION_INCREMENTAL, 1);
     assert(discards == 0);
     for (int i = 1; i <= 30; ++i) {
         assert(begin());
         assert(discards == (i == 30 ? 2u : 1u));
+    }
+    assert(!begin());
+    seven();
+    observe(UMESHU_DISPLAY_ACTION_FULL_FRAME, 1);
+    assert(discards == 2);
+    for (int i = 1; i <= 30; ++i) {
+        assert(begin());
+        assert(discards == (i == 30 ? 4u : 3u));
     }
     assert(!begin());
     seven();
@@ -716,10 +728,10 @@ void passthrough_tests() {
     assert(!begin(Mode::Disabled));
     seven();
     for (int i = 0; i < 35; ++i) assert(begin(Mode::Forced));
-    assert(discards == 3 && !begin());
+    assert(discards == 5 && !begin());
     seven();
     assert(!begin());
-    std::puts("PASS measured coverage, interruptions, invalidation, reprobe and forced bypass");
+    std::puts("PASS continuous change streak, interruptions, invalidation, reprobe and forced bypass");
 }
 
 void region_tests() {
@@ -993,29 +1005,30 @@ int main() {
         Swap s(1);
         OK(s.frame(0));
         // A color change alone marks just one of the mock's 48 tiles.
-        for (int color = 1; color <= 10; ++color) {
+        // An interrupting static frame resets the streak before passthrough.
+        for (int color = 1; color <= 7; ++color) {
             OK(s.frame(color));
             expect({"tile_diff"});
         }
-        OK(s.frame(10));
-        assert(presented == 11 && copies.empty());
+        OK(s.frame(7));
+        expect({"tile_diff"});
+        assert(presented == 8 && copies.empty());
 
-        for (unsigned i = 0; i < 24; ++i) dirty_indices.push_back(i);
-        for (int color = 11; color <= 18; ++color) {
+        // Eight consecutive changed frames (even 1 tile each) enter passthrough.
+        for (int color = 8; color <= 15; ++color) {
             OK(s.frame(color));
             expect({"tile_diff"});
         }
-        dirty_indices.clear();
         for (int i = 0; i < 30; ++i) {
-            OK(s.frame(19));
+            OK(s.frame(16));
             assert(dispatches.empty() && copies.size() == 1 && copies.front().width == 64);
         }
-        OK(s.frame(19)); // Refresh both the reference and the swapchain image.
+        OK(s.frame(16)); // Refresh both the reference and the swapchain image.
         assert(dispatches.empty() && copies.size() == 2 && copies.front().width == 64);
-        OK(s.frame(19));
+        OK(s.frame(16));
         expect({"tile_diff"});
-        assert(copies.empty() && presented == 50);
-        std::puts("PASS sparse updates, half-screen animation, passthrough and static reprobe");
+        assert(copies.empty() && presented == 47);
+        std::puts("PASS intermittent updates, sustained small-area animation, passthrough and static reprobe");
     }
     {
         Swap s(1);
