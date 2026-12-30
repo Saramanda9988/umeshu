@@ -966,6 +966,17 @@ int32_t dispatchD3D9Dxvk(uint32_t opcode, void* raw_params, HandleTable& handles
                 dev, decl ? static_cast<UmeshuIDirect3DVertexDeclaration9*>(decl->ptr) : nullptr);
         }
 
+        case UMESHU_DXVK_OP_D3D9_DEV_GET_FVF: {
+            auto* p = static_cast<umeshu_d3d9_dev_u32_out_params_t*>(raw_params);
+            auto d = handles.lookup(p->device, UMESHU_DXVK_KIND_D3D9_DEVICE);
+            if (!d) return UMESHU_D3DERR_INVALIDCALL;
+            auto* dev = static_cast<UmeshuIDirect3DDevice9*>(d->ptr);
+            DWORD value = 0;
+            HRESULT hr = dev->lpVtbl->GetFVF(dev, &value);
+            if (SUCCEEDED(hr)) p->out_value = value;
+            return hr;
+        }
+
         case UMESHU_DXVK_OP_D3D9_DEV_SET_FVF: {
             auto* p = static_cast<umeshu_d3d9_dev_u32_out_params_t*>(raw_params);
             auto d = handles.lookup(p->device, UMESHU_DXVK_KIND_D3D9_DEVICE);

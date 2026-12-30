@@ -26,6 +26,10 @@ static BOOL CALLBACK load_bridge_once(PINIT_ONCE once, PVOID param, PVOID* ctx) 
 }
 #endif
 
+#ifdef UMESHU_DXVK_HOST_TEST
+_Thread_local int32_t (*umeshu_test_dispatch)(void*);
+#endif
+
 int32_t umeshu_proxy_call(uint32_t opcode, void* params, uint32_t struct_size) {
     if (!params || struct_size < sizeof(umeshu_dxvk_call_header_t)) {
         return E_INVALIDARG;
@@ -37,6 +41,7 @@ int32_t umeshu_proxy_call(uint32_t opcode, void* params, uint32_t struct_size) {
     hdr->hresult = E_FAIL;
 
 #if defined(UMESHU_DXVK_HOST_TEST)
+    if (umeshu_test_dispatch) return umeshu_test_dispatch(params);
     return umeshu_dxvk_native_dispatch(params);
 #elif defined(_WIN32)
     InitOnceExecuteOnce(&g_bridge_once, load_bridge_once, NULL, NULL);

@@ -1,0 +1,44 @@
+#ifndef UMESHU_D3D_CACHE_TEST_H
+#define UMESHU_D3D_CACHE_TEST_H
+
+#include <pthread.h>
+
+static unsigned dispatches;
+static uint32_t fail_opcode;
+static void (*after_dispatch)(void);
+
+static void* run_concurrent_call(void* unused) {
+    (void)unused;
+    after_dispatch();
+    return NULL;
+}
+
+static int32_t count_dispatch(void* params) {
+    ++dispatches;
+    if (fail_opcode && ((umeshu_dxvk_call_header_t*)params)->opcode == fail_opcode)
+        return E_FAIL;
+    int32_t hr = umeshu_dxvk_native_dispatch(params);
+    if (after_dispatch) {
+        /* Interleave at a deterministic point without racing the mock's state.
+         * The worker has no dispatch override and must be able to take the lock. */
+        pthread_t worker;
+        assert(pthread_create(&worker, NULL, run_concurrent_call, NULL) == 0);
+        assert(pthread_join(worker, NULL) == 0);
+        after_dispatch = NULL;
+    }
+    return hr;
+}
+
+#define EXPECT_CALLS(count, call) do { \
+    dispatches = 0; \
+    assert((call) == S_OK); \
+    assert(dispatches == (count)); \
+} while (0)
+
+static uint64_t live_handles(void) {
+    umeshu_dxvk_stats_params_t stats = {0};
+    assert(umeshu_proxy_call(UMESHU_DXVK_OP_GET_STATS, &stats, sizeof(stats)) == S_OK);
+    return stats.live_handles;
+}
+
+#endif

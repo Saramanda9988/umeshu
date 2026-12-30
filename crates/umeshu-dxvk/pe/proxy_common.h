@@ -29,6 +29,11 @@ typedef struct UmeshuProxyBase {
     void* owner_device; /* optional cached proxy pointer (unowned or refcounted) */
 } UmeshuProxyBase;
 
+#ifdef UMESHU_DXVK_HOST_TEST
+/* Per-thread dispatch override for counting and fault injection in COM tests. */
+extern _Thread_local int32_t (*umeshu_test_dispatch)(void*);
+#endif
+
 /* Initialize ABI call header and invoke the ARM64 Unix backend. */
 int32_t umeshu_proxy_call(uint32_t opcode, void* params, uint32_t struct_size);
 

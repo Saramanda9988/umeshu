@@ -63,6 +63,7 @@ size_t minimumCallSize(uint32_t opcode) {
         case UMESHU_DXVK_OP_D3D9_SC_GET_RASTER_STATUS:
         case UMESHU_DXVK_OP_D3D9_DEV_WAIT_VBLANK: return sizeof(umeshu_d3d9_raster_params_t);
         case UMESHU_DXVK_OP_D3D9_TEX_GENERATE_MIPS: return sizeof(umeshu_d3d9_dev_simple_params_t);
+        case UMESHU_DXVK_OP_D3D9_DEV_GET_FVF:
         case UMESHU_DXVK_OP_D3D9_TEX_SET_AUTOGEN_FILTER: return sizeof(umeshu_d3d9_dev_u32_out_params_t);
         case UMESHU_DXVK_OP_D3D9_TEX_LOCK_RECT:
         case UMESHU_DXVK_OP_D3D9_SURF_LOCK_RECT: return sizeof(umeshu_d3d9_lock_rect_params_t);

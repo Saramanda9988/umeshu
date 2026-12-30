@@ -109,6 +109,7 @@ enum umeshu_dxvk_d3d9_opcode {
     UMESHU_DXVK_OP_D3D9_DEV_DRAW_PRIMITIVE_UP        = 0x0562u,
     UMESHU_DXVK_OP_D3D9_DEV_DRAW_INDEXED_PRIM_UP     = 0x0563u,
     UMESHU_DXVK_OP_D3D9_DEV_CREATE_QUERY             = 0x0564u,
+    UMESHU_DXVK_OP_D3D9_DEV_GET_FVF                  = 0x0565u,
 
     /* IDirect3DSwapChain9 */
     UMESHU_DXVK_OP_D3D9_SC_PRESENT                   = 0x0570u,

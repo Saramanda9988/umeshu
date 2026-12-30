@@ -29,6 +29,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "d3d_cache_test.h"
 
 typedef struct D3D8TestVertex {
     float x, y, z, rhw;
@@ -45,6 +46,126 @@ static uint32_t fnv1a_rows(const uint8_t* pixels, uint32_t pitch, uint32_t width
         }
     }
     return h;
+}
+
+static void set_scalars(UmeshuIDirect3DDevice8* dev, DWORD value, unsigned count) {
+    EXPECT_CALLS(count, dev->lpVtbl->SetRenderState(dev, 7, value));
+    EXPECT_CALLS(count, dev->lpVtbl->SetTextureStageState(dev, 7, 1, value));
+    EXPECT_CALLS(count, dev->lpVtbl->SetVertexShader(dev, value));
+}
+
+static UmeshuIDirect3DDevice8* shared_device;
+static UMESHU_D3DPRESENT_PARAMETERS8 reset_params;
+
+static UmeshuIDirect3DSurface8* competing_buffer;
+static DWORD shared_token;
+
+static void apply_block(void) {
+    assert(shared_device->lpVtbl->ApplyStateBlock(shared_device, shared_token) == S_OK);
+}
+
+static void fetch_buffer(void) {
+    assert(shared_device->lpVtbl->GetBackBuffer(shared_device, 0, 0, &competing_buffer) == S_OK);
+}
+
+static void reset_device(void) {
+    assert(shared_device->lpVtbl->Reset(shared_device, &reset_params) == S_OK);
+}
+
+static void test_device_cache(UmeshuIDirect3DDevice8* dev, UMESHU_D3DPRESENT_PARAMETERS8 pp) {
+    umeshu_test_dispatch = count_dispatch;
+    const uint64_t baseline = live_handles();
+    UmeshuIDirect3DSurface8 *first, *again, *other, *fresh;
+    UmeshuIDirect3DSwapChain8* sc;
+    EXPECT_CALLS(1, dev->lpVtbl->GetBackBuffer(dev, 0, 0, &first));
+    for (unsigned i = 0; i < 1024; ++i) {
+        EXPECT_CALLS(0, dev->lpVtbl->GetBackBuffer(dev, 0, 0, &again));
+        assert(again == first);
+    }
+    assert(live_handles() == baseline + 1);
+    for (unsigned i = 1024; i; --i) assert(first->lpVtbl->Release(first) == i);
+    assert(dev->lpVtbl->CreateAdditionalSwapChain(dev, &pp, &sc) == S_OK);
+    EXPECT_CALLS(1, sc->lpVtbl->GetBackBuffer(sc, 0, 0, &other));
+    EXPECT_CALLS(0, sc->lpVtbl->GetBackBuffer(sc, 0, 0, &again));
+    assert(other != first && again == other && live_handles() == baseline + 3);
+    assert(again->lpVtbl->Release(again) == 1);
+
+    set_scalars(dev, 2, 1);
+    set_scalars(dev, 2, 0);
+    DWORD handle;
+    const DWORD decl[] = {0x20000000, 0x40020000, 0xffffffff};
+    assert(dev->lpVtbl->CreateVertexShader(dev, decl, NULL, &handle, 0) == S_OK);
+    EXPECT_CALLS(1, dev->lpVtbl->SetVertexShader(dev, handle));
+    EXPECT_CALLS(0, dev->lpVtbl->SetVertexShader(dev, handle));
+    EXPECT_CALLS(1, dev->lpVtbl->DeleteVertexShader(dev, handle));
+    fail_opcode = UMESHU_DXVK_OP_D3D8_DEV_SET_VERTEX_SHADER;
+    assert(dev->lpVtbl->SetVertexShader(dev, handle) == E_FAIL);
+    fail_opcode = 0;
+    set_scalars(dev, 4, 1);
+    assert(dev->lpVtbl->BeginStateBlock(dev) == S_OK);
+    set_scalars(dev, 4, 1);
+    set_scalars(dev, 4, 1);
+    set_scalars(dev, 2, 1);
+    DWORD token, shader;
+    assert(dev->lpVtbl->EndStateBlock(dev, &token) == S_OK);
+    assert(dev->lpVtbl->GetVertexShader(dev, &shader) == S_OK && shader == 4);
+    set_scalars(dev, 4, 1);
+    assert(dev->lpVtbl->ApplyStateBlock(dev, token) == S_OK);
+    assert(dev->lpVtbl->GetVertexShader(dev, &shader) == S_OK && shader == 2);
+    set_scalars(dev, 4, 1);
+    set_scalars(dev, 4, 0);
+    shared_device = dev;
+    shared_token = token;
+    after_dispatch = apply_block;
+    EXPECT_CALLS(1, dev->lpVtbl->SetRenderState(dev, 7, 3));
+    EXPECT_CALLS(1, dev->lpVtbl->SetRenderState(dev, 7, 3));
+    assert(dev->lpVtbl->DeleteStateBlock(dev, token) == S_OK);
+    set_scalars(dev, 4, 1);
+    fail_opcode = UMESHU_DXVK_OP_D3D8_DEV_SET_RENDER_STATE;
+    assert(dev->lpVtbl->SetRenderState(dev, 7, 1) == E_FAIL);
+    fail_opcode = UMESHU_DXVK_OP_D3D8_DEV_RESET;
+    assert(dev->lpVtbl->Reset(dev, &pp) == E_FAIL);
+    fail_opcode = 0;
+    EXPECT_CALLS(1, dev->lpVtbl->SetRenderState(dev, 7, 1));
+    EXPECT_CALLS(1, dev->lpVtbl->SetRenderState(dev, 7, 4));
+    EXPECT_CALLS(0, dev->lpVtbl->GetBackBuffer(dev, 0, 0, &again));
+    assert(again == first && again->lpVtbl->Release(again) == 1);
+    assert(dev->lpVtbl->Reset(dev, &pp) == S_OK);
+    EXPECT_CALLS(1, dev->lpVtbl->GetBackBuffer(dev, 0, 0, &fresh));
+    assert(fresh != first && first->lpVtbl->Release(first) == 0);
+    EXPECT_CALLS(0, dev->lpVtbl->GetBackBuffer(dev, 0, 0, &again));
+    assert(fresh == again && again->lpVtbl->Release(again) == 1);
+    assert(fresh->lpVtbl->Release(fresh) == 0);
+    EXPECT_CALLS(1, sc->lpVtbl->GetBackBuffer(sc, 0, 0, &fresh));
+    assert(fresh != other && other->lpVtbl->Release(other) == 0);
+    assert(sc->lpVtbl->Release(sc) == 0);
+    assert(fresh->lpVtbl->Release(fresh) == 0);
+    assert(live_handles() == baseline);
+
+    set_scalars(dev, 4, 1);
+    set_scalars(dev, 4, 0);
+    EXPECT_CALLS(1, dev->lpVtbl->SetTextureStageState(dev, 8, 1, 2));
+    EXPECT_CALLS(1, dev->lpVtbl->SetTextureStageState(dev, 8, 1, 2));
+    /* Backend finished the setter, but its reply arrives after Reset. */
+    reset_params = pp;
+    after_dispatch = reset_device;
+    EXPECT_CALLS(1, dev->lpVtbl->SetRenderState(dev, 7, 1));
+    EXPECT_CALLS(1, dev->lpVtbl->SetRenderState(dev, 7, 1));
+
+    /* A second miss wins publication. The losing handle is released once. */
+    after_dispatch = fetch_buffer;
+    EXPECT_CALLS(2, dev->lpVtbl->GetBackBuffer(dev, 0, 0, &again));
+    assert(again == competing_buffer && live_handles() == baseline + 1);
+    assert(competing_buffer->lpVtbl->Release(competing_buffer) == 1);
+    assert(again->lpVtbl->Release(again) == 0);
+    /* A reply from before Reset must never populate the new generation. */
+    after_dispatch = reset_device;
+    EXPECT_CALLS(1, dev->lpVtbl->GetBackBuffer(dev, 0, 0, &first));
+    EXPECT_CALLS(1, dev->lpVtbl->GetBackBuffer(dev, 0, 0, &fresh));
+    assert(first != fresh && first->lpVtbl->Release(first) == 0);
+    assert(fresh->lpVtbl->Release(fresh) == 0);
+    assert(live_handles() == baseline);
+    umeshu_test_dispatch = NULL;
 }
 
 int main(void) {
@@ -92,7 +213,7 @@ int main(void) {
     UmeshuIDirect3DDevice8* dev = NULL;
     assert(d3d8->lpVtbl->CreateDevice(
         d3d8, UMESHU_D3DADAPTER_DEFAULT, UMESHU_D3D8_DEVTYPE_HAL,
-        pp.hDeviceWindow, UMESHU_D3D8_CREATE_HARDWARE_VERTEXPROCESSING,
+        pp.hDeviceWindow, UMESHU_D3D8_CREATE_HARDWARE_VERTEXPROCESSING | UMESHU_D3D8_CREATE_MULTITHREADED,
         &pp, &dev) == S_OK);
     assert(dev != NULL);
     assert(dev->lpVtbl->TestCooperativeLevel(dev) == S_OK);
@@ -101,6 +222,8 @@ int main(void) {
     UmeshuIUnknown* unk = NULL;
     assert(dev->lpVtbl->QueryInterface(dev, &UMESHU_IID_IDirect3DDevice8, (void**)&unk) == S_OK);
     assert(unk->lpVtbl->Release(unk) == 1u);
+
+    test_device_cache(dev, pp);
 
     /* 3. CreateVertexBuffer + Lock/Unlock via forced bounce buffer */
     const DWORD kFvf = UMESHU_D3D8_FVF_XYZRHW | UMESHU_D3D8_FVF_DIFFUSE;

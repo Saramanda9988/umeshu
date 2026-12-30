@@ -1,4 +1,4 @@
-#include "proxy_common.h"
+#include "d3d_device_cache.h"
 #include "umeshu_dxvk_d3d8_abi.h"
 #include "umeshu_dxvk_d3d8_defs.h"
 
@@ -7,6 +7,11 @@
 
 typedef struct ProxyD3d8Object {
     UmeshuProxyBase base;
+    union {
+        D3DDeviceCache* cache;
+        D3DChainKey chain;
+        D3DBackBuffer back_buffer;
+    };
     uint32_t cached_width;
     uint32_t cached_height;
     uint32_t cached_size;
@@ -28,6 +33,14 @@ static ProxyD3d8Object* alloc_d3d8_obj(
 {
     ProxyD3d8Object* obj = (ProxyD3d8Object*)calloc(1, sizeof(ProxyD3d8Object));
     if (!obj) return NULL;
+    if (kind == UMESHU_DXVK_KIND_D3D8_DEVICE) {
+        obj->cache = calloc(1, sizeof(*obj->cache));
+        if (!obj->cache || !cache_init(obj->cache)) {
+            free(obj->cache);
+            free(obj);
+            return NULL;
+        }
+    }
     obj->base.lpVtbl = vtbl;
     obj->base.magic = UMESHU_PROXY_MAGIC;
     obj->base.kind = kind;
@@ -112,7 +125,38 @@ static ULONG UMESHU_STDCALL d3d8_common_addref(void* self) {
 }
 
 static ULONG UMESHU_STDCALL d3d8_common_release(void* self) {
-    return umeshu_proxy_release_base(&((ProxyD3d8Object*)self)->base);
+    ProxyD3d8Object* obj = self;
+    if (!obj) return 0;
+    if (obj->base.kind == UMESHU_DXVK_KIND_D3D8_DEVICE) {
+        D3DDeviceCache* cache = obj->cache;
+        ULONG refs = umeshu_proxy_release_base(&obj->base);
+        if (!refs) {
+            /* Every live backbuffer holds its device, never the reverse. */
+            cache_destroy(cache);
+            free(cache);
+        }
+        return refs;
+    }
+    int buffer = obj->base.kind == UMESHU_DXVK_KIND_D3D8_SURFACE && obj->back_buffer.proxy;
+    if (buffer || obj->base.kind == UMESHU_DXVK_KIND_D3D8_SWAPCHAIN) {
+        ProxyD3d8Object* device = obj->base.owner_device;
+        D3DDeviceCache* cache = device->cache;
+        cache_lock(cache);
+        ULONG refs = (ULONG)umeshu_proxy_dec_ref(&obj->base.refcount);
+        if (!refs) {
+            if (buffer) detach_buffers_locked(cache, &obj->back_buffer, 0);
+            else if (obj->chain.additional) detach_buffers_locked(cache, NULL, obj->chain.additional);
+        }
+        cache_unlock(cache);
+        if (!refs) {
+            if (buffer) umeshu_bounce_release_for_resource(obj->base.handle);
+            release_d3d8_handle(obj->base.handle);
+            free(obj);
+            d3d8_common_release(device);
+        }
+        return refs;
+    }
+    return umeshu_proxy_release_base(&obj->base);
 }
 
 static HRESULT UMESHU_STDCALL d3d8_common_qi(void* self, UmeshuRefIID riid, void** ppv) {
@@ -542,23 +586,39 @@ static HRESULT UMESHU_STDCALL sc8_present(
     return umeshu_proxy_call(UMESHU_DXVK_OP_D3D8_SC_PRESENT, &p, (uint32_t)sizeof(p));
 }
 
-static HRESULT UMESHU_STDCALL sc8_get_back_buffer(
-    UmeshuIDirect3DSwapChain8* self, UINT idx, UINT type, UmeshuIDirect3DSurface8** ppSurf)
-{
-    if (!ppSurf) return UMESHU_D3DERR_INVALIDCALL;
-    *ppSurf = NULL;
-    ProxyD3d8Object* o = (ProxyD3d8Object*)self;
-    umeshu_d3d8_dev_get_object_params_t p;
-    memset(&p, 0, sizeof(p));
-    p.object = o->base.handle;
+static HRESULT get_back_buffer(ProxyD3d8Object* source, D3DChainKey chain, UINT idx, UINT type,
+                               UmeshuIDirect3DSurface8** out) {
+    if (!out) return UMESHU_D3DERR_INVALIDCALL;
+    int swapchain = source->base.kind == UMESHU_DXVK_KIND_D3D8_SWAPCHAIN;
+    ProxyD3d8Object* device = swapchain ? source->base.owner_device : source;
+    uint64_t epoch;
+    *out = (UmeshuIDirect3DSurface8*)lookup_buffer(device->cache, chain, idx, type, &epoch);
+    if (*out) return S_OK;
+
+    umeshu_d3d8_dev_get_object_params_t p = {0};
+    p.object = source->base.handle;
     p.index = idx;
     p.type = type;
-    HRESULT hr = umeshu_proxy_call(UMESHU_DXVK_OP_D3D8_SC_GET_BACK_BUFFER, &p, (uint32_t)sizeof(p));
+    uint32_t opcode = swapchain ? UMESHU_DXVK_OP_D3D8_SC_GET_BACK_BUFFER
+                                : UMESHU_DXVK_OP_D3D8_DEV_GET_BACK_BUFFER;
+    HRESULT hr = umeshu_proxy_call(opcode, &p, sizeof(p));
     if (FAILED(hr) || !p.out_object) return hr;
-    ProxyD3d8Object* surf = alloc_d3d8_obj(&g_d3d8_surface_vtbl, UMESHU_DXVK_KIND_D3D8_SURFACE, p.out_object, o->base.owner_device, UMESHU_D3D8_RTYPE_SURFACE);
+    ProxyD3d8Object* surf = alloc_d3d8_obj(&g_d3d8_surface_vtbl, UMESHU_DXVK_KIND_D3D8_SURFACE,
+                                         p.out_object, device, UMESHU_D3D8_RTYPE_SURFACE);
     if (!surf) { release_d3d8_handle(p.out_object); return E_OUTOFMEMORY; }
-    *ppSurf = (UmeshuIDirect3DSurface8*)surf;
+    d3d8_common_addref(device);
+    UmeshuProxyBase* hit = publish_buffer(device->cache, &surf->back_buffer, &surf->base,
+                                          chain, idx, type, epoch);
+    if (hit) d3d8_common_release(surf);
+    *out = (UmeshuIDirect3DSurface8*)(hit ? hit : &surf->base);
     return S_OK;
+}
+
+static HRESULT UMESHU_STDCALL sc8_get_back_buffer(
+    UmeshuIDirect3DSwapChain8* self, UINT idx, UINT type, UmeshuIDirect3DSurface8** out)
+{
+    ProxyD3d8Object* sc = (ProxyD3d8Object*)self;
+    return get_back_buffer(sc, sc->chain, idx, type, out);
 }
 
 static const UmeshuIDirect3DSwapChain8Vtbl g_d3d8_swapchain_vtbl = {
@@ -668,6 +728,8 @@ static HRESULT UMESHU_STDCALL dev8_create_swapchain(
     unpack_present_params(&p.present_params, pp);
     ProxyD3d8Object* sc = alloc_d3d8_obj(&g_d3d8_swapchain_vtbl, UMESHU_DXVK_KIND_D3D8_SWAPCHAIN, p.out_swapchain, s, 0);
     if (!sc) { release_d3d8_handle(p.out_swapchain); return E_OUTOFMEMORY; }
+    sc->chain.additional = sc->base.handle;
+    d3d8_common_addref(s);
     *ppSC = (UmeshuIDirect3DSwapChain8*)sc;
     return S_OK;
 }
@@ -678,7 +740,9 @@ static HRESULT UMESHU_STDCALL dev8_reset(UmeshuIDirect3DDevice8* s, UMESHU_D3DPR
     memset(&p, 0, sizeof(p));
     p.device = ((ProxyD3d8Object*)s)->base.handle;
     pack_present_params(NULL, pp, &p.present_params);
-    HRESULT hr = umeshu_proxy_call(UMESHU_DXVK_OP_D3D8_DEV_RESET, &p, (uint32_t)sizeof(p));
+    D3DDeviceCache* cache = ((ProxyD3d8Object*)s)->cache;
+    HRESULT hr = state_call(cache, D3D_RESET, NULL, 0,
+                      UMESHU_DXVK_OP_D3D8_DEV_RESET, &p, sizeof(p));
     if (SUCCEEDED(hr)) unpack_present_params(&p.present_params, pp);
     return hr;
 }
@@ -699,19 +763,7 @@ static HRESULT UMESHU_STDCALL dev8_present(
 static HRESULT UMESHU_STDCALL dev8_get_back_buffer(
     UmeshuIDirect3DDevice8* s, UINT idx, UINT type, UmeshuIDirect3DSurface8** ppSurf)
 {
-    if (!ppSurf) return UMESHU_D3DERR_INVALIDCALL;
-    *ppSurf = NULL;
-    umeshu_d3d8_dev_get_object_params_t p;
-    memset(&p, 0, sizeof(p));
-    p.object = ((ProxyD3d8Object*)s)->base.handle;
-    p.index = idx;
-    p.type = type;
-    HRESULT hr = umeshu_proxy_call(UMESHU_DXVK_OP_D3D8_DEV_GET_BACK_BUFFER, &p, (uint32_t)sizeof(p));
-    if (FAILED(hr) || !p.out_object) return hr;
-    ProxyD3d8Object* surf = alloc_d3d8_obj(&g_d3d8_surface_vtbl, UMESHU_DXVK_KIND_D3D8_SURFACE, p.out_object, s, UMESHU_D3D8_RTYPE_SURFACE);
-    if (!surf) { release_d3d8_handle(p.out_object); return E_OUTOFMEMORY; }
-    *ppSurf = (UmeshuIDirect3DSurface8*)surf;
-    return S_OK;
+    return get_back_buffer((ProxyD3d8Object*)s, (D3DChainKey){0}, idx, type, ppSurf);
 }
 
 static HRESULT UMESHU_STDCALL dev8_get_raster_status(UmeshuIDirect3DDevice8* s, UMESHU_D3DRASTER_STATUS8* rs) {
@@ -1060,7 +1112,10 @@ static HRESULT UMESHU_STDCALL dev8_set_rs(UmeshuIDirect3DDevice8* s, UINT state,
     p.device = ((ProxyD3d8Object*)s)->base.handle;
     p.arg0 = state;
     p.value = val;
-    return umeshu_proxy_call(UMESHU_DXVK_OP_D3D8_DEV_SET_RENDER_STATE, &p, (uint32_t)sizeof(p));
+    D3DDeviceCache* cache = ((ProxyD3d8Object*)s)->cache;
+    D3DScalar* slot = state < 256 ? &cache->state.render[state] : NULL;
+    return state_call(cache, D3D_SET_SCALAR, slot, val,
+                      UMESHU_DXVK_OP_D3D8_DEV_SET_RENDER_STATE, &p, sizeof(p));
 }
 
 static HRESULT UMESHU_STDCALL dev8_get_rs(UmeshuIDirect3DDevice8* s, UINT state, DWORD* val) {
@@ -1078,7 +1133,9 @@ static HRESULT UMESHU_STDCALL dev8_begin_sb(UmeshuIDirect3DDevice8* s) {
     umeshu_d3d8_dev_simple_params_t p;
     memset(&p, 0, sizeof(p));
     p.device = ((ProxyD3d8Object*)s)->base.handle;
-    return umeshu_proxy_call(UMESHU_DXVK_OP_D3D8_DEV_BEGIN_STATE_BLOCK, &p, (uint32_t)sizeof(p));
+    D3DDeviceCache* cache = ((ProxyD3d8Object*)s)->cache;
+    return state_call(cache, D3D_BEGIN_BLOCK, NULL, 0,
+                      UMESHU_DXVK_OP_D3D8_DEV_BEGIN_STATE_BLOCK, &p, sizeof(p));
 }
 
 static HRESULT UMESHU_STDCALL dev8_end_sb(UmeshuIDirect3DDevice8* s, DWORD* tok) {
@@ -1086,7 +1143,9 @@ static HRESULT UMESHU_STDCALL dev8_end_sb(UmeshuIDirect3DDevice8* s, DWORD* tok)
     umeshu_d3d8_state_u32_params_t p;
     memset(&p, 0, sizeof(p));
     p.device = ((ProxyD3d8Object*)s)->base.handle;
-    HRESULT hr = umeshu_proxy_call(UMESHU_DXVK_OP_D3D8_DEV_END_STATE_BLOCK, &p, (uint32_t)sizeof(p));
+    D3DDeviceCache* cache = ((ProxyD3d8Object*)s)->cache;
+    HRESULT hr = state_call(cache, D3D_END_BLOCK, NULL, 0,
+                      UMESHU_DXVK_OP_D3D8_DEV_END_STATE_BLOCK, &p, sizeof(p));
     if (SUCCEEDED(hr)) *tok = p.value;
     return hr;
 }
@@ -1096,7 +1155,9 @@ static HRESULT UMESHU_STDCALL dev8_apply_sb(UmeshuIDirect3DDevice8* s, DWORD tok
     memset(&p, 0, sizeof(p));
     p.device = ((ProxyD3d8Object*)s)->base.handle;
     p.arg0 = tok;
-    return umeshu_proxy_call(UMESHU_DXVK_OP_D3D8_DEV_APPLY_STATE_BLOCK, &p, (uint32_t)sizeof(p));
+    D3DDeviceCache* cache = ((ProxyD3d8Object*)s)->cache;
+    return state_call(cache, D3D_APPLY_BLOCK, NULL, 0,
+                      UMESHU_DXVK_OP_D3D8_DEV_APPLY_STATE_BLOCK, &p, sizeof(p));
 }
 
 static HRESULT UMESHU_STDCALL dev8_capture_sb(UmeshuIDirect3DDevice8* s, DWORD tok) {
@@ -1175,7 +1236,10 @@ static HRESULT UMESHU_STDCALL dev8_set_tss(UmeshuIDirect3DDevice8* s, DWORD stag
     memset(&p, 0, sizeof(p));
     p.device = ((ProxyD3d8Object*)s)->base.handle;
     p.arg0 = stage; p.arg1 = type; p.value = val;
-    return umeshu_proxy_call(UMESHU_DXVK_OP_D3D8_DEV_SET_TSS, &p, (uint32_t)sizeof(p));
+    D3DDeviceCache* cache = ((ProxyD3d8Object*)s)->cache;
+    D3DScalar* slot = stage < 8 && type < 36 ? &cache->state.stage[stage][type] : NULL;
+    return state_call(cache, D3D_SET_SCALAR, slot, val,
+                      UMESHU_DXVK_OP_D3D8_DEV_SET_TSS, &p, sizeof(p));
 }
 
 static HRESULT UMESHU_STDCALL dev8_validate_device(UmeshuIDirect3DDevice8* s, DWORD* passes) {
@@ -1281,7 +1345,9 @@ static HRESULT UMESHU_STDCALL dev8_set_vs(UmeshuIDirect3DDevice8* s, DWORD handl
     memset(&p, 0, sizeof(p));
     p.device = ((ProxyD3d8Object*)s)->base.handle;
     p.arg0 = handle;
-    return umeshu_proxy_call(UMESHU_DXVK_OP_D3D8_DEV_SET_VERTEX_SHADER, &p, (uint32_t)sizeof(p));
+    D3DDeviceCache* cache = ((ProxyD3d8Object*)s)->cache;
+    return state_call(cache, D3D_SET_SCALAR, &cache->state.vertex, handle,
+                      UMESHU_DXVK_OP_D3D8_DEV_SET_VERTEX_SHADER, &p, sizeof(p));
 }
 
 static HRESULT UMESHU_STDCALL dev8_get_vs(UmeshuIDirect3DDevice8* s, DWORD* handle) {
@@ -1299,7 +1365,9 @@ static HRESULT UMESHU_STDCALL dev8_delete_vs(UmeshuIDirect3DDevice8* s, DWORD ha
     memset(&p, 0, sizeof(p));
     p.device = ((ProxyD3d8Object*)s)->base.handle;
     p.arg0 = handle;
-    return umeshu_proxy_call(UMESHU_DXVK_OP_D3D8_DEV_DELETE_VERTEX_SHADER, &p, (uint32_t)sizeof(p));
+    D3DDeviceCache* cache = ((ProxyD3d8Object*)s)->cache;
+    return state_call(cache, D3D_DELETE_VS, &cache->state.vertex, handle,
+                      UMESHU_DXVK_OP_D3D8_DEV_DELETE_VERTEX_SHADER, &p, sizeof(p));
 }
 
 static HRESULT UMESHU_STDCALL dev8_set_vs_const(UmeshuIDirect3DDevice8* s, DWORD reg, const void* data, DWORD cnt) {
