@@ -3,7 +3,7 @@
 //! 除 [`crate::plan`] 内部自动校验外，执行器在 `beforeLaunch` 等钩子修改
 //! [`LaunchPlan`] 后也应再次调用 [`validate_plan`]。
 
-use crate::{LAUNCH_SCHEMA_VERSION, LaunchError, LaunchPlan};
+use crate::{LAUNCH_SCHEMA_VERSION, LaunchError, LaunchPlan, RegistryValue};
 
 /// 校验 [`LaunchPlan`] 是否满足路径边界、显示尺寸、环境变量与 `WINEDLLOVERRIDES` 语法约束。
 pub fn validate_plan(plan: &LaunchPlan) -> Result<(), LaunchError> {
@@ -28,13 +28,18 @@ pub fn validate_plan(plan: &LaunchPlan) -> Result<(), LaunchError> {
         }
     }
     for entry in &plan.registry {
-        if entry.path.eq_ignore_ascii_case(crate::locale::WINE_KEY)
-            && entry.name.eq_ignore_ascii_case("Version")
-            && !matches!(&entry.value, crate::RegistryValue::String(version) if version != "auto" && crate::locale::WINDOWS_VERSIONS.contains(&version.as_str()))
-        {
-            return Err(LaunchError::InvalidArgument(
-                "unsupported Wine Windows version".into(),
-            ));
+        if crate::locale::is_windows_version(entry) {
+            match &entry.value {
+                RegistryValue::Delete => {}
+                RegistryValue::String(version)
+                    if version != "auto"
+                        && crate::locale::WINDOWS_VERSIONS.contains(&version.as_str()) => {}
+                _ => {
+                    return Err(LaunchError::InvalidArgument(
+                        "unsupported Wine Windows version".into(),
+                    ));
+                }
+            }
         }
     }
     validate_relative_path("working_dir", &plan.working_dir, true)?;

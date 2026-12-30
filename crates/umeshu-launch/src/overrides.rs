@@ -1,11 +1,12 @@
-//! 启动方案生成后的声明式覆盖（`LaunchOverrides`）与合并逻辑。
+//! 启动方案的声明式覆盖（`LaunchOverrides`）与合并逻辑。
 
+use crate::graphics::cnc_ddraw;
 use crate::{LAUNCH_SCHEMA_VERSION, LaunchError, LaunchPlan, StageFile, WriteFile, validate_plan};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use umeshu_profile::{FastForwardMode, ScalingMode, TouchMode, UpscalerMode};
+use umeshu_profile::{FastForwardMode, GameSettings, ScalingMode, TouchMode, UpscalerMode};
 
-/// 外部游戏管理器在规划之后施加的声明式启动覆盖项。
+/// 外部游戏管理器提供的声明式启动覆盖项。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LaunchOverrides {
@@ -61,17 +62,125 @@ impl Default for LaunchOverrides {
     }
 }
 
-/// 将声明式覆盖项合并到 [`LaunchPlan`] 并用 [`validate_plan`] 校验结果。
+impl LaunchOverrides {
+    pub(crate) fn validate(&self) -> Result<(), LaunchError> {
+        if self.schema_version != LAUNCH_SCHEMA_VERSION {
+            return Err(LaunchError::UnsupportedSchemaVersion {
+                component: "launch_overrides",
+                version: self.schema_version,
+            });
+        }
+        if let Some(fps) = self.frame_rate_cap
+            && fps != 0
+            && !(15..=120).contains(&fps)
+        {
+            return Err(LaunchError::InvalidArgument(
+                "frame_rate_cap must be 0 or 15..120".into(),
+            ));
+        }
+        for (names, mode) in &self.dll_overrides {
+            if names.contains([';', '=']) || mode.contains([';', '=']) {
+                return Err(LaunchError::InvalidDllOverrides(names.clone()));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn merge_settings(&self, settings: &GameSettings) -> GameSettings {
+        let mut merged = settings.clone();
+        if let Some(version) = &self.windows_version {
+            merged.windows_version = Some(version.clone());
+        }
+        if let Some(id) = &self.prefix_id {
+            merged.prefix_id = Some(id.clone());
+        }
+        merged.extra_args.extend_from_slice(&self.extra_args);
+        merged.env_overrides.extend(self.env_overrides.clone());
+        // DLL maps stay separate until grouped names are expanded in precedence order.
+        merged.scaling = self.scaling.unwrap_or(merged.scaling);
+        merged.upscaler = self.upscaler.unwrap_or(merged.upscaler);
+        merged.touch_mode = self.touch_mode.unwrap_or(merged.touch_mode);
+        merged.fast_forward_mode = self.fast_forward_mode.unwrap_or(merged.fast_forward_mode);
+        merged.frame_rate_cap = self.frame_rate_cap.or(merged.frame_rate_cap);
+        merged
+    }
+
+    pub(crate) fn merge_dll_spec(&self, spec: &str) -> Result<String, LaunchError> {
+        if self.dll_overrides.is_empty() {
+            return Ok(spec.to_owned());
+        }
+        if !spec.is_empty() {
+            crate::validate::validate_winedlloverrides(spec)?;
+        }
+        let mut modes = Vec::new();
+        for (names, mode) in spec.split(';').filter_map(|e| e.split_once('=')).chain(
+            self.dll_overrides
+                .iter()
+                .map(|(n, m)| (n.as_str(), m.as_str())),
+        ) {
+            for name in names.split(',') {
+                crate::upsert_dll(&mut modes, name, mode);
+            }
+        }
+        Ok(modes
+            .into_iter()
+            .map(|(n, m)| format!("{n}={m}"))
+            .collect::<Vec<_>>()
+            .join(";"))
+    }
+
+    pub(crate) fn append_extras(&self, plan: &mut LaunchPlan) {
+        plan.stage_files.extend_from_slice(&self.extra_stage_files);
+        plan.pre_commands
+            .extend_from_slice(&self.extra_pre_commands);
+        let start = plan.write_files.len();
+        plan.write_files.extend_from_slice(&self.extra_write_files);
+        if let Some(fps) = self.frame_rate_cap {
+            // Preserve legacy headerless INI fragments without reprocessing generated files.
+            for file in &mut plan.write_files[start..] {
+                if file.target_in_prefix.ends_with("/ddraw.ini")
+                    && cnc_ddraw::is_ini_fragment_with_key(&file.contents, "maxfps")
+                {
+                    file.contents =
+                        cnc_ddraw::patch_ini_key(&file.contents, "maxfps", &fps.to_string());
+                }
+            }
+        }
+    }
+}
+
+fn patch_fps_files(files: &mut [WriteFile], controls: &crate::LiveControlsPlan, fps: u32) {
+    for file in files {
+        if controls.target_fps_file.as_ref() == Some(&file.target_in_prefix) {
+            file.contents = format!("{fps}\n");
+        } else if file.target_in_prefix.ends_with("/ddraw.ini")
+            || file.target_in_prefix == "ddraw.ini"
+        {
+            file.contents = cnc_ddraw::patch_ini_key(&file.contents, "maxfps", &fps.to_string());
+        } else if !controls.supports_live_fps && file.target_in_prefix == "dxvk.conf" {
+            file.contents = file
+                .contents
+                .split_inclusive('\n')
+                .map(|line| {
+                    if let Some((key, _)) = line.split_once('=')
+                        && matches!(key.trim(), "dxgi.maxFrameRate" | "d3d9.maxFrameRate")
+                    {
+                        let ending = &line[line.trim_end_matches(['\r', '\n']).len()..];
+                        return format!("{key}= {fps}{ending}");
+                    }
+                    line.to_owned()
+                })
+                .collect();
+        }
+    }
+}
+
+/// 将覆盖项应用于现有方案。生成新方案时优先使用 [crate::plan_with_overrides]。
 pub fn apply_overrides(
     mut plan: LaunchPlan,
     overrides: &LaunchOverrides,
 ) -> Result<LaunchPlan, LaunchError> {
-    if overrides.schema_version != LAUNCH_SCHEMA_VERSION {
-        return Err(LaunchError::UnsupportedSchemaVersion {
-            component: "launch_overrides",
-            version: overrides.schema_version,
-        });
-    }
+    overrides.validate()?;
     if let Some(version) = &overrides.windows_version {
         crate::locale::set_windows_version(&mut plan.registry, version);
         plan.font_stamp_key = crate::fonts::stamp_key(&plan.stage_files, &plan.registry);
@@ -85,32 +194,8 @@ pub fn apply_overrides(
         plan.env.insert(k.clone(), v.clone());
     }
     if !overrides.dll_overrides.is_empty() {
-        validate_plan(&plan)?;
         let spec = plan.env.entry("WINEDLLOVERRIDES".into()).or_default();
-        let mut modes: Vec<(String, String)> = Vec::new();
-        for (names, mode) in spec.split(';').filter_map(|e| e.split_once('=')).chain(
-            overrides
-                .dll_overrides
-                .iter()
-                .map(|(n, m)| (n.as_str(), m.as_str())),
-        ) {
-            if names.contains([';', '=']) || mode.contains([';', '=']) {
-                return Err(LaunchError::InvalidDllOverrides(names.into()));
-            }
-            for name in names.split(',') {
-                let name = name.trim().to_ascii_lowercase();
-                if let Some((_, value)) = modes.iter_mut().find(|(n, _)| n == &name) {
-                    *value = mode.to_owned();
-                } else {
-                    modes.push((name, mode.to_owned()));
-                }
-            }
-        }
-        *spec = modes
-            .into_iter()
-            .map(|(n, m)| format!("{n}={m}"))
-            .collect::<Vec<_>>()
-            .join(";");
+        *spec = overrides.merge_dll_spec(spec)?;
     }
     if let Some(mode) = overrides.scaling {
         plan.presentation.scaling = mode;
@@ -131,53 +216,16 @@ pub fn apply_overrides(
     if let Some(mode) = overrides.fast_forward_mode {
         plan.presentation.fast_forward_mode = mode;
     }
-    plan.write_files
-        .extend_from_slice(&overrides.extra_write_files);
     if let Some(fps) = overrides.frame_rate_cap {
-        if fps != 0 && !(15..=120).contains(&fps) {
-            return Err(LaunchError::InvalidArgument(
-                "frame_rate_cap must be 0 or 15..120".into(),
-            ));
-        }
         plan.live_controls.initial_target_fps = Some(fps);
-        if plan.use_turnip || plan.env.get("UMESHU_GL_NATIVE").is_some_and(|v| v == "1") {
+        if plan.live_controls.supports_live_fps
+            && !overrides.env_overrides.contains_key("UMESHU_TARGET_FPS")
+        {
             plan.env.insert("UMESHU_TARGET_FPS".into(), fps.to_string());
         }
-        for file in &mut plan.write_files {
-            if plan.live_controls.target_fps_file.as_ref() == Some(&file.target_in_prefix) {
-                file.contents = format!("{fps}\n");
-                continue;
-            }
-            let ddraw = file.target_in_prefix.ends_with("/ddraw.ini");
-            if !ddraw && (file.target_in_prefix != "dxvk.conf" || plan.use_turnip) {
-                continue;
-            }
-            file.contents = file
-                .contents
-                .split_inclusive('\n')
-                .map(|line| {
-                    let Some((key, _)) = line.split_once('=') else {
-                        return line.to_owned();
-                    };
-                    let space = if ddraw && key.trim().eq_ignore_ascii_case("maxfps") {
-                        ""
-                    } else if !ddraw
-                        && matches!(key.trim_end(), "dxgi.maxFrameRate" | "d3d9.maxFrameRate")
-                    {
-                        " "
-                    } else {
-                        return line.to_owned();
-                    };
-                    let ending = &line[line.trim_end_matches(['\r', '\n']).len()..];
-                    format!("{key}={space}{fps}{ending}")
-                })
-                .collect();
-        }
+        patch_fps_files(&mut plan.write_files, &plan.live_controls, fps);
     }
-    plan.stage_files
-        .extend_from_slice(&overrides.extra_stage_files);
-    plan.pre_commands
-        .extend_from_slice(&overrides.extra_pre_commands);
+    overrides.append_extras(&mut plan);
     validate_plan(&plan)?;
     Ok(plan)
 }
@@ -198,6 +246,8 @@ mod tests {
             executables: vec![],
             arch: ExecutableArch::X86,
             engine: EngineKind::GenericWindows,
+            engine_version: None,
+            archive_formats: vec![],
             detected_locale: TextLocale::JapaneseShiftJis,
             recommended_graphics: graphics,
             proxy_dlls: vec![],
@@ -291,6 +341,32 @@ mod tests {
         let dlls = merged.env.get("WINEDLLOVERRIDES").expect("dll overrides");
         assert!(dlls.contains("d3d9=n,b"));
         assert!(dlls.contains("dxgi=n,b"));
+    }
+
+    #[test]
+    fn legacy_dxvk_fps_uses_control_capability_instead_of_driver_name() {
+        let overrides = LaunchOverrides {
+            frame_rate_cap: Some(45),
+            ..Default::default()
+        };
+        for live in [false, true] {
+            let mut base = sample_plan(GraphicsPath::DxvkVulkan, false, false);
+            base.live_controls.supports_live_fps = live;
+            let updated = apply_overrides(base, &overrides).unwrap();
+            let conf = updated
+                .write_files
+                .iter()
+                .find(|f| f.target_in_prefix == "dxvk.conf")
+                .unwrap();
+            let expected = if live { 60 } else { 45 };
+            assert_eq!(
+                conf.contents
+                    .matches(&format!("maxFrameRate = {expected}\n"))
+                    .count(),
+                2
+            );
+            assert_eq!(updated.env.contains_key("UMESHU_TARGET_FPS"), live);
+        }
     }
 
     #[test]

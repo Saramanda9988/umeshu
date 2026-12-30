@@ -154,16 +154,18 @@ impl<K, V> IntoIterator for OrderedMap<K, V> {
 /// 将 `entries` 直接写入 prefix 下的 `system.reg`、`user.reg` 和 `userdef.reg`。
 ///
 /// 调用期间不得有使用该 prefix 的 `wineserver` 进程。未知根键或无法路由到上述三个
-/// 注册表文件的条目会被跳过；缺失的注册表文件或小节会按 Wine 格式自动创建。
+/// 注册表文件的条目会被跳过。仅在需要设置值时创建缺失的注册表文件或小节。
 pub fn apply_entries(prefix: &Path, entries: &[RegistryEntry]) -> io::Result<()> {
     let mutations = entries.iter().map(|entry| {
-        (
-            entry.path.as_str(),
-            Mutation::SetValue {
-                name: entry.name.clone(),
-                value: entry.value.clone(),
+        let name = entry.name.clone();
+        let mutation = match &entry.value {
+            RegistryValue::Delete => Mutation::DeleteValue { name },
+            value => Mutation::SetValue {
+                name,
+                value: value.clone(),
             },
-        )
+        };
+        (entry.path.as_str(), mutation)
     });
     patch_entries(prefix, mutations, true)
 }
@@ -262,6 +264,7 @@ pub fn render_regedit_text(entries: &[RegistryEntry]) -> io::Result<String> {
                 let _ = write!(out, "\"{}\"", escape_regedit(&entry.name));
             }
             match &entry.value {
+                RegistryValue::Delete => out.push_str("=-"),
                 RegistryValue::String(s) => {
                     if s.contains(['\r', '\n', '\0']) {
                         return Err(io::Error::new(
@@ -519,7 +522,8 @@ fn patch_hive_file(
     if !rendered.ends_with('\n') {
         rendered.push('\n');
     }
-    if exists && existing_text == rendered {
+    // A missing hive starts with the default header. Deletions alone leave it unchanged.
+    if existing_text == rendered {
         return Ok(());
     }
     crate::paths::write_atomic(file, rendered.as_bytes())
@@ -700,6 +704,7 @@ fn format_value_line(name: &str, value: &RegistryValue) -> String {
         format!("\"{}\"", encode_wine_string(name, false))
     };
     match value {
+        RegistryValue::Delete => unreachable!("deletions use Mutation::DeleteValue"),
         RegistryValue::String(s) => format!("{lhs}=\"{}\"", encode_wine_string(s, false)),
         RegistryValue::Dword(n) => format!("{lhs}=dword:{n:08x}"),
         RegistryValue::MultiSz(entries) => {
@@ -786,6 +791,68 @@ mod tests {
                 "winexinput",
             ]
         );
+    }
+
+    #[test]
+    fn delete_entries_skip_missing_hives_and_sections() {
+        let dir = TempDir::new();
+        let hive = dir.path.join("user.reg");
+        let delete = entry(r"HKCU\Software\Wine", "Version", RegistryValue::Delete);
+        let default = entry(r"HKCU\Software\Wine", "@", RegistryValue::Delete);
+        let deletes = [delete.clone(), default];
+        apply_entries(&dir.path, &deletes).unwrap();
+        assert!(!hive.exists());
+        assert!(
+            render_regedit_text(&deletes)
+                .unwrap()
+                .ends_with("\"Version\"=-\r\n@=-\r\n")
+        );
+
+        let other = entry(r"HKCU\Software\Other", "Keep", RegistryValue::Dword(1));
+        apply_entries(&dir.path, &[delete, other]).unwrap();
+        let text = fs::read_to_string(&hive).unwrap();
+        assert!(!text.contains("[Software\\\\Wine]"));
+        assert!(text.contains("\"Keep\"=dword:00000001"));
+        apply_entries(&dir.path, &deletes).unwrap();
+        assert_eq!(fs::read_to_string(&hive).unwrap(), text);
+    }
+
+    #[test]
+    fn automatic_windows_version_removes_previous_prefix_value() {
+        use umeshu_launch::{DeviceCaps, plan};
+        use umeshu_profile::{GameFacts, GameSettings};
+
+        let facts: GameFacts = serde_json::from_value(serde_json::json!({
+            "primary_executable": "game.exe", "arch": "x86", "engine": "kirikiri",
+            "detected_locale": "ja_jp_sjis", "recommended_graphics": "gdi_dirty_surface"
+        }))
+        .unwrap();
+        let make_plan = |windows_version| {
+            let settings = GameSettings {
+                windows_version,
+                ..Default::default()
+            };
+            plan(&facts, &settings, &DeviceCaps::default()).unwrap()
+        };
+        let dir = TempDir::new();
+        let hive = dir.path.join("user.reg");
+        let win7 = make_plan(Some("win7".into()));
+        for version in [Some("auto".into()), None] {
+            apply_entries(&dir.path, &win7.registry).unwrap();
+            assert!(
+                fs::read_to_string(&hive)
+                    .unwrap()
+                    .contains("\"Version\"=\"win7\"")
+            );
+            let reset = make_plan(version);
+            assert_ne!(win7.font_stamp_key, reset.font_stamp_key);
+            let regedit = render_regedit_text(&reset.registry).unwrap();
+            assert!(regedit.contains("[HKEY_CURRENT_USER\\Software\\Wine]\r\n\"Version\"=-\r\n"));
+            apply_entries(&dir.path, &reset.registry).unwrap();
+            let updated = fs::read_to_string(&hive).unwrap();
+            assert!(!updated.contains("\"Version\"="));
+            assert!(updated.contains("\"LocaleName\"=\"ja-JP\""));
+        }
     }
 
     #[test]

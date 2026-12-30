@@ -1,4 +1,4 @@
-//! 原生 OpenGL（`umeshu-gl` + Mesa Zink -> Vulkan）图形通路规划逻辑。
+//! Android 使用 Mesa Zink 将 OpenGL 转译到 Vulkan，macOS 使用 Apple OpenGL。
 
 use super::GraphicsPlanOutput;
 use super::dxvk::{
@@ -8,7 +8,7 @@ use crate::{DeviceCaps, LiveControlsPlan, Platform, SurfaceBackendKind};
 use std::collections::BTreeMap;
 use umeshu_profile::{ExecutableArch, GameSettings};
 
-/// 生成 OpenGL -> Vulkan 通路的环境变量、着色器缓存与帧率控制计划。
+/// 根据平台生成 OpenGL 呈现与帧率控制计划。
 pub(crate) fn plan_opengl(
     _arch: ExecutableArch,
     settings: &GameSettings,
@@ -21,7 +21,7 @@ pub(crate) fn plan_opengl(
     let mut use_turnip = false;
     let mut live_controls = LiveControlsPlan::default();
 
-    match caps.platform {
+    let surface_backend = match caps.platform {
         Platform::Android => {
             env.insert("UMESHU_GL_NATIVE".to_string(), "1".to_string());
             env.insert("GALLIUM_DRIVER".to_string(), "zink".to_string());
@@ -79,17 +79,19 @@ pub(crate) fn plan_opengl(
                         .to_string(),
                 );
             }
+            SurfaceBackendKind::Vulkan
         }
         Platform::Macos => {
             warnings.push(
                 "Bundled Wine on macOS uses Apple OpenGL, limited to OpenGL 4.1 Core and 2.1 Compatibility. Games requiring newer features may need Zink with MoltenVK."
                     .to_string(),
             );
+            SurfaceBackendKind::Cpu
         }
-    }
+    };
 
     GraphicsPlanOutput {
-        surface_backend: SurfaceBackendKind::Vulkan,
+        surface_backend,
         use_turnip,
         backend_dll_overrides: Vec::new(),
         env,

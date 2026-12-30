@@ -78,16 +78,22 @@ pub(crate) const WINE_KEY: &str = r"HKEY_CURRENT_USER\Software\Wine";
 /// Supported user-facing Windows version settings.
 pub(crate) const WINDOWS_VERSIONS: &[&str] = &["auto", "win10", "win81", "win7", "winxp", "win98"];
 
+pub(crate) fn is_windows_version(entry: &RegistryEntry) -> bool {
+    entry.name.eq_ignore_ascii_case("Version")
+        && (entry.path.eq_ignore_ascii_case(WINE_KEY)
+            || entry.path.eq_ignore_ascii_case(r"HKCU\Software\Wine"))
+}
+
 /// Replace the planned Wine version setting, including an explicit automatic selection.
 pub(crate) fn set_windows_version(out: &mut Vec<RegistryEntry>, version: &str) {
-    out.retain(|r| {
-        !(r.path.eq_ignore_ascii_case(WINE_KEY) && r.name.eq_ignore_ascii_case("Version"))
+    out.retain(|entry| !is_windows_version(entry));
+    out.push(RegistryEntry {
+        path: WINE_KEY.into(),
+        name: "Version".into(),
+        value: if version == "auto" {
+            RegistryValue::Delete
+        } else {
+            RegistryValue::String(version.into())
+        },
     });
-    if version != "auto" {
-        out.push(RegistryEntry {
-            path: WINE_KEY.into(),
-            name: "Version".into(),
-            value: RegistryValue::String(version.into()),
-        });
-    }
 }

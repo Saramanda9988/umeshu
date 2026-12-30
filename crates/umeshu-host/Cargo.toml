@@ -20,3 +20,6 @@ umeshu-launch = { path = "../umeshu-launch" }
 libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+umeshu-display = { path = "../umeshu-display" }

@@ -40,9 +40,9 @@ pub struct PlanParams {
     pub caps: Option<umeshu_launch::DeviceCaps>,
     /// Serialized device capabilities.
     pub caps_file: Option<PathBuf>,
-    /// Inline post-planning overrides.
+    /// Inline launch overrides.
     pub overrides: Option<LaunchOverrides>,
-    /// Serialized post-planning overrides.
+    /// Serialized launch overrides.
     pub overrides_file: Option<PathBuf>,
     /// Existing plan to validate and optionally override.
     pub plan_file: Option<PathBuf>,
@@ -56,9 +56,10 @@ fn input<T: DeserializeOwned>(inline: Option<T>, path: Option<PathBuf>) -> Resul
 }
 
 impl PlanParams {
-    /// Generate a shared planner result or load an existing plan, then apply overrides.
+    /// Merge settings before planning, or patch an existing serialized plan.
     pub fn resolve(self, runtime: &Runtime) -> Result<LaunchPlan> {
-        let plan = if let Some(path) = self.plan_file {
+        let overrides = input(self.overrides, self.overrides_file)?;
+        if let Some(path) = self.plan_file {
             if self.settings.is_some()
                 || self.settings_file.is_some()
                 || self.facts.is_some()
@@ -68,27 +69,29 @@ impl PlanParams {
             {
                 return Err("settings, facts and caps apply only when generating a plan".into());
             }
-            read_json(&path)?
-        } else {
-            let facts = match input(self.facts, self.facts_file)? {
-                Some(facts) => facts,
-                None => detect_facts(
-                    self.game_dir
-                        .as_deref()
-                        .ok_or("game_dir or facts required")?,
-                )?,
-            };
-            let settings = input(self.settings, self.settings_file)?.unwrap_or_default();
-            let caps = input(self.caps, self.caps_file)?.unwrap_or_else(|| runtime.caps());
-            umeshu_launch::plan(&facts, &settings, &caps)?
-        };
-        match input(self.overrides, self.overrides_file)? {
-            Some(overrides) => Ok(apply_overrides(plan, &overrides)?),
-            None => {
-                validate_plan(&plan)?;
-                Ok(plan)
+            let plan = read_json(&path)?;
+            if let Some(overrides) = overrides {
+                return Ok(apply_overrides(plan, &overrides)?);
             }
+            validate_plan(&plan)?;
+            return Ok(plan);
         }
+        let facts = match input(self.facts, self.facts_file)? {
+            Some(facts) => facts,
+            None => detect_facts(
+                self.game_dir
+                    .as_deref()
+                    .ok_or("game_dir or facts required")?,
+            )?,
+        };
+        let settings = input(self.settings, self.settings_file)?.unwrap_or_default();
+        let caps = input(self.caps, self.caps_file)?.unwrap_or_else(|| runtime.caps());
+        Ok(umeshu_launch::plan_with_overrides(
+            &facts,
+            &settings,
+            overrides.as_ref(),
+            &caps,
+        )?)
     }
 }
 
@@ -225,4 +228,65 @@ pub fn serve(server: &Server, mut reader: impl BufRead, mut out: impl Write) -> 
         line.clear();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_merges_before_planning_and_preserves_plan_file_support() {
+        let runtime = Runtime::discover(None, None, None);
+        let params: PlanParams = serde_json::from_value(json!({
+            "facts": {
+                "primary_executable": "game.exe", "arch": "x86", "engine": "unity_mono",
+                "detected_locale": "utf8", "recommended_graphics": "dxvk_vulkan"
+            },
+            "caps": {},
+            "settings": {
+                "windows_version": "win7",
+                "dxvk_conf_overrides": {"dxgi.maxFrameRate": "30"}
+            },
+            "overrides": {"frame_rate_cap": 45, "extra_args": ["-force-d3d11"]}
+        }))
+        .unwrap();
+        let plan = params.resolve(&runtime).unwrap();
+        assert_eq!(plan.args, ["-force-d3d11"]);
+        let conf = plan
+            .write_files
+            .iter()
+            .find(|file| file.target_in_prefix == "dxvk.conf")
+            .unwrap();
+        assert!(conf.contents.contains("d3d9.maxFrameRate = 45\n"));
+        assert!(conf.contents.contains("dxgi.maxFrameRate = 30\n"));
+
+        let path =
+            std::env::temp_dir().join(format!("umeshu-rpc-plan-{}.json", std::process::id()));
+        let file = File::create_new(&path).unwrap();
+        serde_json::to_writer(file, &plan).unwrap();
+        let loaded = PlanParams {
+            plan_file: Some(path.clone()),
+            overrides: Some(LaunchOverrides {
+                windows_version: Some("auto".into()),
+                frame_rate_cap: Some(0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+        .resolve(&runtime);
+        std::fs::remove_file(path).unwrap();
+        let loaded = loaded.unwrap();
+        assert_ne!(loaded.font_stamp_key, plan.font_stamp_key);
+        assert!(
+            crate::registry::render(&loaded.registry)
+                .unwrap()
+                .contains("\"Version\"=-\r\n")
+        );
+        let conf = loaded
+            .write_files
+            .iter()
+            .find(|file| file.target_in_prefix == "dxvk.conf")
+            .unwrap();
+        assert_eq!(conf.contents.matches("maxFrameRate = 0\n").count(), 2);
+    }
 }

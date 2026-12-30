@@ -81,7 +81,7 @@ pub fn build_ddraw_ini(facts: &GameFacts, settings: &GameSettings) -> String {
         .unwrap_or(default_ini);
 
     // big.LITTLE 架构上必须避免 cnc-ddraw 默认 singlecpu=true 将进程绑死在小核 CPU 0。
-    if !has_ini_key(&content, "singlecpu") {
+    if find_ini_key(&content, "singlecpu").is_none() {
         content = patch_ini_key(&content, "singlecpu", "false");
     }
     content = patch_ini_key(&content, "maxfps", &fps.to_string());
@@ -109,67 +109,75 @@ pub fn build_ddraw_ini(facts: &GameFacts, settings: &GameSettings) -> String {
     content
 }
 
-fn has_ini_key(content: &str, key: &str) -> bool {
-    content.lines().any(|line| match_ini_key_prefix(line, key).is_some())
-}
-
-fn match_ini_key_prefix<'a>(line: &'a str, key: &str) -> Option<&'a str> {
-    let line_no_cr = line.strip_suffix('\r').unwrap_or(line);
-    let trimmed_start = line_no_cr.trim_start();
-    let leading_len = line_no_cr.len() - trimmed_start.len();
-    if trimmed_start.len() < key.len() {
-        return None;
-    }
-    if !trimmed_start.is_char_boundary(key.len()) {
-        return None;
-    }
-    let (candidate, rest) = trimmed_start.split_at(key.len());
-    if !candidate.eq_ignore_ascii_case(key) {
-        return None;
-    }
-    let rest_after_ws = rest.trim_start();
-    if !rest_after_ws.starts_with('=') {
-        return None;
-    }
-    let ws_before_eq = rest.len() - rest_after_ws.len();
-    let eq_end = leading_len + key.len() + ws_before_eq + 1;
-    Some(&line_no_cr[..eq_end])
-}
-
-fn is_ddraw_section(line: &str) -> bool {
-    line.trim().eq_ignore_ascii_case("[ddraw]")
-}
-
-/// 替换首个匹配的 INI 键；若不存在则插入到 `[ddraw]` 节下方，或追加新的 `[ddraw]` 节。
-pub(crate) fn patch_ini_key(content: &str, key: &str, value: &str) -> String {
-    let trailing_newline = content.ends_with('\n');
-    let mut lines: Vec<String> = content
-        .lines()
-        .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
-        .collect();
-
-    for line in &mut lines {
-        if let Some(prefix) = match_ini_key_prefix(line, key) {
-            *line = format!("{prefix}{value}");
-            let mut out = lines.join("\n");
-            if trailing_newline || !out.is_empty() {
-                out.push('\n');
+// A file without section headers can be a legacy INI fragment.
+fn ddraw_section(content: &str) -> Option<std::ops::Range<usize>> {
+    let mut offset = 0;
+    let mut start = Some(0);
+    for line in content.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if let Some((name, _)) = trimmed.strip_prefix('[').and_then(|s| s.split_once(']')) {
+            if let Some(begin) = start
+                && begin != 0
+            {
+                return Some(begin..offset);
             }
-            return out;
+            start = name
+                .trim()
+                .eq_ignore_ascii_case("ddraw")
+                .then_some(offset + line.len());
         }
+        offset += line.len();
     }
+    start.map(|begin| begin..content.len())
+}
 
-    if let Some(idx) = lines.iter().position(|l| is_ddraw_section(l)) {
-        lines.insert(idx + 1, format!("{key}={value}"));
-        let mut out = lines.join("\n");
-        out.push('\n');
+pub(crate) fn is_ini_fragment_with_key(content: &str, key: &str) -> bool {
+    ddraw_section(content).is_some_and(|s| s.start == 0) && find_ini_key(content, key).is_some()
+}
+
+fn find_ini_key(content: &str, key: &str) -> Option<std::ops::Range<usize>> {
+    let section = ddraw_section(content)?;
+    let mut offset = section.start;
+    for line in content[section].split_inclusive('\n') {
+        if let Some((name, _)) = line.split_once('=')
+            && name.trim().eq_ignore_ascii_case(key)
+        {
+            let end = line.trim_end_matches(['\r', '\n']).len();
+            return Some(offset + name.len() + 1..offset + end);
+        }
+        offset += line.len();
+    }
+    None
+}
+
+/// 更新 `[ddraw]` 节的首个匹配值，保留其他节和原有换行符。
+pub(crate) fn patch_ini_key(content: &str, key: &str, value: &str) -> String {
+    let mut out = content.to_owned();
+    if let Some(range) = find_ini_key(content, key) {
+        out.replace_range(range, value);
         return out;
     }
 
-    let mut out = content.to_string();
-    if !out.is_empty() && !out.ends_with('\n') {
-        out.push('\n');
+    let newline = if content.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let entry = format!("{key}={value}{newline}");
+    if let Some(section) = ddraw_section(content).filter(|s| s.start > 0) {
+        if content[..section.start].ends_with('\n') {
+            out.insert_str(section.start, &entry);
+        } else {
+            out.push_str(newline);
+            out.push_str(&entry);
+        }
+    } else {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push_str(newline);
+        }
+        out.push_str("[ddraw]");
+        out.push_str(newline);
+        out.push_str(&entry);
     }
-    out.push_str(&format!("[ddraw]\n{key}={value}\n"));
     out
 }

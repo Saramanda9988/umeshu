@@ -222,6 +222,8 @@ pub enum RegistryValue {
     Dword(u32),
     /// `REG_MULTI_SZ` 多字符串数组。
     MultiSz(Vec<String>),
+    /// 删除指定名称的值，缺失时跳过。
+    Delete,
 }
 
 /// 需要导入到 Wine 注册表的单个键值声明。
@@ -266,9 +268,9 @@ pub struct PresentationPlan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SurfaceBackendKind {
-    /// CPU 脏区共享内存呈现（GDI / cnc-ddraw）。
+    /// CPU 表面呈现，供 GDI、cnc-ddraw 和 macOS Apple OpenGL 使用。
     Cpu,
-    /// Vulkan 交换链呈现（DXVK）。
+    /// Vulkan 交换链呈现，供 DXVK 和 Android OpenGL 使用。
     Vulkan,
 }
 
@@ -407,6 +409,19 @@ pub fn plan(
     settings: &GameSettings,
     caps: &DeviceCaps,
 ) -> Result<LaunchPlan, LaunchError> {
+    plan_with_overrides(facts, settings, None, caps)
+}
+
+/// 校验并合并声明式覆盖项，再根据生效设置生成启动方案。
+pub fn plan_with_overrides(
+    facts: &GameFacts,
+    settings: &GameSettings,
+    overrides: Option<&LaunchOverrides>,
+    caps: &DeviceCaps,
+) -> Result<LaunchPlan, LaunchError> {
+    if let Some(overrides) = overrides {
+        overrides.validate()?;
+    }
     if facts.schema_version != PROFILE_SCHEMA_VERSION {
         return Err(LaunchError::UnsupportedSchemaVersion {
             component: "game_facts",
@@ -425,6 +440,9 @@ pub fn plan(
             version: caps.schema_version,
         });
     }
+
+    let merged = overrides.map(|o| o.merge_settings(settings));
+    let settings = merged.as_ref().unwrap_or(settings);
 
     let executable = settings
         .executable
@@ -500,6 +518,11 @@ pub fn plan(
 
     // 4. 图形通路规划（GDI / cnc-ddraw / DXVK）
     let gfx = graphics::plan_graphics(graphics_path, arch, facts, settings, caps);
+    let mut live_controls = gfx.live_controls;
+    if live_controls.initial_target_fps.is_none() && settings.frame_rate_cap.is_some() {
+        live_controls.initial_target_fps =
+            Some(graphics::effective_fps_cap(settings.frame_rate_cap));
+    }
     env.extend(gfx.env);
     prefix_env_paths.extend(gfx.prefix_env_paths);
     stage_files.extend(gfx.stage_files);
@@ -525,19 +548,22 @@ pub fn plan(
         }
     }
 
-    // 5. 合并 WINEDLLOVERRIDES：代理 Hook DLL -> 图形后端 DLL -> 用户覆盖 -> 默认禁用项
-    let winedlloverrides = build_winedlloverrides(
-        &facts.proxy_dlls,
-        &gfx.backend_dll_overrides,
-        &settings.dll_overrides,
-    );
-    env.insert("WINEDLLOVERRIDES".to_string(), winedlloverrides);
+    // 5. 字面 DLL 规则替换基础规则，外部逐项覆盖始终最后生效。
+    if !settings.env_overrides.contains_key("WINEDLLOVERRIDES") {
+        let user_dlls = settings
+            .dll_overrides
+            .iter()
+            .chain(overrides.into_iter().flat_map(|o| &o.dll_overrides));
+        let dlls = build_winedlloverrides(&facts.proxy_dlls, &gfx.backend_dll_overrides, user_dlls);
+        env.insert("WINEDLLOVERRIDES".into(), dlls);
+    }
 
     // 6. 字体与 Wine 驱动注册表规划
     let mut font_plan = fonts::plan_fonts_and_drivers(facts, settings, caps, effective_locale);
-    if let Some(version) = &settings.windows_version {
-        locale::set_windows_version(&mut font_plan.registry, version);
-    }
+    locale::set_windows_version(
+        &mut font_plan.registry,
+        settings.windows_version.as_deref().unwrap_or("auto"),
+    );
     let font_stamp_key = fonts::stamp_key(&font_plan.stage_files, &font_plan.registry);
     stage_files.extend(font_plan.stage_files);
 
@@ -557,10 +583,14 @@ pub fn plan(
     // 9. 用户自定义环境变量覆盖（最后生效）
     for (key, value) in &settings.env_overrides {
         prefix_env_paths.remove(key);
-        env.insert(key.clone(), value.clone());
+        let value = match overrides {
+            Some(o) if key == "WINEDLLOVERRIDES" => o.merge_dll_spec(value)?,
+            _ => value.clone(),
+        };
+        env.insert(key.clone(), value);
     }
 
-    let plan = LaunchPlan {
+    let mut plan = LaunchPlan {
         schema_version: LAUNCH_SCHEMA_VERSION,
         prefix_id,
         arch,
@@ -586,11 +616,14 @@ pub fn plan(
         presentation,
         surface_backend: gfx.surface_backend,
         use_turnip: gfx.use_turnip,
-        live_controls: gfx.live_controls,
+        live_controls,
         font_stamp_key,
         warnings,
     };
 
+    if let Some(overrides) = overrides {
+        overrides.append_extras(&mut plan);
+    }
     validate_plan(&plan)?;
     Ok(plan)
 }
@@ -678,47 +711,35 @@ fn apply_arm64_fex(
     }
 }
 
-fn build_winedlloverrides(
+fn upsert_dll(ordered: &mut Vec<(String, String)>, name: &str, mode: &str) {
+    let name = name.trim().to_ascii_lowercase();
+    if let Some((_, existing)) = ordered.iter_mut().find(|(n, _)| n == &name) {
+        mode.trim().clone_into(existing);
+    } else {
+        ordered.push((name, mode.trim().into()));
+    }
+}
+
+fn build_winedlloverrides<'a>(
     proxy_dlls: &[String],
     backend_overrides: &[(String, String)],
-    user_overrides: &BTreeMap<String, String>,
+    user_overrides: impl Iterator<Item = (&'a String, &'a String)>,
 ) -> String {
-    let mut ordered: Vec<(String, String)> = Vec::new();
-    let upsert = |list: &mut Vec<(String, String)>, raw_name: &str, raw_mode: &str| {
-        let name = raw_name.trim().to_ascii_lowercase();
-        let mode = raw_mode.trim().to_string();
-        if name.is_empty() {
-            return;
-        }
-        if let Some((_, existing)) = list.iter_mut().find(|(n, _)| n == &name) {
-            *existing = mode;
-        } else {
-            list.push((name, mode));
-        }
-    };
-
+    let mut ordered = Vec::new();
     for proxy in proxy_dlls {
-        upsert(&mut ordered, proxy, "n,b");
+        upsert_dll(&mut ordered, proxy, "n,b");
     }
     for (dll, mode) in backend_overrides {
-        upsert(&mut ordered, dll, mode);
+        upsert_dll(&mut ordered, dll, mode);
     }
-    for (dll, mode) in user_overrides {
-        upsert(&mut ordered, dll, mode);
-    }
-
-    let user_lower_keys: Vec<String> = user_overrides
-        .keys()
-        .map(|k| k.trim().to_ascii_lowercase())
-        .collect();
-
-    let mut disabled = Vec::new();
-    for &default_disabled in DEFAULT_DISABLED_DLLS {
-        if !user_lower_keys.iter().any(|k| k == default_disabled) {
-            ordered.retain(|(n, _)| n != default_disabled);
-            disabled.push(default_disabled);
+    let mut disabled = DEFAULT_DISABLED_DLLS.to_vec();
+    for (dlls, mode) in user_overrides {
+        for dll in dlls.split(',') {
+            disabled.retain(|name| !name.eq_ignore_ascii_case(dll.trim()));
+            upsert_dll(&mut ordered, dll, mode);
         }
     }
+    ordered.retain(|(name, _)| !disabled.contains(&name.as_str()));
 
     let mut parts: Vec<String> = ordered
         .into_iter()
@@ -900,6 +921,8 @@ mod tests {
             ],
             arch,
             engine,
+            engine_version: None,
+            archive_formats: vec![],
             detected_locale: TextLocale::JapaneseShiftJis,
             recommended_graphics: graphics,
             proxy_dlls: vec!["version".to_string()],
@@ -1023,6 +1046,125 @@ mod tests {
         assert!(ini2.contents.contains("singlecpu=false"));
         assert!(ini2.contents.contains("maxfps=0"));
         assert!(ini2.contents.contains("renderer=gdi"));
+    }
+
+    #[test]
+    fn ddraw_fps_only_changes_the_ddraw_section() {
+        let mut facts = base_facts(
+            EngineKind::Kirikiri,
+            ExecutableArch::X86,
+            GraphicsPath::CncDdraw,
+        );
+        facts.bundled_configs.ddraw_ini_content = Some(
+            "[other]\r\nmaxfps=10\r\n[DDraw]\r\n MaxFPS =60\r\nsinglecpu=false\r\n[game]\r\nmaxfps=25\r\n".into(),
+        );
+        let base = plan(&facts, &GameSettings::default(), &android_caps()).unwrap();
+        let overrides = LaunchOverrides {
+            frame_rate_cap: Some(45),
+            ..Default::default()
+        };
+        let updated = apply_overrides(base, &overrides).unwrap();
+        let planned = plan_with_overrides(
+            &facts,
+            &GameSettings::default(),
+            Some(&overrides),
+            &android_caps(),
+        )
+        .unwrap();
+        assert_eq!(planned, updated);
+        assert_eq!(updated.write_files.len(), 2);
+        for ini in &updated.write_files {
+            assert_eq!(
+                ini.contents,
+                "[other]\r\nmaxfps=10\r\n[DDraw]\r\n MaxFPS =45\r\nsinglecpu=false\r\n[game]\r\nmaxfps=25\r\n"
+            );
+        }
+    }
+
+    #[test]
+    fn android_system_vulkan_uses_dxvk_limiter() {
+        let facts = base_facts(
+            EngineKind::Artemis,
+            ExecutableArch::X86,
+            GraphicsPath::DxvkVulkan,
+        );
+        let settings = GameSettings {
+            turnip: TriState::Off,
+            frame_rate_cap: Some(45),
+            ..Default::default()
+        };
+        let p = plan(&facts, &settings, &android_caps()).unwrap();
+        assert!(!p.live_controls.supports_live_fps);
+        assert!(!p.env.contains_key("UMESHU_TARGET_FPS"));
+        let conf = p
+            .write_files
+            .iter()
+            .find(|w| w.target_in_prefix == "dxvk.conf")
+            .unwrap();
+        assert!(conf.contents.contains("d3d9.maxFrameRate = 45\n"));
+        assert!(conf.contents.contains("dxgi.maxFrameRate = 45\n"));
+    }
+
+    #[test]
+    fn premerged_settings_drive_arguments_dll_rules_and_generated_files() {
+        let facts = base_facts(
+            EngineKind::UnityMono,
+            ExecutableArch::X86,
+            GraphicsPath::DxvkVulkan,
+        );
+        let settings = GameSettings {
+            windows_version: Some("win7".into()),
+            prefix_id: Some("base".into()),
+            extra_args: vec!["--first".into()],
+            dll_overrides: BTreeMap::from([("mscoree,version".into(), "b".into())]),
+            dxvk_conf_overrides: BTreeMap::from([("dxgi.maxFrameRate".into(), "30".into())]),
+            ..Default::default()
+        };
+        let overrides = LaunchOverrides {
+            windows_version: Some("auto".into()),
+            prefix_id: Some("custom".into()),
+            extra_args: vec!["-force-d3d11".into()],
+            env_overrides: BTreeMap::from([("DXVK_CONFIG_FILE".into(), "/custom.conf".into())]),
+            dll_overrides: BTreeMap::from([("MSCOREE".into(), "n,b".into())]),
+            upscaler: Some(UpscalerMode::Fsr1),
+            frame_rate_cap: Some(45),
+            ..Default::default()
+        };
+        let p = plan_with_overrides(&facts, &settings, Some(&overrides), &macos_caps()).unwrap();
+        assert_eq!(p.args, ["--first", "-force-d3d11"]);
+        assert_eq!(p.prefix_id, "custom");
+        assert_eq!(p.env["DXVK_CONFIG_FILE"], "/custom.conf");
+        assert!(!p.prefix_env_paths.contains_key("DXVK_CONFIG_FILE"));
+        let dlls = &p.env["WINEDLLOVERRIDES"];
+        assert!(dlls.contains("version=b"));
+        assert!(dlls.contains("mscoree=n,b"));
+        assert_eq!(dlls.matches("mscoree").count(), 1);
+        assert_eq!(p.env["UMESHU_DISPLAY_UPSCALER"], "fsr1");
+        let conf = p
+            .write_files
+            .iter()
+            .find(|f| f.target_in_prefix == "dxvk.conf")
+            .unwrap();
+        assert!(conf.contents.contains("d3d9.maxFrameRate = 45\n"));
+        assert!(conf.contents.contains("dxgi.maxFrameRate = 30\n"));
+        let default = plan(&facts, &GameSettings::default(), &macos_caps()).unwrap();
+        assert_eq!(p.font_stamp_key, default.font_stamp_key);
+        assert_eq!(p.registry, default.registry);
+        assert!(
+            p.registry
+                .iter()
+                .any(|e| e.name == "Version" && e.value == RegistryValue::Delete)
+        );
+
+        let android =
+            plan_with_overrides(&facts, &settings, Some(&overrides), &android_caps()).unwrap();
+        assert_eq!(android.env["UMESHU_TARGET_FPS"], "45");
+        assert!(
+            android
+                .write_files
+                .iter()
+                .any(|f| f.target_in_prefix == "umeshu-target-fps" && f.contents == "45\n")
+        );
     }
 
     #[test]
@@ -1444,7 +1586,10 @@ mod tests {
                     .iter()
                     .find(|e| e.path == locale::WINE_KEY && e.name == "Version");
                 if *version == "auto" {
-                    assert!(entry.is_none());
+                    assert_eq!(
+                        serde_json::to_value(&entry.unwrap().value).unwrap(),
+                        serde_json::json!({"type": "delete"})
+                    );
                 } else {
                     assert_eq!(
                         entry.unwrap().value,
@@ -2135,13 +2280,13 @@ mod tests {
         assert_eq!(p_over.graphics, GraphicsPath::OpenGlVulkan);
 
         // Desktop macOS emits friendly Apple OpenGL limit warning.
-        let mac_caps = DeviceCaps {
-            platform: Platform::Macos,
-            host_arch: HostArch::Aarch64,
-            ..DeviceCaps::default()
-        };
-        let p_mac = plan(&facts, &GameSettings::default(), &mac_caps).unwrap();
+        let p_mac = plan(&facts, &GameSettings::default(), &macos_caps()).unwrap();
         assert_eq!(p_mac.graphics, GraphicsPath::OpenGlVulkan);
+        assert_eq!(p_mac.surface_backend, SurfaceBackendKind::Cpu);
+        assert!(!p_mac.env.contains_key("UMESHU_MOLTENVK"));
+        assert!(!p_mac.env.contains_key("VK_INSTANCE_LAYERS"));
+        assert!(!p_mac.env.contains_key("UMESHU_DISPLAY_UPSCALER"));
+        assert!(!p_mac.env.contains_key("UMESHU_DISPLAY_DEDUP"));
         assert!(!p_mac.env.contains_key("UMESHU_GL_NATIVE"));
         assert!(
             p_mac.warnings.iter().any(|w| w.contains("OpenGL 4.1")),
@@ -2306,6 +2451,8 @@ mod tests {
             ],
             arch: ExecutableArch::X64,
             engine: EngineKind::Kirikiri,
+            engine_version: None,
+            archive_formats: vec![],
             detected_locale: TextLocale::SimplifiedChineseGbk,
             recommended_graphics: GraphicsPath::CncDdraw,
             proxy_dlls: vec!["version".to_string()],

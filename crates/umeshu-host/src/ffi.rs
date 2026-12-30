@@ -442,6 +442,31 @@ pub unsafe extern "C" fn umeshu_launch_plan_json(
     caps_json: *const c_char,
     out_json: *mut *mut c_char,
 ) -> i32 {
+    // SAFETY: Both functions share the same pointer contract and null means no overrides.
+    unsafe {
+        umeshu_launch_plan_with_overrides_json(
+            facts_json,
+            settings_json,
+            std::ptr::null(),
+            caps_json,
+            out_json,
+        )
+    }
+}
+
+/// 规划前合并覆盖项。空指针或空字符串表示采用原始设置。
+/// 返回码、JSON 格式和所有权约定与 [umeshu_launch_plan_json] 相同。
+///
+/// # Safety
+/// 非空输入指针须指向以 NUL 结尾的可读字符串。非空输出指针须指向独立且可写的指针空间。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_launch_plan_with_overrides_json(
+    facts_json: *const c_char,
+    settings_json: *const c_char,
+    overrides_json: *const c_char,
+    caps_json: *const c_char,
+    out_json: *mut *mut c_char,
+) -> i32 {
     if out_json.is_null() {
         return -1;
     }
@@ -465,6 +490,18 @@ pub unsafe extern "C" fn umeshu_launch_plan_json(
         // SAFETY: `out_json` 已判空，调用方保证其有效可写。
         unsafe { write_plan_error(out_json, "caps_json must be non-null valid UTF-8") };
         return -1;
+    };
+
+    // SAFETY: The caller provides a readable NUL-terminated string for each non-null input.
+    let overrides_str = match unsafe { read_utf8_cstr(overrides_json) } {
+        None if overrides_json.is_null() => None,
+        Some("") => None,
+        Some(text) => Some(text),
+        None => {
+            // SAFETY: The output pointer was checked and is writable by contract.
+            unsafe { write_plan_error(out_json, "overrides_json must be valid UTF-8") };
+            return -1;
+        }
     };
 
     let facts: GameFacts = match serde_json::from_str(facts_str) {
@@ -492,7 +529,19 @@ pub unsafe extern "C" fn umeshu_launch_plan_json(
         }
     };
 
-    match umeshu_launch::plan(&facts, &settings, &caps) {
+    let overrides = match overrides_str
+        .map(serde_json::from_str::<LaunchOverrides>)
+        .transpose()
+    {
+        Ok(value) => value,
+        Err(err) => {
+            // SAFETY: The output pointer was checked and is writable by contract.
+            unsafe { write_plan_error(out_json, &format!("invalid overrides_json: {err}")) };
+            return -2;
+        }
+    };
+
+    match umeshu_launch::plan_with_overrides(&facts, &settings, overrides.as_ref(), &caps) {
         Ok(plan) => match serde_json::to_string(&serde_json::json!({ "ok": plan })) {
             Ok(json) => {
                 // SAFETY: `out_json` 已判空，调用方取得字符串所有权。
@@ -1852,21 +1901,109 @@ mod tests {
     }
 
     #[test]
+    fn upscaler_codes_match_the_display_abi() {
+        use umeshu_display::UpscalerMode as Display;
+        use umeshu_profile::UpscalerMode as Profile;
+
+        for (raw, profile, display) in [
+            (0, Profile::Off, Display::Off),
+            (1, Profile::Fsr1, Display::Fsr1),
+            (2, Profile::Anime4kFast, Display::Anime4kFast),
+        ] {
+            assert_eq!(profile.to_raw(), raw);
+            assert_eq!(display.to_raw(), raw);
+            assert_eq!(Profile::from_raw(display.to_raw()), Some(profile));
+            assert_eq!(Display::from_raw(profile.to_raw()), Some(display));
+        }
+        for raw in [3, u32::MAX] {
+            assert_eq!(Profile::from_raw(raw), None);
+            assert_eq!(Display::from_raw(raw), None);
+        }
+    }
+
+    #[test]
+    fn c_launch_plan_with_overrides_json_preserves_the_plan_contract() {
+        let facts = CString::new(serde_json::to_string(&sample_facts()).unwrap()).unwrap();
+        let settings = c"{}";
+        let caps = c"{}";
+        // SAFETY: All non-null strings live through each call and out is writable.
+        unsafe {
+            let mut out = ptr::null_mut();
+            assert_eq!(
+                umeshu_launch_plan_json(facts.as_ptr(), settings.as_ptr(), caps.as_ptr(), &mut out),
+                0
+            );
+            let original = take_c_string(out);
+            for input in [ptr::null(), c"".as_ptr(), c"{}".as_ptr()] {
+                assert_eq!(
+                    umeshu_launch_plan_with_overrides_json(
+                        facts.as_ptr(),
+                        settings.as_ptr(),
+                        input,
+                        caps.as_ptr(),
+                        &mut out,
+                    ),
+                    0
+                );
+                assert_eq!(take_c_string(out), original);
+            }
+            let overrides = cr#"{"frame_rate_cap":45,"windows_version":"win7"}"#;
+            assert_eq!(
+                umeshu_launch_plan_with_overrides_json(
+                    facts.as_ptr(),
+                    settings.as_ptr(),
+                    overrides.as_ptr(),
+                    caps.as_ptr(),
+                    &mut out,
+                ),
+                0
+            );
+            let response: serde_json::Value = serde_json::from_str(&take_c_string(out)).unwrap();
+            let plan: LaunchPlan = serde_json::from_value(response["ok"].clone()).unwrap();
+            assert!(
+                plan.write_files
+                    .iter()
+                    .any(|f| f.contents.contains("maxfps=45\n"))
+            );
+            assert!(plan.registry.iter().any(|e| e.name == "Version"
+                && e.value == umeshu_launch::RegistryValue::String("win7".into())));
+
+            for (input, code, message) in [
+                (c"\xff", -1, "overrides_json"),
+                (c"{", -2, "overrides_json"),
+                (cr#"{"frame_rate_cap":14}"#, -3, "frame_rate_cap"),
+                (cr#"{"schema_version":99}"#, -3, "launch_overrides"),
+            ] {
+                assert_eq!(
+                    umeshu_launch_plan_with_overrides_json(
+                        facts.as_ptr(),
+                        settings.as_ptr(),
+                        input.as_ptr(),
+                        caps.as_ptr(),
+                        &mut out,
+                    ),
+                    code
+                );
+                let error: serde_json::Value = serde_json::from_str(&take_c_string(out)).unwrap();
+                assert!(error["error"].as_str().unwrap().contains(message));
+            }
+            assert_eq!(
+                umeshu_launch_plan_with_overrides_json(
+                    facts.as_ptr(),
+                    settings.as_ptr(),
+                    ptr::null(),
+                    caps.as_ptr(),
+                    ptr::null_mut(),
+                ),
+                -1
+            );
+        }
+    }
+
+    #[test]
     fn c_launch_plan_json_returns_ok_and_error_envelopes() {
-        let facts = GameFacts {
-            schema_version: umeshu_profile::PROFILE_SCHEMA_VERSION,
-            primary_executable: "game.exe".to_string(),
-            executables: vec![],
-            arch: ExecutableArch::X86,
-            engine: umeshu_profile::EngineKind::Kirikiri,
-            detected_locale: umeshu_profile::TextLocale::JapaneseShiftJis,
-            recommended_graphics: umeshu_profile::GraphicsPath::CncDdraw,
-            proxy_dlls: vec!["version".to_string()],
-            bundled_fonts: vec![],
-            bundled_configs: umeshu_profile::BundledConfigs::default(),
-            missing_runtime_dlls: Vec::new(),
-            disc_images: vec![],
-        };
+        let mut facts = sample_facts();
+        facts.proxy_dlls.push("version".into());
         let facts_c = CString::new(serde_json::to_string(&facts).unwrap()).unwrap();
         let settings_c = CString::new("{}").unwrap();
         let caps_c = CString::new(serde_json::to_string(&DeviceCaps::default()).unwrap()).unwrap();
@@ -1948,22 +2085,7 @@ mod tests {
 
     #[test]
     fn c_launch_validate_plan_json_accepts_valid_and_rejects_tampered() {
-        let facts = GameFacts {
-            schema_version: umeshu_profile::PROFILE_SCHEMA_VERSION,
-            primary_executable: "game.exe".to_string(),
-            executables: vec![],
-            arch: ExecutableArch::X86,
-            engine: umeshu_profile::EngineKind::Kirikiri,
-            detected_locale: umeshu_profile::TextLocale::JapaneseShiftJis,
-            recommended_graphics: umeshu_profile::GraphicsPath::CncDdraw,
-            proxy_dlls: vec![],
-            bundled_fonts: vec![],
-            bundled_configs: umeshu_profile::BundledConfigs::default(),
-            missing_runtime_dlls: Vec::new(),
-            disc_images: vec![],
-        };
-        let valid_plan =
-            umeshu_launch::plan(&facts, &GameSettings::default(), &DeviceCaps::default()).unwrap();
+        let valid_plan = sample_launch_plan();
         let valid_c = CString::new(serde_json::to_string(&valid_plan).unwrap()).unwrap();
 
         let mut tampered_traversal = valid_plan.clone();
@@ -2265,13 +2387,15 @@ mod tests {
         });
     }
 
-    fn sample_launch_plan() -> LaunchPlan {
-        let facts = GameFacts {
+    fn sample_facts() -> GameFacts {
+        GameFacts {
             schema_version: umeshu_profile::PROFILE_SCHEMA_VERSION,
             primary_executable: "game.exe".to_string(),
             executables: vec![],
             arch: ExecutableArch::X86,
             engine: umeshu_profile::EngineKind::Kirikiri,
+            engine_version: None,
+            archive_formats: vec![],
             detected_locale: umeshu_profile::TextLocale::JapaneseShiftJis,
             recommended_graphics: umeshu_profile::GraphicsPath::CncDdraw,
             proxy_dlls: vec![],
@@ -2279,7 +2403,11 @@ mod tests {
             bundled_configs: umeshu_profile::BundledConfigs::default(),
             missing_runtime_dlls: Vec::new(),
             disc_images: vec![],
-        };
+        }
+    }
+
+    fn sample_launch_plan() -> LaunchPlan {
+        let facts = sample_facts();
         umeshu_launch::plan(&facts, &GameSettings::default(), &DeviceCaps::default()).unwrap()
     }
 

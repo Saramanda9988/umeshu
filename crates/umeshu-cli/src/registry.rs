@@ -22,6 +22,8 @@ mod tests {
                 RegistryValue::MultiSz(vec!["A".into(), "中".into()]),
             ),
             ("A", "empty", RegistryValue::MultiSz(vec![])),
+            ("A", "Version", RegistryValue::Delete),
+            ("A", "@", RegistryValue::Delete),
         ]
         .map(|(key, name, value)| RegistryEntry {
             path: key.into(),
@@ -34,7 +36,8 @@ mod tests {
             "\r\n",
             r#""two\""=hex(7):41,00,00,00,2d,4e,00,00,00,00"#,
             "\r\n\r\n[A]\r\n",
-            "\"flags\"=dword:000081ab\r\n\"empty\"=hex(7):00,00\r\n"
+            "\"flags\"=dword:000081ab\r\n\"empty\"=hex(7):00,00\r\n",
+            "\"Version\"=-\r\n@=-\r\n"
         );
         let bytes = encode(&render(&entries).unwrap());
         assert_eq!(bytes[..2], [0xff, 0xfe]);

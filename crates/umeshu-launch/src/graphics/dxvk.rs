@@ -85,11 +85,12 @@ pub(crate) fn plan_dxvk(
         "dxvk-cache".to_string(),
     );
 
-    // macOS uses DXVK's limiter. Turnip handles its own live FPS control.
-    let fps = if caps.platform == Platform::Macos {
-        effective_fps_cap(settings.frame_rate_cap)
-    } else {
+    // Turnip provides live control. macOS and Android system Vulkan use DXVK's limiter.
+    let use_turnip = resolve_turnip(settings.turnip, caps, VK_API_VERSION_1_3, &mut warnings);
+    let fps = if use_turnip {
         0
+    } else {
+        effective_fps_cap(settings.frame_rate_cap)
     };
     // Cap DXVK's shader compiler threads to avoid pegging all cores on startup.
     let compiler_threads = match caps.platform {
@@ -106,8 +107,6 @@ pub(crate) fn plan_dxvk(
         overwrite: true,
     });
 
-    // Turnip 选择逻辑（仅 Android 平台生效；DXVK 要求 Vulkan 1.3）
-    let use_turnip = resolve_turnip(settings.turnip, caps, VK_API_VERSION_1_3, &mut warnings);
     let mut live_controls = LiveControlsPlan::default();
 
     if use_turnip {

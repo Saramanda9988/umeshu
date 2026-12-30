@@ -59,6 +59,13 @@ int32_t umeshu_profile_migrate_legacy_json(const char *legacy_json, char **out_j
  * 并写出 {"error": "<message>"}。 */
 int32_t umeshu_launch_plan_json(const char *facts_json, const char *settings_json,
                                 const char *caps_json, char **out_json);
+/* 规划前合并 LaunchOverrides。overrides_json 为 NULL 或空字符串时采用原始设置。
+ * 返回码、JSON 格式和字符串释放约定与 umeshu_launch_plan_json 相同。 */
+int32_t umeshu_launch_plan_with_overrides_json(const char *facts_json,
+                                               const char *settings_json,
+                                               const char *overrides_json,
+                                               const char *caps_json,
+                                               char **out_json);
 /* 解析并校验 LaunchPlan JSON。
  * 有效时返回 0 并将非空 out_error 置为 NULL；
  * 失败时返回负值（-1 表示参数无效，-2 表示 JSON 解析失败，-3 表示校验失败）

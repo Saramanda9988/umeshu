@@ -224,6 +224,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "umeshu-display",
  "umeshu-font",
  "umeshu-launch",
  "umeshu-profile",
