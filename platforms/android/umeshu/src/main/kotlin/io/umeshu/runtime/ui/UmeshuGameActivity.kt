@@ -108,14 +108,14 @@ class UmeshuGameActivity : Activity() {
                 require(request.gameDir.isNotBlank()) { "Missing game directory" }
                 if (!dir.exists()) throw FileNotFoundException(dir.path)
                 require(dir.isDirectory) { "Expected a game directory: $dir" }
-                val plan = if (request.planJson == null) {
+                val overrides = request.overridesJson?.let(LaunchOverrides::fromJson)
+                val effective = if (request.planJson == null) {
                     val settings = request.settingsJson?.let(GameSettings::fromJson) ?: GameSettings()
-                    runtime.plan(runtime.detect(dir).getOrThrow(), settings).getOrThrow()
+                    runtime.planLaunch(runtime.detect(dir).getOrThrow(), settings, overrides).getOrThrow()
                 } else {
-                    LaunchPlan.fromJson(request.planJson)
+                    val plan = LaunchPlan.fromJson(request.planJson)
+                    if (overrides == null) plan else runtime.applyOverrides(plan, overrides).getOrThrow()
                 }
-                val effective = if (request.overridesJson == null) plan
-                    else runtime.applyOverrides(plan, LaunchOverrides.fromJson(request.overridesJson)).getOrThrow()
                 runtime.validatePlan(effective).getOrThrow()
                 effective
             }

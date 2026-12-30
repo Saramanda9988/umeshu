@@ -160,6 +160,8 @@ data class GameFacts(
     val bundledConfigs: BundledConfigs = BundledConfigs(),
     val discImages: List<String> = emptyList(),
     val missingRuntimeDlls: List<String> = emptyList(),
+    val engineVersion: String? = null,
+    val archiveFormats: List<String> = emptyList(),
 ) {
     fun summary(): String = "$arch · $engine · $detectedLocale · $recommendedGraphics"
 
@@ -169,6 +171,8 @@ data class GameFacts(
         put("executables", JSONArray().apply { executables.forEach { put(it.toJson()) } })
         put("arch", arch)
         put("engine", engine)
+        if (engineVersion != null) put("engine_version", engineVersion)
+        if (archiveFormats.isNotEmpty()) put("archive_formats", listToJson(archiveFormats))
         put("detected_locale", detectedLocale)
         put("recommended_graphics", recommendedGraphics)
         put("proxy_dlls", listToJson(proxyDlls))
@@ -195,6 +199,8 @@ data class GameFacts(
                 executables = executables,
                 arch = obj.getString("arch"),
                 engine = obj.getString("engine"),
+                engineVersion = obj.optNullableString("engine_version"),
+                archiveFormats = obj.optStringList("archive_formats"),
                 detectedLocale = obj.getString("detected_locale"),
                 recommendedGraphics = obj.getString("recommended_graphics"),
                 proxyDlls = obj.optStringList("proxy_dlls"),
@@ -555,11 +561,13 @@ sealed class RegistryValue {
     data class Str(val value: String) : RegistryValue()
     data class Dword(val value: Long) : RegistryValue()
     data class MultiSz(val values: List<String>) : RegistryValue()
+    data object Delete : RegistryValue()
 
     fun toJson(): JSONObject = when (this) {
         is Str -> JSONObject().put("type", "string").put("value", value)
         is Dword -> JSONObject().put("type", "dword").put("value", value and 0xffffffffL)
         is MultiSz -> JSONObject().put("type", "multi_sz").put("value", listToJson(values))
+        Delete -> JSONObject().put("type", "delete")
     }
 
     companion object {
@@ -570,6 +578,7 @@ sealed class RegistryValue {
                 val arr = obj.getJSONArray("value")
                 MultiSz(List(arr.length()) { arr.getString(it) })
             }
+            "delete" -> Delete
             else -> throw IllegalArgumentException("Unsupported RegistryValue type: $type")
         }
     }

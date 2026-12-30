@@ -36,6 +36,12 @@ object UmeshuHostBridge {
     external fun nativeMigrateLegacyProfile(legacyJson: String): String?
     external fun nativeLinkPrefixModules(prefix: String, wineDllDir: String, wineserver: String): String
     external fun nativePlanLaunch(factsJson: String, settingsJson: String, capsJson: String): String
+    external fun nativePlanLaunchWithOverrides(
+        factsJson: String,
+        settingsJson: String,
+        overridesJson: String?,
+        capsJson: String,
+    ): String
     external fun nativeValidateLaunchPlan(planJson: String): String?
     external fun nativeApplyLaunchOverrides(planJson: String, overridesJson: String): String
     external fun nativePatchRegistry(prefix: String, entriesJson: String): String?

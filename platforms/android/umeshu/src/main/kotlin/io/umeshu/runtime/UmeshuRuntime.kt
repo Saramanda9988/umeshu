@@ -32,6 +32,17 @@ interface UmeshuRuntime : AutoCloseable {
         settings: GameSettings = GameSettings(),
         caps: DeviceCaps = deviceCaps(),
     ): Result<LaunchPlan>
+    /** Plan with the device's capabilities, merging overrides before deriving the launch plan. */
+    fun planLaunch(
+        facts: GameFacts,
+        settings: GameSettings,
+        overrides: LaunchOverrides? = null,
+    ): Result<LaunchPlan> = if (overrides == null) {
+        plan(facts, settings)
+    } else {
+        planWithOverrides(facts, settings, overrides, deviceCaps())
+    }
+
     fun validatePlan(plan: LaunchPlan): Result<Unit>
     fun prepare(
         plan: LaunchPlan,
@@ -94,20 +105,7 @@ class DefaultUmeshuRuntime @JvmOverloads constructor(
         facts: GameFacts,
         settings: GameSettings,
         caps: DeviceCaps,
-    ): Result<LaunchPlan> = runCatching {
-        val raw = UmeshuHostBridge.nativePlanLaunch(
-            facts.toJson().toString(),
-            settings.toJson().toString(),
-            caps.toJson().toString(),
-        )
-        val obj = JSONObject(raw)
-        if (obj.has("error") && !obj.isNull("error")) {
-            throw IllegalArgumentException(obj.getString("error"))
-        }
-        val ok = obj.optJSONObject("ok")
-            ?: error("Malformed launch plan response from native planner")
-        LaunchPlan.fromJson(ok).copy(missingRuntimeDlls = facts.missingRuntimeDlls)
-    }
+    ): Result<LaunchPlan> = planWithOverrides(facts, settings, null, caps)
 
     override fun validatePlan(plan: LaunchPlan): Result<Unit> = runCatching {
         val error = UmeshuHostBridge.nativeValidateLaunchPlan(plan.toJson().toString())
@@ -174,4 +172,25 @@ class DefaultUmeshuRuntime @JvmOverloads constructor(
     override fun close() {
         session.close()
     }
+}
+
+private fun planWithOverrides(
+    facts: GameFacts,
+    settings: GameSettings,
+    overrides: LaunchOverrides?,
+    caps: DeviceCaps,
+): Result<LaunchPlan> = runCatching {
+    val raw = UmeshuHostBridge.nativePlanLaunchWithOverrides(
+        facts.toJson().toString(),
+        settings.toJson().toString(),
+        overrides?.toJson()?.toString(),
+        caps.toJson().toString(),
+    )
+    val obj = JSONObject(raw)
+    if (obj.has("error") && !obj.isNull("error")) {
+        throw IllegalArgumentException(obj.getString("error"))
+    }
+    val ok = obj.optJSONObject("ok")
+        ?: error("Malformed launch plan response from native planner")
+    LaunchPlan.fromJson(ok).copy(missingRuntimeDlls = facts.missingRuntimeDlls)
 }

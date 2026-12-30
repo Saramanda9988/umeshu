@@ -2149,27 +2149,35 @@ extern "C" JNIEXPORT jstring JNICALL HOST(nativeMigrateLegacyProfile)(JNIEnv *en
 #endif
 }
 
-extern "C" JNIEXPORT jstring JNICALL HOST(nativePlanLaunch)(JNIEnv *env, jobject,
-        jstring facts_json, jstring settings_json, jstring caps_json) {
+extern "C" JNIEXPORT jstring JNICALL HOST(nativePlanLaunchWithOverrides)(JNIEnv *env, jobject,
+        jstring facts_json, jstring settings_json, jstring overrides_json, jstring caps_json) {
 #ifdef UMESHU_HAS_RUST_HOST
-    std::string facts, settings, caps;
+    std::string facts, settings, overrides, caps;
     if (!jstring_to_utf8(env, facts_json, facts) ||
         !jstring_to_utf8(env, settings_json, settings) ||
+        (overrides_json && !jstring_to_utf8(env, overrides_json, overrides)) ||
         !jstring_to_utf8(env, caps_json, caps)) {
         if (env->ExceptionCheck()) return nullptr;
         return utf8_to_jstring(env, R"({"error":"Invalid UTF-8 or null JSON argument"})");
     }
     char *json = nullptr;
-    umeshu_launch_plan_json(facts.c_str(), settings.c_str(), caps.c_str(), &json);
+    umeshu_launch_plan_with_overrides_json(facts.c_str(), settings.c_str(),
+                                           overrides_json ? overrides.c_str() : nullptr, caps.c_str(), &json);
     std::unique_ptr<char, decltype(&umeshu_host_free_string)> owned(json, umeshu_host_free_string);
     if (json) return utf8_to_jstring(env, json);
     return utf8_to_jstring(env, R"({"error":"Launch planner returned no output"})");
 #else
     (void)facts_json;
     (void)settings_json;
+    (void)overrides_json;
     (void)caps_json;
     return utf8_to_jstring(env, R"({"error":"Rust host library unavailable"})");
 #endif
+}
+
+extern "C" JNIEXPORT jstring JNICALL HOST(nativePlanLaunch)(JNIEnv *env, jobject bridge,
+        jstring facts_json, jstring settings_json, jstring caps_json) {
+    return HOST(nativePlanLaunchWithOverrides)(env, bridge, facts_json, settings_json, nullptr, caps_json);
 }
 
 extern "C" JNIEXPORT jstring JNICALL HOST(nativeValidateLaunchPlan)(JNIEnv *env, jobject, jstring plan_json) {

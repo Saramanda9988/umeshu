@@ -26,6 +26,9 @@ internal class PrefixManager(
         plan: LaunchPlan,
         socketPath: String? = null,
     ): Map<String, String> {
+        for (key in listOf("WINEPREFIX", "WINELOADER", "WINESERVER")) {
+            require(key !in plan.env && key !in plan.prefixEnvPaths) { "executor owns $key" }
+        }
         val runtime = staged
         if (plan.surfaceBackend == SurfaceBackend.VULKAN) {
             check(runtime.wineVulkanUnix != null) {
