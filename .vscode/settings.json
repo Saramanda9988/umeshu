@@ -1,3 +1,10 @@
 {
-    "cmake.sourceDirectory": "/Users/lunarain/projects/umeshu/upstream/src/fex"
+    "cmake.sourceDirectory": "/Users/lunarain/projects/umeshu/upstream/src/fex",
+    "search.followSymlinks": false,
+    "search.exclude": {
+        "**/target": true
+    },
+    "files.watcherExclude": {
+        "**/target/**": true
+    }
 }
