@@ -819,12 +819,15 @@ static void socketTest(UmeshuMacHost *host, CALayer *layer, IOSurfaceRef surface
     sendPacket(fd, UMESHU_MSG_FRAME_PRESENT, frame);
     waitFrame(host, ++n);
     assert(pixel(layer, 0, 0) == 0xff332211);
-    auto skipped = stats(host).deduplicated_frames;
-    sendPacket(fd, UMESHU_MSG_FRAME_PRESENT, frame);
-    auto deadline = umeshu_sock_deadline(3000);
-    while (stats(host).deduplicated_frames == skipped && umeshu_sock_now_ms() < deadline)
-        usleep(1000);
-    assert(stats(host).deduplicated_frames == skipped + 1 && stats(host).presented_frames == n);
+    auto expectDuplicate = [&](int client, const umeshu_frame_present_payload &duplicate) {
+        auto skipped = stats(host).deduplicated_frames;
+        sendPacket(client, UMESHU_MSG_FRAME_PRESENT, duplicate);
+        auto deadline = umeshu_sock_deadline(3000);
+        while (stats(host).deduplicated_frames == skipped && umeshu_sock_now_ms() < deadline)
+            usleep(1000);
+        assert(stats(host).deduplicated_frames == skipped + 1 && stats(host).presented_frames == n);
+    };
+    expectDuplicate(fd, frame);
     assert(!umeshu_macos_host_send_input(host, UMESHU_INPUT_MOUSE_DOWN, 3, 5, UMESHU_MOUSE_LEFT, 0));
     auto input = receive<umeshu_input_event_payload>(fd, UMESHU_MSG_INPUT_EVENT);
     assert(input.x == 3 && input.y == 5 && input.window_id == 7 && input.code == UMESHU_MOUSE_LEFT);
@@ -950,21 +953,40 @@ static void socketTest(UmeshuMacHost *host, CALayer *layer, IOSurfaceRef surface
     sendPacket(fd, UMESHU_MSG_FRAME_PRESENT, frame);
     waitFrame(host, ++n);
     vkFrame.window_id = mainWindow.window_id;
-    sendPacket(vk, UMESHU_MSG_FRAME_PRESENT, vkFrame);
-    waitFrame(host, ++n);
-    assert(pixel(layer, 0, 0) == 0xffabcdef);
+    auto expectVulkan = [&] {
+        sendPacket(vk, UMESHU_MSG_FRAME_PRESENT, vkFrame);
+        waitFrame(host, ++n);
+        assert(pixel(layer, 0, 0) == 0xffabcdef);
+    };
+    auto expectGdiSuppressed = [&] {
+        sendPacket(fd, UMESHU_MSG_FRAME_PRESENT, frame);
+        geometry(fd, mainWindow);
+        assert(stats(host).presented_frames == n && pixel(layer, 0, 0) == 0xffabcdef);
+    };
+    expectVulkan();
+    expectGdiSuppressed();
+    // A duplicate after the original Present has aged out restarts the idle timer.
+    usleep(220 * 1000);
+    expectDuplicate(vk, vkFrame);
+    expectGdiSuppressed();
+    // DirectShow can take over while the Vulkan socket and swapchain stay alive.
+    usleep(220 * 1000);
     sendPacket(fd, UMESHU_MSG_FRAME_PRESENT, frame);
-    geometry(fd, mainWindow);
-    assert(stats(host).presented_frames == n && pixel(layer, 0, 0) == 0xffabcdef);
+    waitFrame(host, ++n);
+    assert(pixel(layer, 0, 0) == 0xff332211);
+    expectVulkan();
+    expectGdiSuppressed();
     mainWindow.reserved = UMESHU_WINDOW_FLAG_SWAPCHAIN_INACTIVE;
     geometry(fd, mainWindow);
     sendPacket(fd, UMESHU_MSG_FRAME_PRESENT, frame);
     waitFrame(host, ++n);
     assert(pixel(layer, 0, 0) == 0xff332211);
     mainWindow.reserved = 0;
-    skipped = stats(host).deduplicated_frames;
+    auto skipped = stats(host).deduplicated_frames;
     sendPacket(fd, UMESHU_MSG_PRODUCER_SWITCH,
                umeshu_producer_switch_payload{7, gen, UMESHU_BACKEND_VULKAN_SWAPCHAIN, 0, 0});
+    geometry(fd, mainWindow);
+    usleep(220 * 1000); // No Vulkan Present yet, so the reservation cannot expire.
     sendPacket(fd, UMESHU_MSG_FRAME_PRESENT, frame);
     geometry(fd, mainWindow);
     assert(stats(host).deduplicated_frames == skipped);

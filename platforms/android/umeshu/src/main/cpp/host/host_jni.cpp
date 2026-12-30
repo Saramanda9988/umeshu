@@ -32,6 +32,7 @@
 
 namespace {
 constexpr size_t kMaxWindows = 128;
+constexpr int64_t kVulkanIdleYieldMs = 200;
 
 struct Peer {
     explicit Peer(int socket) : fd(socket) {}
@@ -222,6 +223,8 @@ struct Session {
     bool vk_damage_overlay = false;
     bool vk_dedup_enabled = true, video_hint = false;
     int swapchain_peer_fd = -1;
+    uint64_t swapchain_window = 0;
+    int64_t last_vk_present_ms = 0;
     int32_t vk_src_w = 0, vk_src_h = 0;
     bool vk_visible = false;
     bool vk_swapchain_active = false; // The child layer can also display filtered GDI frames.
@@ -517,8 +520,21 @@ bool ensure_root_surfaces(Session &s, ASurfaceTransaction *tx) {
     return true;
 }
 
-void release_vk_surface(Session &s) {
+// Both producers use vk_surface. Forget the previous image but keep it visible
+// until the new producer submits its first full frame.
+void set_swapchain_owner(Session &s, const Peer *peer, uint64_t window_id) {
+    s.vk_swapchain_active = peer != nullptr;
+    s.swapchain_peer_fd = peer ? peer->fd : -1;
+    s.swapchain_window = window_id;
+    s.last_vk_present_ms = 0;
+    s.vk_geom_dirty = true;
+    s.needs_full_clear = true;
+    s.cleared_buffers = 4;
     if (s.vk_presenter) s.vk_presenter->invalidate(true);
+}
+
+void release_vk_surface(Session &s) {
+    set_swapchain_owner(s, nullptr, 0);
     s.vk_current_release.reset();
     release_gdi_ahbs(s);
     s.vk_src_w = s.vk_src_h = 0;
@@ -538,9 +554,6 @@ void release_vk_surface(Session &s) {
         s.vk_current_ahb = nullptr;
     }
     s.vk_visible = false;
-    s.vk_swapchain_active = false;
-    s.swapchain_peer_fd = -1;
-    s.vk_geom_dirty = true;
 }
 
 void release_root_surfaces(Session &s) {
@@ -778,15 +791,13 @@ void remove_windows(Session &s, const Peer &owner, const uint64_t *id = nullptr)
 }
 
 void window_geometry(Session &s, const std::shared_ptr<Peer> &peer, umeshu_window_geometry_payload g) {
-    bool restore_after_swapchain = false;
-    if (g.reserved & UMESHU_WINDOW_FLAG_SWAPCHAIN_INACTIVE) {
-        s.vk_swapchain_active = false;
-        s.swapchain_peer_fd = -1;
+    const bool destroyed_swapchain = g.state == UMESHU_WINDOW_DESTROYED && s.vk_swapchain_active &&
+        s.swapchain_window == g.window_id &&
+        (s.swapchain_peer_fd == peer->fd || (s.primary && s.primary->owner == peer));
+    const bool restore_after_swapchain = (g.reserved & UMESHU_WINDOW_FLAG_SWAPCHAIN_INACTIVE) || destroyed_swapchain;
+    if (restore_after_swapchain) {
+        set_swapchain_owner(s, nullptr, 0);
         if (s.primary) s.primary->detach();
-        if (s.vk_presenter) s.vk_presenter->invalidate(true);
-        s.needs_full_clear = true;
-        s.cleared_buffers = 4;
-        restore_after_swapchain = true;
     }
     if (g.state == UMESHU_WINDOW_DESTROYED) {
         remove_windows(s, *peer, &g.window_id);
@@ -1091,7 +1102,7 @@ bool present_gdi_via_ahb(Session &s, const Peer::Slot &slot, const umeshu_frame_
 
     umeshu_host::PresentOutcome outcome{};
     outcome.release = std::make_shared<umeshu_host::OutputRelease>();
-    if (f.dirty_count > 0 && f.dirty_count <= UMESHU_MAX_DIRTY_RECTS) {
+    if (!s.needs_full_clear && f.dirty_count > 0 && f.dirty_count <= UMESHU_MAX_DIRTY_RECTS) {
         const size_t limit = std::min<size_t>(f.dirty_count, outcome.damage.size());
         for (size_t i = 0; i < limit; ++i) {
             const auto &d = f.dirty_rects[i];
@@ -1239,11 +1250,10 @@ void present_ahb_frame(Session &s, Peer &peer, const Peer::Slot &slot, const ume
         return;
     }
     if (!prepare_vk_surface(s)) return;
-    if (!s.vk_swapchain_active || s.swapchain_peer_fd != peer.fd) {
-        s.swapchain_peer_fd = peer.fd;
-        s.vk_swapchain_active = true;
-        if (s.vk_presenter) s.vk_presenter->invalidate(true);
-    }
+    if (!s.vk_swapchain_active || s.swapchain_peer_fd != peer.fd || s.swapchain_window != f.window_id)
+        set_swapchain_owner(s, &peer, f.window_id);
+    // A deduplicated Present still means the game is driving the swapchain.
+    s.last_vk_present_ms = umeshu_sock_now_ms();
     clear_vk_background(s);
     umeshu_host::PresentOutcome outcome;
     if (s.vk_presenter && s.vk_presenter->available()) {
@@ -1320,7 +1330,12 @@ bool prepare_window_frame(Session &s, const std::shared_ptr<Peer> &peer, const u
         }
         return true;
     }
-    if (!vulkan && s.vk_swapchain_active) return false;
+    if (!vulkan && s.vk_swapchain_active) {
+        // An explicit switch reserves Vulkan until its first Present.
+        const int64_t now_ms = umeshu_sock_now_ms();
+        if (!s.last_vk_present_ms || now_ms - s.last_vk_present_ms < kVulkanIdleYieldMs) return false;
+        set_swapchain_owner(s, nullptr, 0);
+    }
     if (window && window != s.primary) select_primary(s, window);
     if (vulkan && !window && (!s.primary || s.primary->owner->pid != peer->pid)) {
         HostWindow *pid_window = nullptr;
@@ -1434,6 +1449,17 @@ int handle_packet(Session &s, const std::shared_ptr<Peer> &peer, PendingPresent 
         window_geometry(s, peer, read_payload<umeshu_window_geometry_payload>(*peer));
         break;
     }
+    case UMESHU_MSG_PRODUCER_SWITCH: {
+        auto change = read_payload<umeshu_producer_switch_payload>(*peer);
+        flush();
+        std::lock_guard render(s.render_mutex);
+        if (!s.surface_active || change.surface_generation != s.surface_gen) break;
+        if (change.target_producer == UMESHU_BACKEND_VULKAN_SWAPCHAIN)
+            set_swapchain_owner(s, peer.get(), change.window_id);
+        else if (change.target_producer == UMESHU_BACKEND_GDI_SURFACE)
+            set_swapchain_owner(s, nullptr, 0);
+        break;
+    }
     case UMESHU_MSG_FRAME_PRESENT: {
         auto f = read_payload<umeshu_frame_present_payload>(*peer);
         const bool vulkan = f.backend == UMESHU_BACKEND_VULKAN_SWAPCHAIN;
@@ -1545,8 +1571,6 @@ void host_loop_main(Session &s) {
                     remove_windows(s, *peer);
                     if (s.swapchain_peer_fd == peer->fd && s.vk_swapchain_active) {
                         release_vk_surface(s);
-                        s.needs_full_clear = true;
-                        s.cleared_buffers = 4;
                         restore_primary_content_size(s);
                     }
                     if (!s.primary_peer) s.primary_peer = find_input_peer(s, s.active_pid);

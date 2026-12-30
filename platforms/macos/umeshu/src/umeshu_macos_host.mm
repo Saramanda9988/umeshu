@@ -12,6 +12,7 @@
 namespace {
 constexpr uint32_t iosf = 0x494F5346u;
 constexpr uint32_t rgba8888 = 1;
+constexpr int64_t kVulkanIdleYieldMs = 200;
 
 struct Slot {
     umeshu_buffer_register_payload info{};
@@ -99,6 +100,7 @@ struct HostServer {
     umeshu_window_geometry_payload popup{};
     Peer *swapchain_peer = nullptr;
     uint64_t swapchain_window = 0;
+    int64_t last_vk_present_ms = 0;
     umeshu_lifecycle_cmd_payload lifecycle{};
 
     // Protected by mutex. Keep the original recipient across popup/focus changes.
@@ -187,6 +189,14 @@ struct HostServer {
         popup = {};
     }
 
+    // Called with mutex held. An explicit Vulkan switch reserves the window
+    // until its first Present starts the idle timer.
+    void setSwapchain(Peer *peer, uint64_t window, int64_t present_ms = 0) {
+        swapchain_peer = peer;
+        swapchain_window = window;
+        last_vk_present_ms = present_ms;
+    }
+
     void releasePrimary(Peer &p) {
         p.primary_window_id = 0;
         p.primary_disabled = false;
@@ -200,7 +210,7 @@ struct HostServer {
     void geometry(Peer &p, const umeshu_window_geometry_payload &g) {
         {
             std::lock_guard lock(mutex);
-            if (g.reserved & UMESHU_WINDOW_FLAG_SWAPCHAIN_INACTIVE) swapchain_peer = nullptr;
+            if (g.reserved & UMESHU_WINDOW_FLAG_SWAPCHAIN_INACTIVE) setSwapchain(nullptr, 0);
             if (g.state == UMESHU_WINDOW_DESTROYED) {
                 // A WSI socket can still have queued frames for the same HWND.
                 // Require a fresh buffer registration before accepting it again.
@@ -211,7 +221,7 @@ struct HostServer {
                 }
                 if (popup_peer == &p && popup.window_id == g.window_id) clearPopup();
                 if (swapchain_window == g.window_id && (swapchain_peer == &p || primary == &p))
-                    swapchain_peer = nullptr;
+                    setSwapchain(nullptr, 0);
                 if (p.primary_window_id == g.window_id) releasePrimary(p);
                 return;
             }
@@ -285,13 +295,11 @@ struct HostServer {
         case UMESHU_MSG_PRODUCER_SWITCH: {
             auto change = p.read<umeshu_producer_switch_payload>();
             if (change.surface_generation != generation) return true;
+            std::lock_guard lock(mutex);
             if (change.target_producer == UMESHU_BACKEND_VULKAN_SWAPCHAIN) {
-                std::lock_guard lock(mutex);
-                swapchain_peer = &p;
-                swapchain_window = change.window_id;
+                setSwapchain(&p, change.window_id);
             } else if (change.target_producer == UMESHU_BACKEND_GDI_SURFACE) {
-                std::lock_guard lock(mutex);
-                swapchain_peer = nullptr;
+                setSwapchain(nullptr, 0);
             } else return false;
             return true;
         }
@@ -307,8 +315,12 @@ struct HostServer {
             if (f.backend != UMESHU_BACKEND_GDI_SURFACE && f.backend != UMESHU_BACKEND_VULKAN_SWAPCHAIN)
                 return false;
             const bool isPopup = popup_peer && popup_peer->pid == p.pid && popup.window_id == f.window_id;
-            if (f.backend == UMESHU_BACKEND_GDI_SURFACE && swapchain_peer &&
-                swapchain_window == f.window_id) return true;
+            if (!isPopup && f.backend == UMESHU_BACKEND_GDI_SURFACE) {
+                std::lock_guard lock(mutex);
+                if (swapchain_peer && swapchain_window == f.window_id &&
+                    (!last_vk_present_ms || umeshu_sock_now_ms() - last_vk_present_ms < kVulkanIdleYieldMs))
+                    return true;
+            }
             int result;
             if (r.ahb_format == iosf) {
                 if (f.backend != UMESHU_BACKEND_VULKAN_SWAPCHAIN) return false;
@@ -321,16 +333,17 @@ struct HostServer {
             }
             // A presented popup must not replace the primary input or swapchain owner.
             if (result < 0 || isPopup) return true;
+            std::lock_guard lock(mutex);
             if (f.backend == UMESHU_BACKEND_VULKAN_SWAPCHAIN) {
-                std::lock_guard lock(mutex);
-                swapchain_peer = &p;
-                swapchain_window = f.window_id;
+                // A deduplicated Present (result == 0) still counts as activity.
+                setSwapchain(&p, f.window_id, umeshu_sock_now_ms());
+            } else if (swapchain_peer && swapchain_window == f.window_id) {
+                setSwapchain(nullptr, 0);
             }
             // A separate producer for the same HWND must not replace the
             // geometry owner's disabled flag or capture keyboard input.
             if (!primary || (p.role != UMESHU_ROLE_VULKAN_WSI &&
                              (primary->role == UMESHU_ROLE_VULKAN_WSI || primary->primary_window_id != f.window_id))) {
-                std::lock_guard lock(mutex);
                 if (p.primary_window_id != f.window_id) p.primary_disabled = false;
                 p.primary_window_id = f.window_id;
                 primary = &p;
@@ -385,7 +398,7 @@ struct HostServer {
                     std::unique_lock lock(mutex);
                     bool wasHeld = fastForwardHeld();
                     if (popup_peer == &p) clearPopup();
-                    if (swapchain_peer == &p) swapchain_peer = nullptr;
+                    if (swapchain_peer == &p) setSwapchain(nullptr, 0);
                     releasePrimary(p);
                     for (auto &vk : sources)
                         if (held[vk].peer == &p) vk = 0;
