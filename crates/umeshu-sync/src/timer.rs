@@ -14,7 +14,7 @@ const STANDARD_MIN_NS: u64 = 1_000_000;
 /// Align a non-high-resolution relative waitable timer to the first whole
 /// monotonic millisecond at or after `now + delay`, matching Windows' 1 ms
 /// system clock interrupt grid under `timeBeginPeriod(1)`.
-fn align_standard_deadline(now: u64, delay: u64) -> u64 {
+pub(crate) fn align_standard_deadline(now: u64, delay: u64) -> u64 {
     let target = now.saturating_add(delay);
     let rem = target % STANDARD_MIN_NS;
     if rem == 0 {

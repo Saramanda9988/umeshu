@@ -642,7 +642,9 @@ mod tests {
             let start = now_ns(Clock::Monotonic);
             a.timer_set(h, 500_000).unwrap();
             assert_eq!(wait_for(a, &[h], after_ms(500), false, 0, 0), Ok(0));
-            assert!(now_ns(Clock::Monotonic) - start >= 1_000_000);
+            assert!(
+                now_ns(Clock::Monotonic) >= crate::timer::align_standard_deadline(start, 500_000)
+            );
             assert_eq!(poll(), next);
             a.timer_set(h, 1_000_000).unwrap();
             std::thread::sleep(Duration::from_millis(3));

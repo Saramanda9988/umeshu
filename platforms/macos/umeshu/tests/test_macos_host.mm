@@ -290,17 +290,23 @@ static void cornerTest(uint32_t mode) {
         pixels.back() += 0x00040404;
         assert(present() == 1);
         auto s = stats(host);
-        assert(s.incremental_frames == i && s.full_frames == 1 && s.last_dirty_tiles == 2 &&
-               s.last_total_tiles == 66 && s.metal_active == bool(MTLCreateSystemDefaultDevice()));
-        umeshu_display_rect regions[UMESHU_DISPLAY_MAX_DAMAGE_RECTS];
-        uint32_t groups = 0;
-        assert(testDamage(host, false, regions, &groups) == 2);
-        if (s.metal_active) assert(groups == (mode ? 8u : 2u));
-        if (regions[0].x) std::swap(regions[0], regions[1]);
-        assert(!regions[0].x && !regions[0].y && regions[0].width == side && regions[0].height == side);
-        assert(regions[1].x == left && regions[1].y == top &&
-               regions[1].width == scale * w - left && regions[1].height == scale * h - top);
-        assert(testDamage(host, true, regions, nullptr) == (i < 4 ? 1u : 2u));
+        assert(s.last_total_tiles == 66 && s.metal_active == bool(MTLCreateSystemDefaultDevice()));
+        // Unfiltered Metal enters adaptive passthrough after 8 consecutive changed frames.
+        if (!mode && s.metal_active && i > 8) {
+            assert(s.incremental_frames == 8 && s.full_frames == 1 + (i - 8) &&
+                   s.last_dirty_tiles == 66);
+        } else {
+            assert(s.incremental_frames == i && s.full_frames == 1 && s.last_dirty_tiles == 2);
+            umeshu_display_rect regions[UMESHU_DISPLAY_MAX_DAMAGE_RECTS];
+            uint32_t groups = 0;
+            assert(testDamage(host, false, regions, &groups) == 2);
+            if (s.metal_active) assert(groups == (mode ? 8u : 2u));
+            if (regions[0].x) std::swap(regions[0], regions[1]);
+            assert(!regions[0].x && !regions[0].y && regions[0].width == side && regions[0].height == side);
+            assert(regions[1].x == left && regions[1].y == top &&
+                   regions[1].width == scale * w - left && regions[1].height == scale * h - top);
+            assert(testDamage(host, true, regions, nullptr) == (i < 4 ? 1u : 2u));
+        }
         auto image = snapshot(layer, scale * w, scale * h);
         if (!mode) assert(image == pixels);
         assert(image.front() == pixels.front() && image.back() == pixels.back());
