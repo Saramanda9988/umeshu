@@ -1,6 +1,6 @@
 # 关键文件落点（Anchors）
 
-> 最后更新：2026-12-29 01:55 +08:00
+> 最后更新：2026-12-30 23:40 +08:00
 > 路径均相对仓库根目录。先查本表定位职责，再读对应领域规范与源码。
 
 ## Rust Workspace（`crates/`）
@@ -8,7 +8,7 @@
 | 职责 | 路径 | 所属领域规范 |
 | --- | --- | --- |
 | Workspace 依赖、lints 与 release profile | `Cargo.toml` | [workflow.md](workflow.md) |
-| 游戏目录扫描、PE/引擎/编码/光盘镜像识别、配置迁移 | `crates/umeshu-profile/src/`（`detect.rs`、`types.rs`、`migrate.rs`） | [core-and-host.md](core-and-host.md) |
+| 游戏目录扫描、PE/版本资源/引擎/封包/编码/光盘镜像识别、配置迁移 | `crates/umeshu-profile/src/`（`detect.rs`、`engine.rs`、`version_resource.rs`、`types.rs`、`migrate.rs`） | [core-and-host.md](core-and-host.md) |
 | 统一字体解析（SFNT/TTC）、Windows/VN/Unity 别名目录、轻量 TTC 虚拟别名合成与字体注册表规划 | `crates/umeshu-font/src/`（`sfnt.rs`、`catalog.rs`、`ttc.rs`、`plan.rs`） | [core-and-host.md](core-and-host.md) |
 | 跨平台启动规划、图形通路、字体/区域/驱动适配、覆盖合并、校验与 Schema | `crates/umeshu-launch/src/`（`lib.rs`、`graphics/`、`fonts.rs`、`locale.rs`、`overrides.rs`、`validate.rs`、`schema.rs`） | [core-and-host.md](core-and-host.md) |
 | 宿主会话、视口/触控几何、`PrefixStore`、离线注册表、模板/暂存、共享模块链接、受管光盘挂载与 GM.DLS | `crates/umeshu-host/src/`（`session.rs`、`geometry.rs`、`prefix_store.rs`、`wine_registry.rs`、`prefix_ops.rs`、`prefix_links.rs`、`disc_image.rs`、`gm_dls.rs`、`transport.rs`、`paths.rs`） | [core-and-host.md](core-and-host.md) |
@@ -59,3 +59,4 @@
 | `docs/dev/` | 参与开发的 Agent / 贡献者 | 按领域拆分的约束、边界、落点与自检规范，不写具体做法 |
 | `docs/outter/` | 外部用户、游戏管理器接入方 | 架构总览（`design.md`）与接入指南（`plugin-integration.md`） |
 | `docs/iterate/` | 维护文档架构的 Agent / 维护者 | 仅保留单篇架构与演进审计说明（`doc-architecture.md`） |
+| `docs/todo/` | 仅在用户显式指派时读取 | 存放未立项的远期功能规划；**除非用户明确要求，所有 Agent 必须忽略该目录中的全部内容** |
