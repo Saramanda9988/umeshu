@@ -1,5 +1,6 @@
 //! PE 头部解析、目录扫描与游戏指纹识别逻辑。
 
+use crate::engine::{self, Region, Sample};
 use crate::types::{
     BundledConfigs, EngineKind, ExecutableArch, ExecutableCandidate, GameFacts, GraphicsPath,
     PROFILE_SCHEMA_VERSION, ProfileError, ScannedEntry, TextLocale,
@@ -273,34 +274,34 @@ pub fn parse_pe_import_dlls(bytes: &[u8]) -> Vec<String> {
     })
 }
 
-fn imports_d3d_or_dxgi(import_dlls: &[String]) -> bool {
+fn imports_dxvk_api(import_dlls: &[String]) -> bool {
     import_dlls.iter().any(|d| {
-        matches!(d.as_str(), "d3d8.dll" | "d3d9.dll" | "d3d11.dll" | "dxgi.dll")
-            || (d.starts_with("d3d10") && d.ends_with(".dll"))
+        matches!(
+            d.as_str(),
+            "d3d8.dll" | "d3d9.dll" | "d3d11.dll" | "dxgi.dll" | "d2d1.dll"
+        ) || (d.starts_with("d3d10") && d.ends_with(".dll"))
     })
 }
 
 fn imports_any_graphics_api(import_dlls: &[String]) -> bool {
-    imports_d3d_or_dxgi(import_dlls)
+    imports_dxvk_api(import_dlls)
         || import_dlls
             .iter()
             .any(|d| matches!(d.as_str(), "opengl32.dll" | "ddraw.dll"))
 }
 
 fn prefers_ddraw_only(import_dlls: &[String]) -> bool {
-    import_dlls.iter().any(|d| d == "ddraw.dll") && !imports_d3d_or_dxgi(import_dlls)
+    import_dlls.iter().any(|d| d == "ddraw.dll") && !imports_dxvk_api(import_dlls)
 }
 
-/// 判断静态导入表是否直接导入 `opengl32.dll` 且未导入 Direct3D / DXGI / DirectDraw。
+/// 判断静态导入表是否直接导入 `opengl32.dll` 且未导入 Direct3D、DXGI、Direct2D 或 DirectDraw。
 #[must_use]
 pub fn prefers_opengl_vulkan(import_dlls: &[String]) -> bool {
     let has_opengl = import_dlls.iter().any(|d| d == "opengl32.dll");
     if !has_opengl {
         return false;
     }
-    let has_d3d_or_ddraw =
-        imports_d3d_or_dxgi(import_dlls) || import_dlls.iter().any(|d| d == "ddraw.dll");
-    !has_d3d_or_ddraw
+    !imports_dxvk_api(import_dlls) && !import_dlls.iter().any(|d| d == "ddraw.dll")
 }
 
 /// 根据引擎与可执行文件位数返回默认推荐的图形通路。
@@ -314,7 +315,7 @@ pub(crate) const fn recommended_graphics_for(
         | EngineKind::SiglusEngine
         | EngineKind::Artemis => GraphicsPath::DxvkVulkan,
         EngineKind::Kirikiri | EngineKind::Bgi | EngineKind::CatSystem2 => GraphicsPath::CncDdraw,
-        EngineKind::GenericWindows => match arch {
+        _ => match arch {
             ExecutableArch::X64 => GraphicsPath::DxvkVulkan,
             ExecutableArch::X86 => GraphicsPath::CncDdraw,
         },
@@ -323,54 +324,30 @@ pub(crate) const fn recommended_graphics_for(
 
 /// 基于扫描摘要推导只读游戏事实 [`GameFacts`]（纯函数，无文件系统副作用）。
 pub fn build_facts_from_entries(entries: &[ScannedEntry]) -> Result<GameFacts, ProfileError> {
-    build_facts(entries, |_| None)
+    build_facts(entries, |names, primary| {
+        (engine::identify(names, primary, None, None), None)
+    })
 }
 
 fn build_facts(
     entries: &[ScannedEntry],
-    locale_fallback: impl FnOnce(&str) -> Option<TextLocale>,
+    identify: impl FnOnce(&[String], &str) -> (engine::Evidence, Option<TextLocale>),
 ) -> Result<GameFacts, ProfileError> {
     let lower_names: Vec<String> = entries
         .iter()
         .map(|e| e.rel_path.to_ascii_lowercase())
         .collect();
 
-    let has_unity_player = lower_names.iter().any(|p| p.ends_with("unityplayer.dll"));
-    let has_game_assembly = lower_names.iter().any(|p| p.ends_with("gameassembly.dll"));
-    let has_xp3 = lower_names.iter().any(|p| p.ends_with(".xp3"));
-    let has_pfs = lower_names.iter().any(|p| p.ends_with(".pfs"));
-    let has_siglus = lower_names.iter().any(|p| p.ends_with("siglusengine.exe"));
-    let has_bgi = lower_names
-        .iter()
-        .any(|p| p.ends_with("bgi.exe") || p.ends_with("sysgrp.arc"));
-    let has_cs2 = lower_names.iter().any(|p| p.ends_with("cs2.exe"));
-
-    let engine = if has_unity_player && has_game_assembly {
-        EngineKind::UnityIl2Cpp
-    } else if has_unity_player {
-        EngineKind::UnityMono
-    } else if has_siglus {
-        EngineKind::SiglusEngine
-    } else if has_xp3 {
-        EngineKind::Kirikiri
-    } else if has_pfs {
-        EngineKind::Artemis
-    } else if has_cs2 {
-        EngineKind::CatSystem2
-    } else if has_bgi {
-        EngineKind::Bgi
-    } else {
-        EngineKind::GenericWindows
-    };
-
     let executables = rank_executables(entries)?;
     let primary = &executables[0];
     let primary_executable = primary.rel_path.clone();
     let arch = primary.arch.unwrap_or(ExecutableArch::X86);
 
+    let (evidence, locale_fallback) = identify(&lower_names, &primary_executable);
+    let engine = evidence.engine;
     let detected_locale = detect_locale(engine, &primary_executable, &lower_names, locale_fallback);
     let has_ddraw_ini = lower_names.iter().any(|p| p == "ddraw.ini");
-    let recommended_graphics = if engine == EngineKind::GenericWindows && has_ddraw_ini {
+    let recommended_graphics = if has_ddraw_ini {
         GraphicsPath::CncDdraw
     } else {
         recommended_graphics_for(engine, arch)
@@ -424,6 +401,8 @@ fn build_facts(
         executables,
         arch,
         engine,
+        engine_version: evidence.version,
+        archive_formats: evidence.formats.into_iter().collect(),
         detected_locale,
         recommended_graphics,
         proxy_dlls,
@@ -438,7 +417,7 @@ fn detect_locale(
     engine: EngineKind,
     primary_executable: &str,
     lower_names: &[String],
-    fallback: impl FnOnce(&str) -> Option<TextLocale>,
+    fallback: Option<TextLocale>,
 ) -> TextLocale {
     if matches!(engine, EngineKind::UnityIl2Cpp | EngineKind::UnityMono) {
         return TextLocale::Utf8;
@@ -484,7 +463,18 @@ fn detect_locale(
         return TextLocale::SimplifiedChineseGbk;
     }
 
-    fallback(primary_executable).unwrap_or(TextLocale::JapaneseShiftJis)
+    let modern = matches!(
+        engine,
+        EngineKind::Godot | EngineKind::RenPy | EngineKind::Tyrano
+    );
+    let kana = file_name
+        .chars()
+        .any(|c| ('\u{3040}'..='\u{30ff}').contains(&c));
+    fallback.unwrap_or(if modern && !kana {
+        TextLocale::Utf8
+    } else {
+        TextLocale::JapaneseShiftJis
+    })
 }
 
 /// CJK 统一表意文字区间边界（共 20,992 个码位 = 328 × 64 位）。
@@ -680,10 +670,7 @@ fn score_executable(entry: &ScannedEntry, file_name_lower: &str) -> i32 {
     } else if has_gbk_only_hanzi_without_kana(file_name_lower) {
         score += 25;
     }
-    if file_name_lower == "siglusengine.exe"
-        || file_name_lower == "bgi.exe"
-        || file_name_lower == "cs2.exe"
-    {
+    if engine::is_engine_program(file_name_lower) {
         score += 20;
     }
     if entry.pe_arch.is_some() {
@@ -696,31 +683,44 @@ fn score_executable(entry: &ScannedEntry, file_name_lower: &str) -> i32 {
 pub fn detect_facts(game_dir: &Path) -> Result<GameFacts, ProfileError> {
     let mut scanned = Vec::new();
     scan_dir_bounded(game_dir, game_dir, 0, 2, &mut scanned)?;
-    let mut facts = build_facts(&scanned, |primary| {
+    let mut facts = build_facts(&scanned, |names, primary| {
+        let info = read_pe_version_info(&game_dir.join(primary));
+        let samples: Vec<_> = engine::sample_plan(names)
+            .into_iter()
+            .filter_map(|(index, region)| {
+                read_sample(
+                    &game_dir.join(&scanned[index].rel_path),
+                    &names[index],
+                    region,
+                )
+            })
+            .collect();
+        let evidence = engine::identify(names, primary, info.as_ref(), Some(&samples));
         let dir_name = game_dir
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or_default()
             .to_ascii_lowercase();
-        if has_traditional_chinese_cue(&dir_name) {
+        let locale = if has_traditional_chinese_cue(&dir_name) {
             Some(TextLocale::TraditionalChineseBig5)
         } else if has_simplified_chinese_cue(&dir_name)
             || has_gbk_only_hanzi_without_kana(&dir_name)
         {
             Some(TextLocale::SimplifiedChineseGbk)
         } else {
-            version_resource::read_locale(&game_dir.join(primary))
-        }
+            info.and_then(|info| info.locale)
+        };
+        (evidence, locale)
     })?;
     let inspect_d2d = matches!(
         facts.engine,
         EngineKind::Kirikiri | EngineKind::GenericWindows
     );
-    let mut d2d = false;
+    let mut plugin_d2d = false;
     let mut primary_imports = Vec::new();
     let mut companion_gl = false;
     let mut companion_ddraw = false;
-    let mut d3d = false;
+    let mut directx = false;
     let bundled_runtimes: HashSet<_> = scanned
         .iter()
         .map(|e| e.rel_path.to_ascii_lowercase())
@@ -733,6 +733,9 @@ pub fn detect_facts(game_dir: &Path) -> Result<GameFacts, ProfileError> {
         .map(|c| c.rel_path.as_str())
         .collect();
     for entry in &scanned {
+        if entry.rel_path.ends_with('/') {
+            continue;
+        }
         let path = Path::new(&entry.rel_path);
         let candidate = candidates.contains(entry.rel_path.as_str());
         if inspect_d2d
@@ -740,53 +743,55 @@ pub fn detect_facts(game_dir: &Path) -> Result<GameFacts, ProfileError> {
                 .file_name()
                 .is_some_and(|n| n.eq_ignore_ascii_case("drawdeviced2d.dll"))
         {
-            d2d = true;
+            plugin_d2d = true;
         }
-        if !candidate && (!inspect_d2d || d2d) {
+        // 仅 PE 候选与插件需要读取导入表，封包由有界取样逻辑处理。
+        if !candidate {
+            if inspect_d2d
+                && !plugin_d2d
+                && path.extension().is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("dll") || ext.eq_ignore_ascii_case("tpm")
+                })
+            {
+                plugin_d2d = read_pe_import_dlls(&game_dir.join(path))
+                    .iter()
+                    .any(|dll| dll == "d2d1.dll");
+            }
             continue;
         }
         let imports = read_pe_import_dlls(&game_dir.join(path));
-        d2d |= imports.iter().any(|dll| dll == "d2d1.dll");
-        if candidate {
-            for dll in &imports {
-                if RUNTIME_DLLS.contains(&dll.as_str())
-                    && !bundled_runtimes.contains(dll)
-                    && !path.parent().is_some_and(|parent| {
-                        let local = parent.join(dll).to_string_lossy().to_ascii_lowercase();
-                        bundled_runtimes.contains(&local)
-                    })
-                {
-                    facts.missing_runtime_dlls.push(dll.clone());
-                }
+        for dll in &imports {
+            if RUNTIME_DLLS.contains(&dll.as_str())
+                && !bundled_runtimes.contains(dll)
+                && !path.parent().is_some_and(|parent| {
+                    let local = parent.join(dll).to_string_lossy().to_ascii_lowercase();
+                    bundled_runtimes.contains(&local)
+                })
+            {
+                facts.missing_runtime_dlls.push(dll.clone());
             }
-            d3d |= imports_d3d_or_dxgi(&imports);
-            if entry.rel_path == facts.primary_executable {
-                primary_imports = imports;
-            } else {
-                companion_gl |= prefers_opengl_vulkan(&imports);
-                companion_ddraw |= prefers_ddraw_only(&imports);
-            }
+        }
+        directx |= imports_dxvk_api(&imports);
+        if entry.rel_path == facts.primary_executable {
+            primary_imports = imports;
+        } else {
+            companion_gl |= prefers_opengl_vulkan(&imports);
+            companion_ddraw |= prefers_ddraw_only(&imports);
         }
     }
     facts.missing_runtime_dlls.sort();
     facts.missing_runtime_dlls.dedup();
     let thin_launcher = !imports_any_graphics_api(&primary_imports);
-    let allow_d3d_upgrade = matches!(
-        facts.engine,
-        EngineKind::GenericWindows | EngineKind::Bgi | EngineKind::CatSystem2 | EngineKind::Kirikiri
-    );
-    if (inspect_d2d && d2d)
-        || (allow_d3d_upgrade
-            && !facts.bundled_configs.has_ddraw_ini
-            && !prefers_ddraw_only(&primary_imports)
-            && d3d)
-    {
+    // 吉里吉里绘图插件显式选择 Direct2D，优先级高于随包的 DirectDraw 配置。
+    if plugin_d2d {
+        facts.recommended_graphics = GraphicsPath::DxvkVulkan;
+    } else if facts.bundled_configs.has_ddraw_ini {
+        facts.recommended_graphics = GraphicsPath::CncDdraw;
+    } else if directx && !prefers_ddraw_only(&primary_imports) {
         facts.recommended_graphics = GraphicsPath::DxvkVulkan;
     } else if prefers_opengl_vulkan(&primary_imports) || (thin_launcher && companion_gl) {
         facts.recommended_graphics = GraphicsPath::OpenGlVulkan;
-    } else if facts.engine == EngineKind::GenericWindows
-        && (prefers_ddraw_only(&primary_imports) || (thin_launcher && companion_ddraw))
-    {
+    } else if prefers_ddraw_only(&primary_imports) || (thin_launcher && companion_ddraw) {
         facts.recommended_graphics = GraphicsPath::CncDdraw;
     }
 
@@ -808,6 +813,33 @@ pub fn detect_facts(game_dir: &Path) -> Result<GameFacts, ProfileError> {
     Ok(facts)
 }
 
+fn read_sample(path: &Path, name: &str, region: Region) -> Option<Sample> {
+    const LIMIT: u64 = 64;
+    let mut file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let size = len.min(LIMIT) as usize;
+    let mut head = Vec::new();
+    let mut tail = Vec::new();
+    if matches!(region, Region::Head | Region::Both) {
+        head.resize(size, 0);
+        file.read_exact(&mut head).ok()?;
+    }
+    if matches!(region, Region::Tail | Region::Both) {
+        if len <= LIMIT && !head.is_empty() {
+            tail.clone_from(&head);
+        } else {
+            file.seek(SeekFrom::Start(len.saturating_sub(LIMIT))).ok()?;
+            tail.resize(size, 0);
+            file.read_exact(&mut tail).ok()?;
+        }
+    }
+    Some(Sample {
+        name: name.to_owned(),
+        head,
+        tail,
+    })
+}
+
 fn scan_dir_bounded(
     root: &Path,
     current: &Path,
@@ -819,13 +851,7 @@ fn scan_dir_bounded(
         let dir_entry = dir_entry?;
         let path = dir_entry.path();
         let file_type = dir_entry.file_type()?;
-        if file_type.is_dir() {
-            if depth < max_depth {
-                scan_dir_bounded(root, &path, depth + 1, max_depth, out)?;
-            }
-            continue;
-        }
-        if !file_type.is_file() {
+        if !file_type.is_dir() && !file_type.is_file() {
             continue;
         }
         let Ok(rel) = path.strip_prefix(root) else {
@@ -836,6 +862,18 @@ fn scan_dir_bounded(
             .map(|c| c.as_os_str().to_string_lossy())
             .collect::<Vec<_>>()
             .join("/");
+
+        if file_type.is_dir() {
+            // 保留目录本身的标识，包括空目录和扫描深度边界上的目录。
+            out.push(ScannedEntry {
+                rel_path: format!("{rel_path}/"),
+                pe_arch: None,
+            });
+            if depth < max_depth {
+                scan_dir_bounded(root, &path, depth + 1, max_depth, out)?;
+            }
+            continue;
+        }
 
         let pe_arch = if rel_path.to_ascii_lowercase().ends_with(".exe") {
             read_exe_arch(&path)
@@ -909,3 +947,4 @@ fn read_pe_import_dlls(path: &Path) -> Vec<String> {
 
 #[path = "version_resource.rs"]
 mod version_resource;
+pub use version_resource::{VersionInfo, read_pe_version_info};

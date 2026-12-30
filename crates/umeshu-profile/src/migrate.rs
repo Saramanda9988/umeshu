@@ -24,6 +24,10 @@ struct LegacyLaunchProfile {
     #[serde(default)]
     engine: Option<EngineKind>,
     #[serde(default)]
+    engine_version: Option<String>,
+    #[serde(default)]
+    archive_formats: Vec<String>,
+    #[serde(default)]
     locale: Option<TextLocale>,
     #[serde(default)]
     graphics: Option<GraphicsPath>,
@@ -215,6 +219,8 @@ fn migrate_legacy_struct(legacy: LegacyLaunchProfile) -> Result<MigratedProfile,
         }],
         arch,
         engine,
+        engine_version: legacy.engine_version,
+        archive_formats: legacy.archive_formats,
         detected_locale: locale,
         recommended_graphics: graphics,
         proxy_dlls,

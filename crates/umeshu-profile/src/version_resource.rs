@@ -17,8 +17,26 @@ fn dword(bytes: &[u8], offset: usize) -> Option<u32> {
     ))
 }
 
-/// Follow numeric RT_VERSION, name and language entries to a bounded version block.
-pub(super) fn read_locale(path: &Path) -> Option<TextLocale> {
+/// 从 PE 的 RT_VERSION 资源中读取的可选元数据。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VersionInfo {
+    /// Translation 中首个受支持的区域。
+    pub locale: Option<TextLocale>,
+    /// 产品名称。
+    pub product_name: Option<String>,
+    /// 公司名称。
+    pub company_name: Option<String>,
+    /// 原始可执行文件名。
+    pub original_filename: Option<String>,
+    /// 文件说明。
+    pub file_description: Option<String>,
+    /// 文件版本字符串，保留厂商的版本格式。
+    pub file_version: Option<String>,
+}
+
+/// 有界读取首个 PE 版本资源。各字段采用语言表中首个有效的非空值。
+#[must_use]
+pub fn read_pe_version_info(path: &Path) -> Option<VersionInfo> {
     let mut file = File::open(path).ok()?;
     let layout = read_pe_directory(&mut file, 2)?;
     let mut read_resource = |offset: u32, bytes: &mut [u8]| -> Option<()> {
@@ -64,18 +82,52 @@ pub(super) fn read_locale(path: &Path) -> Option<TextLocale> {
         dword(&data, 0)?.checked_sub(layout.directory_rva)?,
         &mut bytes,
     )?;
-    let root = Block::parse(&bytes)?;
-    let var = root.named("VS_VERSION_INFO")?.child("VarFileInfo")?;
-    let translation = var.child("Translation")?;
-    translation
-        .value
-        .chunks_exact(4)
-        .find_map(|pair| match word(pair, 0)? {
-            0x0804 => Some(TextLocale::SimplifiedChineseGbk),
-            0x0404 | 0x0c04 => Some(TextLocale::TraditionalChineseBig5),
-            0x0411 => Some(TextLocale::JapaneseShiftJis),
-            _ => None,
-        })
+    parse_version_info(&bytes)
+}
+
+fn parse_version_info(bytes: &[u8]) -> Option<VersionInfo> {
+    let root = Block::parse(bytes)?;
+    if !root.named("VS_VERSION_INFO") {
+        return None;
+    }
+    let mut info = VersionInfo::default();
+    for group in root.children() {
+        if group.named("VarFileInfo") && info.locale.is_none() {
+            info.locale = group
+                .children()
+                .filter(|item| item.named("Translation") && !item.text)
+                .flat_map(|item| item.value.chunks_exact(4))
+                .take(512)
+                .find_map(|pair| match word(pair, 0)? {
+                    0x0804 => Some(TextLocale::SimplifiedChineseGbk),
+                    0x0404 | 0x0c04 => Some(TextLocale::TraditionalChineseBig5),
+                    0x0411 => Some(TextLocale::JapaneseShiftJis),
+                    _ => None,
+                });
+        } else if group.named("StringFileInfo") {
+            for table in group.children() {
+                for field in table.children().filter(|field| field.text) {
+                    let slot = if field.named("ProductName") {
+                        &mut info.product_name
+                    } else if field.named("CompanyName") {
+                        &mut info.company_name
+                    } else if field.named("OriginalFilename") {
+                        &mut info.original_filename
+                    } else if field.named("FileDescription") {
+                        &mut info.file_description
+                    } else if field.named("FileVersion") {
+                        &mut info.file_version
+                    } else {
+                        continue;
+                    };
+                    if slot.is_none() {
+                        *slot = field.string_value();
+                    }
+                }
+            }
+        }
+    }
+    Some(info)
 }
 
 struct Block<'a> {
@@ -83,6 +135,7 @@ struct Block<'a> {
     value: &'a [u8],
     children: &'a [u8],
     length: usize,
+    text: bool,
 }
 
 impl<'a> Block<'a> {
@@ -92,13 +145,10 @@ impl<'a> Block<'a> {
         let key_len = bytes.get(6..)?.chunks_exact(2).position(|c| c == [0, 0])? * 2;
         let start = (8 + key_len).next_multiple_of(4);
         let units = usize::from(word(bytes, 2)?);
-        let end = start
-            + if word(bytes, 4)? == 1 {
-                units * 2
-            } else {
-                units
-            };
+        let text = word(bytes, 4)? == 1;
+        let end = start + if text { units * 2 } else { units };
         Some(Self {
+            text,
             key: &bytes[6..6 + key_len],
             value: bytes.get(start..end)?,
             children: bytes.get(end.next_multiple_of(4)..).unwrap_or_default(),
@@ -106,24 +156,35 @@ impl<'a> Block<'a> {
         })
     }
 
-    fn named(self, name: &str) -> Option<Self> {
+    fn named(&self, name: &str) -> bool {
         self.key
             .iter()
             .copied()
             .eq(name.encode_utf16().flat_map(u16::to_le_bytes))
-            .then_some(self)
     }
 
-    fn child(&self, name: &str) -> Option<Self> {
+    fn children(&self) -> impl Iterator<Item = Self> + 'a {
         let mut rest = self.children;
-        while !rest.is_empty() {
+        std::iter::from_fn(move || {
             let child = Self::parse(rest)?;
-            let len = child.length;
-            if let Some(found) = child.named(name) {
-                return Some(found);
-            }
-            rest = rest.get(len.next_multiple_of(4)..)?;
-        }
-        None
+            rest = rest
+                .get(child.length.next_multiple_of(4)..)
+                .unwrap_or_default();
+            Some(child)
+        })
+        .take(512)
+    }
+
+    fn string_value(&self) -> Option<String> {
+        let units = self
+            .value
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .take_while(|&unit| unit != 0);
+        let value = char::decode_utf16(units)
+            .collect::<Result<String, _>>()
+            .ok()?;
+        let trimmed = value.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
     }
 }

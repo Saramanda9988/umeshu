@@ -6,12 +6,13 @@
 //! 只做纯计算与文件读取，不依赖 Android，可在桌面环境直接运行单元测试。
 
 mod detect;
+mod engine;
 mod migrate;
 mod types;
 
 pub use detect::{
-    build_facts_from_entries, detect_facts, parse_pe_arch, parse_pe_import_dlls,
-    prefers_opengl_vulkan,
+    VersionInfo, build_facts_from_entries, detect_facts, parse_pe_arch, parse_pe_import_dlls,
+    prefers_opengl_vulkan, read_pe_version_info,
 };
 pub use migrate::migrate_legacy_profile_json;
 pub use types::{
@@ -51,12 +52,12 @@ mod tests {
     }
 
     #[test]
-    fn upscaler_modes_round_trip_and_describe_the_filter() {
+    fn upscaler_modes_round_trip() {
         assert_eq!(UpscalerMode::default(), UpscalerMode::Off);
-        for (mode, name, raw, scale, radius, tiles) in [
-            (UpscalerMode::Off, "off", 0, 1, 0, 0),
-            (UpscalerMode::Fsr1, "fsr1", 1, 2, 2, 1),
-            (UpscalerMode::Anime4kFast, "anime4k_fast", 2, 2, 6, 1),
+        for (mode, name, raw) in [
+            (UpscalerMode::Off, "off", 0),
+            (UpscalerMode::Fsr1, "fsr1", 1),
+            (UpscalerMode::Anime4kFast, "anime4k_fast", 2),
         ] {
             let json = serde_json::to_value(mode).unwrap();
             assert_eq!(json, name);
@@ -64,9 +65,6 @@ mod tests {
             assert_eq!(mode.as_str(), name);
             assert_eq!(mode.to_raw(), raw);
             assert_eq!(UpscalerMode::from_raw(raw), Some(mode));
-            assert_eq!(mode.scale_factor(), scale);
-            assert_eq!(mode.receptive_field_px(), radius);
-            assert_eq!(mode.expand_radius_tiles(), tiles);
         }
         assert_eq!(UpscalerMode::from_raw(3), None);
         assert_eq!(UpscalerMode::from_raw(u32::MAX), None);
@@ -498,6 +496,8 @@ mod tests {
                 executables: vec![],
                 arch: ExecutableArch::X86,
                 engine: EngineKind::Kirikiri,
+                engine_version: None,
+                archive_formats: Vec::new(),
                 detected_locale: TextLocale::JapaneseShiftJis,
                 recommended_graphics: GraphicsPath::CncDdraw,
                 proxy_dlls: vec![],
@@ -713,6 +713,28 @@ mod tests {
         block
     }
 
+    fn pe_with_version(root: &[u8]) -> Vec<u8> {
+        let mut pe = build_synthetic_pe_with_imports(false, &[]);
+        let data_dir = 0x98 + 96;
+        pe[data_dir + 8..data_dir + 16].fill(0); // No import table is required.
+        pe[data_dir + 16..data_dir + 20].copy_from_slice(&0x1000u32.to_le_bytes());
+        pe[data_dir + 20..data_dir + 24].copy_from_slice(&0x600u32.to_le_bytes());
+        for (offset, id, child) in [
+            (0usize, 16u32, 0x80000020u32),
+            (32, 1, 0x80000040),
+            (64, 1, 96),
+        ] {
+            let base = 0x200 + offset;
+            pe[base + 14] = 1;
+            pe[base + 16..base + 20].copy_from_slice(&id.to_le_bytes());
+            pe[base + 20..base + 24].copy_from_slice(&child.to_le_bytes());
+        }
+        pe[0x260..0x264].copy_from_slice(&0x1100u32.to_le_bytes());
+        pe[0x264..0x268].copy_from_slice(&(root.len() as u32).to_le_bytes());
+        pe[0x300..0x300 + root.len()].copy_from_slice(root);
+        pe
+    }
+
     #[test]
     fn version_translation_is_a_bounded_fallback_after_filename_cues() {
         let dir = temp_test_dir("version");
@@ -723,21 +745,6 @@ mod tests {
             (0x0c04, TextLocale::TraditionalChineseBig5),
             (0x0411, TextLocale::JapaneseShiftJis),
         ] {
-            let mut pe = build_synthetic_pe_with_imports(false, &[]);
-            let data_dir = 0x98 + 96;
-            pe[data_dir + 8..data_dir + 16].fill(0); // No import table is required.
-            pe[data_dir + 16..data_dir + 20].copy_from_slice(&0x1000u32.to_le_bytes());
-            pe[data_dir + 20..data_dir + 24].copy_from_slice(&0x600u32.to_le_bytes());
-            for (offset, id, child) in [
-                (0usize, 16u32, 0x80000020u32),
-                (32, 1, 0x80000040),
-                (64, 1, 96),
-            ] {
-                let base = 0x200 + offset;
-                pe[base + 14] = 1;
-                pe[base + 16..base + 20].copy_from_slice(&id.to_le_bytes());
-                pe[base + 20..base + 24].copy_from_slice(&child.to_le_bytes());
-            }
             let translation = version_block(
                 "Translation",
                 &[lang as u8, (lang >> 8) as u8, 0xb0, 4],
@@ -745,9 +752,7 @@ mod tests {
             );
             let var = version_block("VarFileInfo", &[], &translation);
             let root = version_block("VS_VERSION_INFO", &[0; 52], &var);
-            pe[0x260..0x264].copy_from_slice(&0x1100u32.to_le_bytes());
-            pe[0x264..0x268].copy_from_slice(&(root.len() as u32).to_le_bytes());
-            pe[0x300..0x300 + root.len()].copy_from_slice(&root);
+            let pe = pe_with_version(&root);
             fs::write(&exe, &pe).unwrap();
             fs::File::options()
                 .write(true)
@@ -889,5 +894,428 @@ mod tests {
         assert_eq!(facts.primary_executable, "苍蓝彼端的四重奏 完备版.exe");
         assert_eq!(facts.executables.len(), 2);
         assert_eq!(facts.recommended_graphics, GraphicsPath::DxvkVulkan);
+    }
+
+    fn version_string(key: &str, text: &str) -> Vec<u8> {
+        let value: Vec<_> = text
+            .encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let mut block = version_block(key, &value, &[]);
+        block[2..4].copy_from_slice(&((value.len() / 2) as u16).to_le_bytes());
+        block[4] = 1;
+        block.resize(block.len().next_multiple_of(4), 0);
+        block
+    }
+
+    fn version_with_strings(fields: &[u8]) -> Vec<u8> {
+        let table = version_block("041104b0", &[], fields);
+        let strings = version_block("StringFileInfo", &[], &table);
+        let translation = version_block("Translation", &[4, 8, 0xb0, 4], &[]);
+        let var = version_block("VarFileInfo", &[], &translation);
+        version_block("VS_VERSION_INFO", &[0; 52], &[strings, var].concat())
+    }
+
+    #[test]
+    fn reads_version_strings_and_translation_in_one_resource() {
+        let dir = temp_test_dir("strings");
+        let exe = dir.join("Game.exe");
+        let root = version_with_strings(
+            &[
+                version_string("CompanyName", "株式会社🌙"),
+                version_string("FileDescription", "吉里吉里"),
+                version_string("FileVersion", " 1.2.3.4 "),
+                version_string("OriginalFilename", "krkr.exe"),
+                version_string("ProductName", "TVP(KIRIKIRI) Z"),
+            ]
+            .concat(),
+        );
+        fs::write(&exe, pe_with_version(&root)).unwrap();
+        let info = read_pe_version_info(&exe).unwrap();
+        assert_eq!(info.locale, Some(TextLocale::SimplifiedChineseGbk));
+        assert_eq!(info.company_name.as_deref(), Some("株式会社🌙"));
+        assert_eq!(info.product_name.as_deref(), Some("TVP(KIRIKIRI) Z"));
+        assert_eq!(info.file_version.as_deref(), Some("1.2.3.4"));
+        assert_eq!(info.file_description.as_deref(), Some("吉里吉里"));
+        assert_eq!(info.original_filename.as_deref(), Some("krkr.exe"));
+        let facts = detect_facts(&dir).unwrap();
+        assert_eq!(facts.engine, EngineKind::Kirikiri);
+        assert_eq!(facts.engine_version.as_deref(), Some("kirikiri_z"));
+        assert_eq!(facts.detected_locale, TextLocale::SimplifiedChineseGbk);
+
+        for (key, text, kind, version) in [
+            (
+                "ProductName",
+                "Kirikiri 2",
+                EngineKind::Kirikiri,
+                Some("kirikiri_2"),
+            ),
+            ("FileDescription", "LiveMaker", EngineKind::LiveMaker, None),
+            (
+                "OriginalFilename",
+                "SiglusEngine.exe",
+                EngineKind::SiglusEngine,
+                None,
+            ),
+            (
+                "FileDescription",
+                "RealLive",
+                EngineKind::RealLive,
+                Some("real_live"),
+            ),
+            (
+                "ProductName",
+                "RPG Maker 2003",
+                EngineKind::RpgMaker,
+                Some("rpg_maker_2003"),
+            ),
+        ] {
+            let root = version_with_strings(&version_string(key, text));
+            fs::write(&exe, pe_with_version(&root)).unwrap();
+            let facts = detect_facts(&dir).unwrap();
+            assert_eq!(
+                (facts.engine, facts.engine_version.as_deref()),
+                (kind, version),
+                "{text}"
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rejects_truncated_resources_and_ignores_invalid_strings() {
+        let dir = temp_test_dir("invalid-version");
+        let exe = dir.join("Game.exe");
+        let mut field = version_string("ProductName", "XX");
+        let end = u16::from_le_bytes([field[0], field[1]]) as usize;
+        field[end - 6..end - 4].copy_from_slice(&0xd800u16.to_le_bytes());
+        let mut invalid_length = version_string("FileDescription", "LiveMaker");
+        invalid_length[2..4].fill(0xff);
+        let root = version_with_strings(&[field, invalid_length].concat());
+        let pe = pe_with_version(&root);
+        fs::write(&exe, &pe).unwrap();
+        let info = read_pe_version_info(&exe).unwrap();
+        assert_eq!(info.product_name, None);
+        assert_eq!(info.file_description, None);
+        assert_eq!(info.locale, Some(TextLocale::SimplifiedChineseGbk));
+        for len in [1, 0x260, 0x300 + root.len() - 1] {
+            fs::write(&exe, &pe[..len]).unwrap();
+            assert!(read_pe_version_info(&exe).is_none());
+        }
+        for (offset, value) in [
+            (0x260, u32::MAX),
+            (0x264, 65536),
+            (0x300, 0),
+            (0x300, 65535),
+        ] {
+            let mut malformed = pe.clone();
+            malformed[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            fs::write(&exe, malformed).unwrap();
+            assert!(read_pe_version_info(&exe).is_none());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn all_engine_names_round_trip_in_legacy_and_v1_profiles() {
+        assert_eq!(PROFILE_SCHEMA_VERSION, 1);
+        #[rustfmt::skip]
+        let engines = [
+            "kirikiri", "siglus_engine", "bgi", "artemis", "cat_system2", "unity_mono",
+            "unity_il2cpp", "generic_windows", "real_live", "yu_ris", "qlie", "majiro",
+            "alice_soft", "softpal", "live_maker", "favorite", "adv_hd", "malie", "nexas",
+            "entis_gls", "nscripter", "ex_hibit", "nitroplus", "luca_system", "escude",
+            "cmvs", "ren_py", "rpg_maker", "godot", "tyrano",
+        ];
+        for name in engines {
+            let legacy = serde_json::json!({"executable": "game.exe", "engine": name});
+            let mut migrated = migrate_legacy_profile_json(&legacy.to_string()).unwrap();
+            assert_eq!(migrated.facts.engine.as_str(), name);
+            let facts = serde_json::to_value(&migrated.facts).unwrap();
+            assert_eq!(facts["engine"], name);
+            assert!(facts.get("engine_version").is_none());
+            assert!(facts.get("archive_formats").is_none());
+            assert_eq!(
+                migrate_legacy_profile_json(&facts.to_string())
+                    .unwrap()
+                    .facts,
+                migrated.facts
+            );
+            migrated.facts.engine_version = Some("test_version".into());
+            migrated.facts.archive_formats = vec!["cri_cpk".into()];
+            let json = serde_json::to_string(&migrated).unwrap();
+            assert_eq!(migrate_legacy_profile_json(&json).unwrap(), migrated);
+        }
+    }
+
+    fn memory_facts(paths: &[&str]) -> GameFacts {
+        let entries: Vec<_> = paths
+            .iter()
+            .map(|name| ScannedEntry {
+                rel_path: name.to_string(),
+                pe_arch: None,
+            })
+            .collect();
+        build_facts_from_entries(&entries).unwrap()
+    }
+
+    #[test]
+    fn layout_rules_use_distinctive_names_and_companion_files() {
+        use EngineKind::*;
+        #[rustfmt::skip]
+        let layouts = [
+            ("RealLive.exe", RealLive, Some("real_live")),
+            ("AVG32.exe", RealLive, Some("avg32")),
+            ("GAMEEXE.INI seen.txt", RealLive, Some("real_live")),
+            ("Gameexe.ini voice/test.ovk", RealLive, Some("real_live")),
+            ("data/ysbin.ypf", YuRis, None),
+            ("yscfg.ybn", YuRis, None),
+            ("System40.exe", AliceSoft, Some("alicesoft_sys4")),
+            ("game.ald", AliceSoft, Some("alicesoft_sys3")),
+            ("Sys42VM.dll game.ain", AliceSoft, Some("alicesoft_sys4")),
+            ("pal.dll script.src", Softpal, None),
+            ("data.ext data.dat", LiveMaker, None),
+            ("live.dll data.gal", LiveMaker, None),
+            ("scenario.hcb VOICE.BIN", Favorite, None),
+            ("Rio.arc chip.arc", AdvHd, None),
+            ("AdvHD.ini", AdvHd, None),
+            ("malie.ini", Malie, None),
+            ("music.mio bg.eri", EntisGls, None),
+            ("nscript.dat", Nscripter, None),
+            ("onscripter.exe", Nscripter, None),
+            ("resident.dll SYS.RLD", ExHibit, None),
+            ("files/SCRIPT.PAK files/CG.PAK", LucaSystem, None),
+            ("cmvs64.exe", Cmvs, None),
+            ("renpy/common/test.rpy", RenPy, None),
+            ("www/js/rpg_core.js", RpgMaker, Some("rpg_maker_mv")),
+            ("js/rmmz_core.js", RpgMaker, Some("rpg_maker_mz")),
+            ("RPG_RT.exe", RpgMaker, Some("rpg_maker_2000")),
+            ("resources/app.asar tyrano.exe", Tyrano, None),
+            ("tyrano/", Tyrano, None),
+            ("tyrano.ks", Tyrano, None),
+            ("game.rgss3a", RpgMaker, Some("rpg_maker_vx_ace")),
+            ("data.ypf", YuRis, None),
+            ("game/script.rpa", RenPy, None),
+            ("resources/app.asar data.pak game.bin data.arc game.pac game.lib", GenericWindows, None),
+            ("mybgi.exe resident.dll pal.dll gameexe.ini game.hcb", GenericWindows, None),
+        ];
+        for (names, kind, version) in layouts {
+            let mut paths = vec!["game.exe"];
+            paths.extend(names.split_whitespace());
+            let facts = memory_facts(&paths);
+            assert_eq!(
+                (facts.engine, facts.engine_version.as_deref()),
+                (kind, version),
+                "{names}"
+            );
+        }
+        for dir in ["renpy/", "tyrano/"] {
+            assert_eq!(
+                memory_facts(&["Game.exe", dir]).detected_locale,
+                TextLocale::Utf8
+            );
+            assert_eq!(
+                memory_facts(&["Game_chs.exe", dir]).detected_locale,
+                TextLocale::SimplifiedChineseGbk
+            );
+            assert_eq!(
+                memory_facts(&["ゲーム.exe", dir]).detected_locale,
+                TextLocale::JapaneseShiftJis
+            );
+        }
+    }
+
+    #[test]
+    fn archive_signatures_and_versions_on_disk() {
+        use EngineKind::*;
+        let dir = temp_test_dir("magic");
+        fs::write(dir.join("Game.exe"), fake_pe_header(0x14c)).unwrap();
+        type Case<'a> = (&'a str, &'a [u8], EngineKind, Option<&'a str>, &'a str);
+        #[rustfmt::skip]
+        let cases: &[Case<'_>] = &[
+            ("data.xp3", b"XP3\r\n \n\x1a\x8bg\x01", Kirikiri, None, "xp3"),
+            ("data.pfs", b"pf8", Artemis, None, "pfs_v8"),
+            ("system.arc", b"PackFile    ", Bgi, Some("bgi_v1"), "buriko_v1"),
+            ("system.ARC", b"BURIKO ARC20", Bgi, Some("bgi_arc20"), "buriko_arc20"),
+            ("base.int", b"KIF\0", CatSystem2, None, "kif_int"),
+            ("data.ypf", b"YPF\0\xe1\x01\0\0", YuRis, Some("yuris_481"), "ypf"),
+            ("data.pack", b"FilePackVer3.0\0\0\0\0", Qlie, Some("qlie_3.0"), "qlie_pack_v3.0"),
+            ("system.arc", b"MajiroArcV3.000\0", Majiro, Some("majiro_3"), "majiro_arc_v3"),
+            ("script.mjo", b"MajiroObjX1.000", Majiro, None, "majiro_obj"),
+            ("bg.afa", b"AFAH\x1c\0\0\0AlicArch\x02\0\0\0", AliceSoft, Some("alicesoft_afa2"), "afa2"),
+            ("bg.alk", b"ALK0", AliceSoft, Some("alicesoft_sys3"), "alk"),
+            ("data.dat", b"vff\0\0\0", LiveMaker, None, "livemaker_vf"),
+            ("data.ext", b"LiveMaker", LiveMaker, None, "livemaker_vf"),
+            ("data.lib", b"LIBU", Malie, None, "malie_libu"),
+            ("Config.pac", b"PAC\0", Nexas, None, "nexas_pac"),
+            ("data.noa", b"Entis\x1a\0\0", EntisGls, None, "entis_noa"),
+            ("data.npa", b"NPA\x01\0\0\0", Nitroplus, None, "npa"),
+            ("data.pak", b"PAK LucaSystem", LucaSystem, None, "luca_pak"),
+            ("data.bin", b"ESC-ARC2", Escude, Some("escude_arc2"), "esc_arc2"),
+            ("data.cpz", b"CPZ6", Cmvs, Some("cmvs_cpz6"), "cpz6"),
+            ("data.rpa", b"RPA-3.0 ", RenPy, Some("renpy_3.0"), "rpa_3.0"),
+            ("Game.rgssad", b"RGSSAD\0\x01", RpgMaker, Some("rpg_maker_xp"), "rgssad"),
+            ("Game.rgss2a", b"RGSSAD\0\x01", RpgMaker, Some("rpg_maker_vx"), "rgss2a"),
+            ("Game.rgss3a", b"RGSSAD\0\x03", RpgMaker, Some("rpg_maker_vx_ace"), "rgss3a"),
+            ("Game.pck", b"GDPC", Godot, None, "gdpc"),
+        ];
+        for &(file, magic, engine, version, tag) in cases {
+            let path = dir.join(file);
+            fs::write(&path, magic).unwrap();
+            let facts = detect_facts(&dir).unwrap();
+            assert_eq!(
+                (facts.engine, facts.engine_version.as_deref()),
+                (engine, version),
+                "{file}"
+            );
+            assert_eq!(facts.archive_formats, [tag], "{file}");
+            if matches!(engine, Godot | RenPy) {
+                assert_eq!(facts.detected_locale, TextLocale::Utf8);
+            }
+            fs::remove_file(path).unwrap();
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn middleware_and_foreign_archives_never_replace_an_explicit_engine() {
+        let dir = temp_test_dir("middleware");
+        fs::write(dir.join("Game.exe"), b"").unwrap();
+        fs::write(dir.join("audio.afs"), b"AFS\0").unwrap();
+        fs::write(dir.join("movie.cpk"), b"CPK ").unwrap();
+        fs::write(dir.join("music.cpk"), b"CPK ").unwrap();
+        let facts = detect_facts(&dir).unwrap();
+        assert_eq!(facts.engine, EngineKind::GenericWindows);
+        assert_eq!(facts.archive_formats, ["cri_afs", "cri_cpk"]);
+        fs::write(dir.join("UnityPlayer.dll"), b"").unwrap();
+        fs::write(dir.join("other.rpa"), b"RPA-3.2 ").unwrap();
+        let facts = detect_facts(&dir).unwrap();
+        assert_eq!(facts.engine, EngineKind::UnityMono);
+        assert_eq!(facts.engine_version, None);
+        assert_eq!(facts.archive_formats, ["cri_afs", "cri_cpk", "rpa_3.2"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ignores_ambiguous_truncated_and_out_of_window_signatures() {
+        let dir = temp_test_dir("bounds");
+        fs::write(dir.join("Game.exe"), fake_pe_header(0x14c)).unwrap();
+        for (file, bytes) in [
+            ("data.pac", b"PAC\0".as_slice()),
+            ("data.pak", b"PAK "),
+            ("data.afa", b"AFAH"),
+            ("data.arc", b"MajiroArcV3.000"),
+            ("data.cpz", b"CPZ8"),
+            ("data.rpa", b"RPA-3.0"),
+            ("data.bin", b"XESC-ARC1"),
+            ("data.pck", b"GDP"),
+        ] {
+            fs::write(dir.join(file), bytes).unwrap();
+        }
+        let pack = dir.join("main.pack");
+        fs::write(&pack, b"FilePackVer1.0").unwrap();
+        let mut file = fs::File::options().write(true).open(&pack).unwrap();
+        file.set_len(2 << 30).unwrap();
+        let facts = detect_facts(&dir).unwrap();
+        assert_eq!(facts.engine, EngineKind::GenericWindows);
+        assert!(facts.archive_formats.is_empty());
+        use std::io::{Seek, SeekFrom, Write};
+        file.seek(SeekFrom::End(-64)).unwrap();
+        file.write_all(b"FilePackVer3.1").unwrap();
+        let facts = detect_facts(&dir).unwrap();
+        assert_eq!(facts.engine, EngineKind::Qlie);
+        assert_eq!(facts.engine_version.as_deref(), Some("qlie_3.1"));
+        drop(file);
+        fs::remove_file(pack).unwrap();
+        fs::write(
+            dir.join("Game.exe"),
+            [fake_pe_header(0x14c), b"vf".to_vec()].concat(),
+        )
+        .unwrap();
+        assert_eq!(detect_facts(&dir).unwrap().engine, EngineKind::GenericWindows);
+        fs::write(
+            dir.join("Game.exe"),
+            [fake_pe_header(0x14c), b"vf\x66\x00\x00\x00".to_vec()].concat(),
+        )
+        .unwrap();
+        assert_eq!(detect_facts(&dir).unwrap().engine, EngineKind::LiveMaker);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn new_engines_respect_graphics_imports_and_ddraw_ini() {
+        let dir = temp_test_dir("reallive");
+        let exe = dir.join("RealLive.exe");
+        for dll in [
+            "D3D8.dll",
+            "D3D9.dll",
+            "D3D10.dll",
+            "D3D11.dll",
+            "DXGI.dll",
+            "D2D1.dll",
+        ] {
+            fs::write(&exe, build_synthetic_pe_with_imports(false, &[dll])).unwrap();
+            assert_eq!(
+                detect_facts(&dir).unwrap().recommended_graphics,
+                GraphicsPath::DxvkVulkan
+            );
+        }
+        fs::write(dir.join("Launcher_chs.exe"), fake_pe_header(0x8664)).unwrap();
+        let facts = detect_facts(&dir).unwrap();
+        assert_eq!(facts.engine, EngineKind::RealLive);
+        assert_eq!(facts.primary_executable, "Launcher_chs.exe");
+        assert_eq!(facts.recommended_graphics, GraphicsPath::DxvkVulkan);
+        fs::write(dir.join("ddraw.ini"), b"[ddraw]").unwrap();
+        let facts = detect_facts(&dir).unwrap();
+        assert_eq!(facts.recommended_graphics, GraphicsPath::CncDdraw);
+        assert_eq!(
+            facts.bundled_configs.ddraw_ini_content.as_deref(),
+            Some("[ddraw]")
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn executable_version_wins_over_archive_version() {
+        let dir = temp_test_dir("alice");
+        fs::write(dir.join("System40.exe"), fake_pe_header(0x14c)).unwrap();
+        fs::write(dir.join("voice.afa"), b"AFAH\x1c\0\0\0AlicArch\x02\0\0\0").unwrap();
+        fs::write(dir.join("bonus.cpz"), b"CPZ5").unwrap();
+        let facts = detect_facts(&dir).unwrap();
+        assert_eq!(facts.engine, EngineKind::AliceSoft);
+        assert_eq!(facts.engine_version.as_deref(), Some("alicesoft_sys4"));
+        assert_eq!(facts.archive_formats, ["afa2", "cpz5"]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn primary_ddraw_and_mixed_d2d_imports_have_distinct_recommendations() {
+        let dir = temp_test_dir("mixed-directx");
+        let launcher = dir.join("Launcher_chs.exe");
+        fs::write(
+            &launcher,
+            build_synthetic_pe_with_imports(true, &["ddraw.dll"]),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("RealLive.exe"),
+            build_synthetic_pe_with_imports(false, &["d3d9.dll"]),
+        )
+        .unwrap();
+        assert_eq!(
+            detect_facts(&dir).unwrap().recommended_graphics,
+            GraphicsPath::CncDdraw
+        );
+        fs::write(
+            &launcher,
+            build_synthetic_pe_with_imports(true, &["ddraw.dll", "D2D1.dll"]),
+        )
+        .unwrap();
+        assert_eq!(
+            detect_facts(&dir).unwrap().recommended_graphics,
+            GraphicsPath::DxvkVulkan
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 }

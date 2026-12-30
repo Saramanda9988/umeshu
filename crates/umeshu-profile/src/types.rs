@@ -96,6 +96,89 @@ pub enum EngineKind {
     UnityIl2Cpp,
     /// 未命中特定规则的通用 Windows 程序。
     GenericWindows,
+    /// VisualArt’s RealLive 与 AVG32。
+    RealLive,
+    /// YU-RIS（YPF）。
+    YuRis,
+    /// QLIE FilePack。
+    Qlie,
+    /// Majiro Script Engine。
+    Majiro,
+    /// AliceSoft System 3、4 与 5。
+    AliceSoft,
+    /// Softpal 与 Amuse Craft。
+    Softpal,
+    /// LiveMaker。
+    LiveMaker,
+    /// FAVORITE FVP。
+    Favorite,
+    /// WillPlus AdvHD 与 RioShiina。
+    AdvHd,
+    /// light Malie System。
+    Malie,
+    /// Giga NeXAS。
+    Nexas,
+    /// Entis GLS。
+    EntisGls,
+    /// NScripter、ONScripter 与 Ponscripter。
+    Nscripter,
+    /// ExHIBIT 与 Retouch。
+    ExHibit,
+    /// Nitroplus NPA。
+    Nitroplus,
+    /// Prototype LucaSystem。
+    LucaSystem,
+    /// Escu:de。
+    Escude,
+    /// Purple software CMVS。
+    Cmvs,
+    /// Ren'Py。
+    RenPy,
+    /// RPG Maker 系列。
+    RpgMaker,
+    /// Godot Engine。
+    Godot,
+    /// TyranoBuilder 与 TyranoScript。
+    Tyrano,
+}
+
+impl EngineKind {
+    /// 返回与 v1 JSON 一致的引擎名称。
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Kirikiri => "kirikiri",
+            Self::SiglusEngine => "siglus_engine",
+            Self::Bgi => "bgi",
+            Self::Artemis => "artemis",
+            Self::CatSystem2 => "cat_system2",
+            Self::UnityMono => "unity_mono",
+            Self::UnityIl2Cpp => "unity_il2cpp",
+            Self::GenericWindows => "generic_windows",
+            Self::RealLive => "real_live",
+            Self::YuRis => "yu_ris",
+            Self::Qlie => "qlie",
+            Self::Majiro => "majiro",
+            Self::AliceSoft => "alice_soft",
+            Self::Softpal => "softpal",
+            Self::LiveMaker => "live_maker",
+            Self::Favorite => "favorite",
+            Self::AdvHd => "adv_hd",
+            Self::Malie => "malie",
+            Self::Nexas => "nexas",
+            Self::EntisGls => "entis_gls",
+            Self::Nscripter => "nscripter",
+            Self::ExHibit => "ex_hibit",
+            Self::Nitroplus => "nitroplus",
+            Self::LucaSystem => "luca_system",
+            Self::Escude => "escude",
+            Self::Cmvs => "cmvs",
+            Self::RenPy => "ren_py",
+            Self::RpgMaker => "rpg_maker",
+            Self::Godot => "godot",
+            Self::Tyrano => "tyrano",
+        }
+    }
 }
 
 /// 推荐或解析出的图形呈现通路。
@@ -187,31 +270,6 @@ impl UpscalerMode {
             2 => Some(Self::Anime4kFast),
             _ => None,
         }
-    }
-
-    /// 输出宽高相对输入的倍率。
-    #[must_use]
-    pub const fn scale_factor(self) -> u32 {
-        match self {
-            Self::Off => 1,
-            Self::Fsr1 | Self::Anime4kFast => 2,
-        }
-    }
-
-    /// 以输入像素计的滤镜感受野半径。
-    #[must_use]
-    pub const fn receptive_field_px(self) -> u32 {
-        match self {
-            Self::Off => 0,
-            Self::Fsr1 => 2,
-            Self::Anime4kFast => 6,
-        }
-    }
-
-    /// 覆盖感受野所需的 8×8 分块圈数。
-    #[must_use]
-    pub const fn expand_radius_tiles(self) -> u32 {
-        self.receptive_field_px().div_ceil(8)
     }
 }
 
@@ -351,6 +409,12 @@ pub struct GameFacts {
     pub arch: ExecutableArch,
     /// 识别出的游戏引擎家族。
     pub engine: EngineKind,
+    /// 引擎分支或特征封包版本，例如 `kirikiri_z`、`yuris_481`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_version: Option<String>,
+    /// 识别到的封包格式，包含中间件格式，按名称升序排列且去重。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub archive_formats: Vec<String>,
     /// 推测的默认文本区域编码。
     pub detected_locale: TextLocale,
     /// 推荐使用的图形呈现通路。
