@@ -1,6 +1,6 @@
 # 游戏管理器接入 Umeshu
 
-> 最后更新：2026-12-29 01:55 +08:00
+> 最后更新：2026-12-31 16:43 +08:00
 
 游戏管理器保存游戏库、用户设置和所选后端。Umeshu 识别 Windows 主程序，依据游戏特征与设备能力生成 `LaunchPlan`，为每款游戏准备 Wine prefix，并报告会话状态。管理器应分别记录后端标识、协议版本和游戏位数。协议版本相同的后端仍可能具备不同的组件。
 
@@ -82,7 +82,7 @@ fun launchFullscreen(context: Activity, dir: File) {
 }
 ```
 
-`onLifecycle` 报告状态变化，`onFrame` 每个会话每秒最多报告两次帧统计。宿主可通过 `UmeshuSessions.activeSession()` 查询当前会话，通过 `updateLiveSettings` 调整显示设置，通过 `stopSession` 请求退出。使用 Activity 结果的宿主可通过 `UmeshuSessionResult.fromIntent(data)` 解析退出报告。
+`onLifecycle` 报告状态变化，`onFrame` 每个会话每秒最多报告两次帧统计。宿主可通过 `UmeshuSessions.activeSession()` 查询当前会话，通过 `UmeshuSessions.activeDiagnostics(sessionId)` 轮询运行期结构化诊断快照，通过 `updateLiveSettings` 调整显示设置，通过 `stopSession` 请求退出。使用 Activity 结果的宿主可通过 `UmeshuSessionResult.fromIntent(data)` 解析退出报告。
 
 **在自定义界面嵌入视图。** 宿主也可自行创建 `DefaultUmeshuRuntime`，将挂载到界面的 `UmeshuSurfaceView` 交给它。使用全量 AAR 时，首次调用 `backendInfo()`、`deviceCaps()` 或启动游戏会自动解压内置组件包，无需手动安装组件；下面仅展示常规启动与实时调节用法（高级场景仍可通过 `rt.components.installFile` / `installZipArchive` 覆盖单个组件）。
 
@@ -114,15 +114,17 @@ fun updateDisplay(handle: GameHandle) =
     handle.updateLiveSettings(LiveSettingsPatch(frameRateCap = 45, scaling = ScalingMode.INTEGER))
 ```
 
-`applyOverrides` 会验证合并后的计划。`launch` 异步准备 prefix 并返回句柄。管理器通过 `UmeshuHooks`（支持 `onDetected`、`beforePrefixInit`、`afterPrefixInit`、`beforeLaunch`、`afterLaunch`、`onLifecycle`、`onFrame`、`onExit`）介入准备流程并更新界面。`LiveSettingsPatch` 当前支持运行期热调整 `scaling`（`fit` / `integer` / `stretch` / `fill`）、`touchMode`（`direct` / `trackpad`）、`fastForwardMode`（`hold` / `toggle`）与 `frameRateCap`（取决于计划中的控制文件，当前 DXVK + Turnip 路径默认支持），界面应检查 `updateLiveSettings` 返回的 `Result`。用户退出时调用 `handle.stop()`。旧版配置可通过 `rt.migrateLegacyProfile(json)` 迁移。管理器释放运行时实例时调用 `rt.close()`。
+`applyOverrides` 验证合并后的计划。`launch` 异步准备 prefix 并返回句柄。管理器通过 `UmeshuHooks` 介入准备流程和更新界面。实现 `UmeshuDiagnosticListener` 后，主线程会收到事件 JSON。使用 `(handle as? DiagnosticSource)?.diagnosticSnapshot()` 可查询会话快照。结束状态中的 `SessionDiagnostics` 保留 `missingRuntimeDlls` 和 `presenterDiagnostic`，并提供 `events`、`primaryId`、`primary` 及可选音频计数。
+
+`LiveSettingsPatch` 支持运行期间调整 `scaling`、`touchMode`、`fastForwardMode` 和 `frameRateCap`。帧率控制取决于计划中的控制文件，界面应检查 `updateLiveSettings` 返回的 `Result`。用户退出时调用 `handle.stop()`。通过 `rt.migrateLegacyProfile(json)` 迁移旧版配置，管理器释放运行时实例时调用 `rt.close()`。
 
 **Prefix 管理。** `rt.prefixes.listPrefixes()` 返回各 prefix 的标识、初始化状态和大小。`getPrefix(id)` 查看单项，`discoverSaveDirs(id)` 返回可供备份的存档目录，`listLogDirs()` 枚举日志。游戏退出并备份存档后，`resetPrefix(id).getOrThrow()` 清空内容并保留空目录供下次启动初始化。`deletePrefix(id).getOrThrow()` 删除整个目录。这些方法均属于 `rt.prefixes`。
 
-**Flutter 应用。** `bindings/flutter/umeshu` 提供 Dart 包 `umeshu`，Android 端调用上述单一全量 AAR，iOS 端的所有方法报告 `unsupported`。宿主应用的 Android 配置与本节相同。插件在附加到 Flutter 引擎时以 `UmeshuRuntimeConfig.forRoot` 配置运行时，根目录默认为 `filesDir/umeshu`，可由应用的 `io.umeshu.flutter.RUNTIME_ROOT` 元数据修改。`Umeshu.instance.launch` 以 `startActivityForResult` 打开 AAR 中的 `UmeshuGameActivity`，游戏结束后返回会话结果。`events` 流提供生命周期、帧统计和退出事件。插件从 `mavenLocal()` 或环境变量 `UMESHU_MAVEN_REPO` 指定的目录解析 `io.umeshu:umeshu-runtime`。用法与生成代码的方法见该目录的 README。
+**Flutter 应用。** `bindings/flutter/umeshu` 提供 Dart 包 `umeshu`，Android 端调用上述单一全量 AAR，iOS 端的所有方法报告 `unsupported`。宿主应用的 Android 配置与本节相同。插件在附加到 Flutter 引擎时以 `UmeshuRuntimeConfig.forRoot` 配置运行时，根目录默认为 `filesDir/umeshu`，可由应用的 `io.umeshu.flutter.RUNTIME_ROOT` 元数据修改。`Umeshu.instance.launch` 以 `startActivityForResult` 打开 AAR 中的 `UmeshuGameActivity`，游戏结束后返回会话结果。`events` 流提供生命周期、帧统计和退出事件；`UmeshuSessionResult` 与 `UmeshuLifecycleEvent` 均提供可选 `diagnostics` 字段承载结构化诊断。插件从 `mavenLocal()` 或环境变量 `UMESHU_MAVEN_REPO` 指定的目录解析 `io.umeshu:umeshu-runtime`。用法与生成代码的方法见该目录的 README。
 
-**React Native 应用（Nitro Modules）。** `bindings/react-native/umeshu` 提供基于 `react-native-nitro-modules` 与 `nitrogen` 的包 `react-native-umeshu`，API 与错误码同 Flutter 绑定保持一致。Android 端通过 `HybridUmeshuHost` 调用单一全量 AAR 并打开 `UmeshuGameActivity`，运行时根目录默认 `filesDir/umeshu`（可通过 `io.umeshu.rn.RUNTIME_ROOT` 元数据覆盖），通过 `addEventListener` 订阅会话事件；iOS 端保留相同 TypeScript 接口并报告 `unsupported`。依赖与生成步骤见 `bindings/react-native/umeshu/README.md`（使用 `pnpm` 管理）。
+**React Native 应用（Nitro Modules）。** `bindings/react-native/umeshu` 提供基于 `react-native-nitro-modules` 与 `nitrogen` 的包 `react-native-umeshu`，API 与错误码同 Flutter 绑定保持一致。Android 端通过 `HybridUmeshuHost` 调用单一全量 AAR 并打开 `UmeshuGameActivity`，运行时根目录默认 `filesDir/umeshu`（可通过 `io.umeshu.rn.RUNTIME_ROOT` 元数据覆盖），通过 `addEventListener` 订阅会话事件，`UmeshuSessionResult` 与 `UmeshuLifecycleEvent` 携带可选 `diagnostics`；iOS 端保留相同 TypeScript 接口并报告 `unsupported`。依赖与生成步骤见 `bindings/react-native/umeshu/README.md`（使用 `pnpm` 管理）。
 
-**Go / MyGo 应用。** `bindings/mygo/umeshu` 提供零 CGO、零外部 Go 依赖的 Go 模块（同时适配 [`egoist/mygo`](https://github.com/egoist/mygo) 桌面与移动端）：macOS Apple Silicon 端通过常驻 `umeshu-backend serve` NDJSON RPC 与 `prepare` / `launch` 子进程监管会话；Android 端随包携带 `mygo-plugin.json` 与 `android/UmeshuPlugin.kt`（通过 `mygo.Native(umeshu.PluginID)` 接入 `io.umeshu:umeshu-runtime` AAR）；MyGo Web 前端可通过 `mygo.Bind(umeshu.NewService(client))` 或 `mygo.Use(mygo.Plugin{Name: umeshu.PluginID, Service: ...})` 配合 `bindings/mygo/umeshu/js`（`@umeshu/mygo`）调用。详情见 `bindings/mygo/umeshu/README.md`。
+**Go / MyGo 应用。** `bindings/mygo/umeshu` 提供零 CGO、零外部 Go 依赖的 Go 模块（同时适配 [`egoist/mygo`](https://github.com/egoist/mygo) 桌面与移动端）：macOS Apple Silicon 端通过常驻 `umeshu-backend serve` NDJSON RPC 与 `prepare` / `launch` 子进程监管会话；Android 端随包携带 `mygo-plugin.json` 与 `android/UmeshuPlugin.kt`（通过 `mygo.Native(umeshu.PluginID)` 接入 `io.umeshu:umeshu-runtime` AAR）；`Error`、`SessionResult`、`SessionEvent` 及 JS 侧 `@umeshu/mygo` 均透传可选 `diagnostics` 结构化诊断；MyGo Web 前端可通过 `mygo.Bind(umeshu.NewService(client))` 或 `mygo.Use(mygo.Plugin{Name: umeshu.PluginID, Service: ...})` 配合 `bindings/mygo/umeshu/js`（`@umeshu/mygo`）调用。详情见 `bindings/mygo/umeshu/README.md`。
 
 ## 2. Android 独立插件 APK 接入（第三方多后端游戏管理器）
 
@@ -174,7 +176,7 @@ val bound = context.bindService(bindIntent, connection, Context.BIND_AUTO_CREATE
 // 对返回 true 的绑定调用 context.unbindService(connection)。
 ```
 
-`getProtocolVersion()` 返回整数。带 `Json` 后缀的方法返回 JSON 字符串，成功响应形如 `{"ok": ...}`，错误响应形如 `{"error":{"code":"...","message":"..."}}`。管理器先检查 `error`，再按方法读取 `ok` 的值。Binder 连接中断通过 Android 的 `RemoteException` 等机制报告。识别、组件安装等同步调用应在后台线程执行。
+`getProtocolVersion()` 返回整数。带 `Json` 后缀的方法返回 JSON 字符串，成功响应形如 `{"ok": ...}`，错误响应形如 `{"error":{"code":"...","message":"...","diagnostics":{...}}}`（`diagnostics` 为可选结构化诊断对象）。`getActiveSessionJson()` 存在活跃会话且有诊断快照时同样附带 `diagnostics` 字段。管理器先检查 `error`，再按方法读取 `ok` 的值。Binder 连接中断通过 Android 的 `RemoteException` 等机制报告。识别、组件安装等同步调用应在后台线程执行。
 
 | 操作 | 服务方法 |
 | --- | --- |
@@ -222,6 +224,7 @@ launcher.launch(launch)
 | `io.umeshu.extra.RESULT_ABNORMAL` | 布尔值，标记异常结束 |
 | `io.umeshu.extra.RESULT_LOG_DIR` | 字符串，记录日志目录，可能为空 |
 | `io.umeshu.extra.RESULT_SUMMARY` | 字符串，供界面展示会话摘要 |
+| `io.umeshu.extra.RESULT_DIAGNOSTICS` | 可选 JSON 字符串，保存结构化诊断 |
 
 Activity 完成时，结果 Intent 同时带有 `io.umeshu.extra.SESSION_ID` 与 `io.umeshu.extra.TITLE`。管理器可用该标识将 Activity 结果与 `onExit` 回调归入同一会话，并在收到任一退出报告时更新界面。
 
@@ -233,19 +236,22 @@ Activity 完成时，结果 Intent 同时带有 `io.umeshu.extra.SESSION_ID` 与
 
 `platforms/macos/umeshu/` 提供两种接入方式，分别对应 `platforms/android/umeshu/` 的嵌入式 AAR 和基于该模块构建的独立插件 APK。解压 `umeshu-desktop-macos-arm64-<tag>.tar.gz` 后，从 `manifest.json` 读取相对于归档根目录的 `framework`、`player_app`、`backend` 和 `runtime`。
 
-**嵌入模式。** 将 `frameworks/UmeshuRuntime.framework` 连同同目录的 `libumeshu_host.dylib` 和 `libumeshu_display.dylib` 嵌入管理器的 `Contents/Frameworks/`，保留框架内部的符号链接。通过 `umeshu_macos.h` 的 C ABI 调用 `umeshu_macos_host_new` 创建宿主，在主线程调用 `umeshu_macos_host_create_view` 创建 `UmeshuMetalView` 并加入窗口。支持运行期调节去抖动（`umeshu_macos_host_set_dedither_enabled`）、复古显示风格（`umeshu_macos_host_set_display_style`）以及跨线程同步释放按住按键与快进（`umeshu_macos_host_release_held_inputs`）。结束会话时先停止外部调用，再在主线程调用 `umeshu_macos_host_free`。
+**嵌入模式。** 将 `frameworks/UmeshuRuntime.framework` 连同同目录的 `libumeshu_host.dylib` 和 `libumeshu_display.dylib` 嵌入管理器的 `Contents/Frameworks/`，保留框架内部的符号链接。通过 `umeshu_macos.h` 的 C ABI 调用 `umeshu_macos_host_new` 创建宿主，在主线程调用 `umeshu_macos_host_create_view` 创建 `UmeshuMetalView` 并加入窗口。支持运行期调节去抖动（`umeshu_macos_host_set_dedither_enabled`）、复古显示风格（`umeshu_macos_host_set_display_style`）、跨线程同步释放按住按键与快进（`umeshu_macos_host_release_held_inputs`）、查询当前代号（`umeshu_macos_host_get_generation`）、按需零常驻开销截取合成画面含弹窗（`umeshu_macos_host_capture_rgba` / `umeshu_macos_host_capture_png`）以及可选人工输入观测（`umeshu_macos_host_set_input_callback`）。通过 `umeshu_macos_host_start_socket` 在私有目录监听并通过后端 `env_overrides` 传入 `UMESHU_MACOS_PRESENT=host` 与 `UMESHU_HOST_SOCKET` 即可将 Wine 画面与输入接入宿主视图（协商可选 `UMESHU_FEATURE_FRAME_RELEASE` 逐帧释放确认）；不设或设为 `UMESHU_MACOS_PRESENT=wine` 时回退传统 Wine 自管窗口。结束会话时先停止外部调用，再在主线程调用 `umeshu_macos_host_free`。
 
-**独立插件模式。** 用户可从 Finder 打开 `UmeshuPlayer.app`。管理器也可启动 `UmeshuPlayer.app/Contents/MacOS/umeshu-player`，通过 `--help` 查看当前版本的启动参数。播放器提供原生菜单栏与悬浮 HUD。管理器可另行调用 `bin/umeshu-backend` 查询游戏特征和组件状态。
+**独立播放器。** 用户可从 Finder 打开 `UmeshuPlayer.app`。管理器可启动 `UmeshuPlayer.app/Contents/MacOS/umeshu-player`，通过 `--help` 查看参数。播放器默认采用 `--presentation host`，通过 `--presentation wine` 启用原生 Wine 窗口。计划指定 OpenGL 或 cnc-ddraw 的 OpenGL 渲染器时，后端切换为原生窗口，`preparing.presentation_reason` 为 `host.presentation.opengl_fallback`。此时宿主截图和输入控制报告 `blocked`。运行中才请求 WGL 的游戏可能需要以 `--presentation wine` 重新启动。
+
+使用 `--automation DIR` 启用文件控制。取得参与者授权后，另传 `--record-inputs DIR/inputs.ndjson` 录制人工输入。参见[播放器说明](../../platforms/macos/README.md)与[场景验证](../../tools/scenarios/README.md)。
 
 两种模式共用 `umeshu-host` 与 `umeshu-display`。macOS 原生合成器通过 `IOSurface` 共享图像，使用 Metal 处理图像并在 `CALayer` 中呈现。Android 在 `SurfaceView` 中通过 `ASurfaceControl` 提交 `AHardwareBuffer`。
 
-### 从源码构建发布包
+### 从源码构建发布包与签名要求
 
-在 Apple Silicon Mac 上使用 `brew install vulkan-headers` 安装 Vulkan 头文件，然后从仓库根目录执行以下命令。打包前将表中的其余运行时组件放入 `target/macos-runtime/`。
+在 Apple Silicon Mac 上使用 `brew install vulkan-headers` 安装 Vulkan 头文件（如需本地编译 FEX 另需 `cmake`、`ninja` 与 `LLVM_MINGW`），然后从仓库根目录执行以下命令。打包前将表中的其余运行时组件放入 `target/macos-runtime/`。
 
 ```sh
 cargo build --release --locked -p umeshu-cli --bin umeshu-backend
 python3 tools/build_macos.py display-layer
+python3 tools/build_macos.py fex        # 可选：交叉构建 FEX WoW64 / ARM64EC PE DLL
 python3 tools/build_macos.py framework
 python3 tools/build_macos.py player-app
 python3 tools/build_macos.py bundle \
@@ -253,18 +259,21 @@ python3 tools/build_macos.py bundle \
   --player-app target/macos-runtime/UmeshuPlayer.app
 ```
 
-`framework` 和 `player-app` 默认将构建结果复制到 `target/macos-runtime/`，可通过 `--out-dir` 指定其他目录。`bundle` 默认输出到 `target/macos-build/umeshu-desktop-macos-arm64/`。省略任一产品参数时，打包程序在 `target/macos-platform/` 中查找相应产品，找到后才添加对应的清单字段。发布 CI 显式指定两项，并将后端与 `runtime/display/` 一同打包。
+`framework` 和 `player-app` 默认将构建结果复制到 `target/macos-runtime/`，可通过 `--out-dir` 指定其他目录。`bundle` 默认要求 `wine`（含 FFmpeg）与 `fex` 齐全（开发期可设 `REQUIRE_FFMPEG=0` / `REQUIRE_FEX=0`），并输出到 `target/macos-build/umeshu-desktop-macos-arm64/`。省略任一产品参数时，打包程序在 `target/macos-platform/` 中查找相应产品，找到后才添加对应的清单字段。发布 CI 显式指定两项，并将后端与 `runtime/display/` 一同打包。
+
+> **Apple Silicon 真实 Wine 授权限制**：正式分发签发 Wine ARM64 可执行文件时，须设置正式 `CODESIGN_IDENTITY` 与 `PROVISIONING_PROFILE`，由构建脚本合并 `upstream/wine/loader/wine_arm64_entitlements.plist`（含 Apple 受限授权 `com.apple.developer.cross-architecture-support`）与 JIT 授权并统一签名全部 Wine Unix 动态库与加载器。本地 ad-hoc（`CODESIGN_IDENTITY="-"`）构建默认关闭 `--options runtime` 以避免 dyld Team ID 校验冲突，但因缺少 `cross-architecture-support` 授权无法在 Apple Silicon 上映射 `KUSER_SHARED_DATA`（`0x7FFE0000`），真实 Wine 启动会于早期报错 `guest_address_space_unavailable`（`0xC0000017`）。
 
 ### 运行时与后端检查
 
-清单中的 `components` 仅列出 `runtime/` 下的组件。分发完整运行时前，核对清单是否包含表中六项。
+清单中的 `components` 仅列出 `runtime/` 下的组件。分发完整运行时前，核对清单是否包含目标所需的随包组件。
 
 管理器通过环境变量 `UMESHU_RUNTIME_DIR` 指定自包含运行时的根目录，命令行参数 `--runtime-dir` 优先。省略两项时，后端相对于可执行文件所在目录依次查找 `../runtime/` 和 `runtime/`。`serve`、`prepare` 和 `launch` 进程应使用同一份运行时。游戏的可写 prefix 由 `--prefix-root` 单独指定。
 
 | 根目录下的子目录 | 随包组件与用途 |
 | --- | --- |
-| `wine/` | 原生 ARM64 Wine 的 `bin/wine`、`bin/wineserver` 和配套库，使用 `winemac.drv` 管理窗口，使用 `winecoreaudio.drv` 输出音频 |
+| `wine/` | 原生 ARM64 Wine 的 `bin/wine`、`bin/wineserver` 和配套库，支持 `UMESHU_MACOS_PRESENT=host` 宿主呈现与传统 `winemac.drv` 窗口，使用 `winecoreaudio.drv` 输出音频 |
 | `fex/` | WoW64 使用 `libwow64fex.dll` 执行 x86 代码，ARM64EC 使用 `libarm64ecfex.dll` 执行 x64 代码 |
+| `dxmt/` | 原生 Metal D3D8–D3D11/DXGI 后端（`libwine_dxmt_native.dylib`、`dxmt_native.so`、x32/ARM64EC PE DLL 与 `winemetal` 离屏宿主呈现） |
 | `dxvk/` | `x32/` 供 x86 游戏使用，`arm64ec/` 供 x64 游戏使用。核心包含 `d3d9.dll`、`d3d11.dll` 和 `dxgi.dll`，并按需探测可选 `d3d8.dll`、`d3d10.dll`、`d3d10_1.dll`、`d3d10core.dll` |
 | `cnc-ddraw/` | `ddraw.dll` 为旧版 DirectDraw 游戏提供兼容支持 |
 | `moltenvk/` | `MoltenVK_icd.json` 与 `libMoltenVK.dylib` 将 Vulkan 调用映射到 Metal |
@@ -286,9 +295,29 @@ style=crt
 
 游戏运行期间，将 `upscaler` 修改为 `anime4k_fast` 即可切换滤镜，`dedither` 支持 `0`/`1`，`style` 支持 `none`/`crt`/`lcd`/`warm_paper`，将 `damage_overlay` 设为 `true` 可标记画面变化区域。框架宿主也可通过 `umeshu_macos_write_display_config` 或扩展接口 `umeshu_macos_write_display_config_ex` 更新该文件。
 
-### 后端命令与会话控制
+### 会话故障与停止
 
-CLI 调用出错时在 stderr 输出 JSON 错误（`{"error":{"code":"usage_error"|"runtime_error","message":"..."}}`），退出码 `2` 表示参数错误、`1` 表示运行时错误。
+管理器应先检查 `abnormal` 与停止请求，再从 `diagnostics.events` 查找 `id` 等于 `primary_id` 的事件。`primary_id: null` 表示宿主未确定主因。界面可显示会话 `summary`，保留其余事件供排查。显式停止后，清理失败或报告保存失败仍可能使会话异常结束。
+
+| 字段 | 解释 |
+| --- | --- |
+| `schema_version`、`coverage`、`dropped_count` | 诊断格式版本、覆盖程度及接收端统计的丢弃数。当前覆盖为 `partial` |
+| `code`、`source`、`phase`、`severity` | 事件分类、来源、阶段与严重性 |
+| `native_code.domain`、`native_code.value` | 保留错误码所属系统与原始值。Windows 进程的 `process_exited.exit_code` 保留完整 32 位，宿主退出码另行记录 |
+| `evidence`、`recovered` | `producer` 来自游戏运行组件，`host` 来自宿主。处理成功的回退可带有 `recovered=true` |
+| `process_sequence`、`guest_pid`、`parent_guest_pid` | 同一次创建的 Windows 进程及父进程关系，可用于检查程序交接 |
+| `stopped`、`handed_off` | 分别表示请求停止与启动器向后续进程移交控制权 |
+| `private_server_stopped`、`report_saved` | 仅 `true` 确认相应操作成功，缺失表示缺少证据 |
+
+Android Activity 结果通过 `diagnostics` 提供停止和清理信息。桌面 `exited` 在顶层提供这些字段。启动准备之前的故障可能只有 `error.diagnostics`。管理器应保留原有错误码及文本，兼容缺少诊断的旧版本，并允许新增字段。可用 `session_id` 和事件 `id` 合并实时与终态观测。
+
+启用 `launch --diagnostic-events` 后，桌面后端通过 stdout 发送 `diagnostic`。显式设置 `UMESHU_AUDIO_METRICS=1` 时，可额外收到 `audio_metrics`。可选的 `audio_samples` 与 `audio_underruns` 分别表示非静音声道样本数及播放缓冲供应不足次数。缺少测量数据时省略相应字段。
+
+本机详细报告可能含有完整启动设置和日志。桌面通过 `exited.report` 定位报告，Android 嵌入方可从运行时 `reportsDir` 查找 `game-<会话日志目录名>.json`。提供给其他人的故障摘要宜选取会话标识、事件来源、主因、原始错误码与清理状态。自动化报告按字段白名单导出。
+
+### 后端命令、结构化诊断与会话控制
+
+CLI 调用出错时在 stderr 输出 JSON 错误（`{"error":{"code":"usage_error"|"runtime_error","message":"...","diagnostics":{...}}}`），退出码 `2` 表示参数错误、`1` 表示运行时错误。`serve` 的错误响应同样保留既有 `code`/`message` 并附带 `diagnostics`。
 
 | CLI 命令与必需参数 | 输出与用途 |
 | --- | --- |
@@ -297,7 +326,7 @@ CLI 调用出错时在 stderr 输出 JSON 错误（`{"error":{"code":"usage_erro
 | `plan --game-dir DIR` | 输出计划。可提供 `--facts-file`、`--caps-file`、`--overrides-file`、`--runtime-dir`。设置使用 `--settings-file` 或 `--settings-json` |
 | `validate --plan-file FILE` | 验证成功返回 `{"valid":true}` |
 | `prepare --game-dir DIR --prefix-root ROOT --plan-file FILE` | 准备 prefix。`--dry-run` 输出准备报告 |
-| `launch --game-dir DIR --prefix-root ROOT` | 默认自行规划并准备。可传 `--plan-file FILE` 复用计划，或提供规划输入。两种方式都可附加 `--overrides-file`。另支持 `--log-dir`、`--skip-prepare`、`--dry-run` |
+| `launch --game-dir DIR --prefix-root ROOT` | 默认自行规划并准备。可传 `--plan-file FILE` 复用计划，或提供规划输入。两种方式都可附加 `--overrides-file`。另支持 `--log-dir`、`--skip-prepare`、`--dry-run` 与 `--diagnostic-events`（实时输出 `diagnostic` 事件及 `preparing.diagnostic_socket`）；终态 `exited` 事件与 `session-report.json` 均附带结构化 `diagnostics`、`summary`、`private_server_stopped` 与 `report_saved` |
 | `prefix list --prefix-root ROOT` | 枚举游戏 prefix |
 | `prefix info`、`prefix saves`、`prefix reset`、`prefix delete` | 每项都需要 `--prefix-root ROOT --id ID`，分别查询详情、发现存档目录、重置和删除 |
 | `serve` | 常驻逐行请求服务，可用 `--prefix-root ROOT` 设置默认目录 |

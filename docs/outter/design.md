@@ -1,6 +1,6 @@
 # Umeshu 运行时设计
 
-> 最后更新：2026-12-29 01:55 +08:00
+> 最后更新：2026-12-31 16:43 +08:00
 
 Umeshu 面向 Android ARM64 和 macOS Apple Silicon ARM64，目标是从游戏目录启动带汉化 DLL 的 32 位视觉小说和使用 D3D11 的 64 位轻量 Unity 游戏。游戏管理器（如 LunaBox）负责游戏库、界面与元数据，Umeshu 负责识别游戏、生成启动方案、管理 prefix、监管会话并呈现画面。
 
@@ -9,11 +9,11 @@ Umeshu 面向 Android ARM64 和 macOS Apple Silicon ARM64，目标是从游戏�
 | 目标环境 | 执行 Windows 程序 | 窗口与图形 |
 | --- | --- | --- |
 | Android，ARM64 骁龙与 Adreno | Wine Unix 侧面向 Bionic；32 位经新式 WoW64 + FEX，64 位经 ARM64EC + FEX | 单个 `SurfaceView`；GDI / `cnc-ddraw` 走共享内存脏区呈现，D3D9 / D3D11 经 DXVK + `libumeshu_vk_loader.so` 走 Turnip 或系统 Vulkan 交换链 |
-| macOS，Apple Silicon ARM64 | 随包提供原生 ARM64 Wine 与 FEX，分别通过 WoW64 和 ARM64EC 执行 x86 和 x64 游戏 | `winemac.drv` 管理窗口，`winecoreaudio.drv` 输出音频。DXVK 经 `umeshu-display` 和内置 MoltenVK 呈现画面 |
+| macOS，Apple Silicon ARM64 | 随包提供原生 ARM64 Wine 与 FEX，分别通过 WoW64 和 ARM64EC 执行 x86 和 x64 游戏 | 默认宿主呈现（`UMESHU_MACOS_PRESENT=host` + `UMESHU_HOST_SOCKET`）：`winemac.drv`、`umeshu-dxmt` / `winemetal` 与 `VK_LAYER_UMESHU_display` 经离屏通路输出到 `UmeshuMacHost` / `UmeshuMetalView`；支持 `--presentation wine`（`UMESHU_MACOS_PRESENT=wine`）回退传统 Wine 窗口；`winecoreaudio.drv` 输出音频 |
 
-**macOS 自包含运行时。** `UMESHU_RUNTIME_DIR` 指向由 Umeshu 打包的运行时根目录。启动器指定包内的 Wine 与 `wineserver`，无需系统预装 Wine，也没有 Rosetta 回退方案。Wine 装载 Windows PE 并提供 Win32 API。32 位游戏通过 WoW64 调用 FEX 的 `libwow64fex.dll`，使用 x32 DXVK。64 位游戏通过 ARM64EC 调用 `libarm64ecfex.dll`，使用 ARM64EC DXVK。
+**macOS 自包含运行时与授权边界。** `UMESHU_RUNTIME_DIR` 指向由 Umeshu 打包的运行时根目录。启动器指定包内的 Wine 与 `wineserver`，无需系统预装 Wine，也没有 Rosetta 回退方案。Wine 装载 Windows PE 并提供 Win32 API。32 位游戏通过 WoW64 调用 FEX 的 `libwow64fex.dll`，使用 x32 DXMT / DXVK。64 位游戏通过 ARM64EC 调用 `libarm64ecfex.dll`，使用 ARM64EC DXMT / DXVK。在 Apple Silicon 上运行真实 ARM64 Wine 映射 Windows `KUSER_SHARED_DATA`（`0x7FFE0000`）需要正式代码签名及 Apple 受限授权 `com.apple.developer.cross-architecture-support`；缺少该授权的本地 ad-hoc 构建会在 Wine 初始化早期上报 `guest_address_space_unavailable`（`0xC0000017`）。
 
-DXVK 将 Direct3D 调用转换为 Vulkan 调用。`crates/umeshu-display` 的 Vulkan Present Layer `VK_LAYER_UMESHU_display` 由 `libumeshu_display_vk_layer.dylib` 提供，在交换链呈现前检测变化区域，跳过静止帧并按需执行 2 倍增量超分辨率处理。随包提供的 [MoltenVK](https://github.com/KhronosGroup/MoltenVK) 将 Vulkan 调用映射到 Metal。运行时目录和当前后端的探测范围见[插件接入指南](plugin-integration.md)。
+DXMT 将 Direct3D 8–11/DXGI 直接转译为 Metal，DXVK 则将 Direct3D 转换为 Vulkan。`crates/umeshu-display` 的 Vulkan Present Layer `VK_LAYER_UMESHU_display` 由 `libumeshu_display_vk_layer.dylib` 提供：在传统窗口模式下衔接 [MoltenVK](https://github.com/KhronosGroup/MoltenVK) 执行静止帧跳过与 2 倍增量超分；在宿主模式（`UMESHU_MACOS_PRESENT=host`）下改用层内虚拟离屏交换链向宿主提交 1× 原生分辨率 RGBA8888，交由宿主 Metal 合成器统一完成差分、超分与后处理。运行时目录和当前后端的探测范围见[插件接入指南](plugin-integration.md)。
 
 **宿主与分发方式。** 游戏管理器可以在自己的窗口中嵌入游戏视图，也可以启动独立插件，由插件管理游戏窗口。
 
@@ -27,19 +27,20 @@ DXVK 将 Direct3D 调用转换为 Vulkan 调用。`crates/umeshu-display` 的 Vu
 - `umeshu-profile` 扫描游戏目录，输出带 `schema_version` 的只读 `GameFacts`（主程序与候选列表、PE 位数、引擎家族、编码、推荐图形通路、代理 DLL、随包字体、既有图形配置与光盘镜像候选），并定义可序列化的用户设置 `GameSettings`（含旧版配置迁移）。
 - `umeshu-font` 统一提供 OpenType/TrueType/TTC `name` 表解析、Windows/Unity/视觉小说字体别名目录、轻量虚拟别名 `.ttc` 合成与缓存，以及同时覆写 GDI `FontSubstitutes` 与 `HKCU\Software\Wine\DirectWrite\Replacements` 的注册表规划。
 - `umeshu-launch` 将 `GameFacts`、`GameSettings` 与宿主探测的 `DeviceCaps` 合并为确定性的 `LaunchPlan`（含命令参数、环境变量、`prefix_env_paths`、暂存文件、写入配置、注册表项、显示与呈现参数、运行期控制通道与告警），同时提供声明式覆盖合并（`LaunchOverrides` / `apply_overrides`）、`validate_plan` 与供管理器渲染界面的 `SettingsSchema`。
-- `umeshu-host` 承接与平台无关的宿主存储与文件操作：`PrefixStore`（前缀清点、文件锁、重置/删除与存档发现）、离线 Wine v2 注册表修补与后台服务裁剪（`wine_registry`）、模板克隆/目录补齐（含 `AppData/Local/Temp`）/运行时链接/文件暂存与实时帧率控制（`prefix_ops`）、共享模块符号链接（`prefix_links`）、受管光盘镜像挂载与陈旧挂载清理（`disc_image`）、`gm.dls` 准备（`gm_dls`）以及视口/触控几何计算，并通过稳定的 C ABI（`umeshu_host.h`）供 Android JNI 与桌面端 `umeshu-cli` 共用。
+- `umeshu-host` 承接与平台无关的宿主存储与文件操作：`PrefixStore`（前缀清点、文件锁、重置/删除与存档发现）、离线 Wine v2 注册表修补与后台服务裁剪（`wine_registry`）、模板克隆/目录补齐（含 `AppData/Local/Temp`）/运行时链接/文件暂存与实时帧率控制（`prefix_ops`）、共享模块符号链接（`prefix_links`）、受管光盘镜像挂载与陈旧挂载清理（`disc_image`）、`gm.dls` 准备（`gm_dls`）、视口/触控几何计算以及跨平台结构化诊断接收与归类（`diagnostic_wire` / `diagnostics`），并通过稳定的 C ABI（`umeshu_host.h`）供 Android JNI 与桌面端 `umeshu-cli` 共用。
 - `umeshu-display` 通过 C ABI 提供 8×8 分块变化跟踪、自适应 tile-diff 直通、多槽位多区域脏区债务与帧处理计划，Android 使用 `libumeshu_display.so`，macOS 使用 `libumeshu_display.dylib`。Android 的 `HostVulkanPresenter` 与 macOS 的 Vulkan Present Layer / Metal 合成器共用显示规划与着色器语义，支持静止帧跳过、2 倍增量超分辨率（FSR1 / Anime4K Fast）、自适应去抖动（`dedither`）、复古显示风格（`crt` / `lcd` / `warm_paper`）与非破坏性脏区叠加调试。
 - 各平台执行器（Android 侧 `platforms/android/umeshu` 的 Kotlin 壳，桌面侧 `umeshu-cli`）仅负责平台资产解压、进程拉起、UI/输入与钩子编排，不再分散硬编码图形或引擎分支，也绝不向游戏目录 `gameDir` 写回生成配置。FEX 内存序、Turnip 参数等仅在对应平台和架构生效；每个平台独立管理 Wine prefix 和本机依赖。
 
-## macOS 宿主合成与实时显示设置
+## macOS 宿主呈现、合成与实时显示设置
 
-macOS 原生合成器复用 `umeshu-host` 的视口计算和 `umeshu-display` 的帧处理计划。在 `UmeshuMetalView` 中，`IOSurface` 共享图像缓冲区，Metal 处理图像（含自适应 tile-diff、2 倍超分、去抖动与复古风格，并带同等 CPU 回退路径），`CALayer` 将画面合成到窗口中，支持弹出窗口呈现与跨线程按住按键/快进释放。Android 宿主则在 `SurfaceView` 中通过统一的 `ASurfaceControl` 层级提交 `AHardwareBuffer` 图像。
+macOS 原生合成器复用 `umeshu-host` 的视口计算和 `umeshu-display` 的帧处理计划。在 `UmeshuMetalView` 中，`IOSurface` 共享图像缓冲区，Metal 处理图像（含自适应 tile-diff、2 倍超分、去抖动与复古风格，并带同等 CPU 回退路径），`CALayer` 将画面合成到窗口中，支持弹出窗口呈现、按需零常驻开销截图（`umeshu_macos_host_capture_rgba`/`png`）、人工输入观测回调以及跨线程按住按键/快进释放。Android 宿主则在 `SurfaceView` 中通过统一的 `ASurfaceControl` 层级提交 `AHardwareBuffer` 图像。
 
-在 MoltenVK 上启用 `VK_LAYER_UMESHU_display` 时，宿主可在启动前将 `UMESHU_DISPLAY_CONFIG_FILE` 设为会话配置文件名。显示层在获取交换链图像时重新读取文件，每秒最多一次。静止帧跳过、超分辨率滤镜、去抖动（`dedither`）、复古显示风格（`style`）和变化区域标记均支持运行时调整。启用或关闭超分辨率时，显示层通过 `VK_ERROR_OUT_OF_DATE_KHR` 通知调用方重建交换链。
+- **宿主呈现模式（`UMESHU_MACOS_PRESENT=host` + `UMESHU_HOST_SOCKET`，`UmeshuPlayer.app` 默认启用）**：`winemac.drv/umeshu_host.c` 复用与 `wineandroid.drv` 共享的 `umeshu_bridge.h` 接管 GDI、输入转发与窗口路由（导出 `umeshu_macdrv_window_id`）；DXMT / Metal（`crates/umeshu-dxmt` 与 `upstream/dxmt` `winemetal`）与 Vulkan / MoltenVK（`VK_LAYER_UMESHU_display` 虚拟离屏交换链）共用纯 C++ 发送器 `macos_frame_sender.hpp`，通过 v2 可选特性 `UMESHU_FEATURE_FRAME_RELEASE` 协商逐帧释放确认，将 1× 原生 RGBA8888 帧提交给 `UmeshuMacHost` 统一合成。
+- **传统窗口回退（`--presentation wine` / `UMESHU_MACOS_PRESENT=wine` 或未设 `UMESHU_HOST_SOCKET`）**：完整保持原 `winemac.drv` 自管 Cocoa 窗口行为。此时 MoltenVK 上启用 `VK_LAYER_UMESHU_display` 可通过会话级 `UMESHU_DISPLAY_CONFIG_FILE`（最多每秒重读一次）在运行期调整静止帧跳过、超分辨率滤镜、去抖动（`dedither`）、复古显示风格（`style`）与变化区域标记，切换超分时通过 `VK_ERROR_OUT_OF_DATE_KHR` 触发交换链重建。
 
 ## Android 原生构建、打包与设备范围
 
-Bionic 提供 Android 的 C 库和动态链接器。Wine 在独立 fork（`upstream/wine` 子模块，分支 `umeshu-11.0`）中面向 NDK/Bionic 构建，FEX 与 DXVK 的 PE DLL 分别采用 Windows 目标交叉工具链构建，其余组件（FreeType、裁剪版 FFmpeg 7.1.6、`cnc-ddraw`、Mesa Turnip）按 [versions.toml](../../upstream/versions.toml) 固定版本并仅以 `upstream/<名称>/patches/` 维护补丁。
+Bionic 提供 Android 的 C 库和动态链接器。Wine 在独立 fork（`upstream/wine` 子模块，分支 `umeshu-12.0`）中面向 NDK/Bionic 构建，Mesa 与 DXMT 分别维护于 `upstream/mesa`、`upstream/dxmt` 子模块，FEX 与 DXVK 的 PE DLL 分别采用 Windows 目标交叉工具链构建，其余组件（FreeType、裁剪版 FFmpeg 7.1.6、`cnc-ddraw`）按 [versions.toml](../../upstream/versions.toml) 固定版本并仅以 `upstream/<名称>/patches/` 维护补丁。
 
 **单一全量包结构。** 受 Android 可写目录执行限制，单一运行时 AAR（`io.umeshu:umeshu-runtime`）及独立插件 APK 将全部本机可执行与共享库打入 `jni/arm64-v8a/`（由宿主开启 `extractNativeLibs="true"` 释放到 `nativeLibraryDir`），包括：
 - 宿主与游戏进程内 Rust 库：`libumeshu_host.so`、`libumeshu_display.so`、`libumeshu_audio.so`、`libumeshu_midi.so`、`libumeshu_media.so`、`libumeshu_sync.so`、`libumeshu_gl.so`；
@@ -93,7 +94,18 @@ flowchart LR
 
 - **Kotlin 宿主与生命周期钩子（`platforms/android/umeshu/`）**：对外暴露 `UmeshuRuntime`、`GameHandle`、`UmeshuSessions` 与 `UmeshuGameActivity`。支持嵌入模式（Kotlin `UmeshuHooks`：`onDetected`、`beforePrefixInit`、`afterPrefixInit`、`beforeLaunch`、`afterLaunch`、`onFrame`、`onLifecycle`、`onExit`）与独立插件模式（AIDL 服务 + 声明式 `LaunchOverrides`）。钩子仅运行在管理器或宿主进程中，不进入游戏进程；经 `beforeLaunch` 或 `LaunchOverrides` 修改后的 `LaunchPlan` 均经 Rust `umeshu-launch` 合并与校验。
 - **Rust 宿主与桌面执行器**：`umeshu-host` 提供跨平台复用的视口/触控映射、`PrefixStore`、离线 Wine 注册表修补、prefix 模板克隆/文件暂存/共享模块符号链接及 C ABI 桥接；`umeshu-cli`（`umeshu-backend`）复用同一套 `umeshu-profile`、`umeshu-launch` 与 `umeshu-host` 为 macOS 游戏管理器提供 JSON CLI 与 NDJSON 常驻查询服务。
-- **跨进程线协议（`umeshu-protocol` v2）**：当前版本为 `UMESHU_PROTOCOL_VERSION = 2`，严格同步维护 Rust 定义与 `umeshu_protocol.h`（不引入序列化运行时依赖）。包含握手、缓冲注册与帧提交（含脏区列表）、窗口几何、输入事件、输入活跃度、生命周期控制、性能报告，以及 Surface 交付、释放、确认与生产者切换消息。后续若新增不兼容消息布局（如 IME 文本事件）须递增 `PROTOCOL_VERSION`。
+- **跨进程线协议（`umeshu-protocol` v2）与结构化诊断通道**：
+  - 图形与输入线协议当前版本为 `UMESHU_PROTOCOL_VERSION = 2`，严格同步维护 Rust 定义、`umeshu_protocol.h` 与 `upstream/wine` 镜像（不引入序列化运行时依赖）。包含握手、缓冲注册与帧提交（含脏区列表）、窗口几何、输入事件、输入活跃度、生命周期控制、性能报告、Surface 交付/释放/确认/生产者切换，以及 macOS 可选逐帧释放协商（`UMESHU_ROLE_FLAG_FRAME_RELEASE` + `UMESHU_FEATURE_FRAME_RELEASE` → `SurfaceAck(FRAME_PRESENTED)`）。后续不兼容布局改动须递增 `PROTOCOL_VERSION`。
+
+### 会话诊断和自动化
+
+宿主在启动私有 wineserver 与游戏前创建 `UMESHU_DIAGNOSTIC_SOCKET`。诊断使用版本 1 的 256 字节 Unix 数据报，与图形连接和 `WINEDEBUG` 相互独立。Wine 和 FEX 可报告进程创建、首个可见窗口、完整 Windows 退出码、依赖加载、未处理异常、地址空间限制与转译错误。图形、音频和媒体组件提供部分故障事件。
+
+`umeshu-host` 根据进程创建序号、父子关系、窗口和退出次序归类故障。可选辅助程序的非零返回值保留为观测事实。启动器退出后，实际游戏子进程的致命异常仍可成为会话主因。用户请求停止时单独记录清理错误。非阻塞数据报和有界事件缓存意味着诊断覆盖有限。[接入指南](plugin-integration.md#会话故障与停止)说明了上层字段及用户界面处理。
+
+macOS 宿主呈现会为可能随后使用 Vulkan 的 GDI、Metal 计划准备随包显示层与 MoltenVK。WGL 需要 Wine 原生窗口。启动计划明确使用 OpenGL 时，桌面执行器切换到原生窗口并报告原因。Android 的原生 DXVK 桥保留 Unix 端的 `DXVK_WSI_DRIVER=Umeshu`。Windows 侧使用自身的窗口系统接口，支持 x64 启动器运行 x86 游戏。
+
+[场景控制器](../../tools/scenarios/README.md)提供 Python 模拟测试和实际播放器控制。[Android 真机验收](../../tests/diagnostic-probe/README.md)包含 27 项自制程序测试。录制人工输入需要显式启用。音频检查按需读取非静音样本计数，测量结果与故障事件分别汇总。
 
 ## 功耗、同步与多媒体子系统
 
@@ -111,4 +123,4 @@ flowchart LR
 
 ## 许可与上游管理
 
-Umeshu 采用 AGPL-3.0。上游组件按各自许可分发：Wine 在独立 fork 中维护并以 git submodule 固定在 `upstream/wine`，其余上游组件的修改以补丁存放于 `upstream/<名称>/patches/`，版本与校验信息统一记录在 [versions.toml](../../upstream/versions.toml)。
+Umeshu 采用 AGPL-3.0。上游组件按各自许可分发：Wine、Mesa 与 DXMT 在独立 fork 中维护并以 git submodule 固定在 `upstream/wine`、`upstream/mesa` 与 `upstream/dxmt`，其余上游组件的修改以补丁存放于 `upstream/<名称>/patches/`，版本与校验信息统一记录在 [versions.toml](../../upstream/versions.toml)。
