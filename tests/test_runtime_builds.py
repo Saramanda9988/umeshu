@@ -341,6 +341,25 @@ class RuntimeBuildTest(unittest.TestCase):
             self.assertIn("build_macos == 'true'", str(jobs["desktop-backend"].get("if", "")))
             self.assertIn("always()", str(jobs["publish-release"].get("if", "")))
             self.assertIn("always()", str(jobs["cleanup-handoff-caches"].get("if", "")))
+            self.assertEqual(data["permissions"]["actions"], "write")
+            self.assertTrue(jobs["dxvk-pe"]["strategy"]["fail-fast"])
+            self.assertTrue(jobs["desktop-backend"]["strategy"]["fail-fast"])
+            for build_job in (
+                "pe-probes", "dxvk-pe", "dxvk-native-arm64", "turnip-arm64",
+                "zink-arm64", "rust-host-arm64", "desktop-backend", "fex-pe-arm64",
+                "wine-android-arm64", "wine-prefix-template", "android-packages",
+            ):
+                abort_steps = [s for s in jobs[build_job]["steps"] if s.get("name") == "Abort release run on failure"]
+                self.assertEqual(len(abort_steps), 1, build_job)
+                self.assertEqual(abort_steps[0].get("if"), "failure()")
+                self.assertIn("gh run cancel", abort_steps[0].get("run", ""))
+            self.assertIn("contains(needs.*.result, 'failure')", str(jobs["cleanup-handoff-caches"].get("if", "")))
+            self.assertIn("contains(needs.*.result, 'failure')", str(jobs["release-status"].get("if", "")))
+
+    def test_macos_wine_script_uses_apple_clang_shim_and_llvm_mingw(self):
+        self.assertIn('CC="/usr/bin/clang" CXX="/usr/bin/clang++"', build_macos.WINE_COMMANDS)
+        self.assertNotIn("xcrun --find clang", build_macos.WINE_COMMANDS)
+        self.assertIn('--with-mingw=$LLVM_MINGW/bin/clang', build_macos.WINE_COMMANDS)
 
     def test_cnc_ddraw_patch_series_is_repeatable(self):
         checkout = upstream.UPSTREAM / "src/cnc-ddraw"

@@ -397,8 +397,12 @@ export LC_ALL=C
 test "$(uname -s)-$(uname -m)" = Darwin-arm64 || { echo "Requires Apple Silicon macOS" >&2; exit 1; }
 test -f "$src/configure" || { echo "Run git submodule update --init upstream/wine" >&2; exit 1; }
 test "$(git -C "$src" rev-parse HEAD)" = "$revision" || { echo "Unexpected Wine revision" >&2; exit 1; }
+mingw_flag=""
 if [ -n "${LLVM_MINGW:-}" ]; then
     export PATH="$PATH:$LLVM_MINGW/bin"
+    if [ -x "$LLVM_MINGW/bin/clang" ]; then
+        mingw_flag="--with-mingw=$LLVM_MINGW/bin/clang"
+    fi
 fi
 mkdir -p "$root/target/macos-build"
 work=$(mktemp -d "$root/target/macos-build/wine.XXXXXX")
@@ -416,13 +420,15 @@ for lib in libvulkan.1.dylib libvulkan.dylib libMoltenVK.dylib; do
         break
     fi
 done
-# Keep framework options on the Unix side, separate from the PE toolchain.
+# Use Apple's /usr/bin/clang shim so the active Xcode SDK sysroot is injected
+# automatically even when Homebrew LLVM or llvm-mingw is in PATH.
 frameworks="-framework AppKit -framework CoreAudio -framework Metal -framework QuartzCore"
-CC="$(xcrun --find clang)" CXX="$(xcrun --find clang++)" \
+CC="/usr/bin/clang" CXX="/usr/bin/clang++" \
     CFLAGS="${WINE_CFLAGS:--Os}" CROSSCFLAGS="${WINE_CROSSCFLAGS:--Os}" \
     LDFLAGS="${LDFLAGS:-} $frameworks" \
     "$src/configure" --build="$target" --prefix="$prefix" --enable-archs=arm64ec,aarch64,i386 \
-    --disable-tests --with-vulkan $media_flags $flags
+    --disable-tests --with-vulkan ${mingw_flag:+"$mingw_flag"} $media_flags $flags \
+    || { tail -n 80 config.log >&2; exit 1; }
 if [ -n "$ff_prefix" ] && ! grep -q '^#define HAVE_FFMPEG 1$' include/config.h; then
     echo "ERROR: Wine configure did not enable FFmpeg. Check $work/config.log and FFMPEG_PREFIX=$ff_prefix." >&2
     exit 1

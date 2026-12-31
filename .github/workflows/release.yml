@@ -46,6 +46,7 @@ on:
 
 permissions:
   contents: read
+  actions: write
 
 concurrency:
   group: release-${{ github.ref }}
@@ -262,13 +263,19 @@ jobs:
             target/cnc-ddraw/ddraw.dll
           key: handoff-${{ github.run_id }}-pe-probes-${{ github.run_attempt }}
 
+      - name: Abort release run on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run cancel "${{ github.run_id }}" || true
+
   dxvk-pe:
     name: Build DXVK DLLs (${{ matrix.arch }})
     needs: [prepare]
     if: ${{ needs.prepare.outputs.build_android == 'true' }}
     runs-on: ubuntu-24.04
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         include:
           - arch: x32
@@ -311,6 +318,12 @@ jobs:
         with:
           path: target/dxvk/${{ matrix.arch }}
           key: handoff-${{ github.run_id }}-dxvk-${{ matrix.arch }}-${{ github.run_attempt }}
+
+      - name: Abort release run on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run cancel "${{ github.run_id }}" || true
 
   dxvk-native-arm64:
     name: Build ARM64 native DXVK backend and x86 PE proxies
@@ -376,6 +389,12 @@ jobs:
           path: target/dxvk-native-dist
           key: handoff-${{ github.run_id }}-dxvk-native-arm64-${{ github.run_attempt }}
 
+      - name: Abort release run on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run cancel "${{ github.run_id }}" || true
+
   turnip-arm64:
     name: Build Mesa Turnip Vulkan driver (arm64-v8a)
     needs: [prepare]
@@ -426,6 +445,12 @@ jobs:
         with:
           path: target/turnip/libvulkan_freedreno.so
           key: handoff-${{ github.run_id }}-turnip-arm64-${{ github.run_attempt }}
+
+      - name: Abort release run on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run cancel "${{ github.run_id }}" || true
 
   zink-arm64:
     name: Build Mesa Zink OpenGL-on-Vulkan runtime (arm64-v8a)
@@ -486,6 +511,12 @@ jobs:
           path: target/zink
           key: handoff-${{ github.run_id }}-zink-arm64-${{ github.run_attempt }}
 
+      - name: Abort release run on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run cancel "${{ github.run_id }}" || true
+
   rust-host-arm64:
     name: Build Android Rust libraries (arm64-v8a)
     needs: [prepare]
@@ -545,6 +576,12 @@ jobs:
             platforms/android/umeshu/src/main/jniLibs/arm64-v8a/libumeshu_gl.so
           key: handoff-${{ github.run_id }}-rust-host-arm64-${{ github.run_attempt }}
 
+      - name: Abort release run on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run cancel "${{ github.run_id }}" || true
+
   desktop-backend:
     name: Build desktop backend (${{ matrix.target }})
     needs: [prepare]
@@ -552,7 +589,7 @@ jobs:
     env:
       REQUIRE_FFMPEG: "1"
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         include:
           - os: macos-15
@@ -582,33 +619,62 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install macOS Wine build dependencies
+      - name: Install macOS Wine and DXMT build dependencies
         run: |
           git submodule update --init --depth 1 upstream/wine
           git submodule update --init --recursive --depth 1 upstream/dxmt
-          brew install vulkan-headers vulkan-loader bison llvm lld
+          brew install vulkan-headers vulkan-loader freetype pkg-config bison
+
+      - name: Resolve llvm-mingw release (macOS)
+        id: mingw
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MINGW_TAG: ${{ needs.prepare.outputs.llvm_mingw_tag }}
+        run: |
+          release="latest"
+          if [ -n "$MINGW_TAG" ]; then release="tags/$MINGW_TAG"; fi
+          tag="$(gh api "repos/mstorsjo/llvm-mingw/releases/$release" --jq '.tag_name')"
+          url="$(gh api "repos/mstorsjo/llvm-mingw/releases/$release" --jq '[.assets[] | select(.name | endswith("-ucrt-macos-universal.tar.xz"))][0].browser_download_url')"
+          test -n "$tag" && test -n "$url" && test "$url" != "null"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+
+      - name: Cache llvm-mingw (macOS)
+        id: mingw-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/llvm-mingw
+          key: llvm-mingw-${{ steps.mingw.outputs.tag }}-macos-universal
+
+      - name: Download llvm-mingw (macOS)
+        if: steps.mingw-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "${{ runner.temp }}/llvm-mingw"
+          curl -fsSL "${{ steps.mingw.outputs.url }}" | tar -xJf - --strip-components=1 -C "${{ runner.temp }}/llvm-mingw"
+
+      - name: Cache macOS Wine runtime
+        id: macos-wine-cache
+        uses: actions/cache@v4
+        with:
+          path: target/macos-runtime/wine
+          key: macos-wine-v1-${{ needs.prepare.outputs.wine_rev }}-${{ needs.prepare.outputs.wine_build_hash }}-${{ hashFiles('tools/build_macos.py') }}
 
       - name: Build pinned FFmpeg and macOS Wine
+        if: steps.macos-wine-cache.outputs.cache-hit != 'true'
+        env:
+          LLVM_MINGW: ${{ runner.temp }}/llvm-mingw
         run: |
           python3 tools/build_macos.py ffmpeg
           python3 tools/build_macos.py wine-plan
-          export PATH="$(brew --prefix bison)/bin:$(brew --prefix llvm)/bin:$(brew --prefix lld)/bin:$PATH"
+          export PATH="$(brew --prefix bison)/bin:$PATH"
           export LDFLAGS="-L$(brew --prefix vulkan-loader)/lib"
           sh target/macos-build/scripts/build_wine_macos.sh
 
       - name: Build macOS DXMT bridge and x86 proxies
         env:
-          GH_TOKEN: ${{ github.token }}
-          MINGW_TAG: ${{ needs.prepare.outputs.llvm_mingw_tag }}
           LLVM_MINGW: ${{ runner.temp }}/llvm-mingw
         run: |
           # The embedded Metal backend and PE proxies also build without Xcode Metal tools.
-          release="latest"
-          if [ -n "$MINGW_TAG" ]; then release="tags/$MINGW_TAG"; fi
-          url="$(gh api "repos/mstorsjo/llvm-mingw/releases/$release" --jq '.assets[].browser_download_url | select(endswith("-ucrt-macos-universal.tar.xz"))')"
-          test -n "$url"
-          mkdir -p "$LLVM_MINGW"
-          curl -fsSL "$url" | tar -xJf - --strip-components=1 -C "$LLVM_MINGW"
           python3 tools/build_macos.py dxmt-native
           test -s target/macos-runtime/dxmt/x32-native/dxmt_native.dll
 
@@ -643,6 +709,12 @@ jobs:
           path: target/release-inputs/desktop/${{ matrix.target }}
           key: handoff-${{ github.run_id }}-desktop-${{ matrix.target }}-${{ github.run_attempt }}
           enableCrossOsArchive: true
+
+      - name: Abort release run on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run cancel "${{ github.run_id }}" || true
 
   fex-pe-arm64:
     name: Build FEX PE DLLs (WoW64 & ARM64EC)
@@ -725,6 +797,12 @@ jobs:
             target/android-artifacts/fex/libwow64fex.dll
             target/android-artifacts/fex/libarm64ecfex.dll
           key: handoff-${{ github.run_id }}-fex-pe-arm64-${{ github.run_attempt }}
+
+      - name: Abort release run on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run cancel "${{ github.run_id }}" || true
 
   wine-android-arm64:
     name: Build Android Bionic Wine (arm64-v8a)
@@ -904,6 +982,12 @@ jobs:
             target/android-artifacts/wine/wine-android-arm64-v8a.tar.xz
           key: handoff-${{ github.run_id }}-wine-android-arm64-${{ github.run_attempt }}
 
+      - name: Abort release run on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run cancel "${{ github.run_id }}" || true
+
   wine-prefix-template:
     name: Prebuild Android ARM64 Wine prefix template
     needs: [prepare]
@@ -1059,6 +1143,12 @@ jobs:
         with:
           path: target/prefix-template/prefix-template.tar.xz
           key: handoff-${{ github.run_id }}-prefix-template-${{ github.run_attempt }}
+
+      - name: Abort release run on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run cancel "${{ github.run_id }}" || true
 
   android-packages:
     name: Build Android AARs, Maven repo, plugin APK and mobile APK (arm64-v8a)
@@ -1503,6 +1593,12 @@ jobs:
           path: target/release-inputs
           key: handoff-${{ github.run_id }}-android-deliverables-${{ github.run_attempt }}
 
+      - name: Abort release run on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run cancel "${{ github.run_id }}" || true
+
   publish-release:
     name: Publish GitHub Release (${{ needs.prepare.outputs.release_title }})
     runs-on: ubuntu-24.04
@@ -1715,6 +1811,7 @@ jobs:
       - publish-release
     if: >-
       ${{ always() && (cancelled()
+      || contains(needs.*.result, 'failure')
       || needs.publish-release.result == 'success'
       || (needs.prepare.result == 'success'
       && needs.prepare.outputs.publish_release != 'true'
@@ -1754,3 +1851,28 @@ jobs:
                   check=False,
               )
           PY
+
+  release-status:
+    name: Verify release status
+    runs-on: ubuntu-24.04
+    needs:
+      - prepare
+      - pe-probes
+      - dxvk-pe
+      - dxvk-native-arm64
+      - turnip-arm64
+      - zink-arm64
+      - rust-host-arm64
+      - desktop-backend
+      - fex-pe-arm64
+      - wine-android-arm64
+      - wine-prefix-template
+      - android-packages
+      - publish-release
+      - cleanup-handoff-caches
+    if: ${{ always() && contains(needs.*.result, 'failure') }}
+    steps:
+      - name: Fail release workflow when any job failed
+        run: |
+          echo "::error::Release aborted because one or more jobs failed."
+          exit 1
