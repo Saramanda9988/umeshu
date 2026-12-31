@@ -8,12 +8,13 @@ import plistlib
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 
 from build_android import (
-    DXVK_PE_DLLS, add_pe_commands, build_d3d10_frontend, check_pe_any,
+    DXVK_PE_DLLS, FEX_COMMANDS, add_pe_commands, build_d3d10_frontend, check_pe_any,
     check_wine_builtin_stamp, mingw, stage_file, verify_dxvk_pe_set,
 )
 from ffmpeg_config import FFMPEG_FLAGS
@@ -35,6 +36,30 @@ SOUNDFONT = "TimGM6mb.sf2"
 LAYER_LIB = "libumeshu_display_vk_layer.dylib"
 LAYER_JSON = "umeshu_display_layer.json"
 COMPONENTS = ("wine", "fex", "dxvk", "dxmt", "cnc-ddraw", "moltenvk", "midi")
+RUNTIME_MACHO_COMPONENTS = ("moltenvk", "display", "dxmt", "midi")
+MACHO_MAGICS = (
+    b"\xfe\xed\xfa\xce",
+    b"\xce\xfa\xed\xfe",
+    b"\xfe\xed\xfa\xcf",
+    b"\xcf\xfa\xed\xfe",
+    b"\xca\xfe\xba\xbe",
+    b"\xbe\xba\xfe\xca",
+    b"\xca\xfe\xba\xbf",
+    b"\xbf\xba\xfe\xca",
+)
+FEX_PE_DLLS = ("libwow64fex.dll", "libarm64ecfex.dll")
+FEX_PE_MACHINES = {
+    "libwow64fex.dll": (0xAA64,),
+    "libarm64ecfex.dll": (0x8664, 0xAA64, 0xA641),
+}
+FEX_SUBMODULES = (
+    "External/fmt",
+    "External/range-v3",
+    "External/rpmalloc",
+    "External/unordered_dense",
+    "External/xxhash",
+    "Source/Common/cpp-optparse",
+)
 DXMT_ARCHES = {"x32": "build-win32.txt", "x64": "build-win64.txt", "arm64ec": "build-arm64ec.txt"}
 DXMT_PE_DLLS = DXVK_PE_DLLS
 DXMT_BRIDGE = "libwine_dxmt_native.dylib"
@@ -61,6 +86,30 @@ def apple_silicon():
     return platform.system() == "Darwin" and platform.machine() == "arm64"
 
 
+def codesign_identity(identity=None):
+    """Return a normalized codesign identity, falling back to ad-hoc ('-')."""
+    raw = os.environ.get("CODESIGN_IDENTITY", "-") if identity is None else identity
+    value = str(raw or "").strip()
+    return value or "-"
+
+
+def is_formal_codesign_identity(identity=None):
+    """True when signing with a real signing identity rather than ad-hoc ('-')."""
+    return codesign_identity(identity) != "-"
+
+
+def codesign_command(path, *, identity=None, hardened_runtime=False, entitlements=None):
+    """Build a codesign command that enables Hardened Runtime only for formal signing."""
+    ident = codesign_identity(identity)
+    cmd = ["codesign", "--force", "--sign", ident]
+    if hardened_runtime and is_formal_codesign_identity(ident):
+        cmd.extend(["--options", "runtime"])
+    if entitlements is not None:
+        cmd.extend(["--entitlements", str(entitlements)])
+    cmd.append(str(path))
+    return cmd
+
+
 def check_env(args):
     checks = []
 
@@ -68,7 +117,7 @@ def check_env(args):
         checks.append(dict(name=name, available=bool(available), detail=str(detail), optional=optional))
 
     record(MACOS_TARGET, apple_silicon(), platform.platform())
-    for name in ("clang", "clang++", "cargo", "make", "codesign", "install_name_tool"):
+    for name in ("clang", "clang++", "cargo", "make", "codesign", "install_name_tool", "otool", "lipo"):
         path = shutil.which(name)
         record(name, path, path or "executable missing")
     include = vulkan_include()
@@ -80,6 +129,8 @@ def check_env(args):
     initialized = (dxmt_src / "meson.build").is_file()
     record("upstream/dxmt", initialized,
            dxmt_src if initialized else "git submodule update --init --recursive upstream/dxmt")
+    cmake = shutil.which("cmake")
+    record("cmake", cmake, cmake or "optional for FEX builds", optional=True)
     for name, available in dxmt_tools().items():
         record(name, available, available or "optional for DXMT builds", optional=True)
     search = os.environ.get("PATH", os.defpath)
@@ -117,7 +168,7 @@ def stage_rust_dylib(package, library, stage):
     dylib = stage / library
     shutil.copy2(release / library, dylib)
     subprocess.run(["install_name_tool", "-id", f"@loader_path/{library}", dylib], check=True)
-    subprocess.run(["codesign", "--force", "--sign", "-", dylib], check=True)
+    subprocess.run(codesign_command(dylib), check=True)
 
 
 def midi(args):
@@ -242,6 +293,7 @@ def dxmt(args):
             if arch == "arm64ec":
                 unix = dxmt_image(build, "winemetal.so")
                 subprocess.run(["lipo", unix, "-verify_arch", "arm64"], check=True)
+                subprocess.run(codesign_command(unix), check=True)
                 images.append((unix, out / unix.name))
             if arch not in arches:
                 continue
@@ -275,6 +327,7 @@ def dxmt_native(args):
         require_dxmt_files(build, (DXMT_BRIDGE, "dxmt_native.so"))
         subprocess.run(["lipo", build / DXMT_BRIDGE, "-verify_arch", "arm64"], check=True)
         for name in (DXMT_BRIDGE, "dxmt_native.so"):
+            subprocess.run(codesign_command(build / name), check=True)
             stage_file(build / name, out / name)
         if args.unix_only:
             return 0
@@ -301,7 +354,7 @@ def dxmt_native(args):
             libraries = [dxmt_image(native, f"{lib}.dylib") for lib in DXMT_NATIVE_LIBS]
             for library in libraries:
                 subprocess.run(["lipo", library, "-verify_arch", "arm64"], check=True)
-                subprocess.run(["codesign", "--force", "--sign", "-", library], check=True)
+                subprocess.run(codesign_command(library), check=True)
                 stage_file(library, out / library.name)
         if warnings and args.strict:
             raise RuntimeError(" ".join(warnings))
@@ -329,6 +382,7 @@ def display_layer(args):
             "make", "-C", "crates/umeshu-display/cpp", "macos-layer",
             "USE_RUST_DISPLAY=1", f"RUST_LIB_DIR={relative}", f"OUT={relative}", f"INCLUDE={include}",
         ], cwd=ROOT, check=True)
+        subprocess.run(codesign_command(stage / LAYER_LIB), check=True)
         for name in (DISPLAY_LIB, LAYER_LIB, LAYER_JSON):
             shutil.copy2(stage / name, out / name)
             print(out / name)
@@ -346,7 +400,7 @@ def ffmpeg(args):
         upstream.prepare_tree(src, checkout if checkout.is_dir() else pin["url"],
                               pin["rev"], upstream.patches("ffmpeg"))
         subprocess.run([
-            "./configure", "--target-os=darwin", "--arch=aarch64", "--cc=clang",
+            "./configure", "--target-os=darwin", "--arch=aarch64", "--cc=/usr/bin/clang",
             "--install-name-dir=@loader_path", f"--prefix={prefix}", *FFMPEG_FLAGS,
         ], cwd=src, check=True)
         subprocess.run(["make", "-j" + os.environ.get("JOBS", str(os.cpu_count() or 2))], cwd=src, check=True)
@@ -355,9 +409,155 @@ def ffmpeg(args):
     for lib in FFMPEG_LIBRARIES:
         dylib = prefix / "lib" / f"lib{lib}.dylib"
         subprocess.run(["lipo", dylib, "-verify_arch", "arm64"], check=True)
-        subprocess.run(["codesign", "--force", "--sign", os.environ.get("CODESIGN_IDENTITY", "-"),
-                        dylib.resolve(strict=True)], check=True)
+        subprocess.run(codesign_command(dylib.resolve(strict=True)), check=True)
     print(prefix)
+    return 0
+
+
+def verify_fex_pe_set(directory, *, check_headers=False):
+    """Require both FEX WoW64 and ARM64EC PE translators in a staged fex directory."""
+    root = directory.resolve()
+    for name in FEX_PE_DLLS:
+        dll = directory / name
+        if not dll.is_file() or not dll.stat().st_size or not dll.resolve().is_relative_to(root):
+            raise RuntimeError(
+                f"Incomplete FEX component: missing, empty or external {dll}. "
+                "Run python3 tools/build_macos.py fex."
+            )
+        if check_headers:
+            check_pe_any(dll, FEX_PE_MACHINES[name])
+            check_wine_builtin_stamp(dll)
+
+
+def find_fex_mingw_bin():
+    """Locate the llvm-mingw bin directory with aarch64/arm64ec clang and llvm-strip."""
+    candidates = []
+    if os.environ.get("LLVM_MINGW"):
+        candidates.append(Path(os.environ["LLVM_MINGW"]).expanduser().resolve() / "bin")
+    for cpu in ("aarch64", "arm64ec"):
+        compiler = mingw(cpu, gcc=False)
+        if compiler:
+            candidates.append(Path(compiler).resolve().parent)
+    required = ("aarch64-w64-mingw32-clang", "arm64ec-w64-mingw32-clang", "llvm-strip")
+    seen = set()
+    for directory in candidates:
+        if directory in seen:
+            continue
+        seen.add(directory)
+        if all((directory / tool).is_file() and os.access(directory / tool, os.X_OK) for tool in required):
+            return directory
+    raise RuntimeError(
+        "Missing llvm-mingw tools required for FEX (" + ", ".join(required) + "). "
+        "Set LLVM_MINGW to an llvm-mingw installation directory or add its bin/ to PATH."
+    )
+
+
+def _seed_local_fex_submodules(src, checkout):
+    """Reuse already-fetched FEX submodules from the local checkout when commits match."""
+    gitmodules = src / ".gitmodules"
+    if not (checkout / ".git").exists() or not gitmodules.is_file():
+        return
+    proc = subprocess.run(
+        ["git", "--no-optional-locks", "config", "--file", str(gitmodules),
+         "--get-regexp", r"^submodule\..*\.path$"],
+        capture_output=True, text=True, check=False,
+    )
+    if proc.returncode != 0:
+        return
+    names_by_path = {}
+    for line in proc.stdout.splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2 and parts[0].startswith("submodule.") and parts[0].endswith(".path"):
+            names_by_path[parts[1].strip()] = parts[0][len("submodule."):-len(".path")]
+    for rel_path in FEX_SUBMODULES:
+        local_sub = checkout / rel_path
+        sub_name = names_by_path.get(rel_path)
+        if not sub_name or not (local_sub / ".git").exists():
+            continue
+        ls_tree = subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(src), "ls-tree", "HEAD", rel_path],
+            capture_output=True, text=True, check=False,
+        )
+        parts = ls_tree.stdout.split()
+        if len(parts) < 3 or parts[1] != "commit":
+            continue
+        has_commit = subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(local_sub), "cat-file", "-e", f"{parts[2]}^{{commit}}"],
+            capture_output=True, check=False,
+        )
+        if has_commit.returncode != 0:
+            continue
+        subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(src), "submodule", "init", "--", rel_path],
+            check=True,
+        )
+        subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(src), "config",
+             f"submodule.{sub_name}.url", str(local_sub.resolve())],
+            check=True,
+        )
+        subprocess.run(
+            ["git", "--no-optional-locks", "-c", "protocol.file.allow=always", "-C", str(src),
+             "submodule", "update", "--depth", "1", "--", rel_path],
+            check=False,
+        )
+        if not (src / rel_path / ".git").exists():
+            subprocess.run(
+                ["git", "--no-optional-locks", "-c", "protocol.file.allow=always", "-C", str(src),
+                 "submodule", "update", "--", rel_path],
+                check=True,
+            )
+
+
+def fex(args):
+    """Build pinned FEX WoW64 and ARM64EC PE DLLs by reusing build_android.FEX_COMMANDS."""
+    missing = [tool for tool in ("cmake", "ninja") if not shutil.which(tool)]
+    if missing:
+        raise RuntimeError(
+            "Missing FEX build tools: " + ", ".join(missing)
+            + ". Install cmake and ninja (e.g. brew install cmake ninja)."
+        )
+    mingw_bin = find_fex_mingw_bin()
+    pin = upstream.load_versions().get("fex", {})
+    version = pin.get("version")
+    revision = pin.get("rev")
+    if not version or not revision:
+        raise RuntimeError("Missing version or revision for fex in upstream/versions.toml")
+    checkout = upstream.UPSTREAM / "src/fex"
+    out = output_dir(args.out_dir)
+    with tempfile.TemporaryDirectory(prefix="fex-") as scratch:
+        work = Path(scratch)
+        src = work / "src"
+        upstream.prepare_tree(
+            src,
+            checkout if (checkout / ".git").exists() else pin["url"],
+            revision,
+            upstream.patches("fex"),
+        )
+        _seed_local_fex_submodules(src, checkout)
+        script = (
+            "set -eu\n"
+            f"src={shlex.quote(str(src))}\n"
+            f"work={shlex.quote(str(work))}\n"
+            f"mingw={shlex.quote(str(mingw_bin))}\n"
+            f"version={shlex.quote(version)}\n"
+            f"revision={shlex.quote(revision)}\n"
+            + FEX_COMMANDS
+        )
+        env = dict(os.environ, LC_ALL="C", JOBS=os.environ.get("JOBS", str(os.cpu_count() or 2)))
+        subprocess.run(["sh", "-eu", "-c", script], env=env, check=True)
+        built = [
+            (work / "wow64fex/Bin/libwow64fex.dll", "libwow64fex.dll"),
+            (work / "arm64ecfex/Bin/libarm64ecfex.dll", "libarm64ecfex.dll"),
+        ]
+        for dll, name in built:
+            if not dll.is_file() or not dll.stat().st_size:
+                raise RuntimeError(f"FEX build did not produce {name}: {dll}")
+            check_pe_any(dll, FEX_PE_MACHINES[name])
+            check_wine_builtin_stamp(dll)
+        for dll, name in built:
+            stage_file(dll, out / name)
+    verify_fex_pe_set(out, check_headers=True)
     return 0
 
 
@@ -389,14 +589,96 @@ fi
 '''.replace("@FFMPEG_LIBRARIES@", shlex.join(FFMPEG_LIBRARIES))
 
 
+WINE_CODESIGN_ENV = r'''
+codesign_identity=$(printf '%s' "${CODESIGN_IDENTITY:-}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+export CODESIGN_IDENTITY="${codesign_identity:--}"
+if [ "$CODESIGN_IDENTITY" = "-" ] && [ -n "${PROVISIONING_PROFILE:-}" ]; then
+    echo "WARNING: Ignoring PROVISIONING_PROFILE with ad-hoc signing; set CODESIGN_IDENTITY for formal signing." >&2
+    unset PROVISIONING_PROFILE
+fi
+'''
+
+WINE_SIGN_INSTALLED = r'''
+unix_dir="$prefix/lib/wine/aarch64-unix"
+wine_app="$unix_dir/wine.app"
+arm64_loader="$wine_app/Contents/MacOS/wine"
+jit="$scripts/wine-entitlements.plist"
+entitlements="$jit"
+profile="$wine_app/Contents/embedded.provisionprofile"
+if [ -n "${PROVISIONING_PROFILE:-}" ]; then
+    test -f "$wine_app/Contents/Info.plist" || { echo "ERROR: Missing Wine application bundle." >&2; exit 1; }
+    cp "$PROVISIONING_PROFILE" "$profile"
+    entitlements="$work/wine-merged-entitlements.plist"
+    python3 -c '
+import plistlib, sys
+merged = {}
+for path in sys.argv[1:-1]:
+    with open(path, "rb") as fh:
+        merged.update(plistlib.load(fh))
+with open(sys.argv[-1], "wb") as fh:
+    plistlib.dump(merged, fh)
+' "$src/loader/wine_arm64_entitlements.plist" "$jit" "$entitlements"
+else
+    rm -f "$profile"
+    echo "WARNING: Development build without a Wine provisioning profile. Windows guest launch requires Apple cross-architecture-support." >&2
+fi
+
+# Sign libraries before loaders. Library validation requires matching teams.
+for image in "$unix_dir"/*.so "$unix_dir"/*.dylib "$prefix/lib"/*.dylib; do
+    if [ -f "$image" ] && [ ! -L "$image" ]; then
+        codesign --force --sign "$CODESIGN_IDENTITY" "$image"
+    fi
+done
+
+sign_wine_program() {
+    if [ "$CODESIGN_IDENTITY" = "-" ]; then
+        codesign --force --sign - "$@"
+    else
+        codesign --force --sign "$CODESIGN_IDENTITY" --options runtime "$@"
+    fi
+}
+if [ -f "$prefix/bin/wineserver" ] && [ ! -L "$prefix/bin/wineserver" ]; then
+    sign_wine_program "$prefix/bin/wineserver"
+fi
+# bin/wine is a separate bootstrap executable. Only wine.app embeds the
+# profile authorizing com.apple.developer.cross-architecture-support.
+if [ -f "$prefix/bin/wine" ] && [ ! -L "$prefix/bin/wine" ]; then
+    sign_wine_program --entitlements "$jit" "$prefix/bin/wine"
+fi
+if [ -f "$arm64_loader" ] && [ ! -L "$arm64_loader" ]; then
+    if [ -f "$wine_app/Contents/Info.plist" ]; then
+        sign_wine_program --entitlements "$entitlements" "$wine_app"
+    else
+        sign_wine_program --entitlements "$jit" "$arm64_loader"
+    fi
+fi
+'''
+
+WINE_CODESIGN_SETUP = WINE_CODESIGN_ENV + WINE_SIGN_INSTALLED
+
+
 WINE_COMMANDS = r'''
 scripts=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 src="$root/upstream/wine"
-prefix="$root/target/macos-runtime/wine"
+prefix="${WINE_INSTALL_PREFIX:-$root/target/macos-runtime/wine}"
+build_root="${MACOS_BUILD_DIR:-$root/target/macos-build}"
 export LC_ALL=C
 test "$(uname -s)-$(uname -m)" = Darwin-arm64 || { echo "Requires Apple Silicon macOS" >&2; exit 1; }
 test -f "$src/configure" || { echo "Run git submodule update --init upstream/wine" >&2; exit 1; }
-test "$(git -C "$src" rev-parse HEAD)" = "$revision" || { echo "Unexpected Wine revision" >&2; exit 1; }
+if [ "${WINE_ALLOW_UNPINNED:-0}" != "1" ] && [ "$(git -C "$src" rev-parse HEAD)" != "$revision" ]; then
+    echo "Unexpected Wine revision (set WINE_ALLOW_UNPINNED=1 for local development)" >&2
+    exit 1
+fi
+''' + WINE_CODESIGN_ENV + r'''
+if ! command -v bison >/dev/null 2>&1 \
+    || ! bison --version 2>/dev/null | awk 'NR==1 { split($NF, v, "."); exit !(v[1] + 0 >= 3) }'; then
+    for bison_dir in /opt/homebrew/opt/bison/bin /usr/local/opt/bison/bin; do
+        if [ -x "$bison_dir/bison" ]; then
+            export PATH="$bison_dir:$PATH"
+            break
+        fi
+    done
+fi
 mingw_flag=""
 if [ -n "${LLVM_MINGW:-}" ]; then
     export PATH="$PATH:$LLVM_MINGW/bin"
@@ -404,9 +686,15 @@ if [ -n "${LLVM_MINGW:-}" ]; then
         mingw_flag="--with-mingw=$LLVM_MINGW/bin/clang"
     fi
 fi
-mkdir -p "$root/target/macos-build"
-work=$(mktemp -d "$root/target/macos-build/wine.XXXXXX")
+mkdir -p "$build_root"
+work=$(mktemp -d "$build_root/wine.XXXXXX")
 printf 'Build directory: %s\n' "$work"
+# Resolve input before changing directory. Wine make rules use an unquoted
+# file name for the embedded profile, so stage a relative name without spaces.
+if [ -n "${PROVISIONING_PROFILE:-}" ]; then
+    cp "$PROVISIONING_PROFILE" "$work/wine.provisionprofile"
+    export PROVISIONING_PROFILE=wine.provisionprofile
+fi
 cd "$work"
 python3 "$root/tools/wine_prune.py" --platform macos verify
 # Includes --disable-win16 --disable-po --without-x --without-wayland and --with-coreaudio.
@@ -420,8 +708,8 @@ for lib in libvulkan.1.dylib libvulkan.dylib libMoltenVK.dylib; do
         break
     fi
 done
-# Use Apple's /usr/bin/clang shim so the active Xcode SDK sysroot is injected
-# automatically even when Homebrew LLVM or llvm-mingw is in PATH.
+# Use Apple's /usr/bin/clang shim so the active CommandLineTools or Xcode SDK
+# sysroot is injected automatically even when Homebrew LLVM or llvm-mingw is in PATH.
 frameworks="-framework AppKit -framework CoreAudio -framework Metal -framework QuartzCore"
 CC="/usr/bin/clang" CXX="/usr/bin/clang++" \
     CFLAGS="${WINE_CFLAGS:--Os}" CROSSCFLAGS="${WINE_CROSSCFLAGS:--Os}" \
@@ -454,7 +742,6 @@ if [ -n "$ff_prefix" ]; then
             echo "ERROR: Missing $image or missing FFmpeg linkage. Check $work/config.log and rebuild Wine." >&2
             exit 1
         fi
-        codesign --force --sign "${CODESIGN_IDENTITY:--}" "$image"
     done
 fi
 python3 "$root/tools/wine_prune.py" --platform macos prune-nls "$prefix"
@@ -463,25 +750,10 @@ arm64_loader="$prefix/lib/wine/aarch64-unix/wine.app/Contents/MacOS/wine"
 for executable in "$prefix/bin/wineserver" "$arm64_loader"; do
     test -x "$executable" || { echo "ERROR: Missing Wine executable: $executable. Check make install-lib in $work." >&2; exit 1; }
 done
-entitlements="$scripts/wine-entitlements.plist"
-if [ -n "${PROVISIONING_PROFILE:-}" ] && [ -f "$src/loader/wine_arm64_entitlements.plist" ]; then
-    entitlements="$work/wine-merged-entitlements.plist"
-    python3 -c '
-import plistlib, sys
-merged = {}
-for path in sys.argv[1:-1]:
-    with open(path, "rb") as fh:
-        merged.update(plistlib.load(fh))
-with open(sys.argv[-1], "wb") as fh:
-    plistlib.dump(merged, fh)
-' "$src/loader/wine_arm64_entitlements.plist" "$scripts/wine-entitlements.plist" "$entitlements"
-fi
-for loader in "$prefix/bin/wine" "$arm64_loader"; do
-    if [ -f "$loader" ] && [ ! -L "$loader" ]; then
-        codesign --force --sign "${CODESIGN_IDENTITY:--}" --options runtime \
-            --entitlements "$entitlements" "$loader"
-    fi
-done
+''' + WINE_SIGN_INSTALLED + r'''
+"$prefix/bin/wine" --version
+"$arm64_loader" --version
+"$prefix/bin/wineserver" --version
 '''
 
 
@@ -559,11 +831,249 @@ def verify_wine_media(wine):
                 raise RuntimeError(f"Missing, empty or external FFmpeg library: {dylib} required by {image}. {hint}")
 
 
+def parse_codesign_details(output):
+    """Extract CodeDirectory flags, signature mode, and TeamIdentifier from codesign -dvv."""
+    flags = set()
+    flag_match = re.search(r"^CodeDirectory\b.*\bflags=0x[0-9a-fA-F]+\(([^)]*)\)", output, re.MULTILINE)
+    if flag_match:
+        flags = {item.strip() for item in flag_match.group(1).split(",") if item.strip()}
+    sig_match = re.search(r"^Signature=(.+)$", output, re.MULTILINE)
+    team_match = re.search(r"^TeamIdentifier=(.+)$", output, re.MULTILINE)
+    return {
+        "flags": flags,
+        "signature": sig_match.group(1).strip() if sig_match else "",
+        "team_id": team_match.group(1).strip() if team_match else "",
+    }
+
+
+def _ensure_writable(path):
+    """Ensure a staged regular file has owner-write permission before re-signing."""
+    if path.is_file() and not path.is_symlink():
+        mode = path.stat().st_mode
+        if not (mode & stat.S_IWUSR):
+            path.chmod(mode | stat.S_IWUSR)
+
+
+def _is_macho_file(path):
+    if not path.is_file() or path.is_symlink():
+        return False
+    try:
+        with path.open("rb") as fh:
+            header = fh.read(4)
+    except OSError:
+        return False
+    return header in MACHO_MAGICS
+
+
+def _is_adhoc_signature(info):
+    return info["signature"] == "adhoc" or "adhoc" in info["flags"] or info["team_id"] == "not set"
+
+
+def _is_app_bundle(path):
+    return path.is_dir() and not path.is_symlink() and (path / "Contents/Info.plist").is_file()
+
+
+def _is_framework_bundle(path):
+    return (
+        path.is_dir()
+        and not path.is_symlink()
+        and ((path / "Resources/Info.plist").is_file() or (path / "Versions/A/Resources/Info.plist").is_file())
+    )
+
+
+def _iter_macho_libs(directory):
+    """List non-symlink .dylib/.so files under directory, skipping nested .app/.framework bundles."""
+    if not directory.is_dir():
+        return []
+    found = []
+    for path in sorted(directory.rglob("*")):
+        if not path.is_file() or path.is_symlink() or path.suffix not in (".dylib", ".so"):
+            continue
+        rel_parents = path.relative_to(directory).parts[:-1]
+        if any(part.endswith((".app", ".framework")) for part in rel_parents):
+            continue
+        found.append(path)
+    return found
+
+
+def _wine_macho_libs(wine):
+    unix = wine / "lib/wine/aarch64-unix"
+    libs = []
+    if unix.is_dir():
+        libs.extend(
+            sorted(
+                p for p in unix.iterdir()
+                if p.is_file() and not p.is_symlink() and p.suffix in (".so", ".dylib")
+            )
+        )
+    lib_dir = wine / "lib"
+    if lib_dir.is_dir():
+        libs.extend(
+            sorted(
+                p for p in lib_dir.iterdir()
+                if p.is_file() and not p.is_symlink() and p.suffix == ".dylib"
+            )
+        )
+    return libs
+
+
+def _wine_loader_targets(wine):
+    unix = wine / "lib/wine/aarch64-unix"
+    targets = []
+    bin_wine = wine / "bin/wine"
+    if bin_wine.is_file() and not bin_wine.is_symlink():
+        targets.append(bin_wine)
+    wine_app = unix / "wine.app"
+    app_exec = wine_app / "Contents/MacOS/wine"
+    if _is_app_bundle(wine_app) and app_exec.is_file() and not app_exec.is_symlink():
+        targets.append(wine_app)
+    elif app_exec.is_file() and not app_exec.is_symlink():
+        targets.append(app_exec)
+    return targets
+
+
+def _inspect_codesign(target):
+    proc = subprocess.run(["codesign", "-dvv", str(target)], capture_output=True, text=True)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        raise RuntimeError(f"Cannot inspect code signature of {target}: {detail}")
+    return parse_codesign_details(proc.stderr + "\n" + proc.stdout)
+
+
+def _verify_codesign_bundle(target):
+    proc = subprocess.run(["codesign", "--verify", "--deep", "--strict", str(target)], capture_output=True, text=True)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        raise RuntimeError(f"Code signature verification failed for {target}: {detail}")
+
+
+def _runtime_libraries(runtime):
+    for component in RUNTIME_MACHO_COMPONENTS:
+        yield from _iter_macho_libs(runtime / component)
+
+
+def _bundle_targets(stage):
+    """Targets in signing order. The flag marks executables requiring Hardened Runtime."""
+    for lib in _runtime_libraries(stage / "runtime"):
+        yield lib, False
+    backend = stage / "bin/umeshu-backend"
+    if backend.is_file() and not backend.is_symlink():
+        yield backend, True
+
+    player = stage / PLAYER_APP
+    for frameworks in (stage / "frameworks", player / "Contents/Frameworks"):
+        for lib in _iter_macho_libs(frameworks):
+            yield lib, False
+        framework = frameworks / FRAMEWORK
+        if _is_framework_bundle(framework):
+            yield framework, False
+
+    if _is_app_bundle(player):
+        for lib in _iter_macho_libs(player / "Contents/Resources/runtime"):
+            yield lib, False
+        backend = player / "Contents/MacOS/umeshu-backend"
+        if backend.is_file() and not backend.is_symlink():
+            yield backend, True
+        yield player, True
+
+
+def sign_bundle_components(stage, *, identity=None):
+    """The Wine build signs Wine itself. Sign the remaining staged components inside-out."""
+    for target, executable in _bundle_targets(stage):
+        entitlements = None
+        if target == stage / PLAYER_APP:
+            _ensure_writable(target / "Contents/MacOS/umeshu-player")
+            entitlements = ROOT / "platforms/macos/umeshu/entitlements.plist"
+        elif target.name == FRAMEWORK:
+            _ensure_writable(target / "Versions/A/UmeshuRuntime")
+        else:
+            _ensure_writable(target)
+        subprocess.run(codesign_command(target, identity=identity, hardened_runtime=executable,
+                                        entitlements=entitlements), check=True)
+
+
+def _verify_signatures(targets, *, expected_formal):
+    """Establish the signing team from executables, then check libraries against it."""
+    if not shutil.which("codesign"):
+        if expected_formal:
+            raise RuntimeError("codesign is required to verify formal macOS signatures.")
+        return None
+
+    targets = list(targets)
+    inspected = {}
+    team = None
+    for target, executable in targets:
+        if target.is_dir():
+            _verify_codesign_bundle(target)
+        if not executable:
+            continue
+        # Development bundles may use scripts as backend stand-ins.
+        if target.name == "umeshu-backend" and not (expected_formal or team or _is_macho_file(target)):
+            continue
+        info = inspected[target] = _inspect_codesign(target)
+        hardened = "runtime" in info["flags"]
+        if _is_adhoc_signature(info):
+            if hardened:
+                raise RuntimeError(f"{target} is ad-hoc signed with Hardened Runtime. "
+                                   "Remove --options runtime or sign with a formal CODESIGN_IDENTITY.")
+            if expected_formal:
+                raise RuntimeError(f"{target} is ad-hoc signed, but formal CODESIGN_IDENTITY is active.")
+        elif hardened:
+            if not info["team_id"]:
+                raise RuntimeError(f"{target} has Hardened Runtime but lacks a valid TeamIdentifier.")
+            team = team or info["team_id"]
+        elif expected_formal:
+            raise RuntimeError(f"{target} is missing Hardened Runtime for formal signing.")
+
+    if team is not None:
+        for target, executable in targets:
+            info = inspected.get(target) or _inspect_codesign(target)
+            if _is_adhoc_signature(info) or info["team_id"] != team:
+                raise RuntimeError(f"{target} has TeamIdentifier={info['team_id'] or 'unknown'}, "
+                                   f"expected TeamIdentifier={team}. Use the same CODESIGN_IDENTITY.")
+            if executable and "runtime" not in info["flags"]:
+                raise RuntimeError(f"{target} is missing Hardened Runtime for formal signing.")
+    return team
+
+
+def _wine_targets(wine, expected_formal):
+    loaders = _wine_loader_targets(wine)
+    if not loaders:
+        if expected_formal:
+            raise RuntimeError(f"Formal signing is active, but no Wine loaders were found under {wine}.")
+        return
+    for loader in loaders:
+        yield loader, True
+    server = wine / "bin/wineserver"
+    if server.is_file() and not server.is_symlink():
+        yield server, True
+    for lib in _wine_macho_libs(wine):
+        yield lib, False
+
+
+def verify_wine_codesign(wine, *, runtime_dir=None, expected_formal=False):
+    targets = list(_wine_targets(wine, expected_formal))
+    if runtime_dir:
+        targets.extend((lib, False) for lib in _runtime_libraries(runtime_dir))
+    return _verify_signatures(targets, expected_formal=expected_formal)
+
+
+def verify_bundle_codesign(stage, *, expected_formal=False):
+    targets = []
+    wine = stage / "runtime/wine"
+    if wine.is_dir():
+        targets.extend(_wine_targets(wine, expected_formal))
+    targets.extend(_bundle_targets(stage))
+    return _verify_signatures(targets, expected_formal=expected_formal)
+
+
 def bundle(args):
     out = output_dir(args.out_dir)
     destination = out / BUNDLE
     runtime = args.runtime_dir.resolve()
     display = args.display_dir or runtime / "display"
+    fex_override = getattr(args, "fex_dir", None)
+    fex_dir = fex_override.resolve() if fex_override else runtime / "fex"
     for source in (args.backend, display / DISPLAY_LIB, display / LAYER_LIB, display / LAYER_JSON):
         if not source.is_file() or not source.stat().st_size:
             raise RuntimeError(f"Missing or empty bundle input: {source}")
@@ -573,6 +1083,14 @@ def bundle(args):
     if require_ffmpeg and not (runtime / "wine").is_dir():
         raise RuntimeError(f"Missing Wine runtime at {runtime / 'wine'}. Stage Wine with FFmpeg or use "
                            "REQUIRE_FFMPEG=0 for a development bundle.")
+    require_fex = os.environ.get("REQUIRE_FEX") != "0"
+    if fex_override is not None and not fex_dir.is_dir():
+        raise RuntimeError(f"Missing FEX directory: {fex_dir}")
+    if require_fex and not fex_dir.is_dir():
+        raise RuntimeError(
+            f"Missing FEX translators at {fex_dir}. Run python3 tools/build_macos.py fex "
+            "or use REQUIRE_FEX=0 for a development bundle."
+        )
 
     with tempfile.TemporaryDirectory(dir=out) as scratch:
         stage = Path(scratch) / BUNDLE
@@ -583,8 +1101,10 @@ def bundle(args):
             shutil.copy2(display / name, stage / "runtime/display" / name)
         components = ["display"]
         for name in COMPONENTS:
-            source = runtime / name
+            source = fex_dir if name == "fex" else runtime / name
             if source.is_dir():
+                if name == "fex":
+                    verify_fex_pe_set(source, check_headers=True)
                 if name == "dxmt":
                     verify_dxmt_runtime(source)
                 if name == "dxvk":
@@ -608,6 +1128,10 @@ def bundle(args):
                 raise RuntimeError(f"Missing bundle directory: {source}")
             copy_product(source, stage / relative)
             manifest[key] = str(relative)
+        formal_signing = is_formal_codesign_identity()
+        if formal_signing:
+            sign_bundle_components(stage)
+        verify_bundle_codesign(stage, expected_formal=formal_signing)
         (stage / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         if destination.exists():
             destination.rename(Path(scratch) / "previous")
@@ -640,6 +1164,12 @@ def main():
     media = commands.add_parser("ffmpeg", help="build pinned ARM64 shared codecs for wine-plan")
     media.add_argument("--out-dir", type=Path, default=RUNTIME / "ffmpeg")
     media.set_defaults(run=ffmpeg)
+    fex_cmd = commands.add_parser(
+        "fex",
+        help="build pinned FEX WoW64 and ARM64EC PE DLLs (libwow64fex.dll, libarm64ecfex.dll)",
+    )
+    fex_cmd.add_argument("--out-dir", type=Path, default=RUNTIME / "fex")
+    fex_cmd.set_defaults(run=fex)
     env = commands.add_parser("check-env", help="report macOS build prerequisites")
     env.add_argument("--strict", action="store_true", help="exit 2 for missing required tools or sources")
     env.set_defaults(run=check_env)
@@ -654,13 +1184,17 @@ def main():
     plan = commands.add_parser("wine-plan", help="generate a pinned out-of-tree Wine build and JIT entitlements")
     plan.add_argument("--out-dir", type=Path, default=BUILD / "scripts")
     plan.set_defaults(run=wine_plan)
-    package = commands.add_parser("bundle", help=f"assemble {BUNDLE} from staged files",
-                                  description="Require Wine with FFmpeg unless REQUIRE_FFMPEG=0 for development.")
+    package = commands.add_parser(
+        "bundle",
+        help=f"assemble {BUNDLE} from staged files",
+        description="Require Wine with FFmpeg and FEX translators unless REQUIRE_FFMPEG=0 / REQUIRE_FEX=0 for development.",
+    )
     package.add_argument("--version", default="0.1.0")
     package.add_argument("--backend", type=Path, default=TARGET / "release/umeshu-backend")
     package.add_argument("--runtime-dir", type=Path, default=RUNTIME,
-                         help="staging root with display, Wine and optional " + ", ".join(COMPONENTS[1:]))
+                         help="staging root with display, Wine, FEX and optional " + ", ".join(COMPONENTS[2:]))
     package.add_argument("--display-dir", type=Path, help="override the staged display directory")
+    package.add_argument("--fex-dir", type=Path, help="override the staged FEX directory")
     package.add_argument("--framework", type=Path, help=f"include {FRAMEWORK} (auto-detect in target/macos-platform)")
     package.add_argument("--player-app", type=Path, help=f"include {PLAYER_APP} (auto-detect in target/macos-platform)")
     package.add_argument("--out-dir", type=Path, default=BUILD, help="parent directory of the desktop bundle")

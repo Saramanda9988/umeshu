@@ -21,7 +21,18 @@ NATIVE := -DUMESHU_MACOS_INTERNAL -Iinclude $(addprefix -I,$(dir $(HEADERS))) \
 SYSTEM := -framework AppKit -framework QuartzCore -framework Metal -framework IOSurface \
           -framework CoreGraphics -framework Foundation
 LINK := -F$(OUT) -framework UmeshuRuntime $(SYSTEM)
-SIGN := codesign --force --sign -
+CODESIGN ?= codesign
+CODESIGN_IDENTITY ?= -
+CODESIGN_ID := $(strip $(CODESIGN_IDENTITY))
+ifeq ($(CODESIGN_ID),)
+CODESIGN_ID := -
+endif
+SIGN := $(CODESIGN) --force --sign "$(CODESIGN_ID)"
+ifeq ($(CODESIGN_ID),-)
+SIGN_EXEC := $(SIGN)
+else
+SIGN_EXEC := $(SIGN) --options runtime
+endif
 export MACOSX_DEPLOYMENT_TARGET := 14.0
 export CARGO_TARGET_DIR := $(abspath $(OUT)/cargo)
 # Stripping Mach-O symbols can misalign __LINKEDIT in Rust proc-macro dylibs.
@@ -33,19 +44,22 @@ player-app: framework
 	cargo build --locked -p umeshu-cli $(CARGO_FLAGS)
 	mkdir -p $(BIN) $(CONTENTS)/Frameworks $(LAYER)
 	cp Info.plist.in $(CONTENTS)/Info.plist
-	cp -R $(FW) $(addprefix $(OUT)/,$(LIBS)) $(CONTENTS)/Frameworks/
-	cp $(RUST)/umeshu-backend $(BIN)/
+	# Replacing a previously mapped signed image in place can leave stale
+	# signature pages on Apple Silicon. Stage fresh inodes on every build.
+	ditto $(FW) $(CONTENTS)/Frameworks/UmeshuRuntime.framework
+	install -m 755 $(addprefix $(OUT)/,$(LIBS)) $(CONTENTS)/Frameworks/
+	install -m 755 $(RUST)/umeshu-backend $(BIN)/
 	$(CXX) $(FLAGS) src/umeshu_player_main.mm $(LINK) -Wl,-rpath,@executable_path/../Frameworks -o $(BIN)/umeshu-player
 	$(MAKE) -C $(DISPLAY)/cpp macos-layer USE_RUST_DISPLAY=1 RUST_LIB_DIR=$(abspath $(OUT)) \
 	    OUT=$(abspath $(LAYER)) LDFLAGS=-Wl,-rpath,@loader_path/../../../Frameworks
 	$(SIGN) $(LAYER)/libumeshu_display_vk_layer.dylib
-	$(SIGN) $(BIN)/umeshu-backend
-	$(SIGN) --entitlements entitlements.plist $(APP)
+	$(SIGN_EXEC) $(BIN)/umeshu-backend
+	$(SIGN_EXEC) --entitlements entitlements.plist $(APP)
 
 rust-libs:
 	cargo build --locked -p umeshu-host -p umeshu-display $(CARGO_FLAGS)
 	for lib in $(LIBS); do \
-	    cp $(RUST)/$$lib $(OUT)/$$lib && \
+	    install -m 755 $(RUST)/$$lib $(OUT)/$$lib && \
 	    install_name_tool -id @rpath/$$lib $(OUT)/$$lib && \
 	    $(SIGN) $(OUT)/$$lib || exit 1; \
 	done
