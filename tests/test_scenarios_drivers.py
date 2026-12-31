@@ -10,6 +10,7 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -188,6 +189,42 @@ def _run_virtual_gdi_probe(driver: AndroidDriver | MacOSDriver, output_dir: Path
 
 
 class ScenarioDriversAndIsolationTest(unittest.TestCase):
+    def test_final_response_published_during_exit_poll(self) -> None:
+        # Simulate the precise interleaving: the driver misses response.json,
+        # then the player publishes its reply and exits while observations load.
+        for platform in ("android", "macos"):
+            for reply, error in (
+                (b'{"id":1,"ok":true}', None),
+                (b'{"id":9,"ok":true}', "Response id mismatch"),
+                (None, "before responding"),
+            ):
+                with self.subTest(platform=platform, reply=reply), tempfile.TemporaryDirectory() as td:
+                    control = Path(td)
+                    response = control / "response.json"
+                    if platform == "android":
+                        driver = AndroidDriver()
+                        driver._remote_dir = td
+                        driver._write_remote_atomic = lambda path, data: Path(path).write_bytes(data)
+                        driver._remove_remote_file = lambda path: Path(path).unlink(missing_ok=True)
+                        driver._read_remote_bytes = lambda path: Path(path).read_bytes() if Path(path).exists() else None
+                    else:
+                        driver = MacOSDriver()
+                        driver._control_dir = control
+
+                    def publish_exit() -> None:
+                        if reply is not None:
+                            response.write_bytes(reply)
+                        driver.terminal_result = {"event": "exited", "exit_code": 0}
+
+                    with patch.object(driver, "poll_observations", side_effect=publish_exit) as poll:
+                        if error:
+                            with self.assertRaisesRegex(DriverProtocolError, error):
+                                driver.send_command("key", {"code": 27})
+                        else:
+                            self.assertTrue(driver.send_command("key", {"code": 27})["ok"])
+                        poll.assert_called_once()
+                        self.assertFalse(response.exists())
+
     def test_vk_mapping_roundtrip(self) -> None:
         self.assertEqual(parse_vk("SPACE"), 0x20)
         self.assertEqual(parse_vk("VK_ESCAPE"), 0x1B)

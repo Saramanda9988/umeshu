@@ -14,7 +14,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from . import DriverProtocolError, ScenarioBlockedError
 from .vision import ImageRGB
@@ -220,6 +220,20 @@ class AutomationDriver(abc.ABC):
     @abc.abstractmethod
     def poll_observations(self) -> None:
         """Ingest newly appended events.ndjson, stdout/stderr logs, and result.json."""
+
+    def _wait_for_response(self, read: Callable[[], bytes | None], timeout_s: float) -> bytes | None:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            raw = read()
+            if raw is not None:
+                return raw
+            self.poll_observations()
+            if not self.is_running():
+                # The reply may have been published between the first read and
+                # observing exit. Drain it once, even if polling used the deadline.
+                return read()
+            time.sleep(self.poll_interval_s)
+        return None
 
     @abc.abstractmethod
     def _send_raw_command(self, request: dict[str, Any], timeout_s: float) -> dict[str, Any]:
@@ -621,23 +635,20 @@ class MacOSDriver(AutomationDriver):
         resp_path.unlink(missing_ok=True)
         atomic_write_json(req_path, request)
 
-        deadline = time.monotonic() + max(0.1, timeout_s)
-        while time.monotonic() < deadline:
-            if resp_path.is_file():
-                raw = resp_path.read_text(encoding="utf-8")
-                resp_path.unlink(missing_ok=True)
-                try:
-                    parsed = json.loads(raw)
-                except json.JSONDecodeError as exc:
-                    raise DriverProtocolError(f"Malformed JSON in response.json: {raw!r}") from exc
-                return parsed
-            self.poll_observations()
-            if not self.is_running() and not resp_path.is_file():
-                rc = self._proc.returncode if self._proc is not None else None
-                raise DriverProtocolError(
-                    f"Player exited (rc={rc}) before responding to cmd={request.get('cmd')!r} id={request.get('id')}"
-                )
-            time.sleep(self.poll_interval_s)
+        raw = self._wait_for_response(
+            lambda: resp_path.read_bytes() if resp_path.is_file() else None, max(0.1, timeout_s)
+        )
+        if raw is not None:
+            resp_path.unlink(missing_ok=True)
+            try:
+                return json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise DriverProtocolError(f"Malformed JSON in response.json: {raw!r}") from exc
+        if not self.is_running():
+            rc = self._proc.returncode if self._proc is not None else None
+            raise DriverProtocolError(
+                f"Player exited (rc={rc}) before responding to cmd={request.get('cmd')!r} id={request.get('id')}"
+            )
         req_path.unlink(missing_ok=True)
         raise DriverProtocolError(
             f"Timed out after {timeout_s:.2f}s waiting for response.json to cmd={request.get('cmd')!r} id={request.get('id')}"
@@ -1068,22 +1079,17 @@ class AndroidDriver(AutomationDriver):
         self._remove_remote_file(resp_rel)
         self._write_remote_atomic(req_rel, (json.dumps(request, ensure_ascii=False) + "\n").encode("utf-8"))
 
-        deadline = time.monotonic() + max(0.2, timeout_s)
-        while time.monotonic() < deadline:
-            raw = self._read_remote_bytes(resp_rel)
-            if raw is not None:
-                self._remove_remote_file(resp_rel)
-                try:
-                    parsed = json.loads(raw.decode("utf-8"))
-                except json.JSONDecodeError as exc:
-                    raise DriverProtocolError(f"Malformed JSON in Android response.json: {raw!r}") from exc
-                return parsed
-            self.poll_observations()
-            if self.terminal_result is not None:
-                raise DriverProtocolError(
-                    f"Android session exited before responding to cmd={request.get('cmd')!r} id={request.get('id')}"
-                )
-            time.sleep(self.poll_interval_s)
+        raw = self._wait_for_response(lambda: self._read_remote_bytes(resp_rel), max(0.2, timeout_s))
+        if raw is not None:
+            self._remove_remote_file(resp_rel)
+            try:
+                return json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise DriverProtocolError(f"Malformed JSON in Android response.json: {raw!r}") from exc
+        if self.terminal_result is not None:
+            raise DriverProtocolError(
+                f"Android session exited before responding to cmd={request.get('cmd')!r} id={request.get('id')}"
+            )
         self._remove_remote_file(req_rel)
         raise DriverProtocolError(
             f"Timed out after {timeout_s:.2f}s waiting for Android response.json to cmd={request.get('cmd')!r}"
