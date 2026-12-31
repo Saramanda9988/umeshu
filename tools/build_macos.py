@@ -656,6 +656,23 @@ fi
 
 WINE_CODESIGN_SETUP = WINE_CODESIGN_ENV + WINE_SIGN_INSTALLED
 
+# The ARM64 dyld shared region starts at 6 GiB. An 8 GiB __PAGEZERO is
+# appropriate only for Wine's provisioned cross-architecture layout.
+WINE_VERIFY_LOADER_LAYOUT = r'''
+expected_pagezero=100000000
+if [ "$CODESIGN_IDENTITY" != "-" ] && [ -n "${PROVISIONING_PROFILE:-}" ]; then
+    expected_pagezero=200000000
+fi
+pagezero=$(otool -l "$arm64_loader" | awk '
+    $1 == "segname" { zero = ($2 == "__PAGEZERO") }
+    zero && $1 == "vmsize" { sub(/^0x0*/, "", $2); print $2; exit }
+')
+if [ "$pagezero" != "$expected_pagezero" ]; then
+    echo "ERROR: Unexpected __PAGEZERO in $arm64_loader: 0x$pagezero, expected 0x$expected_pagezero. Check the Wine revision and provisioning profile." >&2
+    exit 1
+fi
+'''
+
 
 WINE_COMMANDS = r'''
 scripts=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
@@ -750,7 +767,7 @@ arm64_loader="$prefix/lib/wine/aarch64-unix/wine.app/Contents/MacOS/wine"
 for executable in "$prefix/bin/wineserver" "$arm64_loader"; do
     test -x "$executable" || { echo "ERROR: Missing Wine executable: $executable. Check make install-lib in $work." >&2; exit 1; }
 done
-''' + WINE_SIGN_INSTALLED + r'''
+''' + WINE_VERIFY_LOADER_LAYOUT + WINE_SIGN_INSTALLED + r'''
 "$prefix/bin/wine" --version
 "$arm64_loader" --version
 "$prefix/bin/wineserver" --version

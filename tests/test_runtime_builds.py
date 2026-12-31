@@ -378,6 +378,38 @@ class RuntimeBuildTest(unittest.TestCase):
                            build_macos.WINE_COMMANDS.index('make install-lib'))
         subprocess.run(["sh", "-n"], input=build_macos.WINE_CODESIGN_SETUP, text=True, check=True)
 
+    def test_macos_wine_loader_reserves_guest_layout_only_when_provisioned(self):
+        check = build_macos.WINE_VERIFY_LOADER_LAYOUT
+        commands = build_macos.WINE_COMMANDS
+        self.assertLess(commands.index("make install-lib"), commands.index(check))
+        self.assertLess(commands.index(check), commands.index('"$arm64_loader" --version'))
+        script = r'''
+set -eu
+arm64_loader="wine.app/Contents/MacOS/wine"
+otool() {
+    test "$1" = -l && test "$2" = "$arm64_loader" || return 1
+    printf '  segname __PAGEZERO\n   vmaddr 0x0000000000000000\n   vmsize %s\n' "$SIZE"
+    printf '  segname __TEXT\n   vmsize 0x0000000000004000\n'
+}
+''' + build_macos.WINE_CODESIGN_ENV + check
+        for identity, profile, provisioned in (
+            ("-", "", False),
+            ("-", "ignored.provisionprofile", False),
+            ("Developer ID", "", False),
+            ("Developer ID", "wine.provisionprofile", True),
+        ):
+            for size in ("0x0000000100000000", "0x0000000200000000", ""):
+                with self.subTest(identity=identity, profile=profile, size=size):
+                    env = dict(os.environ, CODESIGN_IDENTITY=identity,
+                               PROVISIONING_PROFILE=profile, SIZE=size)
+                    proc = subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True)
+                    expected = "0x0000000200000000" if provisioned else "0x0000000100000000"
+                    if size == expected:
+                        self.assertEqual(proc.returncode, 0, proc.stderr)
+                    else:
+                        self.assertNotEqual(proc.returncode, 0, proc.stderr)
+                        self.assertIn("Unexpected __PAGEZERO", proc.stderr)
+
     def test_macos_codesign_distinguishes_adhoc_and_formal_signing(self):
         import plistlib
 
