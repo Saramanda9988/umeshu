@@ -69,6 +69,15 @@ enum umeshu_dxvk_d3d9_opcode {
     UMESHU_DXVK_OP_D3D9_DEV_SET_TEX_STAGE_STATE      = 0x0531u,
     UMESHU_DXVK_OP_D3D9_DEV_SET_SAMPLER_STATE        = 0x0532u,
     UMESHU_DXVK_OP_D3D9_DEV_SET_SCISSOR_RECT         = 0x0533u,
+    UMESHU_DXVK_OP_D3D9_DEV_GET_TEX_STAGE_STATE      = 0x0534u,
+    UMESHU_DXVK_OP_D3D9_DEV_GET_SAMPLER_STATE        = 0x0535u,
+    UMESHU_DXVK_OP_D3D9_DEV_GET_STREAM_SOURCE_FREQ   = 0x0536u,
+    UMESHU_DXVK_OP_D3D9_DEV_COLOR_STATE              = 0x0537u,
+    UMESHU_DXVK_OP_D3D9_DEV_GET_MATERIAL             = 0x0538u,
+    UMESHU_DXVK_OP_D3D9_DEV_GET_LIGHT                = 0x0539u,
+    UMESHU_DXVK_OP_D3D9_DEV_GET_LIGHT_ENABLE         = 0x053Au,
+    UMESHU_DXVK_OP_D3D9_DEV_GET_SCISSOR_RECT         = 0x053Bu,
+    UMESHU_DXVK_OP_D3D9_DEV_CLIP_STATE               = 0x053Cu,
 
     /* Resource creation, transfers, render targets */
     UMESHU_DXVK_OP_D3D9_DEV_CREATE_TEXTURE           = 0x0540u,
@@ -501,7 +510,11 @@ typedef struct umeshu_d3d9_present_call_params {
     uint64_t dest_window_override;
     uint32_t flags;
     uint32_t is_ex;
+    umeshu_d3d_dirty_region_t dirty;
 } umeshu_d3d9_present_call_params_t;
+UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_d3d9_present_call_params_t) == 104, "D3D9 present");
+UMESHU_DXVK_STATIC_ASSERT(offsetof(umeshu_d3d9_present_call_params_t, dirty) == 80, "D3D9 dirty offset");
+
 
 typedef struct umeshu_d3d9_get_back_buffer_params {
     umeshu_dxvk_call_header_t hdr;
@@ -558,6 +571,7 @@ typedef struct umeshu_d3d9_material_params {
     umeshu_d3d9_material_t material;
     uint32_t reserved;
 } umeshu_d3d9_material_params_t;
+UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_d3d9_material_params_t) == 96, "D3D9 material");
 
 typedef struct umeshu_d3d9_light_params {
     umeshu_dxvk_call_header_t hdr;
@@ -566,6 +580,7 @@ typedef struct umeshu_d3d9_light_params {
     uint32_t reserved;
     umeshu_d3d9_light_t light;
 } umeshu_d3d9_light_params_t;
+UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_d3d9_light_params_t) == 136, "D3D9 light");
 
 typedef struct umeshu_d3d9_state_kv_params {
     umeshu_dxvk_call_header_t hdr;
@@ -575,6 +590,7 @@ typedef struct umeshu_d3d9_state_kv_params {
     uint32_t value;
     uint32_t reserved;
 } umeshu_d3d9_state_kv_params_t;
+UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_d3d9_state_kv_params_t) == 40, "D3D9 state size");
 
 typedef struct umeshu_d3d9_state_block_create_params {
     umeshu_dxvk_call_header_t hdr;
@@ -597,6 +613,7 @@ typedef struct umeshu_d3d9_scissor_params {
     umeshu_dxvk_handle_t device;
     umeshu_d3d9_rect_t rect;
 } umeshu_d3d9_scissor_params_t;
+UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_d3d9_scissor_params_t) == 40, "D3D9 scissor");
 
 typedef struct umeshu_d3d9_create_texture_params {
     umeshu_dxvk_call_header_t hdr;

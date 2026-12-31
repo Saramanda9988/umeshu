@@ -20,31 +20,6 @@ extern "C" {
 #if !defined(_WIN32)
 typedef const WCHAR* LPCWSTR;
 
-typedef struct UmeshuPoint {
-    LONG x;
-    LONG y;
-} POINT;
-
-typedef struct UmeshuPaletteEntry {
-    BYTE peRed;
-    BYTE peGreen;
-    BYTE peBlue;
-    BYTE peFlags;
-} PALETTEENTRY;
-
-typedef struct UmeshuRgnDataHeader {
-    DWORD dwSize;
-    DWORD iType;
-    DWORD nCount;
-    DWORD nRgnSize;
-    RECT  rcBound;
-} RGNDATAHEADER;
-
-typedef struct UmeshuRgnData {
-    RGNDATAHEADER rdh;
-    char          Buffer[1];
-} RGNDATA;
-
 typedef union UmeshuLargeInteger {
     struct {
         DWORD LowPart;

@@ -1,7 +1,10 @@
 #include "d3d9_common.hpp"
 #include "backend_iface.hpp"
+#include "present.hpp"
 #include "umeshu_dxvk_d3d9_abi.h"
 #include "umeshu_dxvk_d3d9_defs.h"
+
+#include "d3d_fixed_function.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -192,6 +195,9 @@ struct MockD3D9Texture {
     bool full_dirty = true;
     std::vector<umeshu_d3d9_rect_t> dirty_rects;
     std::vector<std::shared_ptr<MockD3D9Surface>> levels;
+    uint32_t exposedLevels() const {
+        return (usage & UMESHU_D3DUSAGE_AUTOGENMIPMAP) ? 1u : uint32_t(levels.size());
+    }
 };
 
 struct MockD3D9Buffer {
@@ -213,13 +219,36 @@ struct MockD3D9Shader {
 };
 
 struct MockD3D9SwapChain {
+    umeshu_d3d_dirty_region_t last_dirty{};
     umeshu_d3d9_present_params_t pp{};
+    umeshu_d3d9_display_mode_t mode{};
     std::shared_ptr<MockD3D9Surface> backbuffer;
     std::vector<uint8_t> front;
     uint32_t present_count = 0;
 };
 
+uint32_t defaultTextureStage(uint32_t stage, uint32_t type) {
+    switch (type) {
+        case 1: return stage ? 1 : 4; // COLOROP: DISABLE or MODULATE
+        case 4: return stage ? 1 : 2; // ALPHAOP: DISABLE or SELECTARG1
+        case 2: case 5: return 2; // ARG1: TEXTURE
+        case 3: case 6: case 26: case 27: case 28: return 1; // CURRENT
+        case 11: return stage; // TEXCOORDINDEX
+        default: return 0;
+    }
+}
+
+uint32_t defaultSampler(uint32_t type) {
+    switch (type) {
+        case 1: case 2: case 3: return 1; // WRAP
+        case 5: case 6: return UMESHU_D3DTEXF_POINT;
+        case 10: return 1; // MAXANISOTROPY
+        default: return 0;
+    }
+}
+
 struct MockD3D9StateSnapshot {
+    MockClipState clip;
     std::unordered_map<uint64_t, uint32_t> tex_stage_states;
     std::unordered_map<uint64_t, uint32_t> sampler_states;
     uint32_t fvf = 0;
@@ -236,6 +265,8 @@ struct MockD3D9StateSnapshot {
     umeshu_d3d9_rect_t scissor{};
     std::unordered_map<uint32_t, uint32_t> render_states;
     std::unordered_map<uint32_t, umeshu_d3d9_matrix_t> transforms;
+    std::unordered_map<uint32_t, umeshu_d3d9_light_t> lights;
+    std::unordered_map<uint32_t, bool> light_enabled;
     umeshu_d3d9_material_t material{};
 };
 
@@ -245,6 +276,52 @@ struct MockD3D9StateBlock {
     std::weak_ptr<MockD3D9Device> device;
     uint32_t type = UMESHU_D3DSBT_ALL;
     MockD3D9StateSnapshot snapshot;
+
+    // A Begin/End block records individual texture keys. Capture refreshes
+    // those values without extending the set; Apply leaves other keys alone.
+    void transfer(MockD3D9StateSnapshot& live, bool capture) {
+        auto& dst = capture ? snapshot : live;
+        const auto& src = capture ? live : snapshot;
+        if (type == UMESHU_D3DSBT_ALL) {
+            dst = src;
+            return;
+        }
+        auto stages = std::move(dst.tex_stage_states);
+        auto samplers = std::move(dst.sampler_states);
+        dst = src;
+        if (type) {
+            const bool vertex = type == UMESHU_D3DSBT_VERTEXSTATE;
+            if (vertex) dst.tex_stage_states = std::move(stages);
+            // Vertex blocks capture displacement offsets, pixel blocks capture
+            // address/filter settings on the pixel and displacement samplers.
+            auto selected = [vertex](uint64_t key) {
+                uint32_t sampler = uint32_t(key >> 32), setting = uint32_t(key);
+                return vertex ? sampler >= 257 && setting == 13 : sampler <= 256 && setting <= 12;
+            };
+            for (auto it = samplers.begin(); it != samplers.end();) {
+                if (selected(it->first)) it = samplers.erase(it);
+                else ++it;
+            }
+            for (auto [key, value] : src.sampler_states)
+                if (selected(key)) samplers[key] = value;
+            dst.sampler_states = std::move(samplers);
+        } else {
+            auto transferKeys = [capture](auto& saved, const auto& input, auto& output, auto initial) {
+                if (capture) {
+                    for (auto& [key, value] : saved) {
+                        auto it = input.find(key);
+                        value = it == input.end() ? initial(uint32_t(key >> 32), uint32_t(key)) : it->second;
+                    }
+                } else {
+                    for (auto [key, value] : input) saved[key] = value;
+                }
+                output = std::move(saved);
+            };
+            transferKeys(stages, src.tex_stage_states, dst.tex_stage_states, defaultTextureStage);
+            transferKeys(samplers, src.sampler_states, dst.sampler_states,
+                         [](uint32_t, uint32_t key) { return defaultSampler(key); });
+        }
+    }
 };
 
 struct MockD3D9Query {
@@ -254,6 +331,7 @@ struct MockD3D9Query {
 };
 
 struct MockD3D9Device {
+    MockColorState color;
     std::shared_ptr<MockD3D9Interface> parent;
     uint32_t adapter = 0;
     uint32_t dev_type = UMESHU_D3DDEVTYPE_HAL;
@@ -273,8 +351,6 @@ struct MockD3D9Device {
     MockD3D9StateSnapshot& writeState() {
         return recording_state_block ? pending : state;
     }
-    std::unordered_map<uint32_t, umeshu_d3d9_light_t> lights;
-    std::unordered_map<uint32_t, bool> light_enabled;
     float vs_const_f[256 * 4]{};
     int32_t vs_const_i[16 * 4]{};
     uint32_t vs_const_b[16]{};
@@ -547,12 +623,19 @@ std::shared_ptr<MockD3D9SwapChain> lookupSwapChain(
     return dev && index < dev->swapchains.size() ? dev->swapchains[index] : nullptr;
 }
 
-void initSwapChainFromPP(MockD3D9SwapChain& sc, umeshu_d3d9_present_params_t& pp) {
+void initSwapChainFromPP(MockD3D9SwapChain& sc, umeshu_d3d9_present_params_t& pp,
+                         const umeshu_d3d9_display_mode_ex_t* mode = nullptr) {
     if (pp.back_buffer_width == 0)  pp.back_buffer_width  = pp.client_width  ? pp.client_width  : 640u;
     if (pp.back_buffer_height == 0) pp.back_buffer_height = pp.client_height ? pp.client_height : 480u;
     if (pp.back_buffer_format == UMESHU_D3DFMT_UNKNOWN) pp.back_buffer_format = UMESHU_D3DFMT_A8R8G8B8;
     if (pp.back_buffer_count == 0)  pp.back_buffer_count = 1u;
     sc.pp = pp;
+    sc.mode = {1280, 720, 60, UMESHU_D3DFMT_X8R8G8B8};
+    if (!pp.windowed) {
+        sc.mode = {pp.back_buffer_width, pp.back_buffer_height, pp.fullscreen_refresh_rate_hz, pp.back_buffer_format};
+        if (mode) sc.mode = {mode->width, mode->height, mode->refresh_rate, mode->format};
+        if (!sc.mode.refresh_rate) sc.mode.refresh_rate = 60;
+    }
     sc.front.clear();
     sc.backbuffer = std::make_shared<MockD3D9Surface>();
     sc.backbuffer->allocate(
@@ -727,7 +810,7 @@ int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles
             dev->is_ex = (p->is_ex != 0) || d3d->is_ex;
 
             auto sc = std::make_shared<MockD3D9SwapChain>();
-            initSwapChainFromPP(*sc, p->present_params);
+            initSwapChainFromPP(*sc, p->present_params, p->has_fullscreen_mode ? &p->fullscreen_mode : nullptr);
             dev->swapchains.push_back(sc);
             dev->render_targets[0] = sc->backbuffer;
             if (p->present_params.enable_auto_depth_stencil) {
@@ -784,6 +867,23 @@ int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles
             return UMESHU_D3D_OK;
         }
 
+        case UMESHU_DXVK_OP_D3D9_DEV_CLIP_STATE: {
+            auto* p = static_cast<umeshu_d3d_clip_params_t*>(raw_params);
+            auto dev = lookupShared<MockD3D9Device>(handles, p->device, UMESHU_DXVK_KIND_D3D9_DEVICE);
+            if (!dev) return UMESHU_D3DERR_INVALIDCALL;
+            auto& state = p->op == UMESHU_SET_CLIP_PLANE ? dev->writeState() : dev->state;
+            return state.clip.apply(*p);
+        }
+
+        case UMESHU_DXVK_OP_D3D9_DEV_COLOR_STATE: {
+            auto* p = static_cast<umeshu_d3d_color_params_t*>(raw_params);
+            if ((p->op == UMESHU_GET_GAMMA || p->op == UMESHU_SET_GAMMA) && p->index)
+                return UMESHU_D3DERR_INVALIDCALL;
+            auto dev = lookupShared<MockD3D9Device>(handles, p->device, UMESHU_DXVK_KIND_D3D9_DEVICE);
+            if (!dev) return UMESHU_D3DERR_INVALIDCALL;
+            return dev->color.apply(*p);
+        }
+
         case UMESHU_DXVK_OP_D3D9_DEV_GET_RASTER_STATUS:
         case UMESHU_DXVK_OP_D3D9_SC_GET_RASTER_STATUS:
         case UMESHU_DXVK_OP_D3D9_DEV_WAIT_VBLANK: {
@@ -791,8 +891,8 @@ int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles
             auto sc = lookupSwapChain(handles, p->object, p->swapchain_index,
                                       opcode == UMESHU_DXVK_OP_D3D9_SC_GET_RASTER_STATUS);
             if (!sc) return UMESHU_D3DERR_INVALIDCALL;
-            return d3d9RasterStatus(*p, sc->pp.windowed ? 720 : sc->pp.back_buffer_height,
-                                    sc->pp.fullscreen_refresh_rate_hz, opcode == UMESHU_DXVK_OP_D3D9_DEV_WAIT_VBLANK);
+            return rasterStatus(*p, sc->mode.height, sc->mode.refresh_rate,
+                                opcode == UMESHU_DXVK_OP_D3D9_DEV_WAIT_VBLANK);
         }
 
         case UMESHU_DXVK_OP_D3D9_SC_GET_FRONT_BUFFER:
@@ -814,7 +914,7 @@ int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles
             auto* p = static_cast<umeshu_d3d9_dev_display_mode_params_t*>(raw_params);
             auto dev = lookupShared<MockD3D9Device>(handles, p->device, UMESHU_DXVK_KIND_D3D9_DEVICE);
             if (!dev || p->swapchain_index >= dev->swapchains.size()) return UMESHU_D3DERR_INVALIDCALL;
-            p->out_mode = { 1280u, 720u, 60u, UMESHU_D3DFMT_X8R8G8B8 };
+            p->out_mode = dev->swapchains[p->swapchain_index]->mode;
             return UMESHU_D3D_OK;
         }
 
@@ -833,8 +933,9 @@ int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles
             auto* p = static_cast<umeshu_d3d9_dev_reset_params_t*>(raw_params);
             auto dev = lookupShared<MockD3D9Device>(handles, p->device, UMESHU_DXVK_KIND_D3D9_DEVICE);
             if (!dev || dev->swapchains.empty()) return UMESHU_D3DERR_INVALIDCALL;
+            if (!p->is_ex) dev->state = MockD3D9StateSnapshot{};
             auto sc = dev->swapchains[0];
-            initSwapChainFromPP(*sc, p->present_params);
+            initSwapChainFromPP(*sc, p->present_params, p->has_fullscreen_mode ? &p->fullscreen_mode : nullptr);
             dev->render_targets[0] = sc->backbuffer;
             for (int i = 1; i < 4; i++) dev->render_targets[i].reset();
             if (p->present_params.enable_auto_depth_stencil) {
@@ -857,6 +958,8 @@ int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles
             auto* p = static_cast<umeshu_d3d9_present_call_params_t*>(raw_params);
             auto dev = lookupShared<MockD3D9Device>(handles, p->object, UMESHU_DXVK_KIND_D3D9_DEVICE);
             if (!dev || dev->swapchains.empty()) return UMESHU_D3DERR_INVALIDCALL;
+            if (p->dirty.present && !validPresentRect(p->dirty.bounds)) return E_INVALIDARG;
+            dev->swapchains[0]->last_dirty = p->dirty;
             dev->swapchains[0]->front = dev->swapchains[0]->backbuffer->pixels;
             dev->swapchains[0]->present_count++;
             counters.present.fetch_add(1, std::memory_order_relaxed);
@@ -984,27 +1087,49 @@ int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles
             return UMESHU_D3D_OK;
         }
 
+        case UMESHU_DXVK_OP_D3D9_DEV_GET_MATERIAL:
         case UMESHU_DXVK_OP_D3D9_DEV_SET_MATERIAL: {
             auto* p = static_cast<umeshu_d3d9_material_params_t*>(raw_params);
             auto dev = lookupShared<MockD3D9Device>(handles, p->device, UMESHU_DXVK_KIND_D3D9_DEVICE);
             if (!dev) return UMESHU_D3DERR_INVALIDCALL;
-            dev->state.material = p->material;
+            if (opcode == UMESHU_DXVK_OP_D3D9_DEV_GET_MATERIAL) p->material = dev->state.material;
+            else dev->writeState().material = p->material;
             return UMESHU_D3D_OK;
         }
 
+        case UMESHU_DXVK_OP_D3D9_DEV_GET_LIGHT:
         case UMESHU_DXVK_OP_D3D9_DEV_SET_LIGHT: {
             auto* p = static_cast<umeshu_d3d9_light_params_t*>(raw_params);
             auto dev = lookupShared<MockD3D9Device>(handles, p->device, UMESHU_DXVK_KIND_D3D9_DEVICE);
             if (!dev) return UMESHU_D3DERR_INVALIDCALL;
-            dev->lights[p->index] = p->light;
+            if (opcode == UMESHU_DXVK_OP_D3D9_DEV_GET_LIGHT) {
+                auto it = dev->state.lights.find(p->index);
+                if (it == dev->state.lights.end()) return UMESHU_D3DERR_INVALIDCALL;
+                p->light = it->second;
+            } else {
+                dev->writeState().lights[p->index] = p->light;
+            }
             return UMESHU_D3D_OK;
         }
 
+        case UMESHU_DXVK_OP_D3D9_DEV_GET_LIGHT_ENABLE:
         case UMESHU_DXVK_OP_D3D9_DEV_LIGHT_ENABLE: {
             auto* p = static_cast<umeshu_d3d9_state_kv_params_t*>(raw_params);
             auto dev = lookupShared<MockD3D9Device>(handles, p->device, UMESHU_DXVK_KIND_D3D9_DEVICE);
             if (!dev) return UMESHU_D3DERR_INVALIDCALL;
-            dev->light_enabled[p->index] = (p->value != 0);
+            if (opcode == UMESHU_DXVK_OP_D3D9_DEV_GET_LIGHT_ENABLE) {
+                if (!dev->state.lights.count(p->index)) return UMESHU_D3DERR_INVALIDCALL;
+                p->value = dev->state.light_enabled[p->index] ? 128u : 0u;
+            } else {
+                auto& lights = dev->writeState().lights;
+                if (!lights.count(p->index)) {
+                    auto& light = lights[p->index];
+                    light.type = 3; // D3DLIGHT_DIRECTIONAL
+                    light.direction[2] = 1;
+                    light.diffuse[0] = light.diffuse[1] = light.diffuse[2] = 1;
+                }
+                dev->writeState().light_enabled[p->index] = p->value != 0;
+            }
             return UMESHU_D3D_OK;
         }
 
@@ -1042,6 +1167,8 @@ int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles
             auto dev = lookupShared<MockD3D9Device>(handles, p->device, UMESHU_DXVK_KIND_D3D9_DEVICE);
             if (!dev || dev->recording_state_block) return UMESHU_D3DERR_INVALIDCALL;
             dev->pending = dev->state;
+            dev->pending.tex_stage_states.clear();
+            dev->pending.sampler_states.clear();
             dev->recording_state_block = true;
             return UMESHU_D3D_OK;
         }
@@ -1053,7 +1180,7 @@ int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles
             dev->recording_state_block = false;
             auto sb = std::make_shared<MockD3D9StateBlock>();
             sb->device = dev;
-            sb->type = UMESHU_D3DSBT_ALL;
+            sb->type = 0; // Recorded, not a predefined D3DSBT_* block
             sb->snapshot = std::move(dev->pending);
             p->out_state_block = insertShared(handles, UMESHU_DXVK_KIND_D3D9_STATE_BLOCK, std::move(sb));
             return p->out_state_block ? UMESHU_D3D_OK : E_OUTOFMEMORY;
@@ -1078,27 +1205,52 @@ int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles
             return UMESHU_D3D_OK;
         }
 
+        case UMESHU_DXVK_OP_D3D9_DEV_GET_TEX_STAGE_STATE:
         case UMESHU_DXVK_OP_D3D9_DEV_SET_TEX_STAGE_STATE: {
             auto* p = static_cast<umeshu_d3d9_state_kv_params_t*>(raw_params);
             auto dev = lookupShared<MockD3D9Device>(handles, p->device, UMESHU_DXVK_KIND_D3D9_DEVICE);
             if (!dev) return UMESHU_D3DERR_INVALIDCALL;
-            dev->writeState().tex_stage_states[(static_cast<uint64_t>(p->index) << 32) | p->key] = p->value;
+            const uint32_t stage = std::min(7u, p->index);
+            const uint32_t type = std::min(31u, p->key - 1) + 1;
+            const uint64_t key = (uint64_t(stage) << 32) | type;
+            if (opcode == UMESHU_DXVK_OP_D3D9_DEV_GET_TEX_STAGE_STATE) {
+                const auto& states = dev->state.tex_stage_states;
+                auto it = states.find(key);
+                p->value = it == states.end() ? defaultTextureStage(stage, type) : it->second;
+            } else {
+                dev->writeState().tex_stage_states[key] = p->value;
+            }
             return UMESHU_D3D_OK;
         }
 
+        case UMESHU_DXVK_OP_D3D9_DEV_GET_SAMPLER_STATE:
         case UMESHU_DXVK_OP_D3D9_DEV_SET_SAMPLER_STATE: {
             auto* p = static_cast<umeshu_d3d9_state_kv_params_t*>(raw_params);
             auto dev = lookupShared<MockD3D9Device>(handles, p->device, UMESHU_DXVK_KIND_D3D9_DEVICE);
             if (!dev) return UMESHU_D3DERR_INVALIDCALL;
-            dev->writeState().sampler_states[(static_cast<uint64_t>(p->index) << 32) | p->key] = p->value;
+            if (!p->key || p->key > 13) return UMESHU_D3DERR_INVALIDCALL;
+            if (p->index >= 16 && (p->index < 256 || p->index > 260)) {
+                p->value = 0;
+                return UMESHU_D3D_OK;
+            }
+            const uint64_t key = (uint64_t(p->index) << 32) | p->key;
+            if (opcode == UMESHU_DXVK_OP_D3D9_DEV_GET_SAMPLER_STATE) {
+                const auto& states = dev->state.sampler_states;
+                auto it = states.find(key);
+                p->value = it == states.end() ? defaultSampler(p->key) : it->second;
+            } else {
+                dev->writeState().sampler_states[key] = p->value;
+            }
             return UMESHU_D3D_OK;
         }
 
+        case UMESHU_DXVK_OP_D3D9_DEV_GET_SCISSOR_RECT:
         case UMESHU_DXVK_OP_D3D9_DEV_SET_SCISSOR_RECT: {
             auto* p = static_cast<umeshu_d3d9_scissor_params_t*>(raw_params);
             auto dev = lookupShared<MockD3D9Device>(handles, p->device, UMESHU_DXVK_KIND_D3D9_DEVICE);
             if (!dev) return UMESHU_D3DERR_INVALIDCALL;
-            dev->state.scissor = p->rect;
+            if (opcode == UMESHU_DXVK_OP_D3D9_DEV_GET_SCISSOR_RECT) p->rect = dev->state.scissor;
+            else dev->writeState().scissor = p->rect;
             return UMESHU_D3D_OK;
         }
 
@@ -1115,7 +1267,7 @@ int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles
             tex->usage = p->usage;
             tex->pool = p->pool;
 
-            uint32_t lvls = p->levels;
+            uint32_t lvls = (p->usage & UMESHU_D3DUSAGE_AUTOGENMIPMAP) ? 0 : p->levels;
             if (lvls == 0) {
                 uint32_t m = std::max(p->width, p->height);
                 lvls = 1;
@@ -1210,7 +1362,7 @@ int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles
             auto src = lookupShared<MockD3D9Texture>(handles, p->src, UMESHU_DXVK_KIND_D3D9_TEXTURE);
             auto dst = lookupShared<MockD3D9Texture>(handles, p->dst, UMESHU_DXVK_KIND_D3D9_TEXTURE);
             if (!src || !dst) return UMESHU_D3DERR_INVALIDCALL;
-            const size_t n = std::min(src->levels.size(), dst->levels.size());
+            const size_t n = std::min(src->exposedLevels(), dst->exposedLevels());
             if (src->full_dirty) {
                 for (size_t i = 0; i < n; i++) {
                     const size_t bytes = std::min(src->levels[i]->pixels.size(), dst->levels[i]->pixels.size());
@@ -1507,11 +1659,15 @@ int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles
             return UMESHU_D3D_OK;
         }
 
+        case UMESHU_DXVK_OP_D3D9_DEV_GET_STREAM_SOURCE_FREQ:
         case UMESHU_DXVK_OP_D3D9_DEV_SET_STREAM_SOURCE_FREQ: {
             auto* p = static_cast<umeshu_d3d9_state_kv_params_t*>(raw_params);
             auto dev = lookupShared<MockD3D9Device>(handles, p->device, UMESHU_DXVK_KIND_D3D9_DEVICE);
             if (!dev || p->index >= 16u) return UMESHU_D3DERR_INVALIDCALL;
-            dev->state.stream_freq[p->index] = p->value;
+            if (opcode == UMESHU_DXVK_OP_D3D9_DEV_GET_STREAM_SOURCE_FREQ)
+                p->value = dev->state.stream_freq[p->index] ? dev->state.stream_freq[p->index] : 1;
+            else
+                dev->writeState().stream_freq[p->index] = p->value;
             return UMESHU_D3D_OK;
         }
 
@@ -1611,6 +1767,8 @@ int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles
             auto* p = static_cast<umeshu_d3d9_present_call_params_t*>(raw_params);
             auto sc = lookupShared<MockD3D9SwapChain>(handles, p->object, UMESHU_DXVK_KIND_D3D9_SWAPCHAIN);
             if (!sc) return UMESHU_D3DERR_INVALIDCALL;
+            if (p->dirty.present && !validPresentRect(p->dirty.bounds)) return E_INVALIDARG;
+            sc->last_dirty = p->dirty;
             sc->front = sc->backbuffer->pixels;
             sc->present_count++;
             counters.present.fetch_add(1, std::memory_order_relaxed);
@@ -1675,6 +1833,7 @@ int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles
             auto* p = static_cast<umeshu_d3d9_dev_simple_params_t*>(raw_params);
             auto tex = lookupShared<MockD3D9Texture>(handles, p->device, UMESHU_DXVK_KIND_D3D9_TEXTURE);
             if (!tex) return UMESHU_D3DERR_INVALIDCALL;
+            if (!(tex->usage & UMESHU_D3DUSAGE_AUTOGENMIPMAP)) return UMESHU_D3D_OK;
             if (isPlanar420(tex->format) || isBlockCompressedFormat(tex->format)) return UMESHU_D3DERR_INVALIDCALL;
             const uint32_t bpp = d3d9BytesPerPixel(tex->format);
             for (size_t i = 1; i < tex->levels.size(); ++i) {
@@ -1699,14 +1858,14 @@ int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles
             auto* p = static_cast<umeshu_d3d9_dev_u32_out_params_t*>(raw_params);
             auto tex = lookupShared<MockD3D9Texture>(handles, p->device, UMESHU_DXVK_KIND_D3D9_TEXTURE);
             if (!tex) return UMESHU_D3DERR_INVALIDCALL;
-            p->out_value = static_cast<uint32_t>(tex->levels.size());
+            p->out_value = tex->exposedLevels();
             return UMESHU_D3D_OK;
         }
 
         case UMESHU_DXVK_OP_D3D9_TEX_GET_LEVEL_DESC: {
             auto* p = static_cast<umeshu_d3d9_surf_desc_params_t*>(raw_params);
             auto tex = lookupShared<MockD3D9Texture>(handles, p->object, UMESHU_DXVK_KIND_D3D9_TEXTURE);
-            if (!tex || p->level >= tex->levels.size()) return UMESHU_D3DERR_INVALIDCALL;
+            if (!tex || p->level >= tex->exposedLevels()) return UMESHU_D3DERR_INVALIDCALL;
             p->out_desc = tex->levels[p->level]->desc;
             return UMESHU_D3D_OK;
         }
@@ -1714,7 +1873,7 @@ int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles
         case UMESHU_DXVK_OP_D3D9_TEX_GET_SURFACE_LEVEL: {
             auto* p = static_cast<umeshu_d3d9_tex_surface_level_params_t*>(raw_params);
             auto tex = lookupShared<MockD3D9Texture>(handles, p->texture, UMESHU_DXVK_KIND_D3D9_TEXTURE);
-            if (!tex || p->level >= tex->levels.size()) return UMESHU_D3DERR_INVALIDCALL;
+            if (!tex || p->level >= tex->exposedLevels()) return UMESHU_D3DERR_INVALIDCALL;
             p->out_surface = insertShared(handles, UMESHU_DXVK_KIND_D3D9_SURFACE, tex->levels[p->level]);
             return p->out_surface ? UMESHU_D3D_OK : E_OUTOFMEMORY;
         }
@@ -1722,7 +1881,7 @@ int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles
         case UMESHU_DXVK_OP_D3D9_TEX_LOCK_RECT: {
             auto* p = static_cast<umeshu_d3d9_lock_rect_params_t*>(raw_params);
             auto tex = lookupShared<MockD3D9Texture>(handles, p->object, UMESHU_DXVK_KIND_D3D9_TEXTURE);
-            if (!tex || p->level >= tex->levels.size()) return UMESHU_D3DERR_INVALIDCALL;
+            if (!tex || p->level >= tex->exposedLevels()) return UMESHU_D3DERR_INVALIDCALL;
             const int32_t hr = lockMockSurfaceRect(p->object, p->level, *tex->levels[p->level], p, counters);
             if (hr == UMESHU_D3D_OK && p->level == 0 &&
                 (p->flags & (UMESHU_D3DLOCK_READONLY | UMESHU_D3DLOCK_NO_DIRTY_UPDATE)) == 0) {
@@ -1739,7 +1898,7 @@ int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles
         case UMESHU_DXVK_OP_D3D9_TEX_UNLOCK_RECT: {
             auto* p = static_cast<umeshu_d3d9_unlock_rect_params_t*>(raw_params);
             auto tex = lookupShared<MockD3D9Texture>(handles, p->object, UMESHU_DXVK_KIND_D3D9_TEXTURE);
-            if (!tex || p->level >= tex->levels.size()) return UMESHU_D3DERR_INVALIDCALL;
+            if (!tex || p->level >= tex->exposedLevels()) return UMESHU_D3DERR_INVALIDCALL;
             unlockMockKey(p->object, p->level);
             return UMESHU_D3D_OK;
         }
@@ -1836,7 +1995,7 @@ int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles
             auto sb = lookupShared<MockD3D9StateBlock>(handles, p->device, UMESHU_DXVK_KIND_D3D9_STATE_BLOCK);
             if (!sb) return UMESHU_D3DERR_INVALIDCALL;
             if (auto dev = sb->device.lock()) {
-                sb->snapshot = dev->state;
+                sb->transfer(dev->state, true);
             }
             return UMESHU_D3D_OK;
         }
@@ -1846,7 +2005,7 @@ int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles
             auto sb = lookupShared<MockD3D9StateBlock>(handles, p->device, UMESHU_DXVK_KIND_D3D9_STATE_BLOCK);
             if (!sb) return UMESHU_D3DERR_INVALIDCALL;
             if (auto dev = sb->device.lock()) {
-                dev->state = sb->snapshot;
+                sb->transfer(dev->state, false);
             }
             return UMESHU_D3D_OK;
         }

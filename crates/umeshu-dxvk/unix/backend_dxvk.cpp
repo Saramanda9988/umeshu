@@ -1,4 +1,6 @@
 #include "backend_iface.hpp"
+#include "present.hpp"
+#include "wsi_modes.hpp"
 #include "umeshu_dxvk_d3d11_defs.h"
 
 #include <dlfcn.h>
@@ -36,7 +38,11 @@ struct DxvkUmeshuWsiCallbacks {
         void* pfn_vk_get_instance_proc_addr,
         void* vk_instance,
         uint64_t* out_vk_surface);
+    void (*set_window_mode)(uint64_t hwnd, uint32_t width, uint32_t height, uint32_t refresh_mhz);
+    void (*resize_window)(uint64_t hwnd, uint32_t width, uint32_t height);
+    void (*get_desktop_mode)(uint32_t* width, uint32_t* height, uint32_t* refresh_mhz);
 };
+static_assert(sizeof(DxvkUmeshuWsiCallbacks) == 8 + 8 * sizeof(void*));
 
 /*
  * In crates/umeshu-dxvk/unix, the native DXVK ABI uses 4-byte wchar_t
@@ -119,6 +125,7 @@ struct NativeDxgiDevice { const NativeDxgiDeviceVtbl* lpVtbl; };
 
 /* Per-HWND cached dimensions supplied by the x86 PE side during CreateSwapChain / ResizeBuffers. */
 struct WindowSizeCache {
+    FullscreenModes fullscreen;
     std::mutex mutex;
     std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t>> sizes;
 };
@@ -152,7 +159,7 @@ uint32_t wsiGetInstanceExtensions(const char** out_exts, uint32_t capacity) {
     return count;
 }
 
-void wsiGetDisplayMode(uint32_t* width, uint32_t* height, uint32_t* refresh_mhz) {
+void wsiGetDesktopMode(uint32_t* width, uint32_t* height, uint32_t* refresh_mhz) {
     uint32_t w = 1280u;
     uint32_t h = 720u;
     uint32_t r = 60000u;
@@ -169,10 +176,33 @@ void wsiGetDisplayMode(uint32_t* width, uint32_t* height, uint32_t* refresh_mhz)
     if (refresh_mhz) *refresh_mhz = r;
 }
 
+void wsiSetWindowMode(uint64_t hwnd, uint32_t width, uint32_t height, uint32_t refresh_mhz) {
+    auto& cache = windowSizeCache();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    cache.fullscreen.set(hwnd, width, height, refresh_mhz);
+}
+
+void wsiGetDisplayMode(uint32_t* width, uint32_t* height, uint32_t* refresh_mhz) {
+    auto& cache = windowSizeCache();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    if (auto* active = cache.fullscreen.current()) {
+        if (width) *width = active->width;
+        if (height) *height = active->height;
+        if (refresh_mhz) *refresh_mhz = active->refresh;
+        return;
+    }
+    wsiGetDesktopMode(width, height, refresh_mhz);
+}
+
 void wsiGetWindowSize(uint64_t hwnd, uint32_t* width, uint32_t* height) {
     {
         auto& cache = windowSizeCache();
         std::lock_guard<std::mutex> lock(cache.mutex);
+        if (auto* mode = cache.fullscreen.find(hwnd)) {
+            if (width) *width = mode->width;
+            if (height) *height = mode->height;
+            return;
+        }
         auto it = cache.sizes.find(hwnd);
         if (it != cache.sizes.end()) {
             if (width) *width = it->second.first;
@@ -180,7 +210,7 @@ void wsiGetWindowSize(uint64_t hwnd, uint32_t* width, uint32_t* height) {
             return;
         }
     }
-    wsiGetDisplayMode(width, height, nullptr);
+    wsiGetDesktopMode(width, height, nullptr);
 }
 
 int wsiIsWindow(uint64_t hwnd) {
@@ -1370,7 +1400,31 @@ public:
                 auto s = handles.lookup(p->swapchain, UMESHU_DXVK_KIND_DXGI_SWAPCHAIN);
                 if (!s) return E_INVALIDARG;
                 auto* sc = static_cast<UmeshuIDXGISwapChain*>(s->ptr);
-                HRESULT hr = sc->lpVtbl->Present(sc, p->sync_interval, p->flags);
+                if (!validPresent(*p)) return E_INVALIDARG;
+                HRESULT hr;
+                if (p->present1) {
+                    void* iface = nullptr;
+                    hr = sc->lpVtbl->QueryInterface(sc, &UMESHU_IID_IDXGISwapChain1, &iface);
+                    if (FAILED(hr)) return hr;
+                    auto* sc1 = static_cast<UmeshuIDXGISwapChain1*>(iface);
+                    RECT rects[UMESHU_DXVK_MAX_DIRTY_RECTS], scroll;
+                    POINT offset{p->scroll_x, p->scroll_y};
+                    UMESHU_DXGI_PRESENT_PARAMETERS args{};
+                    if (p->dirty_count) {
+                        std::memcpy(rects, p->dirty, p->dirty_count * sizeof(RECT));
+                        args.DirtyRectsCount = p->dirty_count;
+                        args.pDirtyRects = rects;
+                    }
+                    if (p->has_scroll) {
+                        std::memcpy(&scroll, &p->scroll, sizeof(scroll));
+                        args.pScrollRect = &scroll;
+                        args.pScrollOffset = &offset;
+                    }
+                    hr = sc1->lpVtbl->Present1(sc1, p->sync_interval, p->flags, &args);
+                    sc1->lpVtbl->Release(sc1);
+                } else {
+                    hr = sc->lpVtbl->Present(sc, p->sync_interval, p->flags);
+                }
                 if (SUCCEEDED(hr)) {
                     const uint64_t presents = m_counters.present.fetch_add(1, std::memory_order_relaxed) + 1u;
                     maybeLogPeriodicStats(presents);
@@ -3636,6 +3690,9 @@ void registerUmeshuWsiCallbacks(void* dxvk_lib_handle) {
         cb.struct_size = sizeof(cb);
         cb.get_instance_extensions = wsiGetInstanceExtensions;
         cb.get_display_mode = wsiGetDisplayMode;
+        cb.get_desktop_mode = wsiGetDesktopMode;
+        cb.set_window_mode = wsiSetWindowMode;
+        cb.resize_window = recordWindowSize;
         cb.get_window_size = wsiGetWindowSize;
         cb.is_window = wsiIsWindow;
         cb.create_surface = wsiCreateSurface;

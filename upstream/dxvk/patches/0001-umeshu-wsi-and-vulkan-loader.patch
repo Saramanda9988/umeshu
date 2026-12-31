@@ -19,7 +19,7 @@ new file mode 100644
 index 0000000..11ebfca
 --- /dev/null
 +++ b/include/native/wsi/native_umeshu.h
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,48 @@
 +#pragma once
 +
 +#include <stdint.h>
@@ -53,6 +53,11 @@ index 0000000..11ebfca
 +      void* pfn_vk_get_instance_proc_addr,
 +      void* vk_instance,
 +      uint64_t* out_vk_surface);
++
++  /* Zero dimensions remove this window's exclusive mode. */
++  void (*set_window_mode)(uint64_t hwnd, uint32_t width, uint32_t height, uint32_t refresh_mhz);
++  void (*resize_window)(uint64_t hwnd, uint32_t width, uint32_t height);
++  void (*get_desktop_mode)(uint32_t* width, uint32_t* height, uint32_t* refresh_mhz);
 +} DxvkUmeshuWsiCallbacks;
 +
 +#if defined(__GNUC__) || defined(__clang__)
@@ -145,6 +150,33 @@ index 98851af..2ae3ce5 100644
  option('native_sdl2',  type : 'feature', value : 'auto', description: 'Enable SDL2 WSI for DXVK Native')
  option('native_sdl3',  type : 'feature', value : 'auto', description: 'Enable SDL3 WSI for DXVK Native')
 +option('native_umeshu', type : 'feature', value : 'disabled', description: 'Enable Umeshu/Wine WSI for DXVK Native')
+diff --git a/src/d3d9/d3d9_swapchain.cpp b/src/d3d9/d3d9_swapchain.cpp
+--- a/src/d3d9/d3d9_swapchain.cpp
++++ b/src/d3d9/d3d9_swapchain.cpp
+@@ -65,4 +65,9 @@
+     ResetWindowProc(m_window);
++#if defined(DXVK_WSI_UMESHU)
++    if (m_monitor)
++      wsi::leaveFullscreenMode(m_window, &m_windowState);
++#else
+     RestoreDisplayMode(m_monitor);
++#endif
+
+     for (auto& p : m_presenters) {
+diff --git a/src/dxgi/dxgi_swapchain.cpp b/src/dxgi/dxgi_swapchain.cpp
+--- a/src/dxgi/dxgi_swapchain.cpp
++++ b/src/dxgi/dxgi_swapchain.cpp
+@@ -63,5 +63,10 @@
+   DxgiSwapChain::~DxgiSwapChain() {
++#if defined(DXVK_WSI_UMESHU)
++    if (m_monitor && !m_descFs.Windowed)
++      wsi::leaveFullscreenMode(m_window, &m_windowState);
++#else
+     if (!m_descFs.Windowed)
+       RestoreDisplayMode(m_monitor);
++#endif
+
+     // Decouple swap chain from monitor if necessary
 diff --git a/src/d3d9/d3d9.sym b/src/d3d9/d3d9.sym
 --- a/src/d3d9/d3d9.sym
 +++ b/src/d3d9/d3d9.sym
@@ -234,7 +266,7 @@ new file mode 100644
 index 0000000..ea665cd
 --- /dev/null
 +++ b/src/wsi/umeshu/wsi_platform_umeshu.cpp
-@@ -0,0 +1,237 @@
+@@ -0,0 +1,267 @@
 +#if defined(DXVK_WSI_UMESHU)
 +
 +#include "../wsi_platform.h"
@@ -263,8 +295,10 @@ index 0000000..ea665cd
 +extern "C" void dxvk_umeshu_wsi_set_callbacks(const DxvkUmeshuWsiCallbacks* callbacks) {
 +  std::lock_guard<std::mutex> lock(g_umeshuWsiMutex);
 +  std::memset(&g_umeshuWsiCallbacks, 0, sizeof(g_umeshuWsiCallbacks));
-+  if (callbacks && callbacks->struct_size >= sizeof(DxvkUmeshuWsiCallbacks)) {
-+    g_umeshuWsiCallbacks = *callbacks;
++  if (callbacks && callbacks->struct_size >= offsetof(DxvkUmeshuWsiCallbacks, set_window_mode)) {
++    const size_t size = callbacks->struct_size >= sizeof(*callbacks)
++      ? sizeof(*callbacks) : offsetof(DxvkUmeshuWsiCallbacks, set_window_mode);
++    std::memcpy(&g_umeshuWsiCallbacks, callbacks, size);
 +  }
 +}
 +
@@ -369,7 +403,17 @@ index 0000000..ea665cd
 +    }
 +
 +    bool getDesktopDisplayMode(HMONITOR hMonitor, WsiMode* pMode) override {
-+      return getCurrentDisplayMode(hMonitor, pMode);
++      auto cb = snapshotCallbacks();
++      if (!cb.get_desktop_mode)
++        return getCurrentDisplayMode(hMonitor, pMode);
++      if (!hMonitor || !pMode)
++        return false;
++      uint32_t refresh = 60000;
++      cb.get_desktop_mode(&pMode->width, &pMode->height, &refresh);
++      pMode->refreshRate = WsiRational{ refresh, 1000 };
++      pMode->bitsPerPixel = 32;
++      pMode->interlaced = false;
++      return true;
 +    }
 +
 +    WsiEdidData getMonitorEdid(HMONITOR hMonitor) override {
@@ -391,11 +435,24 @@ index 0000000..ea665cd
 +        *pHeight = h;
 +    }
 +
-+    void resizeWindow(HWND, DxvkWindowState*, uint32_t, uint32_t) override { }
++    void resizeWindow(HWND window, DxvkWindowState*, uint32_t width, uint32_t height) override {
++      auto cb = snapshotCallbacks();
++      if (cb.resize_window)
++        cb.resize_window(reinterpret_cast<uintptr_t>(window), width, height);
++    }
 +    void saveWindowState(HWND, DxvkWindowState*, bool) override { }
 +    void restoreWindowState(HWND, DxvkWindowState*, bool) override { }
 +
-+    bool setWindowMode(HMONITOR, HWND, DxvkWindowState*, const WsiMode&) override {
++    bool setWindowMode(HMONITOR monitor, HWND window, DxvkWindowState*, const WsiMode& mode) override {
++      if (!monitor || !window || !mode.width || !mode.height)
++        return false;
++      auto cb = snapshotCallbacks();
++      auto rate = mode.refreshRate;
++      uint64_t mhz = rate.denominator
++        ? (uint64_t(rate.numerator) * 1000 + rate.denominator / 2) / rate.denominator : 0;
++      if (cb.set_window_mode)
++        cb.set_window_mode(reinterpret_cast<uintptr_t>(window), mode.width, mode.height,
++                           mhz <= UINT32_MAX ? uint32_t(mhz) : 0);
 +      return true;
 +    }
 +
@@ -403,11 +460,16 @@ index 0000000..ea665cd
 +      return true;
 +    }
 +
-+    bool leaveFullscreenMode(HWND, DxvkWindowState*) override {
++    bool leaveFullscreenMode(HWND window, DxvkWindowState*) override {
++      auto cb = snapshotCallbacks();
++      if (cb.set_window_mode)
++        cb.set_window_mode(reinterpret_cast<uintptr_t>(window), 0, 0, 0);
 +      return true;
 +    }
 +
 +    bool restoreDisplayMode() override {
++      // The global API has no HWND. Leave the owning window in leaveFullscreenMode,
++      // including when a fullscreen swapchain is destroyed without a windowed reset.
 +      return true;
 +    }
 +

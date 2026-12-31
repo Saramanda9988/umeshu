@@ -73,6 +73,9 @@ int main(void) {
     HRESULT hr_end = E_FAIL;
     HRESULT hr_rtdata = E_FAIL;
     HRESULT hr_lock_read = E_FAIL;
+    HRESULT hr_tss = E_FAIL, hr_sampler = E_FAIL, hr_hidden = E_FAIL;
+    UmeshuIDirect3DTexture9* mip = NULL;
+    UINT levels = 0;
     HRESULT hr_present1 = E_FAIL;
     HRESULT hr_reset = E_FAIL;
     HRESULT hr_present2 = E_FAIL;
@@ -160,6 +163,55 @@ int main(void) {
     }
     created++;
 
+    /* D3DTSS_COLOROP = 1, D3DTOP_SELECTARG1 = 2, D3DSAMP_MAGFILTER = 5. */
+    DWORD state = 0;
+    if (FAILED(device->lpVtbl->SetTextureStageState(device, 1, 1, 2))) {
+        error_stage = "SetTextureStageState";
+        goto report;
+    }
+    hr_tss = device->lpVtbl->GetTextureStageState(device, 1, 1, &state);
+    if (FAILED(hr_tss) || state != 2 || FAILED(device->lpVtbl->SetTextureStageState(device, 1, 1, 1))) {
+        error_stage = "GetTextureStageState";
+        goto report;
+    }
+    if (FAILED(device->lpVtbl->SetSamplerState(device, 0, 5, UMESHU_D3DTEXF_LINEAR))) {
+        error_stage = "SetSamplerState";
+        goto report;
+    }
+    state = 0;
+    hr_sampler = device->lpVtbl->GetSamplerState(device, 0, 5, &state);
+    if (FAILED(hr_sampler) || state != UMESHU_D3DTEXF_LINEAR) {
+        error_stage = "GetSamplerState";
+        goto report;
+    }
+    if (FAILED(device->lpVtbl->CreateTexture(device, 4, 4, 0, UMESHU_D3DUSAGE_AUTOGENMIPMAP,
+            UMESHU_D3DFMT_A8R8G8B8, UMESHU_D3DPOOL_MANAGED, &mip, NULL)) || !mip) {
+        error_stage = "CreateTexture(AUTOGENMIPMAP)";
+        goto report;
+    }
+    created++;
+    levels = mip->lpVtbl->GetLevelCount(mip);
+    UMESHU_D3DLOCKED_RECT lock;
+    if (levels != 1 || FAILED(mip->lpVtbl->SetAutoGenFilterType(mip, UMESHU_D3DTEXF_POINT)) ||
+        mip->lpVtbl->GetAutoGenFilterType(mip) != UMESHU_D3DTEXF_POINT ||
+        FAILED(mip->lpVtbl->LockRect(mip, 0, &lock, NULL, 0))) {
+        error_stage = "AUTOGENMIPMAP level 0";
+        goto report;
+    }
+    if (lock.pBits && lock.Pitch >= 16) memset(lock.pBits, 0x68, 4u * (unsigned)lock.Pitch);
+    if (FAILED(mip->lpVtbl->UnlockRect(mip, 0)) || !lock.pBits || lock.Pitch < 16) {
+        error_stage = "UnlockRect(level 0)";
+        goto report;
+    }
+    mip->lpVtbl->GenerateMipSubLevels(mip);
+    hr_hidden = mip->lpVtbl->LockRect(mip, 1, &lock, NULL, UMESHU_D3DLOCK_READONLY);
+    if (hr_hidden != UMESHU_D3DERR_INVALIDCALL) {
+        if (SUCCEEDED(hr_hidden)) mip->lpVtbl->UnlockRect(mip, 1);
+        error_stage = "AUTOGENMIPMAP hidden level";
+        goto report;
+    }
+    mip->lpVtbl->Release(mip); mip = NULL; released++;
+
     const DWORD fvf = UMESHU_D3DFVF_XYZRHW | UMESHU_D3DFVF_DIFFUSE;
     hr_vb = device->lpVtbl->CreateVertexBuffer(
         device, (UINT)(sizeof(ProbeD3D9Vertex) * 3u),
@@ -241,6 +293,7 @@ int main(void) {
     exit_code = 0;
 
 report:
+    if (mip) { mip->lpVtbl->Release(mip); released++; }
     if (!bridge_mod) bridge_mod = GetModuleHandleA("dxvk_native.dll");
     if (offscreen)  { offscreen->lpVtbl->Release(offscreen); released++; }
     if (backbuffer) { backbuffer->lpVtbl->Release(backbuffer); released++; }
@@ -272,12 +325,16 @@ report:
         "    \"EndScene\": \"0x%08x\",\n"
         "    \"GetRenderTargetData\": \"0x%08x\",\n"
         "    \"LockRead\": \"0x%08x\",\n"
+        "    \"GetTextureStageState\": \"0x%08x\",\n"
+        "    \"GetSamplerState\": \"0x%08x\",\n"
+        "    \"LockHiddenMip\": \"0x%08x\",\n"
         "    \"Present1\": \"0x%08x\",\n"
         "    \"Reset\": \"0x%08x\",\n"
         "    \"Present2\": \"0x%08x\"\n"
         "  },\n"
         "  \"readback\": {\n"
         "    \"width\": %u, \"height\": %u,\n"
+        "    \"autogen_levels\": %u,\n"
         "    \"fnv1a_32\": \"0x%08x\",\n"
         "    \"corner_rgba\": [%u, %u, %u, %u],\n"
         "    \"center_rgba\": [%u, %u, %u, %u]\n"
@@ -294,8 +351,9 @@ report:
         (unsigned)hr_vb, (unsigned)hr_lock_vb, (unsigned)hr_backbuf, (unsigned)hr_offscreen,
         (unsigned)hr_begin, (unsigned)hr_clear, (unsigned)hr_draw, (unsigned)hr_end,
         (unsigned)hr_rtdata, (unsigned)hr_lock_read,
+        (unsigned)hr_tss, (unsigned)hr_sampler, (unsigned)hr_hidden,
         (unsigned)hr_present1, (unsigned)hr_reset, (unsigned)hr_present2,
-        width, height, checksum,
+        width, height, levels, checksum,
         corner_rgba[0], corner_rgba[1], corner_rgba[2], corner_rgba[3],
         center_rgba[0], center_rgba[1], center_rgba[2], center_rgba[3],
         created, released);

@@ -1,4 +1,14 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #include "proxy_common.h"
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#elif defined(__linux__)
+#include <sys/uio.h>
+#include <unistd.h>
+#endif
 
 #include <stdlib.h>
 #include <string.h>
@@ -29,6 +39,65 @@ static BOOL CALLBACK load_bridge_once(PINIT_ONCE once, PVOID param, PVOID* ctx) 
 #ifdef UMESHU_DXVK_HOST_TEST
 _Thread_local int32_t (*umeshu_test_dispatch)(void*);
 #endif
+
+_Static_assert(sizeof(RECT) == sizeof(umeshu_d3d11_rect_t), "RECT layout");
+_Static_assert(sizeof(RGNDATAHEADER) == 32, "RGNDATA header");
+_Static_assert(sizeof(UMESHU_DXGI_PRESENT_PARAMETERS) == 4 * sizeof(void*), "Present1 arguments");
+
+/* Snapshot caller memory once. Never traverse a variable-sized RGNDATA payload. */
+static int read_present_arg(void* out, const void* src, size_t size) {
+    if (!src || (uintptr_t)src > UINTPTR_MAX - size) return 0;
+#if defined(_WIN32)
+    SIZE_T copied;
+    return ReadProcessMemory(GetCurrentProcess(), src, out, size, &copied) && copied == size;
+#elif defined(__APPLE__)
+    mach_vm_size_t copied;
+    return mach_vm_read_overwrite(mach_task_self(), (uintptr_t)src, size, (uintptr_t)out, &copied)
+        == KERN_SUCCESS && copied == size;
+#elif defined(__linux__)
+    struct iovec local = {out, size}, remote = {(void*)src, size};
+    return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == (ssize_t)size;
+#else
+    memcpy(out, src, size);
+    return 1;
+#endif
+}
+
+static int valid_rect(const umeshu_d3d11_rect_t* r) {
+    return r->left >= 0 && r->top >= 0 && r->left < r->right && r->top < r->bottom;
+}
+
+void umeshu_pack_dirty_region(umeshu_d3d_dirty_region_t* out, const RGNDATA* dirty) {
+    RGNDATAHEADER h;
+    if (!dirty || !read_present_arg(&h, dirty, sizeof(h)) || h.dwSize != sizeof(h) ||
+        h.iType != 1 || !h.nCount || h.nCount > UINT32_MAX / sizeof(RECT) ||
+        (h.nRgnSize && h.nRgnSize < h.nCount * sizeof(RECT))) return;
+    umeshu_d3d11_rect_t bounds = {h.rcBound.left, h.rcBound.top, h.rcBound.right, h.rcBound.bottom};
+    if (valid_rect(&bounds)) *out = (umeshu_d3d_dirty_region_t){1, 0, bounds};
+}
+
+HRESULT umeshu_pack_present1(umeshu_dxgi_swapchain_present_params_t* out, const void* params) {
+    UMESHU_DXGI_PRESENT_PARAMETERS p;
+    out->present1 = 1;
+    if (!params) return S_OK;
+    if (!read_present_arg(&p, params, sizeof(p)) || p.DirtyRectsCount > UMESHU_DXVK_MAX_DIRTY_RECTS ||
+        !!p.pScrollRect != !!p.pScrollOffset) return E_INVALIDARG;
+    if (p.DirtyRectsCount) {
+        if (!read_present_arg(out->dirty, p.pDirtyRects, p.DirtyRectsCount * sizeof(RECT))) return E_INVALIDARG;
+        for (UINT i = 0; i < p.DirtyRectsCount; ++i)
+            if (!valid_rect(&out->dirty[i])) return E_INVALIDARG;
+        out->dirty_count = p.DirtyRectsCount;
+    }
+    if (p.pScrollRect) {
+        POINT offset;
+        if (!read_present_arg(&out->scroll, p.pScrollRect, sizeof(RECT)) || !valid_rect(&out->scroll) ||
+            !read_present_arg(&offset, p.pScrollOffset, sizeof(offset))) return E_INVALIDARG;
+        out->has_scroll = 1;
+        out->scroll_x = offset.x;
+        out->scroll_y = offset.y;
+    }
+    return S_OK;
+}
 
 int32_t umeshu_proxy_call(uint32_t opcode, void* params, uint32_t struct_size) {
     if (!params || struct_size < sizeof(umeshu_dxvk_call_header_t)) {

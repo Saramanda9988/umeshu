@@ -17,22 +17,6 @@
 extern "C" {
 #endif
 
-#if !defined(_WIN32)
-typedef struct UmeshuPoint {
-    LONG x;
-    LONG y;
-} POINT;
-
-typedef struct UmeshuPaletteEntry {
-    BYTE peRed;
-    BYTE peGreen;
-    BYTE peBlue;
-    BYTE peFlags;
-} PALETTEENTRY;
-
-typedef struct UmeshuRgnData RGNDATA;
-#endif
-
 /* Direct3D 8 SDK & core constants */
 #define UMESHU_D3D8_SDK_VERSION                   220u
 #define UMESHU_D3DADAPTER_DEFAULT                 0u

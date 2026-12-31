@@ -3,6 +3,7 @@
 #include "umeshu_dxvk_abi.h"
 #include "umeshu_dxvk_d3d11_defs.h"
 #include "umeshu_dxvk_d3d9_abi.h"
+#include "umeshu_dxvk_d3d8_abi.h"
 #include "wine_unix_entry.hpp"
 
 #include <cstdint>
@@ -47,6 +48,26 @@ RuntimeState& runtimeState() {
 // Validate the complete record before either backend can cast its payload.
 size_t minimumCallSize(uint32_t opcode) {
     switch (opcode) {
+        case UMESHU_DXVK_OP_D3D8_DEV_CLIP_STATE:
+        case UMESHU_DXVK_OP_D3D9_DEV_CLIP_STATE: return sizeof(umeshu_d3d_clip_params_t);
+        case UMESHU_DXVK_OP_D3D9_DEV_GET_LIGHT_ENABLE: return sizeof(umeshu_d3d9_state_kv_params_t);
+        case UMESHU_DXVK_OP_D3D9_DEV_GET_SCISSOR_RECT: return sizeof(umeshu_d3d9_scissor_params_t);
+        case UMESHU_DXVK_OP_D3D9_DEV_GET_LIGHT: return sizeof(umeshu_d3d9_light_params_t);
+        case UMESHU_DXVK_OP_D3D9_DEV_GET_MATERIAL: return sizeof(umeshu_d3d9_material_params_t);
+        case UMESHU_DXVK_OP_D3D8_DEV_GET_LIGHT_ENABLE: return sizeof(umeshu_d3d8_light_params_t);
+        case UMESHU_DXVK_OP_D3D8_DEV_GET_LIGHT: return sizeof(umeshu_d3d8_light_params_t);
+        case UMESHU_DXVK_OP_D3D8_DEV_GET_MATERIAL: return sizeof(umeshu_d3d8_material_params_t);
+        case UMESHU_DXVK_OP_D3D8_DEV_PRESENT:
+        case UMESHU_DXVK_OP_D3D8_SC_PRESENT: return sizeof(umeshu_d3d8_present_call_params_t);
+        case UMESHU_DXVK_OP_D3D9_DEV_PRESENT:
+        case UMESHU_DXVK_OP_D3D9_SC_PRESENT: return sizeof(umeshu_d3d9_present_call_params_t);
+        case UMESHU_DXVK_OP_DXGI_SWAPCHAIN_PRESENT: return sizeof(umeshu_dxgi_swapchain_present_params_t);
+        case UMESHU_DXVK_OP_D3D8_DEV_COLOR_STATE:
+        case UMESHU_DXVK_OP_D3D9_DEV_COLOR_STATE: return sizeof(umeshu_d3d_color_params_t);
+        case UMESHU_DXVK_OP_D3D8_DEV_GET_RASTER_STATUS: return sizeof(umeshu_d3d8_raster_params_t);
+        case UMESHU_DXVK_OP_D3D9_DEV_GET_TEX_STAGE_STATE:
+        case UMESHU_DXVK_OP_D3D9_DEV_GET_SAMPLER_STATE:
+        case UMESHU_DXVK_OP_D3D9_DEV_GET_STREAM_SOURCE_FREQ: return sizeof(umeshu_d3d9_state_kv_params_t);
         case UMESHU_DXVK_OP_DXGI_SURFACE_GET_DESC:
         case UMESHU_DXVK_OP_DXGI_SURFACE_GET_DEVICE:
         case UMESHU_DXVK_OP_DXGI_SURFACE_GET_PARENT: return sizeof(umeshu_dxgi_surface_info_params_t);

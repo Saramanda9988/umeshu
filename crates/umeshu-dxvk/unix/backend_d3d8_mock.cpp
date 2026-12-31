@@ -1,6 +1,10 @@
 #include "backend_iface.hpp"
+#include "present.hpp"
 #include "umeshu_dxvk_d3d8_abi.h"
 #include "umeshu_dxvk_d3d8_defs.h"
+#include "d3d_raster.hpp"
+
+#include "d3d_fixed_function.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -161,6 +165,7 @@ struct MockD3D8Buffer {
 };
 
 struct MockD3D8SwapChain {
+    umeshu_d3d_dirty_region_t last_dirty{};
     umeshu_d3d8_present_params_t pp{};
     std::shared_ptr<MockD3D8Surface> backbuffer;
 };
@@ -179,6 +184,10 @@ struct MockD3D8StateBlock {
 };
 
 struct MockD3D8Device {
+    umeshu_d3d_dirty_region_t last_dirty{};
+    std::vector<uint8_t> front;
+    MockColorState color;
+    MockClipState clip;
     std::shared_ptr<MockD3D8Interface> parent_d3d;
     uint32_t adapter_ordinal = 0;
     uint32_t device_type = UMESHU_D3D8_DEVTYPE_HAL;
@@ -220,6 +229,12 @@ struct MockD3D8Device {
     std::unordered_map<uint32_t, MockD3D8StateBlock> state_blocks;
 
     void initDefaultState() {
+        front.clear();
+        material = {};
+        clip = {};
+        lights.clear();
+        light_enabled.clear();
+        tss.clear();
         uint32_t w = pp.back_buffer_width ? pp.back_buffer_width : (pp.client_width ? pp.client_width : 640u);
         uint32_t h = pp.back_buffer_height ? pp.back_buffer_height : (pp.client_height ? pp.client_height : 480u);
         uint32_t fmt = pp.back_buffer_format ? pp.back_buffer_format : UMESHU_D3D8_FMT_A8R8G8B8;
@@ -736,10 +751,40 @@ int32_t dispatchD3D8Mock(
             return S_OK;
         }
 
+        case UMESHU_DXVK_OP_D3D8_DEV_CLIP_STATE: {
+            auto* p = static_cast<umeshu_d3d_clip_params_t*>(raw_params);
+            auto dev = lookupShared<MockD3D8Device>(handles, p->device, UMESHU_DXVK_KIND_D3D8_DEVICE);
+            if (!dev) return UMESHU_D3DERR_INVALIDCALL;
+            return dev->clip.apply(*p);
+        }
+
+        case UMESHU_DXVK_OP_D3D8_DEV_COLOR_STATE: {
+            auto* p = static_cast<umeshu_d3d_color_params_t*>(raw_params);
+            if ((p->op == UMESHU_GET_GAMMA || p->op == UMESHU_SET_GAMMA) && p->index)
+                return UMESHU_D3DERR_INVALIDCALL;
+            auto dev = lookupShared<MockD3D8Device>(handles, p->device, UMESHU_DXVK_KIND_D3D8_DEVICE);
+            if (!dev) return UMESHU_D3DERR_INVALIDCALL;
+            return dev->color.apply(*p);
+        }
+
+        case UMESHU_DXVK_OP_D3D8_DEV_GET_RASTER_STATUS: {
+            auto* p = static_cast<umeshu_d3d8_raster_params_t*>(raw_params);
+            auto dev = lookupShared<MockD3D8Device>(handles, p->object, UMESHU_DXVK_KIND_D3D8_DEVICE);
+            if (!dev) return E_INVALIDARG;
+            const auto& pp = dev->pp;
+            return rasterStatus(*p, pp.windowed ? 720 : pp.back_buffer_height,
+                                pp.windowed ? 60 : pp.fullscreen_refresh_rate_hz, false);
+        }
+
         case UMESHU_DXVK_OP_D3D8_DEV_GET_DISPLAY_MODE: {
             auto* p = static_cast<umeshu_d3d8_display_mode_params_t*>(raw_params);
-            if (!lookupShared<MockD3D8Device>(handles, p->object, UMESHU_DXVK_KIND_D3D8_DEVICE)) return E_INVALIDARG;
+            auto dev = lookupShared<MockD3D8Device>(handles, p->object, UMESHU_DXVK_KIND_D3D8_DEVICE);
+            if (!dev) return E_INVALIDARG;
+            const auto& pp = dev->pp;
             p->mode = { 1280u, 720u, 60u, UMESHU_D3D8_FMT_X8R8G8B8 };
+            if (!pp.windowed)
+                p->mode = { pp.back_buffer_width, pp.back_buffer_height,
+                            pp.fullscreen_refresh_rate_hz ? pp.fullscreen_refresh_rate_hz : 60u, pp.back_buffer_format };
             return S_OK;
         }
 
@@ -772,6 +817,9 @@ int32_t dispatchD3D8Mock(
             auto* p = static_cast<umeshu_d3d8_present_call_params_t*>(raw_params);
             auto dev = lookupShared<MockD3D8Device>(handles, p->target, UMESHU_DXVK_KIND_D3D8_DEVICE);
             if (!dev) return E_INVALIDARG;
+            if (p->dirty.present && !validPresentRect(p->dirty.bounds)) return E_INVALIDARG;
+            dev->last_dirty = p->dirty;
+            dev->front = dev->backbuffer->pixels;
             counters.present.fetch_add(1, std::memory_order_relaxed);
             return S_OK;
         }
@@ -906,27 +954,49 @@ int32_t dispatchD3D8Mock(
             return S_OK;
         }
 
+        case UMESHU_DXVK_OP_D3D8_DEV_GET_MATERIAL:
         case UMESHU_DXVK_OP_D3D8_DEV_SET_MATERIAL: {
             auto* p = static_cast<umeshu_d3d8_material_params_t*>(raw_params);
             auto dev = lookupShared<MockD3D8Device>(handles, p->device, UMESHU_DXVK_KIND_D3D8_DEVICE);
             if (!dev) return E_INVALIDARG;
-            dev->material = p->material;
+            if (opcode == UMESHU_DXVK_OP_D3D8_DEV_GET_MATERIAL) p->material = dev->material;
+            else dev->material = p->material;
             return S_OK;
         }
 
+        case UMESHU_DXVK_OP_D3D8_DEV_GET_LIGHT:
         case UMESHU_DXVK_OP_D3D8_DEV_SET_LIGHT: {
             auto* p = static_cast<umeshu_d3d8_light_params_t*>(raw_params);
             auto dev = lookupShared<MockD3D8Device>(handles, p->device, UMESHU_DXVK_KIND_D3D8_DEVICE);
             if (!dev) return E_INVALIDARG;
-            dev->lights[p->index] = p->light;
+            if (opcode == UMESHU_DXVK_OP_D3D8_DEV_GET_LIGHT) {
+                auto it = dev->lights.find(p->index);
+                if (it == dev->lights.end()) return UMESHU_D3DERR_INVALIDCALL;
+                p->light = it->second;
+            } else {
+                dev->lights[p->index] = p->light;
+            }
             return S_OK;
         }
 
+        case UMESHU_DXVK_OP_D3D8_DEV_GET_LIGHT_ENABLE:
         case UMESHU_DXVK_OP_D3D8_DEV_LIGHT_ENABLE: {
             auto* p = static_cast<umeshu_d3d8_light_params_t*>(raw_params);
             auto dev = lookupShared<MockD3D8Device>(handles, p->device, UMESHU_DXVK_KIND_D3D8_DEVICE);
             if (!dev) return E_INVALIDARG;
-            dev->light_enabled[p->index] = p->enable ? 1u : 0u;
+            if (opcode == UMESHU_DXVK_OP_D3D8_DEV_GET_LIGHT_ENABLE) {
+                if (!dev->lights.count(p->index)) return UMESHU_D3DERR_INVALIDCALL;
+                p->enable = dev->light_enabled[p->index] ? 128u : 0u;
+            } else {
+                auto& lights = dev->lights;
+                if (!lights.count(p->index)) {
+                    auto& light = lights[p->index];
+                    light.type = 3; // D3DLIGHT_DIRECTIONAL
+                    light.direction[2] = 1;
+                    light.diffuse[0] = light.diffuse[1] = light.diffuse[2] = 1;
+                }
+                dev->light_enabled[p->index] = p->enable != 0;
+            }
             return S_OK;
         }
 
@@ -1244,14 +1314,14 @@ int32_t dispatchD3D8Mock(
             auto dst = lookupShared<MockD3D8Surface>(handles, p->obj0, UMESHU_DXVK_KIND_D3D8_SURFACE);
             if (!dev || !dst || !dev->backbuffer) return UMESHU_D3DERR_INVALIDCALL;
             const uint32_t bpp = d3d8Bpp(dev->backbuffer->desc.format);
-            if (bpp == d3d8Bpp(dst->desc.format)) {
-                const uint32_t w = std::min(dev->backbuffer->desc.width, dst->desc.width);
-                const uint32_t h = std::min(dev->backbuffer->desc.height, dst->desc.height);
-                for (uint32_t y = 0; y < h; y++) {
-                    std::memcpy(dst->pixels.data() + static_cast<size_t>(y) * dst->pitch,
-                                dev->backbuffer->pixels.data() + static_cast<size_t>(y) * dev->backbuffer->pitch,
-                                static_cast<size_t>(w) * bpp);
-                }
+            if (bpp != d3d8Bpp(dst->desc.format) || dst->desc.pool != UMESHU_D3D8_POOL_SYSTEMMEM)
+                return UMESHU_D3DERR_INVALIDCALL;
+            const auto& frame = dev->front.empty() ? dev->backbuffer->pixels : dev->front;
+            const uint32_t w = std::min(dev->backbuffer->desc.width, dst->desc.width);
+            const uint32_t h = std::min(dev->backbuffer->desc.height, dst->desc.height);
+            for (uint32_t y = 0; y < h; y++) {
+                std::memcpy(dst->pixels.data() + size_t(y) * dst->pitch,
+                            frame.data() + size_t(y) * dev->backbuffer->pitch, size_t(w) * bpp);
             }
             return S_OK;
         }
@@ -1475,7 +1545,10 @@ int32_t dispatchD3D8Mock(
         /* ---------- IDirect3DSwapChain8 ---------- */
         case UMESHU_DXVK_OP_D3D8_SC_PRESENT: {
             auto* p = static_cast<umeshu_d3d8_present_call_params_t*>(raw_params);
-            if (!lookupShared<MockD3D8SwapChain>(handles, p->target, UMESHU_DXVK_KIND_D3D8_SWAPCHAIN)) return E_INVALIDARG;
+            auto sc = lookupShared<MockD3D8SwapChain>(handles, p->target, UMESHU_DXVK_KIND_D3D8_SWAPCHAIN);
+            if (!sc) return E_INVALIDARG;
+            if (p->dirty.present && !validPresentRect(p->dirty.bounds)) return E_INVALIDARG;
+            sc->last_dirty = p->dirty;
             counters.present.fetch_add(1, std::memory_order_relaxed);
             return S_OK;
         }

@@ -3,6 +3,41 @@
 
 #include <pthread.h>
 
+static const struct {
+    RGNDATAHEADER header;
+    RECT rect;
+} test_region = {{sizeof(RGNDATAHEADER), 1, 1, sizeof(RECT), {1, 2, 20, 21}}, {1, 2, 20, 21}};
+
+static int32_t check_dirty_dispatch(void* params) {
+#ifdef UMESHU_DXVK_D3D8_ABI_H
+    const umeshu_d3d8_present_call_params_t* p = params;
+#else
+    const umeshu_d3d9_present_call_params_t* p = params;
+#endif
+    assert(p->hdr.struct_size == sizeof(*p) && p->dirty.present);
+    assert(!memcmp(&p->dirty.bounds, &test_region.rect, sizeof(RECT)));
+    return umeshu_dxvk_native_dispatch(params);
+}
+
+static void test_malformed_region(void) {
+    umeshu_d3d_dirty_region_t dirty = {0};
+    RGNDATAHEADER h = test_region.header;
+    h.nCount = UINT32_MAX;
+    umeshu_pack_dirty_region(&dirty, (const RGNDATA*)&h);
+    assert(!dirty.present);
+    h.nCount = 2;
+    umeshu_pack_dirty_region(&dirty, (const RGNDATA*)&h);
+    assert(!dirty.present);
+    h.nCount = 1;
+    h.rcBound.right = h.rcBound.left;
+    umeshu_pack_dirty_region(&dirty, (const RGNDATA*)&h);
+    assert(!dirty.present);
+    h = test_region.header;
+    h.dwSize--;
+    umeshu_pack_dirty_region(&dirty, (const RGNDATA*)&h);
+    assert(!dirty.present);
+}
+
 static unsigned dispatches;
 static uint32_t fail_opcode;
 static void (*after_dispatch)(void);

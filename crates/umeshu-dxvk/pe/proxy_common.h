@@ -37,6 +37,9 @@ extern _Thread_local int32_t (*umeshu_test_dispatch)(void*);
 /* Initialize ABI call header and invoke the ARM64 Unix backend. */
 int32_t umeshu_proxy_call(uint32_t opcode, void* params, uint32_t struct_size);
 
+void umeshu_pack_dirty_region(umeshu_d3d_dirty_region_t* out, const RGNDATA* dirty);
+HRESULT umeshu_pack_present1(umeshu_dxgi_swapchain_present_params_t* out, const void* params);
+
 /* Generic atomic refcount helpers */
 int32_t umeshu_proxy_inc_ref(volatile int32_t* ref);
 int32_t umeshu_proxy_dec_ref(volatile int32_t* ref);

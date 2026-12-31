@@ -57,6 +57,31 @@ typedef struct UmeshuRect {
     LONG right;
     LONG bottom;
 } RECT;
+typedef struct UmeshuPoint {
+    LONG x;
+    LONG y;
+} POINT;
+
+typedef struct UmeshuPaletteEntry {
+    BYTE peRed;
+    BYTE peGreen;
+    BYTE peBlue;
+    BYTE peFlags;
+} PALETTEENTRY;
+
+typedef struct UmeshuRgnDataHeader {
+    DWORD dwSize;
+    DWORD iType;
+    DWORD nCount;
+    DWORD nRgnSize;
+    RECT  rcBound;
+} RGNDATAHEADER;
+
+typedef struct UmeshuRgnData {
+    RGNDATAHEADER rdh;
+    char          Buffer[1];
+} RGNDATA;
+
 typedef struct UmeshuGuid {
     uint32_t Data1;
     uint16_t Data2;
@@ -700,6 +725,17 @@ typedef struct UmeshuIDXGISwapChainVtbl {
     HRESULT (UMESHU_STDCALL *GetLastPresentCount)(UmeshuIDXGISwapChain* self, UINT* pLastPresentCount);
 } UmeshuIDXGISwapChainVtbl;
 struct UmeshuIDXGISwapChain { const UmeshuIDXGISwapChainVtbl* lpVtbl; };
+
+/* Native COM arguments only. Pointers are copied into the fixed-width call record. */
+typedef struct UmeshuDxgiPresentParameters {
+    UINT DirtyRectsCount;
+#if UINTPTR_MAX > UINT32_MAX
+    uint32_t reserved;
+#endif
+    const RECT* pDirtyRects;
+    const RECT* pScrollRect;
+    const POINT* pScrollOffset;
+} UMESHU_DXGI_PRESENT_PARAMETERS;
 
 typedef struct UmeshuIDXGISwapChain1Vtbl {
     UMESHU_IDXGIOBJECT_METHODS(UmeshuIDXGISwapChain1)

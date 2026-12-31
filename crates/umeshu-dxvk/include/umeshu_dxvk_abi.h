@@ -6,7 +6,7 @@
  * the ARM64 native DXVK Unix backend (libdxvk_native.so / libwine_dxvk_native.so).
  *
  * Rules:
- *  - Every field uses fixed-width types (uint32_t, int32_t, uint64_t, float, uint8_t).
+ *  - Every field uses fixed-width types (uint32_t, int32_t, uint64_t, float, uint16_t, uint8_t).
  *  - No host pointers, size_t, long, BOOL, or HWND in ABI parameter structs.
  *  - Guest x86 memory addresses passed to Unix are zero-extended to uint64_t.
  *  - Backend C++ / COM / Vulkan objects are represented strictly by opaque
@@ -21,7 +21,7 @@
 extern "C" {
 #endif
 
-#define UMESHU_DXVK_ABI_VERSION 1u
+#define UMESHU_DXVK_ABI_VERSION 2u
 #define UMESHU_DXVK_HANDLE_INVALID ((uint64_t)0)
 
 typedef uint64_t umeshu_dxvk_handle_t;
@@ -435,11 +435,57 @@ typedef struct umeshu_dxgi_output_get_desc_params {
     umeshu_dxgi_output_desc_t desc;
 } umeshu_dxgi_output_get_desc_params_t;
 
+typedef struct umeshu_d3d11_rect {
+    int32_t left;
+    int32_t top;
+    int32_t right;
+    int32_t bottom;
+} umeshu_d3d11_rect_t;
+
+#define UMESHU_DXVK_MAX_DIRTY_RECTS 32u
+
+typedef struct umeshu_d3d_dirty_region {
+    uint32_t present, reserved;
+    umeshu_d3d11_rect_t bounds;
+} umeshu_d3d_dirty_region_t;
+
+enum umeshu_d3d_clip_op {
+    UMESHU_SET_CLIP_PLANE, UMESHU_GET_CLIP_PLANE, UMESHU_SET_CLIP_STATUS, UMESHU_GET_CLIP_STATUS
+};
+
+typedef struct umeshu_d3d_clip_params {
+    umeshu_dxvk_call_header_t hdr;
+    umeshu_dxvk_handle_t device;
+    uint32_t op, index;
+    float plane[4];
+    uint32_t status[2]; /* ClipUnion, ClipIntersection */
+} umeshu_d3d_clip_params_t;
+
+enum umeshu_d3d_color_op {
+    UMESHU_SET_PALETTE, UMESHU_GET_PALETTE, UMESHU_SET_CURRENT_PALETTE,
+    UMESHU_GET_CURRENT_PALETTE, UMESHU_SET_GAMMA, UMESHU_GET_GAMMA
+};
+
+typedef struct umeshu_d3d_color_params {
+    umeshu_dxvk_call_header_t hdr;
+    umeshu_dxvk_handle_t device;
+    uint32_t op, index, flags, reserved;
+    union {
+        uint8_t palette[256][4];
+        uint16_t gamma[3][256];
+    } data;
+} umeshu_d3d_color_params_t;
+
 typedef struct umeshu_dxgi_swapchain_present_params {
     umeshu_dxvk_call_header_t hdr;
     umeshu_dxvk_handle_t swapchain;
     uint32_t sync_interval;
     uint32_t flags;
+    uint32_t present1, dirty_count;
+    umeshu_d3d11_rect_t dirty[UMESHU_DXVK_MAX_DIRTY_RECTS];
+    uint32_t has_scroll, reserved;
+    umeshu_d3d11_rect_t scroll;
+    int32_t scroll_x, scroll_y;
 } umeshu_dxgi_swapchain_present_params_t;
 
 typedef struct umeshu_dxgi_swapchain_get_buffer_params {
@@ -661,13 +707,6 @@ typedef struct umeshu_d3d11_viewport {
     float min_depth;
     float max_depth;
 } umeshu_d3d11_viewport_t;
-
-typedef struct umeshu_d3d11_rect {
-    int32_t left;
-    int32_t top;
-    int32_t right;
-    int32_t bottom;
-} umeshu_d3d11_rect_t;
 
 typedef struct umeshu_d3d11_box {
     uint32_t left;
@@ -1251,6 +1290,13 @@ int32_t umeshu_dxvk_native_dispatch(void* params);
 #define UMESHU_DXVK_STATIC_ASSERT(cond, msg)
 #endif
 
+UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_d3d_dirty_region_t) == 24, "dirty region");
+UMESHU_DXVK_STATIC_ASSERT(offsetof(umeshu_d3d_dirty_region_t, bounds) == 8, "region bounds");
+UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_dxgi_swapchain_present_params_t) == 584, "DXGI present");
+UMESHU_DXVK_STATIC_ASSERT(offsetof(umeshu_dxgi_swapchain_present_params_t, dirty) == 40, "DXGI dirty list");
+UMESHU_DXVK_STATIC_ASSERT(offsetof(umeshu_dxgi_swapchain_present_params_t, scroll) == 560, "DXGI scroll");
+UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_d3d_clip_params_t) == 56, "clip state");
+UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_d3d_color_params_t) == 1576, "color state");
 UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_dxgi_surface_info_params_t) == 56, "DXGI surface info");
 UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_dxgi_query_device_params_t) == 40, "query device params");
 UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_dxgi_surface_dc_params_t) == 56, "surface DC params");

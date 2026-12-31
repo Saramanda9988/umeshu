@@ -1,4 +1,6 @@
 #include "handle_table.hpp"
+#include "wsi_modes.hpp"
+#include "present.hpp"
 #include "umeshu_dxvk_abi.h"
 #include "umeshu_dxvk_d3d11_defs.h"
 #include "wine_unix_entry.hpp"
@@ -110,7 +112,37 @@ static void testWineUnixDispatchTable() {
     assert(std::strlen(ping.backend_name) > 0);
 }
 
+static void testFullscreenModes() {
+    FullscreenModes modes;
+    assert(!modes.current());
+    modes.set(1, 800, 600, 0);
+    modes.set(2, 1920, 1080, 59940);
+    assert(modes.current()->refresh == 59940 && modes.find(1)->refresh == 60000);
+    modes.set(1, 640, 480, 75000);
+    assert(modes.current()->width == 640 && modes.find(2)->height == 1080);
+    modes.set(2, 0, 0, 0);
+    assert(!modes.find(2) && modes.current()->refresh == 75000);
+    modes.set(2, 1024, 768, 60000);
+    modes.set(2, 0, 0, 0);
+    assert(modes.current()->height == 480);
+    modes.set(1, 0, 0, 0);
+    assert(!modes.current());
+}
+
+static void testNativeRegion() {
+    NativeDirtyRegion storage;
+    umeshu_d3d_dirty_region_t dirty{1, 0, {3, 4, 13, 15}};
+    assert(storage.pack(dirty));
+    assert(storage.header.nCount == 1 && storage.header.nRgnSize == sizeof(RECT));
+    assert(storage.rect.left == 3 && storage.rect.bottom == 15);
+    assert(!std::memcmp(&storage.header.rcBound, &storage.rect, sizeof(RECT)));
+    dirty.bounds.right = 0;
+    assert(!storage.pack(dirty));
+}
+
 int main() {
+    testFullscreenModes();
+    testNativeRegion();
     setenv("UMESHU_DXVK_NATIVE_BACKEND", "mock", 1);
     testHandleTableLifecycleAndConcurrency();
     testWineUnixDispatchTable();

@@ -75,6 +75,9 @@ int main(void) {
     HRESULT hr_img_surf = E_FAIL;
     HRESULT hr_copy_rects = E_FAIL;
     HRESULT hr_lock_read = E_FAIL;
+    HRESULT hr_raster = E_FAIL, hr_front = E_FAIL;
+    unsigned raster_phases = 0;
+    uint32_t front_checksum = 0;
     HRESULT hr_present1 = E_FAIL;
     HRESULT hr_reset = E_FAIL;
     HRESULT hr_present2 = E_FAIL;
@@ -162,6 +165,26 @@ int main(void) {
         goto report;
     }
     created++;
+
+    UMESHU_D3DDISPLAYMODE8 mode;
+    if (FAILED(dev->lpVtbl->GetDisplayMode(dev, &mode)) || !mode.Height) {
+        error_stage = "GetDisplayMode";
+        goto report;
+    }
+    DWORD start = GetTickCount();
+    do {
+        UMESHU_D3DRASTER_STATUS8 status;
+        hr_raster = dev->lpVtbl->GetRasterStatus(dev, &status);
+        if (FAILED(hr_raster) || (status.InVBlank ? status.ScanLine != 0 : status.ScanLine >= mode.Height)) {
+            error_stage = "GetRasterStatus";
+            goto report;
+        }
+        raster_phases |= status.InVBlank ? 1u : 2u;
+    } while (raster_phases != 3 && GetTickCount() - start < 500);
+    if (raster_phases != 3) {
+        error_stage = "GetRasterStatus transition";
+        goto report;
+    }
 
     const DWORD kFvf = UMESHU_D3D8_FVF_XYZRHW | UMESHU_D3D8_FVF_DIFFUSE;
     hr_vb = dev->lpVtbl->CreateVertexBuffer(
@@ -255,6 +278,31 @@ int main(void) {
         goto report;
     }
 
+    /* Use a fresh destination so a successful no-op cannot reuse CopyRects data. */
+    readback->lpVtbl->Release(readback); readback = NULL; released++;
+    hr_img_surf = dev->lpVtbl->CreateImageSurface(dev, width, height, UMESHU_D3D8_FMT_A8R8G8B8, &readback);
+    if (FAILED(hr_img_surf) || !readback) {
+        error_stage = "CreateImageSurface(front)";
+        goto report;
+    }
+    created++;
+    hr_front = dev->lpVtbl->GetFrontBuffer(dev, readback);
+    if (FAILED(hr_front)) {
+        error_stage = "GetFrontBuffer";
+        goto report;
+    }
+    UMESHU_D3DLOCKED_RECT8 front;
+    if (FAILED(readback->lpVtbl->LockRect(readback, &front, NULL, UMESHU_D3D8_LOCK_READONLY))) {
+        error_stage = "LockRect(front)";
+        goto report;
+    }
+    if (front.pBits && front.Pitch >= (int)(width * 4))
+        front_checksum = fnv1a_rows(front.pBits, (uint32_t)front.Pitch, width, height);
+    if (FAILED(readback->lpVtbl->UnlockRect(readback)) || !front_checksum || front_checksum != checksum) {
+        error_stage = "GetFrontBuffer pixels";
+        goto report;
+    }
+
     /* Release D3DPOOL_DEFAULT resources (backbuf + dynamic VB) before Reset */
     readback->lpVtbl->Release(readback); readback = NULL; released++;
     backbuf->lpVtbl->Release(backbuf); backbuf = NULL; released++;
@@ -306,12 +354,15 @@ report:
         "    \"CreateImageSurface\": \"0x%08x\",\n"
         "    \"CopyRects\": \"0x%08x\",\n"
         "    \"LockRead\": \"0x%08x\",\n"
+        "    \"GetRasterStatus\": \"0x%08x\",\n"
+        "    \"GetFrontBuffer\": \"0x%08x\",\n"
         "    \"Present1\": \"0x%08x\",\n"
         "    \"Reset\": \"0x%08x\",\n"
         "    \"Present2\": \"0x%08x\"\n"
         "  },\n"
         "  \"readback\": {\n"
         "    \"width\": %u, \"height\": %u,\n"
+        "    \"raster_phases\": %u, \"front_fnv1a_32\": \"0x%08x\",\n"
         "    \"fnv1a_32\": \"0x%08x\",\n"
         "    \"corner_rgba\": [%u, %u, %u, %u],\n"
         "    \"center_rgba\": [%u, %u, %u, %u]\n"
@@ -328,8 +379,9 @@ report:
         (unsigned)hr_vb, (unsigned)hr_lock_vb, (unsigned)hr_stateblock,
         (unsigned)hr_draw, (unsigned)hr_backbuf, (unsigned)hr_img_surf,
         (unsigned)hr_copy_rects, (unsigned)hr_lock_read,
+        (unsigned)hr_raster, (unsigned)hr_front,
         (unsigned)hr_present1, (unsigned)hr_reset, (unsigned)hr_present2,
-        width, height, checksum,
+        width, height, raster_phases, front_checksum, checksum,
         corner_rgba[0], corner_rgba[1], corner_rgba[2], corner_rgba[3],
         center_rgba[0], center_rgba[1], center_rgba[2], center_rgba[3],
         created, released);

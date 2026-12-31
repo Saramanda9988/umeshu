@@ -114,8 +114,45 @@ static inline void detach_buffers_locked(D3DDeviceCache* c, D3DBackBuffer* surfa
     }
 }
 
+static inline HRESULT clip_call(UmeshuProxyBase* dev, uint32_t opcode, uint32_t op, UINT index,
+                                const void* input, void* output) {
+    if (!input && !output) return UMESHU_D3DERR_INVALIDCALL;
+    umeshu_d3d_clip_params_t p = {0};
+    p.device = dev->handle;
+    p.op = op;
+    p.index = index;
+    int plane = op == UMESHU_SET_CLIP_PLANE || op == UMESHU_GET_CLIP_PLANE;
+    void* data = plane ? (void*)p.plane : (void*)p.status;
+    size_t size = plane ? sizeof(p.plane) : sizeof(p.status);
+    if (input) memcpy(data, input, size);
+    HRESULT hr = umeshu_proxy_call(opcode, &p, sizeof(p));
+    if (SUCCEEDED(hr) && output) memcpy(output, data, size);
+    return hr;
+}
+
+static inline HRESULT color_call(UmeshuProxyBase* dev, uint32_t opcode, uint32_t op, UINT index,
+                                 DWORD flags, const void* input, void* output) {
+    umeshu_d3d_color_params_t p = {0};
+    p.device = dev->handle;
+    p.op = op;
+    p.index = index;
+    p.flags = flags;
+    if (op == UMESHU_SET_PALETTE || op == UMESHU_SET_GAMMA) {
+        if (!input) return UMESHU_D3DERR_INVALIDCALL;
+        memcpy(&p.data, input, op == UMESHU_SET_GAMMA ? sizeof(p.data.gamma) : sizeof(p.data.palette));
+    } else if (op != UMESHU_SET_CURRENT_PALETTE && !output) {
+        return UMESHU_D3DERR_INVALIDCALL;
+    }
+    HRESULT hr = umeshu_proxy_call(opcode, &p, sizeof(p));
+    if (SUCCEEDED(hr) && output) {
+        if (op == UMESHU_GET_CURRENT_PALETTE) *(UINT*)output = p.index;
+        else memcpy(output, &p.data, op == UMESHU_GET_GAMMA ? sizeof(p.data.gamma) : sizeof(p.data.palette));
+    }
+    return hr;
+}
+
 typedef enum D3DStateOp {
-    D3D_SET_SCALAR, D3D_SET_DECL, D3D_DELETE_VS,
+    D3D_SET_SCALAR, D3D_INVALIDATE_SCALAR, D3D_DELETE_VS,
     D3D_BEGIN_BLOCK, D3D_END_BLOCK, D3D_APPLY_BLOCK, D3D_RESET
 } D3DStateOp;
 
@@ -157,7 +194,7 @@ static inline HRESULT state_call(D3DDeviceCache* c, D3DStateOp op, D3DScalar* sl
             memset(&c->state, 0, sizeof(c->state));
             break;
         case D3D_SET_SCALAR:
-        case D3D_SET_DECL:
+        case D3D_INVALIDATE_SCALAR:
         case D3D_DELETE_VS:
             if (c->recording) break;
             /* RPC completion order need not match backend execution order.

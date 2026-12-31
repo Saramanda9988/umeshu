@@ -55,6 +55,14 @@ _Static_assert(offsetof(UmeshuIDXGISurface1Vtbl, GetDC) == 11 * sizeof(void*), "
 _Static_assert(sizeof(UMESHU_DXGI_SURFACE_DESC) == 20, "DXGI surface desc");
 _Static_assert(offsetof(UMESHU_DXGI_MAPPED_RECT, pBits) == sizeof(void*), "mapped bits");
 
+static int32_t check_present1(void* params) {
+    umeshu_dxgi_swapchain_present_params_t* p = params;
+    assert(p->hdr.opcode == UMESHU_DXVK_OP_DXGI_SWAPCHAIN_PRESENT && p->present1);
+    assert(p->dirty_count == 2 && p->dirty[0].left == 1 && p->dirty[1].bottom == 39);
+    assert(p->has_scroll && p->scroll.right == 20 && p->scroll_x == -1 && p->scroll_y == 2);
+    return umeshu_dxvk_native_dispatch(params);
+}
+
 static void test_direct2d_interop(UmeshuID3D11Device* device, UmeshuIDXGISwapChain* swapchain) {
     umeshu_dxvk_call_header_t truncated = {0};
     assert(umeshu_proxy_call(UMESHU_DXVK_OP_DXGI_SURFACE_MAP, &truncated, sizeof(truncated)) == E_INVALIDARG);
@@ -439,6 +447,26 @@ int main(void) {
         assert(sc1->lpVtbl->GetDesc1(sc1, &got_scd1) == S_OK);
         assert(got_scd1.Width == 128 && got_scd1.Height == 128);
         assert(sc1->lpVtbl->Present1(sc1, 0, 0, NULL) == S_OK);
+        RECT rects[] = {{1, 2, 20, 21}, {21, 25, 40, 39}};
+        POINT delta = {-1, 2};
+        UMESHU_DXGI_PRESENT_PARAMETERS args = {0};
+        args.DirtyRectsCount = 2;
+        assert(sc1->lpVtbl->Present1(sc1, 0, 0, &args) == E_INVALIDARG);
+        args.pDirtyRects = (const RECT*)(uintptr_t)(UINTPTR_MAX - 4);
+        assert(sc1->lpVtbl->Present1(sc1, 0, 0, &args) == E_INVALIDARG);
+        args.pDirtyRects = rects;
+        rects[0].right = 0;
+        assert(sc1->lpVtbl->Present1(sc1, 0, 0, &args) == E_INVALIDARG);
+        rects[0].right = 20;
+        args.DirtyRectsCount = UINT32_MAX;
+        assert(sc1->lpVtbl->Present1(sc1, 0, 0, &args) == E_INVALIDARG);
+        args.DirtyRectsCount = 2;
+        args.pScrollRect = rects;
+        assert(sc1->lpVtbl->Present1(sc1, 0, 0, &args) == E_INVALIDARG);
+        args.pScrollOffset = &delta;
+        umeshu_test_dispatch = check_present1;
+        assert(sc1->lpVtbl->Present1(sc1, 0, 0, &args) == S_OK);
+        umeshu_test_dispatch = NULL;
         UmeshuIDXGIOutput* cont_out = NULL;
         assert(sc1->lpVtbl->GetContainingOutput(sc1, &cont_out) == S_OK && cont_out != NULL);
 
@@ -934,7 +962,7 @@ int main(void) {
     assert(stats.live_handles == 0);
     assert(stats.created_total == stats.destroyed_total);
     assert(stats.map_bounce_count >= 2);
-    assert(stats.present_count == 3);
+    assert(stats.present_count == 4);
     assert(stats.draw_count == 6);
 
     /* Guard critical COM vtable slot indices against silent drift */

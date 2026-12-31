@@ -22,6 +22,33 @@ _Static_assert(offsetof(umeshu_d3d9_front_buffer_params_t, destination) == 24, "
 _Static_assert(sizeof(umeshu_d3d9_raster_params_t) == 40, "raster size");
 _Static_assert(offsetof(umeshu_d3d9_raster_params_t, scan_line) == 32, "scan line offset");
 
+_Static_assert(sizeof(umeshu_d3d8_raster_params_t) == 32, "D3D8 raster size");
+_Static_assert(offsetof(umeshu_d3d8_raster_params_t, scan_line) == 28, "D3D8 scan line");
+_Static_assert(sizeof(umeshu_d3d9_state_kv_params_t) == 40, "D3D9 state size");
+_Static_assert(offsetof(umeshu_d3d9_state_kv_params_t, value) == 32, "D3D9 state value");
+
+_Static_assert(sizeof(umeshu_d3d_color_params_t) == 1576, "color state");
+_Static_assert(offsetof(umeshu_d3d_color_params_t, data) == 40, "color data");
+
+_Static_assert(sizeof(umeshu_d3d_dirty_region_t) == 24, "dirty region");
+_Static_assert(offsetof(umeshu_d3d_dirty_region_t, bounds) == 8, "region bounds");
+_Static_assert(sizeof(umeshu_dxgi_swapchain_present_params_t) == 584, "DXGI present");
+_Static_assert(offsetof(umeshu_dxgi_swapchain_present_params_t, dirty) == 40, "DXGI dirty list");
+_Static_assert(offsetof(umeshu_dxgi_swapchain_present_params_t, scroll) == 560, "DXGI scroll");
+_Static_assert(sizeof(umeshu_d3d8_present_call_params_t) == 96, "D3D8 present");
+_Static_assert(offsetof(umeshu_d3d8_present_call_params_t, dirty) == 72, "D3D8 dirty offset");
+_Static_assert(sizeof(umeshu_d3d9_present_call_params_t) == 104, "D3D9 present");
+_Static_assert(offsetof(umeshu_d3d9_present_call_params_t, dirty) == 80, "D3D9 dirty offset");
+
+_Static_assert(sizeof(umeshu_d3d8_material_params_t) == 96, "D3D8 material");
+_Static_assert(sizeof(umeshu_d3d8_light_params_t) == 136, "D3D8 light");
+_Static_assert(sizeof(umeshu_d3d9_material_params_t) == 96, "D3D9 material");
+_Static_assert(sizeof(umeshu_d3d9_light_params_t) == 136, "D3D9 light");
+_Static_assert(sizeof(umeshu_d3d9_scissor_params_t) == 40, "D3D9 scissor");
+_Static_assert(sizeof(umeshu_d3d_clip_params_t) == 56, "clip state");
+_Static_assert(offsetof(umeshu_d3d_clip_params_t, plane) == 32, "clip plane");
+_Static_assert(offsetof(umeshu_d3d_clip_params_t, status) == 48, "clip status");
+
 int main(void) {
     /* Handle packing / unpacking roundtrip across all API families */
     const uint32_t kinds[] = {

@@ -1,6 +1,6 @@
-#include "d3d_device_cache.h"
 #include "umeshu_dxvk_d3d9_abi.h"
 #include "umeshu_dxvk_d3d9_defs.h"
+#include "d3d_device_cache.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -9,6 +9,7 @@
 
 typedef struct ProxyD3d9Object {
     UmeshuProxyBase base;
+    struct ProxyD3d9Object* parent_texture;
     union {
         D3DDeviceCache* cache;
         D3DChainKey chain;
@@ -23,10 +24,8 @@ typedef struct ProxyD3d9Object {
     UMESHU_D3DVERTEXELEMENT9 decl_elems[UMESHU_D3D9_MAX_DECL_ELEMS];
     BOOL     swvp;
     FLOAT    npatch_mode;
-    UINT     current_palette;
     UINT     max_frame_latency;
     INT      gpu_thread_priority;
-    RECT     scissor_rect;
     HWND focus_window;
     struct ProxyD3d9Object* implicit_swapchain; /* weak, guarded by cache->lock */
     UMESHU_D3DPRESENT_PARAMETERS cached_pp;
@@ -78,6 +77,8 @@ static ProxyD3d9Object* alloc_d3d9_obj(
     obj->base.refcount = 1;
     obj->base.handle = handle;
     obj->base.owner_device = owner_dev;
+    if (kind == UMESHU_DXVK_KIND_D3D9_SURFACE || kind == UMESHU_DXVK_KIND_D3D9_TEXTURE)
+        umeshu_proxy_inc_ref(&((ProxyD3d9Object*)owner_dev)->base.refcount);
     obj->is_ex = is_ex;
     obj->autogen_filter = UMESHU_D3DTEXF_LINEAR;
     obj->max_frame_latency = 3;
@@ -198,6 +199,17 @@ static ULONG UMESHU_STDCALL d3d9_common_release(void* self) {
         void* device = obj->base.owner_device;
         ULONG refs = umeshu_proxy_release_base(&obj->base);
         if (!refs) d3d9_common_release(device);
+        return refs;
+    }
+    if (obj->base.kind == UMESHU_DXVK_KIND_D3D9_TEXTURE ||
+        (obj->base.kind == UMESHU_DXVK_KIND_D3D9_SURFACE && !obj->back_buffer.proxy)) {
+        void* device = obj->base.owner_device;
+        void* texture = obj->parent_texture;
+        ULONG refs = umeshu_proxy_release_base(&obj->base);
+        if (!refs) {
+            if (texture) d3d9_common_release(texture);
+            d3d9_common_release(device);
+        }
         return refs;
     }
     int buffer = obj->base.kind == UMESHU_DXVK_KIND_D3D9_SURFACE && obj->back_buffer.proxy;
@@ -400,11 +412,10 @@ static HRESULT lock_rect_common(
 /* ---------- IDirect3DSurface9 ---------- */
 
 static HRESULT UMESHU_STDCALL surf_get_container(UmeshuIDirect3DSurface9* s, UmeshuRefIID riid, void** pp) {
-    if (!pp) return UMESHU_D3DERR_INVALIDCALL;
-    *pp = NULL;
-    UmeshuIDirect3DDevice9* dev = (UmeshuIDirect3DDevice9*)((ProxyD3d9Object*)s)->base.owner_device;
-    if (!dev) return E_NOINTERFACE;
-    return dev->lpVtbl->QueryInterface(dev, riid, pp);
+    if (!pp || !riid) return UMESHU_D3DERR_INVALIDCALL;
+    ProxyD3d9Object* surface = (ProxyD3d9Object*)s;
+    void* parent = surface->parent_texture ? surface->parent_texture : surface->base.owner_device;
+    return d3d9_common_qi(parent, riid, pp);
 }
 
 static HRESULT UMESHU_STDCALL surf_get_desc(UmeshuIDirect3DSurface9* self, UMESHU_D3DSURFACE_DESC* pDesc) {
@@ -517,6 +528,8 @@ static HRESULT UMESHU_STDCALL tex_get_surface_level(
     ProxyD3d9Object* s = alloc_d3d9_obj(&g_surface_vtbl, UMESHU_DXVK_KIND_D3D9_SURFACE,
                                         p.out_surface, ((ProxyD3d9Object*)self)->base.owner_device, 0);
     if (!s) { release_raw_handle(p.out_surface); return E_OUTOFMEMORY; }
+    d3d9_common_addref(self);
+    s->parent_texture = (ProxyD3d9Object*)self;
     *ppSurfaceLevel = (UmeshuIDirect3DSurface9*)s;
     return UMESHU_D3D_OK;
 }
@@ -834,9 +847,8 @@ static HRESULT UMESHU_STDCALL sc_present(
     UmeshuIDirect3DSwapChain9Ex* self,
     const RECT* src, const RECT* dst, HWND wnd, const RGNDATA* dirty, DWORD flags)
 {
-    (void)dirty;
-    umeshu_d3d9_present_call_params_t p;
-    memset(&p, 0, sizeof(p));
+    umeshu_d3d9_present_call_params_t p = {0};
+    umeshu_pack_dirty_region(&p.dirty, dirty);
     p.object = ((ProxyD3d9Object*)self)->base.handle;
     if (src) { p.has_src_rect = 1; p.src_rect.left = src->left; p.src_rect.top = src->top; p.src_rect.right = src->right; p.src_rect.bottom = src->bottom; }
     if (dst) { p.has_dst_rect = 1; p.dst_rect.left = dst->left; p.dst_rect.top = dst->top; p.dst_rect.right = dst->right; p.dst_rect.bottom = dst->bottom; }
@@ -892,7 +904,6 @@ static HRESULT get_back_buffer(ProxyD3d9Object* source, D3DChainKey chain, UINT 
     ProxyD3d9Object* surf = alloc_d3d9_obj(&g_surface_vtbl, UMESHU_DXVK_KIND_D3D9_SURFACE,
                                          p.out_surface, device, 0);
     if (!surf) { release_raw_handle(p.out_surface); return E_OUTOFMEMORY; }
-    d3d9_common_addref(device);
     UmeshuProxyBase* hit = publish_buffer(device->cache, &surf->back_buffer, &surf->base,
                                           chain, idx, type, epoch);
     if (hit) d3d9_common_release(surf);
@@ -1150,9 +1161,8 @@ static HRESULT dev_present_impl(
     UmeshuIDirect3DDevice9Ex* self,
     const RECT* src, const RECT* dst, HWND wnd, const RGNDATA* dirty, DWORD flags, uint32_t is_ex)
 {
-    (void)dirty;
-    umeshu_d3d9_present_call_params_t p;
-    memset(&p, 0, sizeof(p));
+    umeshu_d3d9_present_call_params_t p = {0};
+    umeshu_pack_dirty_region(&p.dirty, dirty);
     p.object = ((ProxyD3d9Object*)self)->base.handle;
     if (src) { p.has_src_rect = 1; p.src_rect.left = src->left; p.src_rect.top = src->top; p.src_rect.right = src->right; p.src_rect.bottom = src->bottom; }
     if (dst) { p.has_dst_rect = 1; p.dst_rect.left = dst->left; p.dst_rect.top = dst->top; p.dst_rect.right = dst->right; p.dst_rect.bottom = dst->bottom; }
@@ -1178,8 +1188,12 @@ static HRESULT UMESHU_STDCALL dev_get_raster_status(UmeshuIDirect3DDevice9Ex* s,
     return raster_status(s, i, rs, UMESHU_DXVK_OP_D3D9_DEV_GET_RASTER_STATUS);
 }
 static HRESULT UMESHU_STDCALL dev_set_dialog_box(UmeshuIDirect3DDevice9Ex* s, BOOL b) { (void)s; (void)b; return UMESHU_D3D_OK; }
-static void UMESHU_STDCALL dev_set_gamma(UmeshuIDirect3DDevice9Ex* s, UINT i, DWORD f, const UMESHU_D3DGAMMARAMP* r) { (void)s; (void)i; (void)f; (void)r; }
-static void UMESHU_STDCALL dev_get_gamma(UmeshuIDirect3DDevice9Ex* s, UINT i, UMESHU_D3DGAMMARAMP* r) { (void)s; (void)i; if (r) memset(r, 0, sizeof(*r)); }
+static void UMESHU_STDCALL dev_set_gamma(UmeshuIDirect3DDevice9Ex* s, UINT i, DWORD flags, const UMESHU_D3DGAMMARAMP* r) {
+    color_call((UmeshuProxyBase*)s, UMESHU_DXVK_OP_D3D9_DEV_COLOR_STATE, UMESHU_SET_GAMMA, i, flags, r, NULL);
+}
+static void UMESHU_STDCALL dev_get_gamma(UmeshuIDirect3DDevice9Ex* s, UINT i, UMESHU_D3DGAMMARAMP* r) {
+    color_call((UmeshuProxyBase*)s, UMESHU_DXVK_OP_D3D9_DEV_COLOR_STATE, UMESHU_GET_GAMMA, i, 0, NULL, r);
+}
 
 static HRESULT UMESHU_STDCALL dev_create_texture(
     UmeshuIDirect3DDevice9Ex* self, UINT w, UINT h, UINT levels, DWORD usage, UINT fmt, UINT pool,
@@ -1506,8 +1520,13 @@ static HRESULT UMESHU_STDCALL dev_set_material(UmeshuIDirect3DDevice9Ex* self, c
     memcpy(&p.material, mat, sizeof(p.material));
     return umeshu_proxy_call(UMESHU_DXVK_OP_D3D9_DEV_SET_MATERIAL, &p, (uint32_t)sizeof(p));
 }
-static HRESULT UMESHU_STDCALL dev_get_material(UmeshuIDirect3DDevice9Ex* s, UMESHU_D3DMATERIAL9* m) {
-    (void)s; if (m) memset(m, 0, sizeof(*m)); return UMESHU_D3D_OK;
+static HRESULT UMESHU_STDCALL dev_get_material(UmeshuIDirect3DDevice9Ex* s, UMESHU_D3DMATERIAL9* out) {
+    if (!out) return UMESHU_D3DERR_INVALIDCALL;
+    umeshu_d3d9_material_params_t p = {0};
+    p.device = ((ProxyD3d9Object*)s)->base.handle;
+    HRESULT hr = umeshu_proxy_call(UMESHU_DXVK_OP_D3D9_DEV_GET_MATERIAL, &p, sizeof(p));
+    if (SUCCEEDED(hr)) memcpy(out, &p.material, sizeof(*out));
+    return hr;
 }
 
 static HRESULT UMESHU_STDCALL dev_set_light(UmeshuIDirect3DDevice9Ex* self, DWORD idx, const UMESHU_D3DLIGHT9* light) {
@@ -1519,8 +1538,14 @@ static HRESULT UMESHU_STDCALL dev_set_light(UmeshuIDirect3DDevice9Ex* self, DWOR
     memcpy(&p.light, light, sizeof(p.light));
     return umeshu_proxy_call(UMESHU_DXVK_OP_D3D9_DEV_SET_LIGHT, &p, (uint32_t)sizeof(p));
 }
-static HRESULT UMESHU_STDCALL dev_get_light(UmeshuIDirect3DDevice9Ex* s, DWORD i, UMESHU_D3DLIGHT9* l) {
-    (void)s; (void)i; if (l) memset(l, 0, sizeof(*l)); return UMESHU_D3D_OK;
+static HRESULT UMESHU_STDCALL dev_get_light(UmeshuIDirect3DDevice9Ex* s, DWORD index, UMESHU_D3DLIGHT9* out) {
+    if (!out) return UMESHU_D3DERR_INVALIDCALL;
+    umeshu_d3d9_light_params_t p = {0};
+    p.device = ((ProxyD3d9Object*)s)->base.handle;
+    p.index = index;
+    HRESULT hr = umeshu_proxy_call(UMESHU_DXVK_OP_D3D9_DEV_GET_LIGHT, &p, sizeof(p));
+    if (SUCCEEDED(hr)) memcpy(out, &p.light, sizeof(*out));
+    return hr;
 }
 
 static HRESULT UMESHU_STDCALL dev_light_enable(UmeshuIDirect3DDevice9Ex* self, DWORD idx, BOOL en) {
@@ -1531,11 +1556,21 @@ static HRESULT UMESHU_STDCALL dev_light_enable(UmeshuIDirect3DDevice9Ex* self, D
     p.value = en ? 1u : 0u;
     return umeshu_proxy_call(UMESHU_DXVK_OP_D3D9_DEV_LIGHT_ENABLE, &p, (uint32_t)sizeof(p));
 }
-static HRESULT UMESHU_STDCALL dev_get_light_enable(UmeshuIDirect3DDevice9Ex* s, DWORD i, BOOL* en) {
-    (void)s; (void)i; if (en) *en = FALSE; return UMESHU_D3D_OK;
+static HRESULT UMESHU_STDCALL dev_get_light_enable(UmeshuIDirect3DDevice9Ex* s, DWORD index, BOOL* out) {
+    if (!out) return UMESHU_D3DERR_INVALIDCALL;
+    umeshu_d3d9_state_kv_params_t p = {0};
+    p.device = ((ProxyD3d9Object*)s)->base.handle;
+    p.index = index;
+    HRESULT hr = umeshu_proxy_call(UMESHU_DXVK_OP_D3D9_DEV_GET_LIGHT_ENABLE, &p, sizeof(p));
+    if (SUCCEEDED(hr)) *out = (BOOL)p.value;
+    return hr;
 }
-static HRESULT UMESHU_STDCALL dev_set_clip_plane(UmeshuIDirect3DDevice9Ex* s, DWORD i, const FLOAT* pl) { (void)s; (void)i; (void)pl; return UMESHU_D3D_OK; }
-static HRESULT UMESHU_STDCALL dev_get_clip_plane(UmeshuIDirect3DDevice9Ex* s, DWORD i, FLOAT* pl) { (void)s; (void)i; if (pl) memset(pl, 0, 16); return UMESHU_D3D_OK; }
+static HRESULT UMESHU_STDCALL dev_set_clip_plane(UmeshuIDirect3DDevice9Ex* s, DWORD index, const FLOAT* value) {
+    return clip_call((UmeshuProxyBase*)s, UMESHU_DXVK_OP_D3D9_DEV_CLIP_STATE, UMESHU_SET_CLIP_PLANE, index, value, NULL);
+}
+static HRESULT UMESHU_STDCALL dev_get_clip_plane(UmeshuIDirect3DDevice9Ex* s, DWORD index, FLOAT* value) {
+    return clip_call((UmeshuProxyBase*)s, UMESHU_DXVK_OP_D3D9_DEV_CLIP_STATE, UMESHU_GET_CLIP_PLANE, index, NULL, value);
+}
 
 static HRESULT UMESHU_STDCALL dev_set_render_state(UmeshuIDirect3DDevice9Ex* self, UINT state, DWORD val) {
     umeshu_d3d9_state_kv_params_t p;
@@ -1602,8 +1637,12 @@ static HRESULT UMESHU_STDCALL dev_end_sb(UmeshuIDirect3DDevice9Ex* self, UmeshuI
     return UMESHU_D3D_OK;
 }
 
-static HRESULT UMESHU_STDCALL dev_set_clip_status(UmeshuIDirect3DDevice9Ex* s, const UMESHU_D3DCLIPSTATUS9* cs) { (void)s; (void)cs; return UMESHU_D3D_OK; }
-static HRESULT UMESHU_STDCALL dev_get_clip_status(UmeshuIDirect3DDevice9Ex* s, UMESHU_D3DCLIPSTATUS9* cs) { (void)s; if (cs) memset(cs, 0, sizeof(*cs)); return UMESHU_D3D_OK; }
+static HRESULT UMESHU_STDCALL dev_set_clip_status(UmeshuIDirect3DDevice9Ex* s, const UMESHU_D3DCLIPSTATUS9* value) {
+    return clip_call((UmeshuProxyBase*)s, UMESHU_DXVK_OP_D3D9_DEV_CLIP_STATE, UMESHU_SET_CLIP_STATUS, 0, value, NULL);
+}
+static HRESULT UMESHU_STDCALL dev_get_clip_status(UmeshuIDirect3DDevice9Ex* s, UMESHU_D3DCLIPSTATUS9* value) {
+    return clip_call((UmeshuProxyBase*)s, UMESHU_DXVK_OP_D3D9_DEV_CLIP_STATE, UMESHU_GET_CLIP_STATUS, 0, NULL, value);
+}
 
 static HRESULT UMESHU_STDCALL dev_get_texture(UmeshuIDirect3DDevice9Ex* self, DWORD stage, UmeshuIDirect3DBaseTexture9** ppTex) {
     if (!ppTex) return UMESHU_D3DERR_INVALIDCALL;
@@ -1631,19 +1670,61 @@ static HRESULT UMESHU_STDCALL dev_set_texture(UmeshuIDirect3DDevice9Ex* self, DW
     return umeshu_proxy_call(UMESHU_DXVK_OP_D3D9_DEV_SET_TEXTURE, &p, (uint32_t)sizeof(p));
 }
 
-static HRESULT UMESHU_STDCALL dev_get_tss(UmeshuIDirect3DDevice9Ex* s, DWORD st, UINT t, DWORD* v) { (void)s; (void)st; (void)t; if (v) *v = 0; return UMESHU_D3D_OK; }
+static HRESULT get_indexed_state(ProxyD3d9Object* dev, UINT index, UINT key, DWORD* out,
+                                 D3DScalar* slot, uint32_t opcode) {
+    if (!out) return UMESHU_D3DERR_INVALIDCALL;
+    D3DDeviceCache* cache = dev->cache;
+    cache_lock(cache);
+    int cacheable = slot && !cache->pending && !cache->recording;
+    uint64_t epoch = cache->state_epoch;
+    if (cacheable && slot->valid) {
+        *out = slot->value;
+        cache_unlock(cache);
+        return S_OK;
+    }
+    cache_unlock(cache);
+    umeshu_d3d9_state_kv_params_t p = {0};
+    p.device = dev->base.handle;
+    p.index = index;
+    p.key = key;
+    HRESULT hr = umeshu_proxy_call(opcode, &p, sizeof(p));
+    if (SUCCEEDED(hr)) {
+        *out = p.value;
+        if (cacheable) {
+            cache_lock(cache);
+            if (epoch == cache->state_epoch) *slot = (D3DScalar){p.value, 1};
+            cache_unlock(cache);
+        }
+    }
+    return hr;
+}
+
+static HRESULT UMESHU_STDCALL dev_get_tss(UmeshuIDirect3DDevice9Ex* s, DWORD stage, UINT type, DWORD* v) {
+    ProxyD3d9Object* dev = (ProxyD3d9Object*)s;
+    D3DScalar* slot = stage < 8 && type && type <= 32 ? &dev->cache->state.stage[stage][type] : NULL;
+    return get_indexed_state(dev, stage, type, v, slot, UMESHU_DXVK_OP_D3D9_DEV_GET_TEX_STAGE_STATE);
+}
 static HRESULT UMESHU_STDCALL dev_set_tss(UmeshuIDirect3DDevice9Ex* self, DWORD stage, UINT type, DWORD val) {
     umeshu_d3d9_state_kv_params_t p;
     memset(&p, 0, sizeof(p));
     p.device = ((ProxyD3d9Object*)self)->base.handle;
     p.index = stage; p.key = type; p.value = val;
     D3DDeviceCache* cache = ((ProxyD3d9Object*)self)->cache;
-    D3DScalar* slot = stage < 8 && type < 36 ? &cache->state.stage[stage][type] : NULL;
-    return state_call(cache, D3D_SET_SCALAR, slot, val,
+    /* DXVK clamps out-of-range stages/types. Forward those calls and
+     * invalidate the aliased slot instead of caching a second copy. */
+    UINT stage_idx = stage < 8 ? stage : 7;
+    UINT key = type && type <= 32 ? type : 32;
+    D3DScalar* slot = &cache->state.stage[stage_idx][key];
+    D3DStateOp op = stage_idx == stage && key == type ? D3D_SET_SCALAR : D3D_INVALIDATE_SCALAR;
+    return state_call(cache, op, slot, val,
                       UMESHU_DXVK_OP_D3D9_DEV_SET_TEX_STAGE_STATE, &p, sizeof(p));
 }
 
-static HRESULT UMESHU_STDCALL dev_get_sampler_state(UmeshuIDirect3DDevice9Ex* s, DWORD smp, UINT t, DWORD* v) { (void)s; (void)smp; (void)t; if (v) *v = 0; return UMESHU_D3D_OK; }
+static HRESULT UMESHU_STDCALL dev_get_sampler_state(UmeshuIDirect3DDevice9Ex* s, DWORD smp, UINT type, DWORD* v) {
+    ProxyD3d9Object* dev = (ProxyD3d9Object*)s;
+    D3DScalar* slot = smp < 16 && type < 16 ? &dev->cache->state.sampler[smp][type] : NULL;
+    return get_indexed_state(dev, smp, type, v, slot, UMESHU_DXVK_OP_D3D9_DEV_GET_SAMPLER_STATE);
+}
 static HRESULT UMESHU_STDCALL dev_set_sampler_state(UmeshuIDirect3DDevice9Ex* self, DWORD smp, UINT type, DWORD val) {
     umeshu_d3d9_state_kv_params_t p;
     memset(&p, 0, sizeof(p));
@@ -1656,14 +1737,21 @@ static HRESULT UMESHU_STDCALL dev_set_sampler_state(UmeshuIDirect3DDevice9Ex* se
 }
 
 static HRESULT UMESHU_STDCALL dev_validate(UmeshuIDirect3DDevice9Ex* s, DWORD* passes) { (void)s; if (passes) *passes = 1; return UMESHU_D3D_OK; }
-static HRESULT UMESHU_STDCALL dev_set_palette(UmeshuIDirect3DDevice9Ex* s, UINT n, const PALETTEENTRY* e) { (void)s; (void)n; (void)e; return UMESHU_D3D_OK; }
-static HRESULT UMESHU_STDCALL dev_get_palette(UmeshuIDirect3DDevice9Ex* s, UINT n, PALETTEENTRY* e) { (void)s; (void)n; (void)e; return UMESHU_D3D_OK; }
-static HRESULT UMESHU_STDCALL dev_set_cur_palette(UmeshuIDirect3DDevice9Ex* s, UINT n) { ((ProxyD3d9Object*)s)->current_palette = n; return UMESHU_D3D_OK; }
-static HRESULT UMESHU_STDCALL dev_get_cur_palette(UmeshuIDirect3DDevice9Ex* s, UINT* n) { if (n) *n = ((ProxyD3d9Object*)s)->current_palette; return UMESHU_D3D_OK; }
+static HRESULT UMESHU_STDCALL dev_set_palette(UmeshuIDirect3DDevice9Ex* s, UINT n, const PALETTEENTRY* e) {
+    return color_call((UmeshuProxyBase*)s, UMESHU_DXVK_OP_D3D9_DEV_COLOR_STATE, UMESHU_SET_PALETTE, n, 0, e, NULL);
+}
+static HRESULT UMESHU_STDCALL dev_get_palette(UmeshuIDirect3DDevice9Ex* s, UINT n, PALETTEENTRY* e) {
+    return color_call((UmeshuProxyBase*)s, UMESHU_DXVK_OP_D3D9_DEV_COLOR_STATE, UMESHU_GET_PALETTE, n, 0, NULL, e);
+}
+static HRESULT UMESHU_STDCALL dev_set_cur_palette(UmeshuIDirect3DDevice9Ex* s, UINT n) {
+    return color_call((UmeshuProxyBase*)s, UMESHU_DXVK_OP_D3D9_DEV_COLOR_STATE, UMESHU_SET_CURRENT_PALETTE, n, 0, NULL, NULL);
+}
+static HRESULT UMESHU_STDCALL dev_get_cur_palette(UmeshuIDirect3DDevice9Ex* s, UINT* n) {
+    return color_call((UmeshuProxyBase*)s, UMESHU_DXVK_OP_D3D9_DEV_COLOR_STATE, UMESHU_GET_CURRENT_PALETTE, 0, 0, NULL, n);
+}
 
 static HRESULT UMESHU_STDCALL dev_set_scissor(UmeshuIDirect3DDevice9Ex* self, const RECT* rect) {
     if (!rect) return UMESHU_D3DERR_INVALIDCALL;
-    ((ProxyD3d9Object*)self)->scissor_rect = *rect;
     umeshu_d3d9_scissor_params_t p;
     memset(&p, 0, sizeof(p));
     p.device = ((ProxyD3d9Object*)self)->base.handle;
@@ -1673,8 +1761,11 @@ static HRESULT UMESHU_STDCALL dev_set_scissor(UmeshuIDirect3DDevice9Ex* self, co
 }
 static HRESULT UMESHU_STDCALL dev_get_scissor(UmeshuIDirect3DDevice9Ex* self, RECT* rect) {
     if (!rect) return UMESHU_D3DERR_INVALIDCALL;
-    *rect = ((ProxyD3d9Object*)self)->scissor_rect;
-    return UMESHU_D3D_OK;
+    umeshu_d3d9_scissor_params_t p = {0};
+    p.device = ((ProxyD3d9Object*)self)->base.handle;
+    HRESULT hr = umeshu_proxy_call(UMESHU_DXVK_OP_D3D9_DEV_GET_SCISSOR_RECT, &p, sizeof(p));
+    if (SUCCEEDED(hr)) memcpy(rect, &p.rect, sizeof(*rect));
+    return hr;
 }
 static HRESULT UMESHU_STDCALL dev_set_swvp(UmeshuIDirect3DDevice9Ex* s, BOOL b) { ((ProxyD3d9Object*)s)->swvp = b; return UMESHU_D3D_OK; }
 static BOOL    UMESHU_STDCALL dev_get_swvp(UmeshuIDirect3DDevice9Ex* s) { return ((ProxyD3d9Object*)s)->swvp; }
@@ -1776,7 +1867,7 @@ static HRESULT UMESHU_STDCALL dev_set_vdecl(UmeshuIDirect3DDevice9Ex* self, Umes
     p.device = ((ProxyD3d9Object*)self)->base.handle;
     p.object = umeshu_proxy_get_handle(decl, UMESHU_DXVK_KIND_D3D9_VERTEX_DECL);
     D3DDeviceCache* cache = ((ProxyD3d9Object*)self)->cache;
-    return state_call(cache, D3D_SET_DECL, &cache->state.vertex, 0,
+    return state_call(cache, D3D_INVALIDATE_SCALAR, &cache->state.vertex, 0,
                       UMESHU_DXVK_OP_D3D9_DEV_SET_VERTEX_DECL, &p, sizeof(p));
 }
 static HRESULT UMESHU_STDCALL dev_get_vdecl(UmeshuIDirect3DDevice9Ex* s, UmeshuIDirect3DVertexDeclaration9** d) {
@@ -1888,7 +1979,14 @@ static HRESULT UMESHU_STDCALL dev_set_stream_freq(UmeshuIDirect3DDevice9Ex* self
     p.index = stream; p.value = setting;
     return umeshu_proxy_call(UMESHU_DXVK_OP_D3D9_DEV_SET_STREAM_SOURCE_FREQ, &p, (uint32_t)sizeof(p));
 }
-static HRESULT UMESHU_STDCALL dev_get_stream_freq(UmeshuIDirect3DDevice9Ex* s, UINT st, UINT* v) { (void)s; (void)st; if (v) *v = 1; return UMESHU_D3D_OK; }
+static HRESULT UMESHU_STDCALL dev_get_stream_freq(UmeshuIDirect3DDevice9Ex* s, UINT st, UINT* v) {
+    if (!v) return UMESHU_D3DERR_INVALIDCALL;
+    DWORD value;
+    HRESULT hr = get_indexed_state((ProxyD3d9Object*)s, st, 0, &value, NULL,
+                                   UMESHU_DXVK_OP_D3D9_DEV_GET_STREAM_SOURCE_FREQ);
+    if (SUCCEEDED(hr)) *v = value;
+    return hr;
+}
 
 static HRESULT UMESHU_STDCALL dev_set_indices(UmeshuIDirect3DDevice9Ex* self, UmeshuIDirect3DIndexBuffer9* ib) {
     umeshu_d3d9_set_object_params_t p;

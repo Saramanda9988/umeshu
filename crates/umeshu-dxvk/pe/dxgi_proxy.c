@@ -282,16 +282,22 @@ static HRESULT UMESHU_STDCALL sc_get_device(UmeshuIDXGISwapChain1* self, UmeshuR
     return dev->lpVtbl->QueryInterface(dev, riid, ppDevice);
 }
 
-static HRESULT UMESHU_STDCALL sc_present(UmeshuIDXGISwapChain1* self, UINT syncInterval, UINT flags) {
+static HRESULT present_common(UmeshuIDXGISwapChain1* self, UINT syncInterval, UINT flags,
+                              int present1, const void* params) {
     ProxyDxgiSwapChain* sc = (ProxyDxgiSwapChain*)self;
     umeshu_dxgi_swapchain_present_params_t p;
     memset(&p, 0, sizeof(p));
     p.swapchain = sc->base.handle;
+    if (present1 && FAILED(umeshu_pack_present1(&p, params))) return E_INVALIDARG;
     p.sync_interval = syncInterval;
     p.flags = flags;
     HRESULT hr = umeshu_proxy_call(UMESHU_DXVK_OP_DXGI_SWAPCHAIN_PRESENT, &p, (uint32_t)sizeof(p));
     if (SUCCEEDED(hr)) sc->last_present_count++;
     return hr;
+}
+
+static HRESULT UMESHU_STDCALL sc_present(UmeshuIDXGISwapChain1* self, UINT syncInterval, UINT flags) {
+    return present_common(self, syncInterval, flags, 0, NULL);
 }
 
 static HRESULT UMESHU_STDCALL sc_get_buffer(UmeshuIDXGISwapChain1* self, UINT buffer, UmeshuRefIID riid, void** ppSurface) {
@@ -470,8 +476,7 @@ static HRESULT UMESHU_STDCALL sc_get_core_window(UmeshuIDXGISwapChain1* s, Umesh
     (void)s; (void)r; if (u) *u = NULL; return E_NOINTERFACE;
 }
 static HRESULT UMESHU_STDCALL sc_present1(UmeshuIDXGISwapChain1* self, UINT syncInterval, UINT flags, const void* pParams) {
-    (void)pParams;
-    return sc_present(self, syncInterval, flags);
+    return present_common(self, syncInterval, flags, 1, pParams);
 }
 static BOOL UMESHU_STDCALL sc_is_temp_mono(UmeshuIDXGISwapChain1* s) { (void)s; return FALSE; }
 static HRESULT UMESHU_STDCALL sc_get_restrict_output(UmeshuIDXGISwapChain1* s, UmeshuIDXGIOutput** o) {

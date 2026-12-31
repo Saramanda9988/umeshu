@@ -6,7 +6,7 @@
 //! The Makefile builds both sides. This crate checks their shared C header.
 
 /// Version carried by every DXVK call header.
-pub const UMESHU_DXVK_ABI_VERSION: u32 = 1;
+pub const UMESHU_DXVK_ABI_VERSION: u32 = 2;
 /// Sentinel for an invalid native object handle.
 pub const UMESHU_DXVK_HANDLE_INVALID: u64 = 0;
 
@@ -80,6 +80,10 @@ mod tests {
             "unix/backend_dxvk.cpp",
             "unix/backend_iface.hpp",
             "unix/backend_mock.cpp",
+            "unix/d3d_fixed_function.hpp",
+            "unix/d3d_raster.hpp",
+            "unix/present.hpp",
+            "unix/wsi_modes.hpp",
             "unix/handle_table.hpp",
             "unix/unix_dispatch.cpp",
             "unix/wine_unix_entry.hpp",

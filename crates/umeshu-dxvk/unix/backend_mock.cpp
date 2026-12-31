@@ -1,4 +1,5 @@
 #include "backend_iface.hpp"
+#include "present.hpp"
 #include "umeshu_dxvk_d3d11_defs.h"
 
 #include <algorithm>
@@ -120,6 +121,7 @@ struct MockQuery {
 };
 
 struct MockSwapChain {
+    umeshu_dxgi_swapchain_present_params_t last_present{};
     umeshu_dxgi_swapchain_desc_t desc{};
     uint32_t fullscreen = 0;
     uint32_t present_count = 0;
@@ -502,7 +504,10 @@ public:
                 auto* p = static_cast<umeshu_dxgi_swapchain_present_params_t*>(raw_params);
                 auto obj = handles.lookup(p->swapchain, UMESHU_DXVK_KIND_DXGI_SWAPCHAIN);
                 if (!obj) return E_INVALIDARG;
-                static_cast<MockSwapChain*>(obj->ptr)->present_count++;
+                if (!validPresent(*p)) return E_INVALIDARG;
+                auto* sc = static_cast<MockSwapChain*>(obj->ptr);
+                sc->last_present = *p;
+                sc->present_count++;
                 m_counters.present.fetch_add(1, std::memory_order_relaxed);
                 return S_OK;
             }

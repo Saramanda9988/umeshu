@@ -47,6 +47,7 @@ enum umeshu_dxvk_d3d8_opcode {
     UMESHU_DXVK_OP_D3D8_DEV_BEGIN_SCENE           = 0x061Au,
     UMESHU_DXVK_OP_D3D8_DEV_END_SCENE             = 0x061Bu,
     UMESHU_DXVK_OP_D3D8_DEV_CLEAR                 = 0x061Cu,
+    UMESHU_DXVK_OP_D3D8_DEV_GET_RASTER_STATUS     = 0x061Du,
 
     /* IDirect3DDevice8 fixed-function, state, stateblocks & textures (0x0620..0x063F) */
     UMESHU_DXVK_OP_D3D8_DEV_SET_TRANSFORM         = 0x0620u,
@@ -68,6 +69,11 @@ enum umeshu_dxvk_d3d8_opcode {
     UMESHU_DXVK_OP_D3D8_DEV_GET_TEXTURE           = 0x0630u,
     UMESHU_DXVK_OP_D3D8_DEV_SET_TSS               = 0x0631u,
     UMESHU_DXVK_OP_D3D8_DEV_GET_TSS               = 0x0632u,
+    UMESHU_DXVK_OP_D3D8_DEV_COLOR_STATE           = 0x0633u,
+    UMESHU_DXVK_OP_D3D8_DEV_GET_MATERIAL          = 0x0634u,
+    UMESHU_DXVK_OP_D3D8_DEV_GET_LIGHT             = 0x0635u,
+    UMESHU_DXVK_OP_D3D8_DEV_GET_LIGHT_ENABLE      = 0x0636u,
+    UMESHU_DXVK_OP_D3D8_DEV_CLIP_STATE            = 0x0637u,
 
     /* IDirect3DDevice8 resources & surface transfers (0x0640..0x065F) */
     UMESHU_DXVK_OP_D3D8_DEV_CREATE_TEXTURE        = 0x0640u,
@@ -403,6 +409,14 @@ typedef struct umeshu_d3d8_create_swapchain_params {
     umeshu_dxvk_handle_t out_swapchain;
 } umeshu_d3d8_create_swapchain_params_t;
 
+typedef struct umeshu_d3d8_raster_params {
+    umeshu_dxvk_call_header_t hdr;
+    umeshu_dxvk_handle_t object;
+    uint32_t in_vblank;
+    uint32_t scan_line;
+} umeshu_d3d8_raster_params_t;
+UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_d3d8_raster_params_t) == 32, "D3D8 raster size");
+
 typedef struct umeshu_d3d8_present_call_params {
     umeshu_dxvk_call_header_t hdr;
     umeshu_dxvk_handle_t target; /* device or swapchain */
@@ -411,7 +425,11 @@ typedef struct umeshu_d3d8_present_call_params {
     umeshu_d3d8_rect_t src_rect;
     umeshu_d3d8_rect_t dst_rect;
     uint64_t h_dest_window_override;
+    umeshu_d3d_dirty_region_t dirty;
 } umeshu_d3d8_present_call_params_t;
+UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_d3d8_present_call_params_t) == 96, "D3D8 present");
+UMESHU_DXVK_STATIC_ASSERT(offsetof(umeshu_d3d8_present_call_params_t, dirty) == 72, "D3D8 dirty offset");
+
 
 typedef struct umeshu_d3d8_clear_params {
     umeshu_dxvk_call_header_t hdr;
@@ -445,6 +463,7 @@ typedef struct umeshu_d3d8_material_params {
     umeshu_d3d8_material_t material;
     uint32_t reserved;
 } umeshu_d3d8_material_params_t;
+UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_d3d8_material_params_t) == 96, "D3D8 material");
 
 typedef struct umeshu_d3d8_light_params {
     umeshu_dxvk_call_header_t hdr;
@@ -453,6 +472,7 @@ typedef struct umeshu_d3d8_light_params {
     uint32_t enable;
     umeshu_d3d8_light_t light;
 } umeshu_d3d8_light_params_t;
+UMESHU_DXVK_STATIC_ASSERT(sizeof(umeshu_d3d8_light_params_t) == 136, "D3D8 light");
 
 typedef struct umeshu_d3d8_state_u32_params {
     umeshu_dxvk_call_header_t hdr;

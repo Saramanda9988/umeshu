@@ -1,9 +1,12 @@
 #include "d3d9_common.hpp"
 #include "backend_iface.hpp"
+#include "present.hpp"
 #include "umeshu_dxvk_d3d9_abi.h"
 #include "umeshu_dxvk_d3d9_defs.h"
 
 #include <dlfcn.h>
+
+#include "d3d_fixed_function.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -385,6 +388,22 @@ int32_t dispatchD3D9Dxvk(uint32_t opcode, void* raw_params, HandleTable& handles
             return UMESHU_D3D_OK;
         }
 
+        case UMESHU_DXVK_OP_D3D9_DEV_CLIP_STATE: {
+            auto* p = static_cast<umeshu_d3d_clip_params_t*>(raw_params);
+            auto d = handles.lookup(p->device, UMESHU_DXVK_KIND_D3D9_DEVICE);
+            if (!d) return UMESHU_D3DERR_INVALIDCALL;
+            return nativeClipState<UMESHU_D3DCLIPSTATUS9>(static_cast<UmeshuIDirect3DDevice9*>(d->ptr), *p);
+        }
+
+        case UMESHU_DXVK_OP_D3D9_DEV_COLOR_STATE: {
+            auto* p = static_cast<umeshu_d3d_color_params_t*>(raw_params);
+            if ((p->op == UMESHU_GET_GAMMA || p->op == UMESHU_SET_GAMMA) && p->index)
+                return UMESHU_D3DERR_INVALIDCALL;
+            auto d = handles.lookup(p->device, UMESHU_DXVK_KIND_D3D9_DEVICE);
+            if (!d) return UMESHU_D3DERR_INVALIDCALL;
+            return nativeColorState<UmeshuIDirect3DDevice9, UMESHU_D3DGAMMARAMP>(static_cast<UmeshuIDirect3DDevice9*>(d->ptr), *p);
+        }
+
         case UMESHU_DXVK_OP_D3D9_DEV_GET_RASTER_STATUS:
         case UMESHU_DXVK_OP_D3D9_SC_GET_RASTER_STATUS:
         case UMESHU_DXVK_OP_D3D9_DEV_WAIT_VBLANK: {
@@ -403,7 +422,7 @@ int32_t dispatchD3D9Dxvk(uint32_t opcode, void* raw_params, HandleTable& handles
                 hr = dev->lpVtbl->GetDisplayMode(dev, p->swapchain_index, &mode);
             }
             if (FAILED(hr)) return hr;
-            return d3d9RasterStatus(*p, mode.Height, mode.RefreshRate, opcode == UMESHU_DXVK_OP_D3D9_DEV_WAIT_VBLANK);
+            return rasterStatus(*p, mode.Height, mode.RefreshRate, opcode == UMESHU_DXVK_OP_D3D9_DEV_WAIT_VBLANK);
         }
 
         case UMESHU_DXVK_OP_D3D9_SC_GET_FRONT_BUFFER:
@@ -479,6 +498,8 @@ int32_t dispatchD3D9Dxvk(uint32_t opcode, void* raw_params, HandleTable& handles
 
         case UMESHU_DXVK_OP_D3D9_DEV_PRESENT: {
             auto* p = static_cast<umeshu_d3d9_present_call_params_t*>(raw_params);
+            NativeDirtyRegion region;
+            const RGNDATA* dirty = region.pack(p->dirty);
             auto d = handles.lookup(p->object, UMESHU_DXVK_KIND_D3D9_DEVICE);
             if (!d) return UMESHU_D3DERR_INVALIDCALL;
             RECT sr{}, dr{};
@@ -490,12 +511,12 @@ int32_t dispatchD3D9Dxvk(uint32_t opcode, void* raw_params, HandleTable& handles
                 auto* dev_ex = static_cast<UmeshuIDirect3DDevice9Ex*>(d->ptr);
                 hr = dev_ex->lpVtbl->PresentEx(
                     dev_ex, p->has_src_rect ? &sr : nullptr, p->has_dst_rect ? &dr : nullptr,
-                    hwnd, nullptr, p->flags);
+                    hwnd, dirty, p->flags);
             } else {
                 auto* dev = static_cast<UmeshuIDirect3DDevice9*>(d->ptr);
                 hr = dev->lpVtbl->Present(
                     dev, p->has_src_rect ? &sr : nullptr, p->has_dst_rect ? &dr : nullptr,
-                    hwnd, nullptr);
+                    hwnd, dirty);
             }
             if (SUCCEEDED(hr)) {
                 counters.present.fetch_add(1, std::memory_order_relaxed);
@@ -627,31 +648,50 @@ int32_t dispatchD3D9Dxvk(uint32_t opcode, void* raw_params, HandleTable& handles
             return hr;
         }
 
+        case UMESHU_DXVK_OP_D3D9_DEV_GET_MATERIAL:
         case UMESHU_DXVK_OP_D3D9_DEV_SET_MATERIAL: {
             auto* p = static_cast<umeshu_d3d9_material_params_t*>(raw_params);
             auto d = handles.lookup(p->device, UMESHU_DXVK_KIND_D3D9_DEVICE);
             if (!d) return UMESHU_D3DERR_INVALIDCALL;
             auto* dev = static_cast<UmeshuIDirect3DDevice9*>(d->ptr);
             UMESHU_D3DMATERIAL9 mat{};
+            if (opcode == UMESHU_DXVK_OP_D3D9_DEV_GET_MATERIAL) {
+                HRESULT hr = dev->lpVtbl->GetMaterial(dev, &mat);
+                if (SUCCEEDED(hr)) std::memcpy(&p->material, &mat, sizeof(mat));
+                return hr;
+            }
             std::memcpy(&mat, &p->material, sizeof(mat));
             return dev->lpVtbl->SetMaterial(dev, &mat);
         }
 
+        case UMESHU_DXVK_OP_D3D9_DEV_GET_LIGHT:
         case UMESHU_DXVK_OP_D3D9_DEV_SET_LIGHT: {
             auto* p = static_cast<umeshu_d3d9_light_params_t*>(raw_params);
             auto d = handles.lookup(p->device, UMESHU_DXVK_KIND_D3D9_DEVICE);
             if (!d) return UMESHU_D3DERR_INVALIDCALL;
             auto* dev = static_cast<UmeshuIDirect3DDevice9*>(d->ptr);
             UMESHU_D3DLIGHT9 light{};
+            if (opcode == UMESHU_DXVK_OP_D3D9_DEV_GET_LIGHT) {
+                HRESULT hr = dev->lpVtbl->GetLight(dev, p->index, &light);
+                if (SUCCEEDED(hr)) std::memcpy(&p->light, &light, sizeof(light));
+                return hr;
+            }
             std::memcpy(&light, &p->light, sizeof(light));
             return dev->lpVtbl->SetLight(dev, p->index, &light);
         }
 
+        case UMESHU_DXVK_OP_D3D9_DEV_GET_LIGHT_ENABLE:
         case UMESHU_DXVK_OP_D3D9_DEV_LIGHT_ENABLE: {
             auto* p = static_cast<umeshu_d3d9_state_kv_params_t*>(raw_params);
             auto d = handles.lookup(p->device, UMESHU_DXVK_KIND_D3D9_DEVICE);
             if (!d) return UMESHU_D3DERR_INVALIDCALL;
             auto* dev = static_cast<UmeshuIDirect3DDevice9*>(d->ptr);
+            if (opcode == UMESHU_DXVK_OP_D3D9_DEV_GET_LIGHT_ENABLE) {
+                BOOL enabled = FALSE;
+                HRESULT hr = dev->lpVtbl->GetLightEnable(dev, p->index, &enabled);
+                p->value = enabled;
+                return hr;
+            }
             return dev->lpVtbl->LightEnable(dev, p->index, p->value ? TRUE : FALSE);
         }
 
@@ -727,28 +767,41 @@ int32_t dispatchD3D9Dxvk(uint32_t opcode, void* raw_params, HandleTable& handles
             return UMESHU_D3D_OK;
         }
 
+        case UMESHU_DXVK_OP_D3D9_DEV_GET_TEX_STAGE_STATE:
         case UMESHU_DXVK_OP_D3D9_DEV_SET_TEX_STAGE_STATE: {
             auto* p = static_cast<umeshu_d3d9_state_kv_params_t*>(raw_params);
             auto d = handles.lookup(p->device, UMESHU_DXVK_KIND_D3D9_DEVICE);
             if (!d) return UMESHU_D3DERR_INVALIDCALL;
             auto* dev = static_cast<UmeshuIDirect3DDevice9*>(d->ptr);
+            if (opcode == UMESHU_DXVK_OP_D3D9_DEV_GET_TEX_STAGE_STATE)
+                return dev->lpVtbl->GetTextureStageState(dev, p->index, p->key, &p->value);
             return dev->lpVtbl->SetTextureStageState(dev, p->index, p->key, p->value);
         }
 
+        case UMESHU_DXVK_OP_D3D9_DEV_GET_SAMPLER_STATE:
         case UMESHU_DXVK_OP_D3D9_DEV_SET_SAMPLER_STATE: {
             auto* p = static_cast<umeshu_d3d9_state_kv_params_t*>(raw_params);
             auto d = handles.lookup(p->device, UMESHU_DXVK_KIND_D3D9_DEVICE);
             if (!d) return UMESHU_D3DERR_INVALIDCALL;
             auto* dev = static_cast<UmeshuIDirect3DDevice9*>(d->ptr);
+            if (!p->key || p->key > 13) return UMESHU_D3DERR_INVALIDCALL;
+            if (opcode == UMESHU_DXVK_OP_D3D9_DEV_GET_SAMPLER_STATE)
+                return dev->lpVtbl->GetSamplerState(dev, p->index, p->key, &p->value);
             return dev->lpVtbl->SetSamplerState(dev, p->index, p->key, p->value);
         }
 
+        case UMESHU_DXVK_OP_D3D9_DEV_GET_SCISSOR_RECT:
         case UMESHU_DXVK_OP_D3D9_DEV_SET_SCISSOR_RECT: {
             auto* p = static_cast<umeshu_d3d9_scissor_params_t*>(raw_params);
             auto d = handles.lookup(p->device, UMESHU_DXVK_KIND_D3D9_DEVICE);
             if (!d) return UMESHU_D3DERR_INVALIDCALL;
             auto* dev = static_cast<UmeshuIDirect3DDevice9*>(d->ptr);
             RECT r{};
+            if (opcode == UMESHU_DXVK_OP_D3D9_DEV_GET_SCISSOR_RECT) {
+                HRESULT hr = dev->lpVtbl->GetScissorRect(dev, &r);
+                if (SUCCEEDED(hr)) std::memcpy(&p->rect, &r, sizeof(r));
+                return hr;
+            }
             toNativeRect(p->rect, r);
             return dev->lpVtbl->SetScissorRect(dev, &r);
         }
@@ -1103,11 +1156,14 @@ int32_t dispatchD3D9Dxvk(uint32_t opcode, void* raw_params, HandleTable& handles
                 p->offset_in_bytes, p->stride);
         }
 
+        case UMESHU_DXVK_OP_D3D9_DEV_GET_STREAM_SOURCE_FREQ:
         case UMESHU_DXVK_OP_D3D9_DEV_SET_STREAM_SOURCE_FREQ: {
             auto* p = static_cast<umeshu_d3d9_state_kv_params_t*>(raw_params);
             auto d = handles.lookup(p->device, UMESHU_DXVK_KIND_D3D9_DEVICE);
             if (!d) return UMESHU_D3DERR_INVALIDCALL;
             auto* dev = static_cast<UmeshuIDirect3DDevice9*>(d->ptr);
+            if (opcode == UMESHU_DXVK_OP_D3D9_DEV_GET_STREAM_SOURCE_FREQ)
+                return dev->lpVtbl->GetStreamSourceFreq(dev, p->index, &p->value);
             return dev->lpVtbl->SetStreamSourceFreq(dev, p->index, p->value);
         }
 
@@ -1187,6 +1243,8 @@ int32_t dispatchD3D9Dxvk(uint32_t opcode, void* raw_params, HandleTable& handles
 
         case UMESHU_DXVK_OP_D3D9_SC_PRESENT: {
             auto* p = static_cast<umeshu_d3d9_present_call_params_t*>(raw_params);
+            NativeDirtyRegion region;
+            const RGNDATA* dirty = region.pack(p->dirty);
             auto sc_obj = handles.lookup(p->object, UMESHU_DXVK_KIND_D3D9_SWAPCHAIN);
             if (!sc_obj) return UMESHU_D3DERR_INVALIDCALL;
             auto* sc = static_cast<UmeshuIDirect3DSwapChain9*>(sc_obj->ptr);
@@ -1196,7 +1254,7 @@ int32_t dispatchD3D9Dxvk(uint32_t opcode, void* raw_params, HandleTable& handles
             HRESULT hr = sc->lpVtbl->Present(
                 sc, p->has_src_rect ? &sr : nullptr, p->has_dst_rect ? &dr : nullptr,
                 reinterpret_cast<HWND>(static_cast<uintptr_t>(p->dest_window_override)),
-                nullptr, p->flags);
+                dirty, p->flags);
             if (SUCCEEDED(hr)) counters.present.fetch_add(1, std::memory_order_relaxed);
             return hr;
         }

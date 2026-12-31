@@ -144,9 +144,18 @@ static void test_evr(UmeshuIDirect3DDevice9* dev, UMESHU_D3DPRESENT_PARAMETERS p
     assert(((BYTE*)lr.pBits)[4095] == 0x14 && ((BYTE*)lr.pBits)[6143] == 0x87);
     assert(level->lpVtbl->UnlockRect(level) == S_OK);
     assert(dev->lpVtbl->StretchRect(dev, level, NULL, back, NULL, UMESHU_D3DTEXF_NONE) == S_OK);
-    assert(sc->lpVtbl->Present(sc, NULL, NULL, NULL, NULL, 0) == S_OK);
-    level->lpVtbl->Release(level);
-    video->lpVtbl->Release(video);
+    umeshu_test_dispatch = check_dirty_dispatch;
+    assert(sc->lpVtbl->Present(sc, NULL, NULL, NULL, (const RGNDATA*)&test_region, 0) == S_OK);
+    umeshu_test_dispatch = NULL;
+    assert(video->lpVtbl->Release(video) == 1);
+    void* parent = NULL;
+    assert(level->lpVtbl->GetContainer(level, &UMESHU_IID_IDirect3DDevice9, &parent) == E_NOINTERFACE);
+    assert(!parent);
+    assert(level->lpVtbl->GetContainer(level, &UMESHU_IID_IDirect3DBaseTexture9, &parent) == S_OK);
+    assert(parent == video && video->lpVtbl->Release(video) == 1);
+    assert(level->lpVtbl->Release(level) == 0);
+    assert(back->lpVtbl->GetContainer(back, &UMESHU_IID_IDirect3DDevice9, &parent) == S_OK && parent == dev);
+    dev->lpVtbl->Release(dev);
     back->lpVtbl->Release(back);
     sc->lpVtbl->Release(sc);
 }
@@ -163,9 +172,24 @@ static void test_mips(UmeshuIDirect3DDevice9* dev) {
     memset(lr.pBits, 0xdf, 4 * lr.Pitch);
     assert(tex->lpVtbl->UnlockRect(tex, 0) == S_OK);
     tex->lpVtbl->GenerateMipSubLevels(tex);
-    assert(tex->lpVtbl->LockRect(tex, 2, &lr, NULL, UMESHU_D3DLOCK_READONLY) == S_OK);
-    assert(((BYTE*)lr.pBits)[0] == 0xdf);
-    assert(tex->lpVtbl->UnlockRect(tex, 2) == S_OK);
+    assert(tex->lpVtbl->GetLevelCount(tex) == 1);
+    UMESHU_D3DSURFACE_DESC desc;
+    UmeshuIDirect3DSurface9* hidden = NULL;
+    assert(tex->lpVtbl->GetLevelDesc(tex, 1, &desc) == UMESHU_D3DERR_INVALIDCALL);
+    assert(tex->lpVtbl->GetSurfaceLevel(tex, 1, &hidden) == UMESHU_D3DERR_INVALIDCALL && !hidden);
+    assert(tex->lpVtbl->LockRect(tex, 1, &lr, NULL, 0) == UMESHU_D3DERR_INVALIDCALL);
+    assert(tex->lpVtbl->LockRect(tex, 2, &lr, NULL, UMESHU_D3DLOCK_READONLY) == UMESHU_D3DERR_INVALIDCALL);
+    assert(tex->lpVtbl->UnlockRect(tex, 1) == UMESHU_D3DERR_INVALIDCALL);
+    tex->lpVtbl->Release(tex);
+
+    assert(dev->lpVtbl->CreateTexture(dev, 4, 4, 0,
+        UMESHU_D3DUSAGE_RENDERTARGET | UMESHU_D3DUSAGE_AUTOGENMIPMAP,
+        UMESHU_D3DFMT_A8R8G8B8, UMESHU_D3DPOOL_DEFAULT, &tex, NULL) == S_OK);
+    assert(tex->lpVtbl->GetLevelCount(tex) == 1);
+    assert(tex->lpVtbl->SetAutoGenFilterType(tex, UMESHU_D3DTEXF_LINEAR) == S_OK);
+    assert(tex->lpVtbl->GetAutoGenFilterType(tex) == UMESHU_D3DTEXF_LINEAR);
+    tex->lpVtbl->GenerateMipSubLevels(tex);
+    assert(tex->lpVtbl->LockRect(tex, 1, &lr, NULL, 0) == UMESHU_D3DERR_INVALIDCALL);
     tex->lpVtbl->Release(tex);
 }
 
@@ -177,6 +201,9 @@ static void test_fullscreen_ex(UMESHU_D3DPRESENT_PARAMETERS pp) {
     pp.FullScreen_RefreshRateInHz = 60;
     UMESHU_D3DDISPLAYMODEEX dm = {sizeof(dm), pp.BackBufferWidth, pp.BackBufferHeight, 60, pp.BackBufferFormat, 1};
     assert(d->lpVtbl->CreateDeviceEx(d, 0, UMESHU_D3DDEVTYPE_HAL, pp.hDeviceWindow, 0, &pp, &dm, &dev) == S_OK);
+    UMESHU_D3DDISPLAYMODE mode;
+    assert(dev->lpVtbl->GetDisplayMode(dev, 0, &mode) == S_OK);
+    assert(mode.Width == dm.Width && mode.Height == dm.Height && mode.RefreshRate == dm.RefreshRate);
     UmeshuIDirect3DSurface9 *old, *fresh;
     umeshu_test_dispatch = count_dispatch;
     EXPECT_CALLS(1, dev->lpVtbl->GetBackBuffer(dev, 0, 0, 0, &old));
@@ -186,6 +213,9 @@ static void test_fullscreen_ex(UMESHU_D3DPRESENT_PARAMETERS pp) {
     EXPECT_CALLS(1, dev->lpVtbl->GetBackBuffer(dev, 0, 0, 0, &fresh));
     assert(old != fresh && old->lpVtbl->Release(old) == 0);
     assert(fresh->lpVtbl->Release(fresh) == 0);
+    umeshu_test_dispatch = NULL;
+    umeshu_test_dispatch = check_dirty_dispatch;
+    assert(dev->lpVtbl->PresentEx(dev, NULL, NULL, NULL, (const RGNDATA*)&test_region, 0) == S_OK);
     umeshu_test_dispatch = NULL;
     assert(dev->lpVtbl->WaitForVBlank(dev, 1) == UMESHU_D3DERR_INVALIDCALL);
     struct timespec start, end;
@@ -249,6 +279,13 @@ static void test_device_cache(UmeshuIDirect3DDevice9* dev, UMESHU_D3DPRESENT_PAR
 
     set_scalars(dev, 2, 1);
     set_scalars(dev, 2, 0);
+    DWORD state;
+    EXPECT_CALLS(0, dev->lpVtbl->GetTextureStageState(dev, 7, 1, &state));
+    assert(state == 2);
+    EXPECT_CALLS(0, dev->lpVtbl->GetSamplerState(dev, 15, 5, &state));
+    assert(state == 2);
+    assert(dev->lpVtbl->GetSamplerState(dev, 0, 1, NULL) == UMESHU_D3DERR_INVALIDCALL);
+    assert(dev->lpVtbl->GetTextureStageState(dev, 0, 1, NULL) == UMESHU_D3DERR_INVALIDCALL);
     DWORD fvf;
     EXPECT_CALLS(0, dev->lpVtbl->GetFVF(dev, &fvf));
     assert(fvf == 2);
@@ -266,6 +303,10 @@ static void test_device_cache(UmeshuIDirect3DDevice9* dev, UMESHU_D3DPRESENT_PAR
     assert(dev->lpVtbl->GetFVF(dev, &fvf) == S_OK && fvf == 4);
     set_scalars(dev, 4, 1);
     assert(block->lpVtbl->Apply(block) == S_OK);
+    EXPECT_CALLS(1, dev->lpVtbl->GetTextureStageState(dev, 7, 1, &state));
+    assert(state == 2);
+    EXPECT_CALLS(1, dev->lpVtbl->GetSamplerState(dev, 15, 5, &state));
+    assert(state == 2);
     assert(dev->lpVtbl->GetFVF(dev, &fvf) == S_OK && fvf == 2);
     set_scalars(dev, 4, 1);
     set_scalars(dev, 4, 0);
@@ -285,6 +326,10 @@ static void test_device_cache(UmeshuIDirect3DDevice9* dev, UMESHU_D3DPRESENT_PAR
     EXPECT_CALLS(0, dev->lpVtbl->GetBackBuffer(dev, 0, 0, 0, &again));
     assert(again == first && again->lpVtbl->Release(again) == 1);
     assert(dev->lpVtbl->Reset(dev, &pp) == S_OK);
+    EXPECT_CALLS(1, dev->lpVtbl->GetTextureStageState(dev, 7, 1, &state));
+    assert(state == 1);
+    EXPECT_CALLS(1, dev->lpVtbl->GetSamplerState(dev, 15, 5, &state));
+    assert(state == 1);
     EXPECT_CALLS(1, dev->lpVtbl->GetBackBuffer(dev, 0, 0, 0, &fresh));
     assert(fresh != first && first->lpVtbl->Release(first) == 0);
     EXPECT_CALLS(0, dev->lpVtbl->GetBackBuffer(dev, 0, 0, 0, &again));
@@ -300,6 +345,25 @@ static void test_device_cache(UmeshuIDirect3DDevice9* dev, UMESHU_D3DPRESENT_PAR
     set_scalars(dev, 4, 0);
     EXPECT_CALLS(1, dev->lpVtbl->SetTextureStageState(dev, 8, 1, 2));
     EXPECT_CALLS(1, dev->lpVtbl->SetTextureStageState(dev, 8, 1, 2));
+    EXPECT_CALLS(1, dev->lpVtbl->GetTextureStageState(dev, 7, 1, &state));
+    assert(state == 2);
+    EXPECT_CALLS(0, dev->lpVtbl->GetTextureStageState(dev, 7, 1, &state));
+
+    assert(dev->lpVtbl->BeginStateBlock(dev) == S_OK);
+    assert(dev->lpVtbl->SetTextureStageState(dev, 7, 1, 3) == S_OK);
+    EXPECT_CALLS(1, dev->lpVtbl->GetTextureStageState(dev, 7, 1, &state));
+    assert(state == 2);
+    assert(dev->lpVtbl->EndStateBlock(dev, &block) == S_OK);
+    assert(dev->lpVtbl->SetSamplerState(dev, 15, 5, 2) == S_OK);
+    assert(block->lpVtbl->Apply(block) == S_OK);
+    assert(dev->lpVtbl->GetTextureStageState(dev, 7, 1, &state) == S_OK && state == 3);
+    assert(dev->lpVtbl->GetSamplerState(dev, 15, 5, &state) == S_OK && state == 2);
+    assert(block->lpVtbl->Release(block) == 0);
+    assert(dev->lpVtbl->CreateStateBlock(dev, UMESHU_D3DSBT_VERTEXSTATE, &block) == S_OK);
+    assert(dev->lpVtbl->SetSamplerState(dev, 15, 5, 1) == S_OK);
+    assert(block->lpVtbl->Apply(block) == S_OK);
+    assert(dev->lpVtbl->GetSamplerState(dev, 15, 5, &state) == S_OK && state == 1);
+    assert(block->lpVtbl->Release(block) == 0);
     /* Backend finished the setter, but its reply arrives after Reset. */
     shared_device = dev;
     reset_params = pp;
@@ -321,6 +385,48 @@ static void test_device_cache(UmeshuIDirect3DDevice9* dev, UMESHU_D3DPRESENT_PAR
     assert(fresh->lpVtbl->Release(fresh) == 0);
     assert(live_handles() == baseline);
     umeshu_test_dispatch = NULL;
+}
+
+static void test_fixed_function(UmeshuIDirect3DDevice9* dev) {
+    UMESHU_D3DMATERIAL9 mat = {0};
+    mat.Power = 7.0f;
+    assert(dev->lpVtbl->SetMaterial(dev, &mat) == S_OK);
+    mat.Power = 0;
+    assert(dev->lpVtbl->GetMaterial(dev, &mat) == S_OK && mat.Power == 7.0f);
+    UMESHU_D3DLIGHT9 light = {0};
+    light.Type = 3;
+    light.Direction.z = 1;
+    assert(dev->lpVtbl->SetLight(dev, 2, &light) == S_OK);
+    light.Type = 0;
+    assert(dev->lpVtbl->GetLight(dev, 2, &light) == S_OK && light.Type == 3);
+    BOOL enabled;
+    assert(dev->lpVtbl->LightEnable(dev, 2, TRUE) == S_OK);
+    assert(dev->lpVtbl->GetLightEnable(dev, 2, &enabled) == S_OK && enabled == 128);
+    FLOAT plane[4] = {0, 1, 0, 2}, actual[4];
+    assert(dev->lpVtbl->SetClipPlane(dev, 1, plane) == S_OK);
+    assert(dev->lpVtbl->GetClipPlane(dev, 1, actual) == S_OK && !memcmp(plane, actual, sizeof(plane)));
+    UMESHU_D3DCLIPSTATUS9 status = {7, 2}, result_status;
+    assert(dev->lpVtbl->SetClipStatus(dev, &status) == S_OK);
+    assert(dev->lpVtbl->GetClipStatus(dev, &result_status) == S_OK);
+    assert(result_status.ClipUnion == 7 && result_status.ClipIntersection == 2);
+    PALETTEENTRY in[256] = {{0}}, out[256];
+    in[255].peBlue = 123;
+    in[0].peFlags = 99;
+    assert(dev->lpVtbl->SetPaletteEntries(dev, 3, NULL) == UMESHU_D3DERR_INVALIDCALL);
+    assert(dev->lpVtbl->GetPaletteEntries(dev, 3, out) == UMESHU_D3DERR_INVALIDCALL);
+    assert(dev->lpVtbl->SetPaletteEntries(dev, 3, in) == S_OK);
+    assert(dev->lpVtbl->SetCurrentTexturePalette(dev, 3) == S_OK);
+    UINT current;
+    assert(dev->lpVtbl->GetCurrentTexturePalette(dev, &current) == S_OK && current == 3);
+    assert(dev->lpVtbl->GetCurrentTexturePalette(dev, NULL) == UMESHU_D3DERR_INVALIDCALL);
+    assert(dev->lpVtbl->GetPaletteEntries(dev, 3, out) == S_OK && !memcmp(in, out, sizeof(in)));
+    UMESHU_D3DGAMMARAMP ramp, result;
+    dev->lpVtbl->GetGammaRamp(dev, 0, &ramp);
+    assert(ramp.blue[255] == 65535 && ramp.green[0] == 0);
+    ramp.red[100] += 1;
+    dev->lpVtbl->SetGammaRamp(dev, 0, 0, &ramp);
+    dev->lpVtbl->GetGammaRamp(dev, 0, &result);
+    assert(!memcmp(&result, &ramp, sizeof(ramp)));
 }
 
 int main(void) {
@@ -378,6 +484,15 @@ int main(void) {
     test_mips(dev);
     test_fullscreen_ex(pp);
 
+    RECT scissor = {1, 2, 24, 20};
+    assert(dev->lpVtbl->SetScissorRect(dev, &scissor) == S_OK);
+    scissor.left = 0;
+    assert(dev->lpVtbl->GetScissorRect(dev, &scissor) == S_OK && scissor.left == 1);
+    UINT frequency;
+    assert(dev->lpVtbl->SetStreamSourceFreq(dev, 1, 0x80000002u) == S_OK);
+    assert(dev->lpVtbl->GetStreamSourceFreq(dev, 1, &frequency) == S_OK && frequency == 0x80000002u);
+    test_fixed_function(dev);
+    test_malformed_region();
     test_device_cache(dev, pp);
 
     /* 3. CreateVertexBuffer + Lock/Unlock via forced bounce buffer */
@@ -487,7 +602,9 @@ int main(void) {
     assert(sys_surf->lpVtbl->UnlockRect(sys_surf) == UMESHU_D3D_OK);
 
     /* 9. Present + release backbuffer + Reset + second Present */
-    assert(dev->lpVtbl->Present(dev, NULL, NULL, NULL, NULL) == UMESHU_D3D_OK);
+    umeshu_test_dispatch = check_dirty_dispatch;
+    assert(dev->lpVtbl->Present(dev, NULL, NULL, NULL, (const RGNDATA*)&test_region) == S_OK);
+    umeshu_test_dispatch = NULL;
 
     UmeshuIDirect3DSwapChain9 *a = NULL, *b = NULL;
     assert(dev->lpVtbl->GetSwapChain(dev, 0, &a) == S_OK);
@@ -674,7 +791,7 @@ int main(void) {
     assert(stats.live_handles == 0);
     assert(stats.created_total == stats.destroyed_total);
     assert(stats.map_bounce_count >= 2);
-    assert(stats.present_count == 3);
+    assert(stats.present_count == 4);
     assert(stats.draw_count == 1);
 
     printf("test_com_d3d9_e2e: OK (checksum=0x%08x, center_rgba=%u,%u,%u,%u, created=%llu, destroyed=%llu, bounce_maps=%llu)\n",
