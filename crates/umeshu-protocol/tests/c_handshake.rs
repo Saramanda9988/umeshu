@@ -32,6 +32,7 @@ fn check_packet<P: Payload + PartialEq + std::fmt::Debug>(
 
 #[test]
 fn host_decodes_c_client_handshake_and_surface_packets() {
+    use umeshu_protocol::{WirePod, diagnostic::*};
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let temp = Command::new("mktemp")
         .args(["-d"])
@@ -52,6 +53,37 @@ fn host_decodes_c_client_handshake_and_surface_packets() {
         compiler.status.success(),
         "{}",
         String::from_utf8_lossy(&compiler.stderr)
+    );
+    // The producer must also work before a display handshake and with Wine logging disabled.
+    let socket_path = dir.join("diag");
+    let receiver = std::os::unix::net::UnixDatagram::bind(&socket_path).unwrap();
+    receiver
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    let status = Command::new(&exe)
+        .arg("--diagnostic")
+        .env(SOCKET_ENV, &socket_path)
+        .env("WINEDEBUG", "-all")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let mut buf = [0; size_of::<Record>() + 1];
+    let n = receiver.recv(&mut buf).unwrap();
+    let event = Record::from_wire_bytes(&buf[..n]).unwrap();
+    assert_eq!(event.magic, MAGIC);
+    assert_eq!(event.version, VERSION);
+    assert_eq!(event.kind, Kind::PresentFailed as u16);
+    assert_eq!(event.flags, VK_RESULT);
+    assert_eq!(event.status as i32, -4);
+    assert_ne!(event.pid, 0);
+    assert!(event.detail.starts_with(b"vkQueuePresentKHR\0"));
+    assert!(
+        Command::new(&exe)
+            .arg("--diagnostic")
+            .env_remove(SOCKET_ENV)
+            .status()
+            .unwrap()
+            .success()
     );
     let sample = Command::new(exe).output().expect("run C client");
     std::fs::remove_dir_all(dir).unwrap();
@@ -209,5 +241,44 @@ fn host_decodes_c_client_handshake_and_surface_packets() {
         },
         0,
     );
-    assert!(stream.is_empty());
+    let (bytes, kinds) = stream.split_at(size_of::<Record>());
+    let event = Record::from_wire_bytes(bytes).unwrap();
+    let mut expected = Record {
+        magic: MAGIC,
+        version: VERSION,
+        kind: Kind::UnhandledException as u16,
+        pid: 1,
+        guest_pid: 2,
+        guest_tid: 3,
+        parent_guest_pid: 4,
+        status: 0xc0000005,
+        flags: TRUNCATED,
+        address: 0xfedcba9876543210,
+        module: [0; 96],
+        detail: [0; 120],
+    };
+    expected.module[..8].copy_from_slice(b"game.exe");
+    expected.detail[..4].copy_from_slice(b"read");
+    assert_eq!(event, expected);
+    assert_eq!(bytes, expected.as_wire_bytes());
+    assert_eq!(kinds.len(), 36);
+    for (i, chunk) in kinds.chunks_exact(2).enumerate() {
+        let value = u16::from_le_bytes(chunk.try_into().unwrap());
+        assert_eq!(value as usize, i + 1);
+        assert_eq!(Kind::from_raw(value).unwrap() as u16, value);
+    }
+    let fork = root.join("../../upstream/wine");
+    if fork.join("configure.ac").exists() {
+        for (file, mirror) in [
+            ("umeshu_diagnostic.h", "include/wine"),
+            ("umeshu_diagnostic_unix.h", "include/wine"),
+            ("umeshu_protocol.h", "dlls/wineandroid.drv"),
+        ] {
+            assert_eq!(
+                std::fs::read(fork.join(mirror).join(file)).unwrap(),
+                std::fs::read(root.join("include").join(file)).unwrap(),
+                "Wine header {file} differs from the canonical protocol definition"
+            );
+        }
+    }
 }

@@ -1,4 +1,8 @@
 #include "umeshu_protocol.h"
+#include "umeshu_diagnostic_unix.h"
+_Static_assert(sizeof(struct umeshu_diagnostic) == 256, "diagnostic ABI");
+_Static_assert(UMESHU_ROLE_FLAG_FRAME_RELEASE == 0x80000000u, "client release bit");
+_Static_assert(UMESHU_FEATURE_FRAME_RELEASE == 4, "host release bit");
 #include <stdio.h>
 
 /* Emit wire bytes only. attached_fds describes the ancillary data on a real socket. */
@@ -15,8 +19,15 @@ static int write_packet(uint16_t kind, uint16_t attached_fds, const void *payloa
            fwrite(payload, payload_len, 1, stdout) != 1;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "--diagnostic"))
+    {
+        errno = EDOM;
+        umeshu_diagnostic_send(UMESHU_DIAG_PRESENT_FAILED, (uint32_t)-4, UMESHU_DIAGNOSTIC_VK_RESULT,
+                               "renderer", "vkQueuePresentKHR");
+        return errno != EDOM;
+    }
     const struct umeshu_handshake_payload hello = {
         .pid = 0x12345678u,
         .client_role = UMESHU_ROLE_WINEANDROID_DRV,
@@ -88,6 +99,22 @@ int main(void)
         .reserved = 0u,
     };
 
+    const struct umeshu_diagnostic diag = {
+        .magic = UMESHU_DIAGNOSTIC_MAGIC, .version = UMESHU_DIAGNOSTIC_VERSION,
+        .kind = UMESHU_DIAG_UNHANDLED_EXCEPTION,
+        .pid = 1, .guest_pid = 2, .guest_tid = 3, .parent_guest_pid = 4,
+        .status = 0xc0000005, .flags = UMESHU_DIAGNOSTIC_TRUNCATED,
+        .address = UINT64_C(0xfedcba9876543210), .module = "game.exe", .detail = "read"
+    };
+    const uint16_t kinds[] = {
+        UMESHU_DIAG_PROCESS_STARTED, UMESHU_DIAG_PROCESS_EXITED, UMESHU_DIAG_DLL_LOAD_FAILED,
+        UMESHU_DIAG_LOADER_INIT_FAILED, UMESHU_DIAG_MISSING_EXPORT_CALLED,
+        UMESHU_DIAG_UNHANDLED_EXCEPTION, UMESHU_DIAG_FAIL_FAST, UMESHU_DIAG_FEX_ASSERT,
+        UMESHU_DIAG_FEX_UNIMPLEMENTED, UMESHU_DIAG_ERROR_DIALOG, UMESHU_DIAG_AAUDIO_FAILED,
+        UMESHU_DIAG_COREAUDIO_FAILED, UMESHU_DIAG_MEDIA_DECODER_FAILED,
+        UMESHU_DIAG_GRAPHICS_FAILED, UMESHU_DIAG_PRESENT_FAILED,
+        UMESHU_DIAG_GUEST_ADDRESS_SPACE_UNAVAILABLE, UMESHU_DIAG_WINDOW_SHOWN, UMESHU_DIAG_AUDIO_METRICS
+    };
     return write_packet(UMESHU_MSG_HANDSHAKE, 0, &hello, sizeof hello) ||
            write_packet(UMESHU_MSG_HANDSHAKE_ACK, 0, &hello_ack, sizeof hello_ack) ||
            write_packet(UMESHU_MSG_BUFFER_REGISTER, 1, &buffer, sizeof buffer) ||
@@ -100,5 +127,7 @@ int main(void)
            write_packet(UMESHU_MSG_SURFACE_DELIVERED, 0, &delivered, sizeof delivered) ||
            write_packet(UMESHU_MSG_SURFACE_RELEASE, 0, &release, sizeof release) ||
            write_packet(UMESHU_MSG_SURFACE_ACK, 0, &ack, sizeof ack) ||
-           write_packet(UMESHU_MSG_PRODUCER_SWITCH, 0, &sw, sizeof sw);
+           write_packet(UMESHU_MSG_PRODUCER_SWITCH, 0, &sw, sizeof sw) ||
+           fwrite(&diag, sizeof diag, 1, stdout) != 1 ||
+           fwrite(kinds, sizeof kinds, 1, stdout) != 1;
 }

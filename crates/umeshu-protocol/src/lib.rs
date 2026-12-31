@@ -4,6 +4,8 @@
 
 #![no_std]
 
+pub mod diagnostic;
+
 /// 协议魔数 `"UMSH"`（小端 `0x4853_4D55`）。
 pub const PROTOCOL_MAGIC: u32 = 0x4853_4D55;
 
@@ -186,6 +188,18 @@ impl ClientRole {
 pub const FEATURE_BUSY_WAIT_THROTTLE: u32 = 1 << 0;
 /// 握手特性位：启用静止/无输入 Present 限速。
 pub const FEATURE_PRESENT_PACER: u32 = 1 << 1;
+/// macOS 客户端通过角色高位请求逐帧释放。仅支持该协议的宿主在解析角色前去除此位。
+pub const ROLE_FLAG_FRAME_RELEASE: u32 = 0x8000_0000;
+/// 宿主通过握手应答授权逐帧释放。双方均同意时，每次提交用 `frame_digest` 携带序号。
+/// 读取结束后，宿主返回 `SurfaceAck`，状态为 `FramePresented`，`window_id` 与代数对应原帧，
+/// `frame_number` 等于原序号。`status_code` 为零表示成功，非零表示失败。
+pub const FEATURE_FRAME_RELEASE: u32 = 1 << 2;
+
+/// 检查双方是否均同意逐帧释放。单侧声明保持原有 v2 语义。
+#[must_use]
+pub const fn frame_release_negotiated(client_role: u32, feature_flags: u32) -> bool {
+    client_role & ROLE_FLAG_FRAME_RELEASE != 0 && feature_flags & FEATURE_FRAME_RELEASE != 0
+}
 
 /// 握手请求负载（游戏进程 → 宿主进程）。
 #[repr(C)]
@@ -406,7 +420,7 @@ pub struct BufferRegisterPayload {
 pub struct FramePresentPayload {
     /// 窗口句柄标识。
     pub window_id: u64,
-    /// 内容摘要（用于检测重复帧和日志追踪）。
+    /// 默认携带内容摘要，协商 [FEATURE_FRAME_RELEASE] 后携带帧序号。
     pub frame_digest: u64,
     /// 槽位索引。
     pub slot_index: u32,
@@ -973,4 +987,30 @@ mod tests {
             })
         );
     }
+}
+
+#[test]
+fn frame_release_requires_both_v2_peers_to_opt_in() {
+    let role = ClientRole::ExternalRenderer as u32;
+    let flagged = role | ROLE_FLAG_FRAME_RELEASE;
+    let existing = FEATURE_BUSY_WAIT_THROTTLE | FEATURE_PRESENT_PACER;
+    assert_eq!(
+        ClientRole::from_raw(role),
+        Some(ClientRole::ExternalRenderer)
+    );
+    assert_eq!(ClientRole::from_raw(flagged), None);
+    assert_eq!(
+        ClientRole::from_raw(flagged & !ROLE_FLAG_FRAME_RELEASE),
+        ClientRole::from_raw(role)
+    );
+    assert!(!frame_release_negotiated(role, existing));
+    assert!(!frame_release_negotiated(
+        role,
+        existing | FEATURE_FRAME_RELEASE
+    ));
+    assert!(!frame_release_negotiated(flagged, existing));
+    assert!(frame_release_negotiated(
+        flagged,
+        existing | FEATURE_FRAME_RELEASE
+    ));
 }
