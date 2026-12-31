@@ -180,6 +180,13 @@ def _create_mock_adb_script(root: Path, *, mode: str = "normal", device_state: s
     return adb_script
 
 
+def _run_virtual_gdi_probe(driver: AndroidDriver | MacOSDriver, output_dir: Path) -> dict:
+    # Use a temporary fixture root so these driver tests exercise the same
+    # virtual GDI executable with and without local cross-compiled probes.
+    runner = ScenarioRunner(driver, output_dir=output_dir, repo_root=output_dir.parent, allow_virtual=True)
+    return runner.run(REPO_ROOT / "tests" / "scenarios" / "gdi_click_and_key_x86.json")
+
+
 class ScenarioDriversAndIsolationTest(unittest.TestCase):
     def test_vk_mapping_roundtrip(self) -> None:
         self.assertEqual(parse_vk("SPACE"), 0x20)
@@ -245,11 +252,21 @@ class ScenarioDriversAndIsolationTest(unittest.TestCase):
 
     def test_macos_driver_missing_binary_is_blocked(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            drv = MacOSDriver(player_cmd="/nonexistent/umeshu-player", runtime_dir=Path(td))
-            runner = ScenarioRunner(drv, output_dir=Path(td) / "out")
+            root = Path(td)
+            drv = MacOSDriver(player_cmd=str(root / "umeshu-player"), runtime_dir=root)
+            res = _run_virtual_gdi_probe(drv, root / "out")
+            self.assertEqual(res["status"], VERDICT_BLOCKED)
+            self.assertIn("macOS player binary not found", res["verdict"]["reason"])
+            self.assertFalse(res["counted_as_passed"])
+
+    def test_android_driver_requires_built_probe_by_default(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            drv = AndroidDriver(adb_bin=_create_mock_adb_script(root))
+            runner = ScenarioRunner(drv, output_dir=root / "out", repo_root=root)
             res = runner.run(REPO_ROOT / "tests" / "scenarios" / "gdi_click_and_key_x86.json")
             self.assertEqual(res["status"], VERDICT_BLOCKED)
-            self.assertFalse(res["counted_as_passed"])
+            self.assertFalse((root / "adb_invocations.log").exists())
 
     def test_android_driver_end_to_end_and_path_validation(self) -> None:
         """Exercises real AndroidDriver subprocess calls through mock `adb` (am start, run-as, exec-out)."""
@@ -267,8 +284,7 @@ class ScenarioDriversAndIsolationTest(unittest.TestCase):
             root = Path(td)
             mock_adb = _create_mock_adb_script(root)
             drv = AndroidDriver(serial="emulator-5554", adb_bin=mock_adb, run_id="test_android_01")
-            runner = ScenarioRunner(drv, output_dir=root / "android-out")
-            res = runner.run(REPO_ROOT / "tests" / "scenarios" / "gdi_click_and_key_x86.json")
+            res = _run_virtual_gdi_probe(drv, root / "android-out")
             self.assertEqual(res["status"], VERDICT_PASSED, res.get("verdict"))
             self.assertTrue(res["counted_as_passed"])
             self.assertEqual(res["host_outcome"]["exit_code"], 0)
@@ -290,26 +306,23 @@ class ScenarioDriversAndIsolationTest(unittest.TestCase):
             # 1. Traversal in preparing.log_dir MUST fail with error (DriverProtocolError)
             bad_adb = _create_mock_adb_script(root / "badlog", bad_log_dir="../outside_app")
             drv_bad = AndroidDriver(adb_bin=bad_adb, run_id="test_bad_logdir")
-            res_bad = ScenarioRunner(drv_bad, output_dir=root / "out-bad").run(
-                REPO_ROOT / "tests" / "scenarios" / "gdi_click_and_key_x86.json"
-            )
+            res_bad = _run_virtual_gdi_probe(drv_bad, root / "out-bad")
             self.assertEqual(res_bad["status"], VERDICT_ERROR)
+            self.assertIn("Path traversal", res_bad["verdict"]["reason"])
 
             # 2. Unauthorized device -> blocked
             unauth_adb = _create_mock_adb_script(root / "unauth", device_state="unauthorized")
             drv_unauth = AndroidDriver(adb_bin=unauth_adb, run_id="test_unauth")
-            res_unauth = ScenarioRunner(drv_unauth, output_dir=root / "out-unauth").run(
-                REPO_ROOT / "tests" / "scenarios" / "gdi_click_and_key_x86.json"
-            )
+            res_unauth = _run_virtual_gdi_probe(drv_unauth, root / "out-unauth")
             self.assertEqual(res_unauth["status"], VERDICT_BLOCKED)
+            self.assertIn("unauthorized", res_unauth["verdict"]["reason"])
 
             # 3. Not debuggable package -> blocked
             nd_adb = _create_mock_adb_script(root / "notdbg", mode="not_debuggable")
             drv_nd = AndroidDriver(adb_bin=nd_adb, run_id="test_notdbg")
-            res_nd = ScenarioRunner(drv_nd, output_dir=root / "out-nd").run(
-                REPO_ROOT / "tests" / "scenarios" / "gdi_click_and_key_x86.json"
-            )
+            res_nd = _run_virtual_gdi_probe(drv_nd, root / "out-nd")
             self.assertEqual(res_nd["status"], VERDICT_BLOCKED)
+            self.assertIn("not debuggable", res_nd["verdict"]["reason"])
 
     def test_recording_to_replay_and_auto_release_balance(self) -> None:
         """Records real inputs.ndjson, converts to replay scenario, and replays it to pass."""
