@@ -2280,6 +2280,33 @@ extern "C" JNIEXPORT jstring JNICALL HOST(nativeMigrateLegacyProfile)(JNIEnv *en
 #endif
 }
 
+extern "C" JNIEXPORT jstring JNICALL HOST(nativeDiagnosticsOpen)(JNIEnv *env, jobject, jstring directory) {
+#ifdef UMESHU_HAS_RUST_HOST
+    std::string path;
+    if (!jstring_to_utf8(env, directory, path)) return nullptr;
+    std::unique_ptr<char, decltype(&umeshu_host_free_string)> json(
+        umeshu_host_diagnostics_open(path.c_str()), umeshu_host_free_string);
+    return json ? utf8_to_jstring(env, json.get()) : nullptr;
+#else
+    (void)env; (void)directory;
+    return nullptr;
+#endif
+}
+
+extern "C" JNIEXPORT jstring JNICALL HOST(nativeDiagnosticsRead)(JNIEnv *env, jobject, jlong handle,
+        jstring context, jboolean finish) {
+#ifdef UMESHU_HAS_RUST_HOST
+    std::string input;
+    const bool ok = jstring_to_utf8(env, context, input);
+    std::unique_ptr<char, decltype(&umeshu_host_free_string)> json(
+        umeshu_host_diagnostics_read(handle, ok ? input.c_str() : nullptr, finish), umeshu_host_free_string);
+    return json ? utf8_to_jstring(env, json.get()) : nullptr;
+#else
+    (void)env; (void)handle; (void)context; (void)finish;
+    return nullptr;
+#endif
+}
+
 extern "C" JNIEXPORT jstring JNICALL HOST(nativePlanLaunchWithOverrides)(JNIEnv *env, jobject,
         jstring facts_json, jstring settings_json, jstring overrides_json, jstring caps_json) {
 #ifdef UMESHU_HAS_RUST_HOST

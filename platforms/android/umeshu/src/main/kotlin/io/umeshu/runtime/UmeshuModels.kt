@@ -952,7 +952,17 @@ data class SessionDiagnostics(
     val missingRuntimeDlls: List<String> = emptyList(),
     val presenterDiagnostic: JSONObject? = null,
 ) {
-    fun toJson(): JSONObject = JSONObject()
+    // Keep the original constructor and copy signatures for existing Kotlin clients.
+    private var payload = JSONObject()
+    val events: JSONArray get() = payload.optJSONArray("events") ?: JSONArray()
+    val audioSamples: Long? get() = payload.optLong("audio_samples", -1).takeIf { it >= 0 }
+    val audioUnderruns: Long? get() = payload.optLong("audio_underruns", -1).takeIf { it >= 0 }
+    val primaryId: Long? get() = if (payload.isNull("primary_id")) null else payload.optLong("primary_id")
+    val primary: JSONObject? get() = primaryId?.let { id ->
+        (0 until events.length()).mapNotNull { events.optJSONObject(it) }.firstOrNull { it.optLong("id") == id }
+    }
+
+    fun toJson(): JSONObject = JSONObject(payload.toString())
         .put("missing_runtime_dlls", listToJson(missingRuntimeDlls))
         .put("presenter_diagnostic", presenterDiagnostic ?: JSONObject.NULL)
 
@@ -960,7 +970,7 @@ data class SessionDiagnostics(
         fun fromJson(obj: JSONObject) = SessionDiagnostics(
             obj.optStringList("missing_runtime_dlls"),
             obj.optJSONObject("presenter_diagnostic"),
-        )
+        ).also { it.payload = obj }
     }
 }
 

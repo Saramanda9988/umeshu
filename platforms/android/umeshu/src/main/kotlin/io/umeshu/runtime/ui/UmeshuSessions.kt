@@ -6,6 +6,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import io.umeshu.runtime.DefaultUmeshuRuntime
+import io.umeshu.runtime.DiagnosticSource
 import io.umeshu.runtime.GameHandle
 import io.umeshu.runtime.GameState
 import io.umeshu.runtime.LiveSettingsPatch
@@ -109,6 +110,12 @@ object UmeshuSessions {
     @Volatile private var active: Session? = null
 
     fun activeSession(): UmeshuSessionInfo? = active?.let { UmeshuSessionInfo(it.id, it.title, it.gameDir.path, it.state) }
+
+    /** Poll by ID to avoid mixing evidence across consecutive launches. */
+    fun activeDiagnostics(sessionId: String): SessionDiagnostics? {
+        val current = active?.takeIf { it.id == sessionId } ?: return null
+        return current.state.diagnostics ?: (current.handle as? DiagnosticSource)?.diagnosticSnapshot()
+    }
 
     private fun session(id: String?): Session {
         val current = active

@@ -78,7 +78,8 @@ internal class GameSession(
         private val request: Request,
         private val surfaceView: UmeshuSurfaceView,
         initialPlan: LaunchPlan?,
-    ) : GameHandle {
+    ) : GameHandle, DiagnosticSource {
+        @Volatile var collector: DiagnosticCollector? = null
         @Volatile override var pid: Int? = null
         @Volatile override var plan: LaunchPlan? = initialPlan
         @Volatile var prefix: File? = null
@@ -89,6 +90,9 @@ internal class GameSession(
         }
 
         override fun state(): GameState = currentState
+
+        override fun diagnosticSnapshot(): SessionDiagnostics? =
+            currentState.diagnostics ?: collector?.snapshot(pid)
 
         override fun updateLiveSettings(patch: LiveSettingsPatch): Result<Unit> {
             val stateSnapshot = currentState
@@ -215,7 +219,17 @@ internal class GameSession(
         request: Request,
         activeHandle: ActiveHandle,
     ) {
-        val prefixes = PrefixManager(context, config, request::checkActive)
+        val collector = DiagnosticCollector(context.cacheDir)
+        activeHandle.collector = collector
+        val listener = hooks as? UmeshuDiagnosticListener
+        fun notifyDiagnostic(event: JSONObject) {
+            if (listener != null) main.post { listener.onDiagnostic(event) }
+        }
+        val prefixes = PrefixManager(context, config, request::checkActive).apply { diagnosticSocket = collector.socket }
+        var phase = "plan"
+        var entryPid: Int? = null
+        var serverStopped: Boolean? = null
+        var waiterFailure: Exception? = null
         var gameDir: File? = null
         var effectivePlan: LaunchPlan? = activeHandle.plan
         var logDir: File? = null
@@ -263,12 +277,14 @@ internal class GameSession(
             activeHandle.prefix = prefix
             request.checkActive()
 
+            phase = "prepare"
             prefixes.ensureReady(prefix, resolvedDir, planAfterHook, logDir, hooks) { message ->
                 request.checkActive()
                 publish(activeHandle, hooks, GameState.Preparing(message))
             }.getOrThrow()
             request.checkActive()
 
+            phase = "surface"
             socket = File(config.cacheDir, "u${System.nanoTime().toString(16)}.sock")
             env = prefixes.buildWineEnv(prefix, planAfterHook, socket.path)
 
@@ -298,6 +314,7 @@ internal class GameSession(
             }
             request.checkActive()
 
+            phase = "wineserver"
             prefixes.runCommand(
                 listOf(env.getValue("WINESERVER"), "-p2"),
                 env,
@@ -307,6 +324,7 @@ internal class GameSession(
             )
             request.checkActive()
 
+            phase = "spawn"
             val command = wineCommand(env.getValue("WINELOADER"), executableFile, planAfterHook.args)
             val builder = ProcessBuilder(command)
                 .directory(workingDirFile)
@@ -318,6 +336,8 @@ internal class GameSession(
             child = process
             val winePid = processId(process)
             activeHandle.pid = winePid.takeIf { it > 0 }
+            entryPid = activeHandle.pid
+            phase = "wait"
 
             publish(
                 activeHandle,
@@ -333,12 +353,12 @@ internal class GameSession(
             val waitHostHandle = hostHandle
             thread(name = "umeshu-wine-wait") {
                 try {
-                    val code = process.waitFor()
+                    process.waitFor()
                     if (!request.stopRequested) {
                         // A launcher may exit before its child attaches to the host.
                         // Keep the server alive even when the first snapshot has no peers.
                         fun observeHandoff() {
-                            if (code == 0 || waitHostHandle == 0L) return
+                            if (waitHostHandle == 0L) return
                             synchronized(waiterLock) {
                                 if (cleaningUp || handedOffToSession || request.stopRequested) return
                                 val stats = LongArray(8)
@@ -360,20 +380,29 @@ internal class GameSession(
                             }
                         }
                         if (waiter != null) {
-                            while (code != 0 && !request.stopRequested && !waiter.waitFor(250, TimeUnit.MILLISECONDS)) {
+                            while (!request.stopRequested && !waiter.waitFor(250, TimeUnit.MILLISECONDS)) {
                                 observeHandoff()
                                 if (synchronized(waiterLock) { handedOffToSession }) break
                             }
-                            waiter.waitFor()
+                            val waitStatus = waiter.waitFor()
+                            if (waitStatus != 0 && !request.stopRequested) {
+                                throw CommandFailure("wineserver -w exited with $waitStatus", waitStatus)
+                            }
                         }
                     }
-                } catch (_: Exception) {
-                    // Cleanup in finally reaps remaining Wine processes if wait fails.
+                } catch (e: Exception) {
+                    synchronized(waiterLock) {
+                        if (!cleaningUp && !request.stopRequested) waiterFailure = e
+                    }
                 } finally {
                     request.finished()
                 }
             }
-            request.finishedOrStopping.await()
+            if (listener == null) request.finishedOrStopping.await()
+            else while (!request.finishedOrStopping.await(250, TimeUnit.MILLISECONDS)) {
+                collector.poll(entryPid, ::notifyDiagnostic)
+            }
+            synchronized(waiterLock) { waiterFailure }?.let { throw it }
         } catch (_: CancellationException) {
             // The caller stopped a launch while the prefix or host was being prepared.
         } catch (e: Exception) {
@@ -381,8 +410,10 @@ internal class GameSession(
         } catch (e: LinkageError) {
             failure = e
         } finally {
+            failure?.let { collector.failure(phase, it) }
             fun cleanup(action: () -> Unit) {
                 runCatching(action).onFailure {
+                    collector.failure("cleanup", it)
                     if (failure == null) failure = it else failure?.addSuppressed(it)
                 }
             }
@@ -418,8 +449,18 @@ internal class GameSession(
             }
             if (prefix != null) {
                 cleanup {
-                    if (env != null) prefixes.killWineServer(prefix, env)
+                    if (env != null) {
+                        serverStopped = false
+                        prefixes.killWineServer(prefix, env)
+                        serverStopped = true
+                    }
                     prefixes.releaseDisc(prefix)
+                }
+            }
+            if (hostHandle != 0L) {
+                runCatching {
+                    val stats = LongArray(8)
+                    if (UmeshuHostBridge.nativeGetHostSnapshot(hostHandle, stats)) collector.surface(stats)
                 }
             }
             if (attached) {
@@ -444,20 +485,43 @@ internal class GameSession(
         }
 
         val stopped = request.stopRequested
-        val handedOff = synchronized(waiterLock) { handedOffToSession }
-        val abnormal = failure != null || (!stopped && !handedOff && exitCode != 0)
+        val hostHandoff = synchronized(waiterLock) { handedOffToSession }
+        val payload = collector.finish(entryPid, exitCode, stopped, hostHandoff, presenterDiagnostic)
+            .put("private_server_stopped", serverStopped)
+            .put("stopped", stopped)
+            .put("missing_runtime_dlls", JSONArray(effectivePlan?.missingRuntimeDlls.orEmpty()))
+            .put("presenter_diagnostic", presenterDiagnostic ?: JSONObject.NULL)
+        val handedOff = payload.optBoolean("handed_off", hostHandoff)
+        payload.put("handed_off", handedOff)
+        activeHandle.collector = null
+        val diagnostics = SessionDiagnostics.fromJson(payload)
+        val guestFailure = payload.optBoolean("guest_failure")
+        val sessionAbnormal = guestFailure || failure != null || (!stopped && !handedOff && exitCode != 0)
         val summary = when {
+            guestFailure -> {
+                val event = diagnostics.primary
+                val message = event?.optString("message")?.takeIf { it.isNotBlank() } ?: "$title failed"
+                event?.optString("module")?.takeIf { it.isNotBlank() }?.let { "$message: $it" } ?: message
+            }
             failure != null -> failure?.message ?: failure.toString()
             stopped -> "Stopped $title"
-            abnormal -> "$title exited with code $exitCode"
+            sessionAbnormal -> "$title exited with code $exitCode"
             else -> "$title exited normally"
         }
-        val diagnostics = SessionDiagnostics(effectivePlan?.missingRuntimeDlls.orEmpty(), presenterDiagnostic)
         val reportError = logDir?.let { dir ->
             runCatching {
-                writeReport(dir, title, gameDir, effectivePlan, exitCode, abnormal, stopped, summary, diagnostics)
+                writeReport(dir, title, gameDir, effectivePlan, exitCode, sessionAbnormal, stopped, summary, diagnostics)
             }.exceptionOrNull()
         }
+        val abnormal = sessionAbnormal || reportError != null
+        if (reportError != null) {
+            val id = diagnostics.events.optJSONObject(diagnostics.events.length() - 1)?.optLong("id")?.plus(1) ?: 1L
+            diagnostics.events.put(JSONObject().put("phase", "report").put("code", "host.report.write_failed")
+                .put("source", "host").put("evidence", "host").put("severity", "error").put("id", id))
+            if (diagnostics.primaryId == null) payload.put("primary_id", id)
+        }
+        payload.put("report_saved", reportError == null && logDir != null)
+        if (listener != null) collector.dispatch(payload, ::notifyDiagnostic)
         val detail = if (reportError == null) {
             summary
         } else {
@@ -505,6 +569,7 @@ internal class GameSession(
         Files.createDirectories(reports.toPath())
         val json = JSONObject()
             .put("title", title)
+            .put("diagnostics", diagnostics.toJson())
             .put("plan", plan?.toJson() ?: JSONObject.NULL)
             .put("missingRuntimeDlls", JSONArray(diagnostics.missingRuntimeDlls))
             .put("presenterDiagnostic", diagnostics.presenterDiagnostic ?: JSONObject.NULL)

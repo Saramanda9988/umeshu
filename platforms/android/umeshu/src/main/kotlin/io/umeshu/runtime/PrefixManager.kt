@@ -26,6 +26,7 @@ internal class PrefixManager(
     constructor(context: Context, checkCancelled: () -> Unit) :
         this(context, UmeshuRuntimeConfig.default(context), checkCancelled)
 
+    var diagnosticSocket: String? = null
     private var mountedDisc = false
 
     private fun prepareDisc(prefix: File, gameDir: File, plan: LaunchPlan, onProgress: (String) -> Unit) {
@@ -137,6 +138,8 @@ internal class PrefixManager(
             }
 
             putAll(plan.env)
+            remove("UMESHU_DIAGNOSTIC_SOCKET")
+            diagnosticSocket?.let { put("UMESHU_DIAGNOSTIC_SOCKET", it) }
             if (config.extraDllSearchDirs.isNotEmpty()) {
                 val paths = getValue("WINEDLLPATH").split(File.pathSeparator) + config.extraDllSearchDirs.map { it.path }
                 put("WINEDLLPATH", paths.filter(String::isNotEmpty).distinct().joinToString(File.pathSeparator))
@@ -600,11 +603,11 @@ internal class PrefixManager(
             while (!process.waitFor(250, TimeUnit.MILLISECONDS)) {
                 if (cancellable) checkCancelled()
                 if (System.nanoTime() >= deadline) {
-                    throw IOException("${args.joinToString(" ")} timed out after ${seconds}s. See $log")
+                    throw CommandFailure("${args.joinToString(" ")} timed out after ${seconds}s. See $log", null)
                 }
             }
             if (process.exitValue() != 0) {
-                throw IOException("${args.joinToString(" ")} exited with ${process.exitValue()}. See $log")
+                throw CommandFailure("${args.joinToString(" ")} exited with ${process.exitValue()}. See $log", process.exitValue())
             }
         } finally {
             if (process.isAlive) {

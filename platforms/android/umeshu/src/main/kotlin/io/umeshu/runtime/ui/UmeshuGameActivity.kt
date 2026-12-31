@@ -34,6 +34,7 @@ import io.umeshu.runtime.ScalingMode
 import io.umeshu.runtime.SurfaceSnapshot
 import io.umeshu.runtime.TouchMode
 import io.umeshu.runtime.UmeshuHooks
+import io.umeshu.runtime.sessionDiagnostics
 import io.umeshu.runtime.UmeshuSurfaceView
 import io.umeshu.runtime.UpscalerMode
 import io.umeshu.runtime.ui.UmeshuSessions.Session
@@ -129,7 +130,7 @@ class UmeshuGameActivity : Activity() {
                     hideLoading()
                     next.handle?.stop()
                     val message = error.message ?: error.javaClass.simpleName
-                    UmeshuSessions.lifecycle(next, GameState.Failed(title, message, null))
+                    UmeshuSessions.lifecycle(next, GameState.Failed(title, message, null, error.sessionDiagnostics("plan")))
                     complete(next, null, true, null, message)
                 }
             }

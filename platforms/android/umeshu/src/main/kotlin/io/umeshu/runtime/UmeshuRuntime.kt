@@ -188,7 +188,7 @@ private fun planWithOverrides(
     )
     val obj = JSONObject(raw)
     if (obj.has("error") && !obj.isNull("error")) {
-        throw IllegalArgumentException(obj.getString("error"))
+        throw PlanFailure(obj.getString("error"), obj.optJSONObject("diagnostics"))
     }
     val ok = obj.optJSONObject("ok")
         ?: error("Malformed launch plan response from native planner")

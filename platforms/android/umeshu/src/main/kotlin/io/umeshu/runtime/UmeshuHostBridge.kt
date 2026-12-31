@@ -6,6 +6,8 @@ import android.view.Surface
 object UmeshuHostBridge {
     init { System.loadLibrary("umeshu_android_jni") }
 
+    external fun nativeDiagnosticsOpen(directory: String): String?
+    external fun nativeDiagnosticsRead(handle: Long, context: String, finish: Boolean): String?
     external fun nativeProbeVulkan(turnipPath: String?): String
     external fun nativeCreateHostSession(socketPath: String, contentWidth: Int, contentHeight: Int): Long
     external fun nativeDestroyHostSession(handle: Long)
