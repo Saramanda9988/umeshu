@@ -69,6 +69,9 @@ host-test: player-app
 	$(OUT)/test_macos_host
 	$(BIN)/umeshu-player --self-test
 	$(BIN)/umeshu-player --help
+	@if test -f "$(ROOT)/upstream/wine/configure.ac"; then \
+	    python3 "$(ROOT)/tests/macos-host/run.py" --framework-dir "$(abspath $(OUT))" --skip-if-restricted; \
+	else echo "Skipping native macdrv integration (Wine submodule unavailable)"; fi
 
 clean:
 	$(RM) -r $(OUT)
