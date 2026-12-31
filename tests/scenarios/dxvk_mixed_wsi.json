@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "id": "dxvk-mixed-wsi",
+  "description": "An x64 Windows launcher must not receive the Unix WSI name. Its x86 child must present using native DXVK on Android.",
+  "fixture": "dxvk_mixed_wsi",
+  "settings": {"graphics_override": "dxvk", "env_overrides": {"WINEDEBUG": "-all"}},
+  "capabilities": ["diagnostics"],
+  "timeout_ms": 120000,
+  "steps": [
+    {"wait_output": "WSI_LAUNCHER_PE_OK", "timeout_ms": 45000},
+    {"wait_output": "\"arch\": \"x86\"", "timeout_ms": 60000},
+    {"wait_output": "\"ok\": true"},
+    {"wait_output": "\"dxvk_native_bridge\": true"},
+    {"wait_output": "\"Present2\": \"0x00000000\""},
+    {"assert_exit": {"abnormal": false, "code": 0, "private_server_stopped": true}}
+  ]
+}

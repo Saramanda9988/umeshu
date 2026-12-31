@@ -37,6 +37,8 @@ pub(crate) fn plan_dxvk(
     };
     let has_x86_dxvk = use_x86_native || caps.available_components.dxvk_x86;
     if use_x86_native {
+        // A 64-bit launcher can start a WoW64 game. Wine keeps this exact
+        // driver in the Unix environment, outside every Windows PE's PEB.
         env.insert("DXVK_WSI_DRIVER".to_string(), "Umeshu".to_string());
     }
     if has_x86_dxvk {
@@ -427,6 +429,28 @@ fn build_dxvk_conf_with_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn x64_launcher_keeps_the_unix_driver_for_wow64_children_only_on_android() {
+        let mut caps = DeviceCaps {
+            platform: Platform::Android,
+            host_arch: HostArch::Aarch64,
+            ..DeviceCaps::default()
+        };
+        caps.available_components.dxvk_x86_native = true;
+        caps.available_components.dxvk_x64 = true;
+        let plan = plan_dxvk(ExecutableArch::X64, &GameSettings::default(), &caps);
+        assert_eq!(plan.env["DXVK_WSI_DRIVER"], "Umeshu");
+        for (variant, dir) in [("x64", "system32"), ("x32-native", "syswow64")] {
+            assert!(plan.stage_files.iter().any(|file| {
+                file.asset_id == format!("dxvk/{variant}/d3d9.dll")
+                    && file.target_in_prefix == format!("drive_c/windows/{dir}/d3d9.dll")
+            }));
+        }
+        caps.platform = Platform::Macos;
+        let plan = plan_dxvk(ExecutableArch::X64, &GameSettings::default(), &caps);
+        assert!(!plan.env.contains_key("DXVK_WSI_DRIVER"));
+    }
 
     #[test]
     fn android_pe_dxvk_stages_optional_dlls_for_both_guest_architectures() {
