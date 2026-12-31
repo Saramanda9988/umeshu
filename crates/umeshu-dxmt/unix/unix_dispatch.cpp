@@ -4,6 +4,9 @@
 #include "umeshu_dxmt_d3d11_defs.h"
 #include "call_sizes.hpp"
 #include "wine_unix_entry.hpp"
+#define UMESHU_D3D_OPCODE(name) UMESHU_DXMT_OP_##name
+#include "../../umeshu-protocol/include/umeshu_diagnostic_d3d.hpp"
+#undef UMESHU_D3D_OPCODE
 
 #include <cstdint>
 #include <cstdlib>
@@ -79,6 +82,7 @@ int32_t dispatchImpl(void* raw_params) try {
             const size_t copy_len = name_len < (sizeof(p->backend_name) - 1) ? name_len : (sizeof(p->backend_name) - 1);
             std::memcpy(p->backend_name, name, copy_len);
             hdr->hresult = backend ? S_OK : E_FAIL;
+            if (!backend) umeshu_report_d3d_failure("dxmt", hdr->opcode, E_FAIL);
             return hdr->hresult;
         }
 
@@ -118,11 +122,13 @@ int32_t dispatchImpl(void* raw_params) try {
     }
 
     if (!backend) {
+        umeshu_report_d3d_failure("dxmt", hdr->opcode, E_FAIL);
         hdr->hresult = E_FAIL;
         return E_FAIL;
     }
 
     const int32_t hr = backend->dispatch(hdr->opcode, raw_params, st.handles);
+    if (hr < 0) umeshu_report_d3d_failure("dxmt", hdr->opcode, hr);
     hdr->hresult = hr;
     return hr;
 } catch (const std::bad_alloc&) {

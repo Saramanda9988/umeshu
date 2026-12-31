@@ -2,9 +2,13 @@
 #include "handle_table.hpp"
 #include "umeshu_dxvk_abi.h"
 #include "umeshu_dxvk_d3d11_defs.h"
+#include "umeshu_dxvk_d3d10_abi.h"
 #include "umeshu_dxvk_d3d9_abi.h"
 #include "umeshu_dxvk_d3d8_abi.h"
 #include "wine_unix_entry.hpp"
+#define UMESHU_D3D_OPCODE(name) UMESHU_DXVK_OP_##name
+#include "../../umeshu-protocol/include/umeshu_diagnostic_d3d.hpp"
+#undef UMESHU_D3D_OPCODE
 
 #include <cstdint>
 #include <cstdlib>
@@ -127,6 +131,7 @@ int32_t dispatchImpl(void* raw_params) {
             const size_t copy_len = name_len < (sizeof(p->backend_name) - 1) ? name_len : (sizeof(p->backend_name) - 1);
             std::memcpy(p->backend_name, name, copy_len);
             hdr->hresult = backend ? S_OK : E_FAIL;
+            if (!backend) umeshu_report_d3d_failure("dxvk", hdr->opcode, E_FAIL);
             return hdr->hresult;
         }
 
@@ -178,6 +183,7 @@ int32_t dispatchImpl(void* raw_params) {
     }
 
     if (!backend) {
+        umeshu_report_d3d_failure("dxvk", hdr->opcode, E_FAIL);
         hdr->hresult = E_FAIL;
         return E_FAIL;
     }
@@ -199,6 +205,7 @@ int32_t dispatchImpl(void* raw_params) {
     } else {
         hr = backend->dispatch(hdr->opcode, raw_params, st.handles);
     }
+    if (hr < 0) umeshu_report_d3d_failure("dxvk", hdr->opcode, hr);
     hdr->hresult = hr;
     return hr;
 }
