@@ -200,8 +200,16 @@ struct Request {
 fn empty() -> Value {
     json!({})
 }
-fn error(id: Value, code: &str, message: impl ToString) -> Value {
-    json!({"id":id,"error":{"code":code,"message":message.to_string()}})
+/// Keep legacy manager error categories alongside structured details.
+pub fn error_details(code: &str, e: &(dyn std::error::Error + 'static)) -> Value {
+    let diagnostics = e
+        .downcast_ref::<crate::runner::SessionFailure>()
+        .map(|s| s.diagnostics.clone())
+        .unwrap_or_else(|| umeshu_host::diagnostics::early_failure("request", code, e));
+    json!({"code":code,"message":e.to_string(),"diagnostics":diagnostics})
+}
+fn error(id: Value, code: &str, message: &(dyn std::error::Error + 'static)) -> Value {
+    json!({"id":id,"error":error_details(code,message)})
 }
 
 /// Serialize one complete JSON line and flush for interactive manager clients.
@@ -216,11 +224,11 @@ pub fn serve(server: &Server, mut reader: impl BufRead, mut out: impl Write) -> 
     let mut line = Vec::new();
     while reader.read_until(b'\n', &mut line)? != 0 {
         let reply = match serde_json::from_slice::<Value>(&line) {
-            Err(e) => error(Value::Null, "parse_error", e),
+            Err(e) => error(Value::Null, "parse_error", &e),
             Ok(value) => {
                 let id = value.get("id").cloned().unwrap_or(Value::Null);
                 match serde_json::from_value::<Request>(value) {
-                    Err(e) => error(id, "invalid_request", e),
+                    Err(e) => error(id, "invalid_request", &e),
                     Ok(r) => match server.dispatch(&r.method, r.params) {
                         Ok(v) => json!({"id":r.id,"ok":v}),
                         Err(e) => {
@@ -229,7 +237,7 @@ pub fn serve(server: &Server, mut reader: impl BufRead, mut out: impl Write) -> 
                             } else {
                                 "request_error"
                             };
-                            error(r.id, code, e)
+                            error(r.id, code, e.as_ref())
                         }
                     },
                 }

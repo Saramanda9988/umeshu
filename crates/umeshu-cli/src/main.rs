@@ -12,7 +12,7 @@ use umeshu_cli::{
     Result,
     probe::Runtime,
     rpc::{self, PlanParams, Server, send_json},
-    runner::{Executor, launch, prepare_prefix},
+    runner::{Executor, launch_with_diagnostics, prepare_prefix},
 };
 
 const HELP: &str = "umeshu-backend — Umeshu desktop Wine plugin
@@ -25,7 +25,7 @@ Usage:
   umeshu-backend validate --plan-file FILE
   umeshu-backend prepare --game-dir DIR --prefix-root DIR --plan-file FILE [--disc-image ISO] [tool options] [--dry-run]
   umeshu-backend launch --game-dir DIR --prefix-root DIR [--plan-file FILE | planning options]
-                        [--overrides-file FILE] [--disc-image ISO] [tool options] [--log-dir DIR] [--skip-prepare] [--dry-run]
+                        [--overrides-file FILE] [--disc-image ISO] [tool options] [--log-dir DIR] [--skip-prepare] [--dry-run] [--diagnostic-events]
   umeshu-backend prefix list --prefix-root DIR
   umeshu-backend prefix info|saves|reset|delete --prefix-root DIR --id ID
   umeshu-backend serve [--prefix-root DIR] [tool options]
@@ -98,6 +98,7 @@ impl Args {
                     "disc-image",
                     "dry-run",
                     "skip-prepare",
+                    "diagnostic-events",
                 ]);
                 &["game-dir", "prefix-root"]
             }
@@ -121,7 +122,7 @@ impl Args {
                 .strip_prefix("--")
                 .filter(|s| allowed.contains(s))
                 .ok_or_else(|| format!("unexpected argument to {method}: {word}"))?;
-            let value = if matches!(flag, "dry-run" | "skip-prepare") {
+            let value = if matches!(flag, "dry-run" | "skip-prepare" | "diagnostic-events") {
                 Value::Bool(true)
             } else {
                 Value::String(
@@ -181,6 +182,7 @@ impl Args {
                 let disc = self.params.remove("disc_image");
                 let dry = self.params.remove("dry_run").is_some();
                 let skip = self.params.remove("skip_prepare").is_some();
+                let live = self.params.remove("diagnostic_events").is_some();
                 let params: PlanParams = serde_json::from_value(Value::Object(self.params))?;
                 let game = params.game_dir.clone().ok_or("game directory required")?;
                 let exec = Executor {
@@ -211,7 +213,7 @@ impl Args {
                     });
                     rx
                 });
-                launch(&exec, &plan, dry, skip, controls.as_ref(), |event| {
+                launch_with_diagnostics(&exec, &plan, dry, skip, controls.as_ref(), live, |event| {
                     send_json(io::stdout().lock(), &event)
                 })
             }
@@ -230,14 +232,14 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let result = Args::parse(words.into_iter().filter(|w| w != "--json-errors"))
-        .map_err(|e| (2, "usage_error", e))
-        .and_then(|args| args.run().map_err(|e| (1, "runtime_error", e.to_string())));
+        .map_err(|e| (2, "usage_error", Box::<dyn std::error::Error>::from(e)))
+        .and_then(|args| args.run().map_err(|e| (1, "runtime_error", e)));
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err((code, kind, message)) => {
             let _ = send_json(
                 io::stderr().lock(),
-                &json!({"error":{"code":kind,"message":message}}),
+                &json!({"error":rpc::error_details(kind,message.as_ref())}),
             );
             ExitCode::from(code)
         }

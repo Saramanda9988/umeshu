@@ -406,6 +406,70 @@ fn bundled_prepare_wires_vulkan_and_stages_fex_before_wineboot() {
 }
 
 #[test]
+fn macos_host_prepares_vulkan_for_saved_cpu_and_metal_plans_without_losing_user_layers() {
+    let g = Game::new(0x8664);
+    g.install_tools();
+    let root = g.root.join("runtime");
+    for file in [
+        "moltenvk/MoltenVK_icd.json",
+        "moltenvk/libMoltenVK.dylib",
+        "moltenvk/libvulkan.1.dylib",
+        "display/umeshu_display_layer.json",
+        "display/libumeshu_display_vk_layer.dylib",
+    ] {
+        let path = root.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "").unwrap();
+    }
+    let mut plan = g.plan();
+    plan["env"]["UMESHU_MACOS_PRESENT"] = json!("host");
+    plan["env"]["UMESHU_HOST_SOCKET"] = json!("/private/session");
+    plan["env"]["VK_INSTANCE_LAYERS"] = json!("VK_LAYER_other");
+    plan["env"]["VK_LAYER_PATH"] = json!("/custom");
+    let mut args = g.run_args("prepare");
+    args.extend(["--dry-run", "--runtime-dir", "runtime"]);
+    for (graphics, backend) in [("gdi_dirty_surface", "cpu"), ("dxmt_metal", "metal")] {
+        plan["graphics"] = json!(graphics);
+        plan["surface_backend"] = json!(backend);
+        g.save_plan(&plan);
+        let env = &g.json(&args)["env"];
+        assert_eq!(env["VK_INSTANCE_LAYERS"], "VK_LAYER_UMESHU_display:VK_LAYER_other");
+        assert_eq!(env["VK_LAYER_PATH"], format!("{}/display:/custom", root.display()));
+        assert_eq!(env["VK_ICD_FILENAMES"], json!(root.join("moltenvk/MoltenVK_icd.json")));
+        assert_eq!(env["UMESHU_VULKAN_LIBRARY"], json!(root.join("moltenvk/libvulkan.1.dylib")));
+    }
+}
+
+#[test]
+fn macos_opengl_falls_back_before_wine_launch_and_reports_the_reason() {
+    let g = Game::new(0x8664);
+    g.install_tools();
+    let mut plan = g.plan();
+    plan["graphics"] = json!("opengl_vulkan");
+    plan["env"]["UMESHU_MACOS_PRESENT"] = json!("host");
+    plan["env"]["UMESHU_HOST_SOCKET"] = json!("/private/session");
+    g.save_plan(&plan);
+    let mut args = g.run_args("launch");
+    args.push("--dry-run");
+    let env = &g.json(&args)["env"];
+    assert_eq!(env["UMESHU_MACOS_PRESENT"], "wine");
+    assert!(env.get("UMESHU_HOST_SOCKET").is_none());
+    args.pop();
+    args.extend(["--diagnostic-events", "--log-dir", "logs"]);
+    let out = g.output(&args);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let events: Vec<Value> = serde_json::Deserializer::from_slice(&out.stdout)
+        .into_iter().map(Result::unwrap).collect();
+    let code = "host.presentation.opengl_fallback";
+    assert_eq!(events[0]["presentation_reason"], code);
+    assert_eq!(events[0]["presentation"], "wine");
+    let diag = &events.last().unwrap()["diagnostics"];
+    assert_eq!(diag["events"][0]["code"], code);
+    assert_eq!(diag["events"][0]["recovered"], true);
+    assert!(diag["primary_id"].is_null());
+}
+
+#[test]
 fn bundled_midi_discovers_soundfonts_and_respects_overrides() {
     let g = Game::new(0x14c);
     let mut plan = g.plan();
@@ -1267,6 +1331,8 @@ fn process_failures_and_usage_errors_have_distinct_exit_status() {
         .collect::<Vec<_>>();
     assert_eq!(events.len(), 3);
     assert_eq!(events[2]["exit_code"], 7);
+    assert_eq!(events[2]["diagnostics"]["events"][0]["code"], "host.process.exit");
+    assert_eq!(events[2]["diagnostics"]["events"][0]["native_code"]["value"], 7);
     let report: Value = read_json(&g.root.join("logs/session-report.json")).unwrap();
     assert_eq!(report["abnormal"], true);
     assert_eq!(
@@ -1290,6 +1356,54 @@ fn process_failures_and_usage_errors_have_distinct_exit_status() {
             "usage_error"
         );
     }
+}
+
+#[test]
+fn diagnostics_survive_secondary_cleanup_and_report_failures() {
+    let g = Game::new(0x8664);
+    g.install_tools();
+    g.save_plan(&g.plan());
+    g.json(&g.run_args("prepare"));
+    g.script("wineserver",r#"#!/bin/sh
+if test "$1" = "-p2"; then exit 5; fi
+if test "$1" = "-w"; then exit 6; fi
+exit 0
+"#);
+    fs::create_dir_all(g.root.join("logs/session-report.json")).unwrap();
+    let mut args = g.run_args("launch");
+    args.extend(["--skip-prepare", "--log-dir", "logs", "--diagnostic-events"]);
+    let out = g.output(&args);
+    assert!(!out.status.success());
+    let events: Vec<Value> = String::from_utf8(out.stdout).unwrap().lines()
+        .map(|s| serde_json::from_str(s).unwrap()).collect();
+    let exit = events.last().unwrap();
+    assert_eq!(exit["event"], "exited");
+    assert_eq!(exit["report_saved"], false);
+    assert_eq!(events.first().unwrap()["session_id"], exit["session_id"]);
+    let d = &exit["diagnostics"];
+    let records = d["events"].as_array().unwrap();
+    assert_eq!(records.iter().find(|e| e["id"] == d["primary_id"]).unwrap()["code"], "host.wineserver.failed");
+    assert!(records.iter().any(|e| e["code"]=="host.wineserver.stop_failed"));
+    assert!(records.iter().any(|e| e["code"]=="host.report.write_failed"));
+    assert_eq!(events.iter().filter(|e| e["event"]=="diagnostic").count(), records.len());
+    assert_eq!(serde_json::from_slice::<Value>(&out.stderr).unwrap()["error"]["diagnostics"], *d);
+}
+
+#[test]
+fn early_launch_error_preserves_plan_field_without_starting_the_game() {
+    let g = Game::new(0x8664);
+    g.install_tools();
+    let mut plan = g.plan();
+    plan["schema_version"] = json!(12345);
+    g.save_plan(&plan);
+    let out = g.output(&g.run_args("launch"));
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    let reply: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(reply["error"]["code"], "runtime_error");
+    let event = &reply["error"]["diagnostics"]["events"][0];
+    assert_eq!(event["code"],"plan.schema_version");
+    assert_eq!(event["details"]["version"],12345);
 }
 
 #[test]

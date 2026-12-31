@@ -22,7 +22,7 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use umeshu_host::prefix_ops;
+use umeshu_host::{diagnostic_wire::DiagnosticReceiver, diagnostics, prefix_ops};
 use umeshu_launch::{LaunchPlan, StageMode, SurfaceBackendKind, validate_plan};
 
 /// Filesystem locations and runtime used by one launch or preparation.
@@ -192,6 +192,14 @@ pub fn build_desktop_env(
             .or_insert_with(|| overrides.display().to_string());
     }
     vars.extend(plan.env.clone());
+    if vars
+        .get("UMESHU_MACOS_PRESENT")
+        .is_some_and(|v| v == "host")
+        && umeshu_launch::graphics::requires_cocoa_opengl(plan.graphics, &plan.write_files)
+    {
+        vars.insert("UMESHU_MACOS_PRESENT".into(), "wine".into());
+        vars.remove("UMESHU_HOST_SOCKET");
+    }
     if let Some(root) = &runtime.runtime_dir {
         let root = std::path::absolute(root)?;
         let dxmt = root.join("dxmt");
@@ -199,8 +207,37 @@ pub fn build_desktop_env(
             vars.entry("UMESHU_DXMT_NATIVE_DIR".into())
                 .or_insert_with(|| dxmt.display().to_string());
         }
-        let vulkan = plan.surface_backend == SurfaceBackendKind::Vulkan;
         let icd = root.join("moltenvk/MoltenVK_icd.json");
+        let display = root.join("display");
+        // Previously saved plans may predate support for Vulkan in a GDI session.
+        let host_vulkan = vars
+            .get("UMESHU_MACOS_PRESENT")
+            .is_some_and(|v| v == "host")
+            && icd.is_file()
+            && root.join("moltenvk/libMoltenVK.dylib").is_file()
+            && display.join("umeshu_display_layer.json").is_file()
+            && display.join("libumeshu_display_vk_layer.dylib").is_file();
+        if host_vulkan {
+            vars.entry("UMESHU_MOLTENVK".into())
+                .or_insert_with(|| "1".into());
+            vars.entry("UMESHU_DISPLAY_UPSCALER".into())
+                .or_insert_with(|| plan.presentation.upscaler.as_str().into());
+            vars.entry("UMESHU_DISPLAY_DEDUP".into())
+                .or_insert_with(|| "1".into());
+            for (key, value) in [
+                ("VK_INSTANCE_LAYERS", "VK_LAYER_UMESHU_display".to_string()),
+                ("VK_LAYER_PATH", display.display().to_string()),
+            ] {
+                let current = vars.entry(key.into()).or_default();
+                if !current.split(':').any(|entry| entry == value) {
+                    if !current.is_empty() {
+                        current.insert(0, ':');
+                    }
+                    current.insert_str(0, &value);
+                }
+            }
+        }
+        let vulkan = host_vulkan || plan.surface_backend == SurfaceBackendKind::Vulkan;
         if vulkan && icd.is_file() {
             for key in ["VK_ICD_FILENAMES", "VK_DRIVER_FILES"] {
                 vars.entry(key.into())
@@ -212,9 +249,8 @@ pub fn build_desktop_env(
             vars.entry("UMESHU_VULKAN_LIBRARY".into())
                 .or_insert_with(|| vk_loader.display().to_string());
         }
-        let display = root.join("display");
         if vulkan
-            && plan.env.contains_key("VK_INSTANCE_LAYERS")
+            && vars.contains_key("VK_INSTANCE_LAYERS")
             && display.join("umeshu_display_layer.json").is_file()
         {
             vars.entry("VK_LAYER_PATH".into())
@@ -458,6 +494,41 @@ fn log_file(dir: &Path, name: &str) -> Result<File> {
         .open(path)?)
 }
 use std::os::unix::fs::OpenOptionsExt;
+#[derive(Debug)]
+struct CommandFailure {
+    operation: String,
+    status: Option<ExitStatus>,
+    timeout: u64,
+}
+
+impl std::fmt::Display for CommandFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.status {
+            Some(status) => write!(f, "{} exited with {status}", self.operation),
+            None => write!(f, "{} timed out after {}s", self.operation, self.timeout),
+        }
+    }
+}
+impl std::error::Error for CommandFailure {}
+
+fn execution_issue(phase: &str, code: &str, error: &(dyn std::error::Error + 'static)) -> Value {
+    let mut event = diagnostics::failure(phase, code, error);
+    if let Some(failure) = error.downcast_ref::<CommandFailure>() {
+        event["details"]["operation"] = json!(failure.operation);
+        match failure.status {
+            Some(status) => {
+                if let Some(signal) = status.signal() {
+                    event["native_code"] = json!({"domain":"signal","value":signal});
+                } else {
+                    event["native_code"] = json!({"domain":"exit_code","value":status.code()});
+                }
+            }
+            None => event["details"]["timeout_seconds"] = json!(failure.timeout),
+        }
+    }
+    event
+}
+
 fn run_setup(
     report: &DryRunReport,
     binary: &str,
@@ -484,17 +555,19 @@ fn run_setup(
             if status.success() {
                 return Ok(());
             }
-            return Err(format!(
-                "{binary} {args:?} exited with {status}; see {}",
-                log.join(name).display()
-            )
+            return Err(CommandFailure {
+                operation: name.trim_end_matches(".log").to_owned(),
+                status: Some(status),
+                timeout,
+            }
             .into());
         }
         if Instant::now() >= deadline {
-            return Err(format!(
-                "{binary} {args:?} timed out; see {}",
-                log.join(name).display()
-            )
+            return Err(CommandFailure {
+                operation: name.trim_end_matches(".log").to_owned(),
+                status: None,
+                timeout,
+            }
             .into());
         }
         thread::sleep(Duration::from_millis(30));
@@ -680,20 +753,84 @@ pub enum Control {
     Stop,
 }
 
+struct Stream<'a> {
+    emit: &'a mut dyn FnMut(Value) -> Result<()>,
+    diagnostics: Option<DiagnosticReceiver>,
+    live: bool,
+    entry_pid: Option<u32>,
+    session_id: &'a str,
+    cursor: u64,
+    audio: Option<(u64, Option<u64>)>,
+    last_read: Instant,
+}
+
+impl Stream<'_> {
+    fn flush(&mut self, snapshot: &Value) -> Result<()> {
+        if let Some(samples) = snapshot["audio_samples"].as_u64() {
+            let underruns = snapshot["audio_underruns"].as_u64();
+            if self.audio != Some((samples, underruns)) {
+                let mut event = json!({"event":"audio_metrics", "session_id":self.session_id,
+                    "audio_samples":samples});
+                if let Some(count) = underruns {
+                    event["audio_underruns"] = json!(count);
+                }
+                (self.emit)(event)?;
+                self.audio = Some((samples, underruns));
+            }
+        }
+        if let Some(events) = snapshot["events"].as_array() {
+            for event in events {
+                let id = event["id"].as_u64().unwrap_or_default();
+                if id > self.cursor {
+                    (self.emit)(
+                        json!({"event":"diagnostic","session_id":self.session_id,"diagnostic":event}),
+                    )?;
+                    self.cursor = id;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct SessionFailure {
+    pub(crate) summary: String,
+    pub(crate) diagnostics: Value,
+}
+impl std::fmt::Display for SessionFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.summary)
+    }
+}
+impl std::error::Error for SessionFailure {}
+
 fn wait_child_with_controls(
     child: &mut Child,
     controls: &mut Option<&Receiver<String>>,
     plan: &LaunchPlan,
     prefix: &Path,
-    emit: &mut impl FnMut(Value) -> Result<()>,
+    stream: &mut Stream<'_>,
 ) -> Result<(ExitStatus, bool)> {
     loop {
-        let Some(rx) = *controls else {
+        if let Some(receiver) = stream.diagnostics.as_ref().filter(|_| stream.live) {
+            if stream.last_read.elapsed() >= Duration::from_millis(200) {
+                stream.flush(&diagnostics::summarize(
+                    receiver.snapshot(),
+                    &json!({"pid":stream.entry_pid}),
+                ))?;
+                stream.last_read = Instant::now();
+            }
+        } else if controls.is_none() {
             return Ok((child.wait()?, false));
-        };
+        }
         if let Some(status) = child.try_wait()? {
             return Ok((status, false));
         }
+        let Some(rx) = *controls else {
+            thread::sleep(Duration::from_millis(50));
+            continue;
+        };
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(line) => match serde_json::from_str::<Control>(&line) {
                 Ok(Control::Stop) => {
@@ -701,10 +838,12 @@ fn wait_child_with_controls(
                     return Ok((child.wait()?, true));
                 }
                 Ok(Control::SetFps { fps }) => match update_live_fps(prefix, plan, fps) {
-                    Ok(fps) => emit(json!({"event":"fps_updated","fps":fps}))?,
-                    Err(e) => emit(json!({"event":"control_error","message":e.to_string()}))?,
+                    Ok(fps) => (stream.emit)(json!({"event":"fps_updated","fps":fps}))?,
+                    Err(e) => {
+                        (stream.emit)(json!({"event":"control_error","message":e.to_string()}))?
+                    }
                 },
-                Err(e) => emit(json!({"event":"control_error","message":e.to_string()}))?,
+                Err(e) => (stream.emit)(json!({"event":"control_error","message":e.to_string()}))?,
             },
             Err(RecvTimeoutError::Disconnected) => *controls = None,
             Err(RecvTimeoutError::Timeout) => {}
@@ -713,6 +852,7 @@ fn wait_child_with_controls(
 }
 
 struct GameExit {
+    waiter: Option<ExitStatus>,
     entry: ExitStatus,
     stopped: bool,
     handed_off: bool,
@@ -738,11 +878,12 @@ fn wait_game(
     log: &Path,
     mut controls: Option<&Receiver<String>>,
     plan: &LaunchPlan,
-    emit: &mut impl FnMut(Value) -> Result<()>,
+    stream: &mut Stream<'_>,
 ) -> Result<GameExit> {
     let (entry, stopped) =
-        wait_child_with_controls(child, &mut controls, plan, &report.prefix_dir, emit)?;
+        wait_child_with_controls(child, &mut controls, plan, &report.prefix_dir, stream)?;
     let mut exit = GameExit {
+        waiter: None,
         entry,
         stopped,
         handed_off: false,
@@ -766,10 +907,15 @@ fn wait_game(
         .stderr(wait_log)
         .spawn()?,
     );
-    let (wait_status, stopped_during_session) =
-        wait_child_with_controls(&mut waiter.0, &mut controls, plan, &report.prefix_dir, emit)?;
+    let (wait_status, stopped_during_session) = wait_child_with_controls(
+        &mut waiter.0,
+        &mut controls,
+        plan,
+        &report.prefix_dir,
+        stream,
+    )?;
     if !stopped_during_session && !wait_status.success() {
-        return Err(format!("wineserver -w exited with {wait_status}").into());
+        exit.waiter = Some(wait_status);
     }
     exit.stopped = stopped_during_session;
     Ok(exit)
@@ -783,15 +929,84 @@ pub fn launch(
     dry_run: bool,
     skip_prepare: bool,
     controls: Option<&Receiver<String>>,
+    emit: impl FnMut(Value) -> Result<()>,
+) -> Result<()> {
+    launch_with_diagnostics(exec, plan, dry_run, skip_prepare, controls, false, emit)
+}
+
+/// As [launch], with opt-in diagnostic NDJSON events during execution.
+pub fn launch_with_diagnostics(
+    exec: &Executor<'_>,
+    plan: &LaunchPlan,
+    dry_run: bool,
+    skip_prepare: bool,
+    controls: Option<&Receiver<String>>,
+    live: bool,
     mut emit: impl FnMut(Value) -> Result<()>,
 ) -> Result<()> {
-    let report = exec.resolve_plan(plan, dry_run || !skip_prepare)?;
+    let mut report = exec.resolve_plan(plan, dry_run || !skip_prepare)?;
     if dry_run {
         return emit(serde_json::to_value(report)?);
     }
     let (_guard, log) = exec.begin(&report.prefix_dir)?;
-    emit(json!({"event":"preparing","prefix_dir":report.prefix_dir,"log_dir":log}))?;
-    let run = (|| -> Result<GameExit> {
+    let session_id = format!(
+        "{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    let mut preparing = json!({"event":"preparing","session_id":session_id,"prefix_dir":report.prefix_dir,"log_dir":log});
+    let mut issues = Vec::new();
+    if let Some(mode) = report.env.get("UMESHU_MACOS_PRESENT") {
+        preparing["presentation"] = json!(mode);
+        if mode == "wine"
+            && plan
+                .env
+                .get("UMESHU_MACOS_PRESENT")
+                .is_some_and(|v| v == "host")
+        {
+            let code = "host.presentation.opengl_fallback";
+            preparing["presentation_reason"] = json!(code);
+            issues.push(json!({"code":code,"phase":"prepare","source":"host.presentation",
+                "severity":"warning","recovered":true,"details":{"presentation":mode},
+                "message":"OpenGL requires Wine presentation on macOS. Host capture and input are unavailable."}));
+        }
+    }
+    report.env.remove("UMESHU_DIAGNOSTIC_SOCKET");
+    let receiver = match DiagnosticReceiver::bind(&env::temp_dir()) {
+        Ok(receiver) => {
+            report.env.insert(
+                "UMESHU_DIAGNOSTIC_SOCKET".into(),
+                receiver.path().to_string_lossy().into_owned(),
+            );
+            if live {
+                preparing["diagnostic_socket"] = json!(receiver.path());
+            }
+            Some(receiver)
+        }
+        Err(e) => {
+            let mut event = diagnostics::failure("prepare", "host.diagnostics.unavailable", &e);
+            event["severity"] = json!("warning");
+            issues.push(event);
+            None
+        }
+    };
+    emit(preparing)?;
+    let mut pid = None;
+    let mut phase = "prepare";
+    let mut stream = Stream {
+        emit: &mut emit,
+        diagnostics: receiver,
+        live,
+        entry_pid: None,
+        session_id: &session_id,
+        cursor: 0,
+        audio: None,
+        last_read: Instant::now(),
+    };
+    let mut run = (|| -> Result<GameExit> {
         if skip_prepare {
             if plan.prefix_env_paths.contains_key("DXMT_SHADER_CACHE_PATH") {
                 prefix_ops::prepare_prefix_env_dirs(&report.prefix_dir, plan)?;
@@ -803,6 +1018,7 @@ pub fn launch(
         } else {
             prepare_locked(plan, &report, &log)?;
         }
+        phase = "wineserver";
         run_setup(
             &report,
             &report.env["WINESERVER"],
@@ -811,6 +1027,7 @@ pub fn launch(
             "wineserver.log",
             10,
         )?;
+        phase = "spawn";
         let mut child = Process(
             command(
                 &report.command[0],
@@ -823,31 +1040,139 @@ pub fn launch(
             .stderr(log_file(&log, "stderr.log")?)
             .spawn()?,
         );
-        emit(json!({"event":"launched","pid":child.0.id()}))?;
-        wait_game(&mut child.0, &report, &log, controls, plan, &mut emit)
+        pid = Some(child.0.id());
+        stream.entry_pid = pid;
+        (stream.emit)(json!({"event":"launched","pid":pid,"session_id":session_id}))?;
+        phase = "wait";
+        wait_game(&mut child.0, &report, &log, controls, plan, &mut stream)
     })();
-    let cleanup = stop_server(&report, &log).and_then(|()| {
-        umeshu_host::disc_image::unmount_managed_iso(&report.prefix_dir)?;
-        Ok(())
-    });
+    if let Err(e) = &run {
+        issues.push(execution_issue(
+            phase,
+            &format!("host.{phase}.failed"),
+            e.as_ref(),
+        ));
+    }
+    let wait_error = run
+        .as_ref()
+        .ok()
+        .and_then(|s| s.waiter)
+        .map(|status| CommandFailure {
+            operation: "wineserver.wait".into(),
+            status: Some(status),
+            timeout: 0,
+        });
+    if let Some(error) = &wait_error {
+        issues.push(execution_issue(
+            "wait",
+            "host.wineserver.wait_failed",
+            error,
+        ));
+    }
+    // An offline registry must remain untouched until the server has stopped.
+    let server_stop = stop_server(&report, &log);
+    let private_server_stopped = server_stop.is_ok();
+    let cleanup = server_stop
+        .inspect_err(|e| {
+            issues.push(execution_issue(
+                "cleanup",
+                "host.wineserver.stop_failed",
+                e.as_ref(),
+            ));
+        })
+        .and_then(|()| {
+            umeshu_host::disc_image::unmount_managed_iso(&report.prefix_dir).inspect_err(|e| {
+                issues.push(diagnostics::failure(
+                    "cleanup",
+                    "host.disc.unmount_failed",
+                    e,
+                ));
+            })?;
+            Ok(())
+        });
     let (code, stopped, signal, handed_off) = run
         .as_ref()
         .map(|s| (s.entry.code(), s.stopped, s.entry.signal(), s.handed_off))
         .unwrap_or_default();
-    let abnormal = cleanup.is_err() || run.as_ref().map_or(true, |exit| exit.abnormal());
-    let failure = run.err().or_else(|| cleanup.err());
-    let session = json!({"handed_off":handed_off,"exit_code":code,"signal":signal,"stopped":stopped,"abnormal":abnormal,"error":failure.as_ref().map(ToString::to_string),
+    let wire = stream
+        .diagnostics
+        .take()
+        .map(DiagnosticReceiver::finish)
+        .unwrap_or_default();
+    let mut context = json!({"pid":pid,"handed_off":handed_off,"exit_code":code,"signal":signal,"stopped":stopped,"events":issues});
+    let mut diagnostics = diagnostics::summarize(wire.clone(), &context);
+    let handed_off = diagnostics["handed_off"] == true;
+    if let Ok(exit) = &mut run {
+        exit.handed_off = handed_off;
+    }
+    let mut abnormal = wait_error.is_some()
+        || cleanup.is_err()
+        || run.as_ref().map_or(true, |exit| exit.abnormal())
+        || diagnostics["guest_failure"] == true;
+    let mut summary = if diagnostics["guest_failure"] == true {
+        let cause = diagnostics["events"]
+            .as_array()
+            .and_then(|events| events.iter().find(|e| e["id"] == diagnostics["primary_id"]));
+        let message = cause
+            .and_then(|e| e["message"].as_str())
+            .unwrap_or("Wine guest failed");
+        match cause.and_then(|e| e["module"].as_str()) {
+            Some(name) => format!("{message}: {name}"),
+            None => message.to_owned(),
+        }
+    } else if let Err(e) = &run {
+        e.to_string()
+    } else if let Ok(exit) = &run
+        && exit.abnormal()
+    {
+        format!("Wine exited abnormally: {}", exit.entry)
+    } else if let Some(e) = wait_error {
+        e.to_string()
+    } else if let Some(e) = cleanup.err() {
+        e.to_string()
+    } else if stopped {
+        "Stopped".into()
+    } else {
+        "Exited normally".into()
+    };
+    let session = json!({"session_id":session_id,"diagnostics":diagnostics,"summary":summary,
+        "private_server_stopped":private_server_stopped, "report_saved":true,
+        "handed_off":handed_off,"exit_code":code,"signal":signal,"stopped":stopped,
+        "abnormal":abnormal,"error":abnormal.then_some(&summary),
         "game_dir":exec.game_dir,"prefix_dir":report.prefix_dir,"log_dir":log,"plan":plan,"command":report.command});
     let path = log.join("session-report.json");
-    write_atomic(&path, &serde_json::to_vec_pretty(&session)?)?;
-    emit(
-        json!({"event":"exited","exit_code":code,"signal":signal,"stopped":stopped,"abnormal":abnormal,"report":path}),
-    )?;
-    if let Some(err) = failure {
-        return Err(err);
+    let saved = match write_atomic(&path, &serde_json::to_vec_pretty(&session)?) {
+        Ok(()) => true,
+        Err(e) => {
+            issues.push(diagnostics::failure(
+                "report",
+                "host.report.write_failed",
+                &e,
+            ));
+            context["events"] = json!(issues);
+            diagnostics = diagnostics::summarize(wire, &context);
+            if !abnormal {
+                summary = format!("Could not save session report: {e}");
+            }
+            abnormal = true;
+            false
+        }
+    };
+    if live {
+        stream.flush(&diagnostics)?;
     }
+    (stream.emit)(
+        json!({"event":"exited","session_id":session_id,"summary":summary,
+        "private_server_stopped":private_server_stopped,
+        "diagnostics":diagnostics,"exit_code":code,"signal":signal,"stopped":stopped,
+        "abnormal":abnormal,"handed_off":handed_off,"report_saved":saved,"report":saved.then_some(path)}),
+    )?;
     if abnormal {
-        return Err(format!("Wine exited abnormally; see {}", path.display()).into());
+        return Err(SessionFailure {
+            summary,
+            diagnostics,
+        }
+        .into());
     }
     Ok(())
 }
@@ -857,8 +1182,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn audio_stream_emits_measurements_only_on_change() {
+        let mut emitted = Vec::new();
+        let mut emit = |event| {
+            emitted.push(event);
+            Ok(())
+        };
+        let mut stream = Stream {
+            emit: &mut emit,
+            diagnostics: None,
+            live: true,
+            entry_pid: None,
+            session_id: "test",
+            cursor: 0,
+            audio: None,
+            last_read: Instant::now(),
+        };
+        for report in [
+            json!({}),
+            json!({"audio_samples":0}),
+            json!({"audio_samples":0}),
+            json!({"audio_samples":42,"audio_underruns":1}),
+        ] {
+            stream.flush(&report).unwrap();
+        }
+        assert_eq!(emitted.len(), 2);
+        assert_eq!(
+            emitted[0],
+            json!({"event":"audio_metrics","session_id":"test","audio_samples":0})
+        );
+        assert_eq!(emitted[1]["audio_underruns"], 1);
+    }
+
+    #[test]
     fn handoff_preserves_signals_and_distinguishes_launcher_failure_from_stop() {
         let mut exit = GameExit {
+            waiter: None,
             entry: ExitStatus::from_raw(7 << 8),
             handed_off: false,
             stopped: false,
