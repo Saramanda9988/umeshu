@@ -165,7 +165,23 @@ static void testBouncePool() {
     for (unsigned i = 1; i <= 80; ++i) umeshu_bounce_release_for_resource(i);
 }
 
+static void testNativeLoaderFailureCleanup() {
+    /* Missing d3d11 after dxgi succeeds must close dxgi and return nullptr cleanly. */
+    setenv("UMESHU_DXMT_NATIVE_WINEMETAL_DYLIB", "/nonexistent/winemetal.dylib", 1);
+    setenv("UMESHU_DXMT_NATIVE_DXGI_DYLIB", DXMT_FIXTURE, 1);
+    setenv("UMESHU_DXMT_NATIVE_D3D11_DYLIB", "/nonexistent/d3d11.dylib", 1);
+    assert(createDxmtNativeBackend() == nullptr);
+
+#ifdef __APPLE__
+    /* Opening a valid dylib that lacks DXGI/D3D11 symbols must fail isValid() and dlclose cleanly. */
+    setenv("UMESHU_DXMT_NATIVE_DXGI_DYLIB", "/usr/lib/libSystem.B.dylib", 1);
+    setenv("UMESHU_DXMT_NATIVE_D3D11_DYLIB", "/usr/lib/libSystem.B.dylib", 1);
+    assert(createDxmtNativeBackend() == nullptr);
+#endif
+}
+
 static void testNativeLoader() {
+    testNativeLoaderFailureCleanup();
     for (auto key : {"UMESHU_DXMT_NATIVE_WINEMETAL_DYLIB", "UMESHU_DXMT_NATIVE_DXGI_DYLIB",
                      "UMESHU_DXMT_NATIVE_D3D11_DYLIB", "UMESHU_DXMT_NATIVE_D3D10CORE_DYLIB"})
         setenv(key, DXMT_FIXTURE, 1);

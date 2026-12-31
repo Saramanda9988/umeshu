@@ -33,13 +33,22 @@ struct D3D8NativeLoader {
             static const char* kD3d8Candidates[] = { "d3d8.dylib", "libdxmt_d3d8.dylib" };
 
             d3d9_so = openDxmtNativeLibrary("UMESHU_DXMT_NATIVE_D3D9_DYLIB", kD3d9Candidates, 2);
-            if (d3d9_so) {
-                registerUmeshuWsiCallbacks(d3d9_so);
-            }
             d3d8_so = openDxmtNativeLibrary("UMESHU_DXMT_NATIVE_D3D8_DYLIB", kD3d8Candidates, 2);
             if (d3d8_so) {
-                registerUmeshuWsiCallbacks(d3d8_so);
                 create_d3d8 = reinterpret_cast<PfnDirect3DCreate8>(dlsym(d3d8_so, "Direct3DCreate8"));
+            }
+            if (create_d3d8) {
+                if (d3d9_so) registerUmeshuWsiCallbacks(d3d9_so);
+                registerUmeshuWsiCallbacks(d3d8_so);
+            } else {
+                if (d3d8_so) {
+                    dlclose(d3d8_so);
+                    d3d8_so = nullptr;
+                }
+                if (d3d9_so) {
+                    dlclose(d3d9_so);
+                    d3d9_so = nullptr;
+                }
             }
         });
         return create_d3d8 != nullptr;

@@ -4,6 +4,7 @@
 #include "present.hpp"
 #include "wsi_modes.hpp"
 #include "umeshu_dxmt_d3d11_defs.h"
+#include "../../umeshu-display/cpp/macos_frame_sender.hpp"
 
 #include <dlfcn.h>
 
@@ -190,12 +191,32 @@ int wsiIsWindow(uint64_t hwnd) {
     if (!hwnd) return 0;
     uint32_t w, h;
     const auto* api = macdrvMetal();
+    if (umeshu_display::macosHostPresentEnabled()) {
+        bool usedDriver = false;
+        const uint64_t wid = umeshu_display::resolveMacosHostWindowId(hwnd, &usedDriver);
+        if (usedDriver && wid != 0) return 1;
+        if (api && api->get_client_size &&
+            api->get_client_size(reinterpret_cast<void*>(hwnd), &w, &h) == 0) {
+            return 1;
+        }
+        {
+            auto& cache = windowSizeCache();
+            std::lock_guard<std::mutex> lock(cache.mutex);
+            if (cache.fullscreen.find(hwnd) != nullptr || cache.sizes.find(hwnd) != cache.sizes.end()) {
+                return 1;
+            }
+        }
+        return (!usedDriver && !api) ? 1 : 0;
+    }
     return !api || !api->get_client_size || !api->get_client_size(reinterpret_cast<void*>(hwnd), &w, &h);
 }
 
 void* createMetalSurface(uint64_t hwnd, void* device, void** layer) try {
     if (!layer) return nullptr;
     *layer = nullptr;
+    // In macOS host mode, never acquire a real macOS Cocoa/CAMetalLayer window surface.
+    // winemetal's offscreen host presenter handles swapchain surface creation directly.
+    if (umeshu_display::macosHostPresentEnabled()) return nullptr;
     const auto* api = macdrvMetal();
     if (!api || !hwnd || !device) return nullptr;
     auto surface = std::make_shared<WineSurface>();
@@ -1087,19 +1108,23 @@ using PfnD3D11CreateDeviceAndSwapChain = HRESULT (*)(
     void*, UINT, HMODULE, UINT, const UINT*, UINT, UINT,
     const UMESHU_DXGI_SWAP_CHAIN_DESC*, void**, void**, UINT*, void**);
 
+struct DlCloser {
+    void operator()(void* h) const noexcept {
+        if (h) dlclose(h);
+    }
+};
+using DlHandle = std::unique_ptr<void, DlCloser>;
+
 class DxmtNativeBackend final : public NativeBackend {
 public:
-    DxmtNativeBackend(void* dxgi_so, void* d3d11_so)
-        : m_dxgi_so(dxgi_so), m_d3d11_so(d3d11_so)
+    DxmtNativeBackend(DlHandle dxgi_so, DlHandle d3d11_so)
+        : m_dxgi_so(std::move(dxgi_so)), m_d3d11_so(std::move(d3d11_so))
     {
-        m_create_factory  = reinterpret_cast<PfnCreateDXGIFactory>(dlsym(dxgi_so, "CreateDXGIFactory"));
-        m_create_factory1 = reinterpret_cast<PfnCreateDXGIFactory1>(dlsym(dxgi_so, "CreateDXGIFactory1"));
-        m_create_factory2 = reinterpret_cast<PfnCreateDXGIFactory2>(dlsym(dxgi_so, "CreateDXGIFactory2"));
-        m_create_device   = reinterpret_cast<PfnD3D11CreateDevice>(dlsym(d3d11_so, "D3D11CreateDevice"));
-        m_create_dev_sc   = reinterpret_cast<PfnD3D11CreateDeviceAndSwapChain>(dlsym(d3d11_so, "D3D11CreateDeviceAndSwapChain"));
-
-        registerUmeshuWsiCallbacks(dxgi_so);
-        registerUmeshuWsiCallbacks(d3d11_so);
+        m_create_factory  = reinterpret_cast<PfnCreateDXGIFactory>(dlsym(m_dxgi_so.get(), "CreateDXGIFactory"));
+        m_create_factory1 = reinterpret_cast<PfnCreateDXGIFactory1>(dlsym(m_dxgi_so.get(), "CreateDXGIFactory1"));
+        m_create_factory2 = reinterpret_cast<PfnCreateDXGIFactory2>(dlsym(m_dxgi_so.get(), "CreateDXGIFactory2"));
+        m_create_device   = reinterpret_cast<PfnD3D11CreateDevice>(dlsym(m_d3d11_so.get(), "D3D11CreateDevice"));
+        m_create_dev_sc   = reinterpret_cast<PfnD3D11CreateDeviceAndSwapChain>(dlsym(m_d3d11_so.get(), "D3D11CreateDeviceAndSwapChain"));
     }
 
     ~DxmtNativeBackend() override {
@@ -1107,8 +1132,14 @@ public:
         if (m_shared) m_shared->clearAll();
         m_bounce_shadows.reset();
         m_shared.reset();
-        if (m_d3d11_so) dlclose(m_d3d11_so);
-        if (m_dxgi_so) dlclose(m_dxgi_so);
+        m_d3d11_so.reset();
+        m_dxgi_so.reset();
+    }
+
+    void registerCallbacks(void* winemetal) const {
+        registerUmeshuWsiCallbacks(winemetal);
+        registerUmeshuWsiCallbacks(m_dxgi_so.get());
+        registerUmeshuWsiCallbacks(m_d3d11_so.get());
     }
 
     bool isValid() const {
@@ -3612,8 +3643,8 @@ private:
         }
     }
 
-    void* m_dxgi_so = nullptr;
-    void* m_d3d11_so = nullptr;
+    DlHandle m_dxgi_so;
+    DlHandle m_d3d11_so;
     PfnCreateDXGIFactory m_create_factory = nullptr;
     PfnCreateDXGIFactory1 m_create_factory1 = nullptr;
     PfnCreateDXGIFactory2 m_create_factory2 = nullptr;
@@ -3661,6 +3692,34 @@ void* tryOpenLib(const char* env_var, const char* const* candidates, size_t coun
 
 const umeshu_macdrv_metal_api_v1* macdrvMetal() {
     auto* api = static_cast<const umeshu_macdrv_metal_api_v1*>(dlsym(RTLD_DEFAULT, "umeshu_macdrv_metal_v1"));
+#ifdef __APPLE__
+    if (!api) {
+        static std::atomic<const umeshu_macdrv_metal_api_v1*> cached_winemac{nullptr};
+        api = cached_winemac.load(std::memory_order_acquire);
+        if (!api) {
+            const uint32_t count = _dyld_image_count();
+            for (uint32_t i = 0; i < count; ++i) {
+                const char* img = _dyld_get_image_name(i);
+                if (!img) continue;
+                const size_t len = std::strlen(img);
+                static constexpr char kSuffix[] = "/winemac.so";
+                static constexpr size_t kSuffixLen = sizeof(kSuffix) - 1;
+                if ((len >= kSuffixLen && std::strcmp(img + len - kSuffixLen, kSuffix) == 0) ||
+                    std::strcmp(img, "winemac.so") == 0) {
+                    void* h = dlopen(img, RTLD_NOLOAD | RTLD_LAZY);
+                    if (h) {
+                        api = static_cast<const umeshu_macdrv_metal_api_v1*>(dlsym(h, "umeshu_macdrv_metal_v1"));
+                        dlclose(h);
+                        if (api) {
+                            cached_winemac.store(api, std::memory_order_release);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+#endif
     return api && api->version == 1 && api->struct_size >= sizeof(*api) &&
            api->acquire_surface && api->release_surface ? api : nullptr;
 }
@@ -3687,23 +3746,30 @@ void* openDxmtNativeLibrary(const char* env_var, const char* const* candidates, 
 std::unique_ptr<NativeBackend> createDxmtNativeBackend() {
     static const char* kDxgiCandidates[]  = { "dxgi.dylib", "libdxmt_dxgi.dylib" };
     static const char* kD3d11Candidates[] = { "d3d11.dylib", "libdxmt_d3d11.dylib" };
-
     static const char* const metal[] = { "winemetal.dylib", "libwinemetal.dylib" };
-    // Keep the dependency loaded for later optional D3D modules.
-    static void* const winemetal = tryOpenLib("UMESHU_DXMT_NATIVE_WINEMETAL_DYLIB", metal, 2);
-    registerUmeshuWsiCallbacks(winemetal);
-    void* dxgi_so  = tryOpenLib("UMESHU_DXMT_NATIVE_DXGI_DYLIB", kDxgiCandidates, 2);
-    if (!dxgi_so) return nullptr;
-    void* d3d11_so = tryOpenLib("UMESHU_DXMT_NATIVE_D3D11_DYLIB", kD3d11Candidates, 2);
-    if (!d3d11_so) {
-        dlclose(dxgi_so);
-        return nullptr;
+
+    // Keep winemetal loaded for later optional D3D modules; retry if an earlier lookup missed.
+    static std::mutex winemetal_mutex;
+    static void* winemetal = nullptr;
+    void* metal_handle = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(winemetal_mutex);
+        if (!winemetal) {
+            winemetal = tryOpenLib("UMESHU_DXMT_NATIVE_WINEMETAL_DYLIB", metal, 2);
+        }
+        metal_handle = winemetal;
     }
 
-    auto backend = std::make_unique<DxmtNativeBackend>(dxgi_so, d3d11_so);
+    DlHandle dxgi_so(tryOpenLib("UMESHU_DXMT_NATIVE_DXGI_DYLIB", kDxgiCandidates, 2));
+    if (!dxgi_so) return nullptr;
+    DlHandle d3d11_so(tryOpenLib("UMESHU_DXMT_NATIVE_D3D11_DYLIB", kD3d11Candidates, 2));
+    if (!d3d11_so) return nullptr;
+
+    auto backend = std::make_unique<DxmtNativeBackend>(std::move(dxgi_so), std::move(d3d11_so));
     if (!backend->isValid()) {
         return nullptr;
     }
+    backend->registerCallbacks(metal_handle);
     return backend;
 }
 

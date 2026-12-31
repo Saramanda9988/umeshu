@@ -2,6 +2,7 @@
 #include "metal_wsi.hpp"
 #include <cassert>
 #include <cstdint>
+#include <cstdlib>
 
 #if __has_include("../../../upstream/wine/dlls/winemac.drv/umeshu_macdrv_metal.h")
 #include <cstddef>
@@ -83,6 +84,13 @@ int32_t D3D11CoreCreateDevice(void* factory, void* adapter, unsigned flags, cons
     table.resize_window(42, 640, 480);
     table.destroy_metal_surface(token);
     assert(resizes == 1 && !references);
+    setenv("UMESHU_MACOS_PRESENT", "host", 1);
+    setenv("UMESHU_HOST_SOCKET", "/tmp/umeshu-dxmt-fixture-host.sock", 1);
+    output = &layer;
+    assert(!table.create_metal_surface(42, device, &output) && !output && !references);
+    assert(table.is_window(42));
+    unsetenv("UMESHU_MACOS_PRESENT");
+    unsetenv("UMESHU_HOST_SOCKET");
     return -1234; // a distinct HRESULT propagated by the bridge
 }
 }

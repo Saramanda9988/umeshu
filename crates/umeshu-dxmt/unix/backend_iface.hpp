@@ -46,6 +46,8 @@ std::unique_ptr<NativeBackend> createMetalBackend();
 bool metalDeviceFound();
 uint64_t completedMetalDraws();
 uint64_t completedMetalPresents();
+uint64_t completedMetalHostPresents();
+uint64_t completedMetalHostZeroCopyPresents();
 std::unique_ptr<NativeBackend> createDxmtNativeBackend();
 
 /* Shared helpers exported by backend_dxmt.cpp for D3D10 / D3D9 / D3D8 native sub-backends. */

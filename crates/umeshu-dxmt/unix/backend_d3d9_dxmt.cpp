@@ -42,9 +42,15 @@ struct D3D9DxmtRuntime {
             if (!d3d9_so) {
                 return;
             }
-            registerUmeshuWsiCallbacks(d3d9_so);
             create9 = reinterpret_cast<PfnDirect3DCreate9>(dlsym(d3d9_so, "Direct3DCreate9"));
             create9ex = reinterpret_cast<PfnDirect3DCreate9Ex>(dlsym(d3d9_so, "Direct3DCreate9Ex"));
+            if (!create9) {
+                create9ex = nullptr;
+                dlclose(d3d9_so);
+                d3d9_so = nullptr;
+                return;
+            }
+            registerUmeshuWsiCallbacks(d3d9_so);
         });
         return create9 != nullptr;
     }

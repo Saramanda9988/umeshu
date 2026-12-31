@@ -30,6 +30,7 @@ struct D3D10LibState {
     PfnD3D11CoreCreateDevice core11 = nullptr;
     std::once_flag once;
     void* so_handle = nullptr;
+    void* d3d11_so = nullptr;
     PfnD3D10CoreCreateDevice create_device = nullptr;
 
     PfnD3D10CoreCreateDevice getCreateDevice() {
@@ -39,14 +40,26 @@ struct D3D10LibState {
             };
             so_handle = openDxmtNativeLibrary("UMESHU_DXMT_NATIVE_D3D10CORE_DYLIB", kCandidates, 2);
             if (so_handle) {
-                registerUmeshuWsiCallbacks(so_handle);
                 create_device = reinterpret_cast<PfnD3D10CoreCreateDevice>(
                     dlsym(so_handle, "D3D10CoreCreateDevice"));
+                if (create_device) {
+                    registerUmeshuWsiCallbacks(so_handle);
+                } else {
+                    dlclose(so_handle);
+                    so_handle = nullptr;
+                }
             }
             if (!create_device) {
                 static const char* libs[] = {"d3d11.dylib", "libdxmt_d3d11.dylib"};
                 void* lib = openDxmtNativeLibrary("UMESHU_DXMT_NATIVE_D3D11_DYLIB", libs, 2);
-                if (lib) core11 = reinterpret_cast<PfnD3D11CoreCreateDevice>(dlsym(lib, "D3D11CoreCreateDevice"));
+                if (lib) {
+                    core11 = reinterpret_cast<PfnD3D11CoreCreateDevice>(dlsym(lib, "D3D11CoreCreateDevice"));
+                    if (core11) {
+                        d3d11_so = lib;
+                    } else {
+                        dlclose(lib);
+                    }
+                }
             }
         });
         return create_device;
