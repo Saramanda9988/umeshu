@@ -1,11 +1,11 @@
-//! 单对象与多对象等待（wait-any / wait-all）。
+//! Single and multiple object waits. The arena lock serializes registration,
+//! notification and cancellation. All objects of a WaitAll are checked and
+//! acquired under the same ordered set of locks.
 //!
-//! 采用与内核驱动相同的“交接”模型：等待者在 arena 的等待者表中登记，
-//! 任何改变对象状态的操作在持锁期间扫描等待者，**代替等待者完成获取**，
-//! 再通过等待者自己的 futex 字唤醒它。这样：
-//! - wait-all 的原子性由全局锁保证；
-//! - `event_pulse` 这类瞬时信号也能被已登记的等待者看到；
-//! - 唤醒后的等待者不需要重新竞争。
+//! For consumable objects a notifier first requests a recheck. If the kernel
+//! dequeued a sleeper it can hand off immediately. Otherwise the running
+//! waiter competes for the still available objects. Transient signals such
+//! as PulseEvent must be delivered before the notifier clears them.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -18,6 +18,16 @@ const SLOT_FREE: u32 = 0;
 const SLOT_WAITING: u32 = 1;
 const SLOT_DONE: u32 = 2;
 const SLOT_RECHECK: u32 = 3;
+const PHASE_MASK: u32 = 3;
+
+// Only forced cleanup can recycle a slot while its waiter still has a
+// reference. Advance the upper bits of the existing v4 futex word then,
+// so a late wake or result claim cannot consume a subsequent registration.
+#[derive(Clone, Copy)]
+struct Registration {
+    idx: usize,
+    epoch: u32,
+}
 
 /// Preserve each absolute deadline in its original clock domain.
 #[derive(Clone, Copy)]
@@ -74,6 +84,18 @@ struct Request {
     all: bool,
     owner: u32,
     alert: i32,
+}
+
+impl Request {
+    fn selected(&self, index: usize) -> &[i32] {
+        if index == self.count {
+            core::slice::from_ref(&self.alert)
+        } else if self.all {
+            &self.objs[..self.count]
+        } else {
+            &self.objs[index..=index]
+        }
+    }
 }
 
 /// 等待成功的结果。
@@ -191,66 +213,48 @@ impl Arena {
             .min()
     }
 
-    /// 尝试立即满足请求；成功时已完成获取（调用方须已锁住 `req` 涉及的全部对象槽）。
-    fn try_satisfy_locked(&self, req: &Request) -> Option<Satisfied> {
-        let objs = &req.objs[..req.count];
-        if req.all {
-            let mut all_signaled = true;
-            for &h in objs {
-                match self.state_locked(h) {
-                    Ok((_, s)) if s.is_signaled(req.owner) => {}
-                    _ => {
-                        all_signaled = false;
-                        break;
-                    }
-                }
-            }
-            if all_signaled {
-                let mut owner_dead = false;
-                for &h in objs {
-                    if let Ok((slot, mut s)) = self.state_locked(h) {
-                        owner_dead |= s.acquire(req.owner);
-                        slot.store(s);
-                    }
-                }
-                return Some(Satisfied {
-                    index: 0,
-                    owner_dead,
-                });
-            }
+    // Selection is read-only. No cancellation or failed WaitAll ever has
+    // a partially acquired set to unwind. The alert has lowest priority.
+    fn select_locked(&self, req: &Request) -> Option<usize> {
+        let ready = |&h: &i32| {
+            self.state_locked(h)
+                .is_ok_and(|(_, s)| s.is_signaled(req.owner))
+        };
+        let mut objs = req.objs[..req.count].iter();
+        let index = if req.all {
+            objs.all(ready).then_some(0)
         } else {
-            for (i, &h) in objs.iter().enumerate() {
-                if let Ok((slot, mut s)) = self.state_locked(h)
-                    && s.is_signaled(req.owner)
-                {
-                    let owner_dead = s.acquire(req.owner);
-                    slot.store(s);
-                    return Some(Satisfied {
-                        index: i as u32,
-                        owner_dead,
-                    });
-                }
+            objs.position(ready)
+        };
+        index.or_else(|| (req.alert != 0 && ready(&req.alert)).then_some(req.count))
+    }
+
+    // The same MultiSlotGuard must cover selection and acquisition. WaitAll
+    // rejects duplicates, so acquiring one object cannot invalidate another.
+    fn acquire_locked(&self, req: &Request, index: usize) -> Satisfied {
+        let mut owner_dead = false;
+        for &h in req.selected(index) {
+            if let Ok((slot, mut state)) = self.state_locked(h) {
+                owner_dead |= state.acquire(req.owner);
+                slot.store(state);
             }
         }
-        if req.alert != 0
-            && let Ok((slot, mut s)) = self.state_locked(req.alert)
-            && s.is_signaled(req.owner)
-        {
-            s.acquire(req.owner);
-            slot.store(s);
-            return Some(Satisfied {
-                index: req.count as u32,
-                owner_dead: false,
-            });
+        Satisfied {
+            index: index as u32,
+            owner_dead,
         }
-        None
+    }
+
+    fn try_satisfy_locked(&self, req: &Request) -> Option<Satisfied> {
+        self.select_locked(req).map(|i| self.acquire_locked(req, i))
     }
 
     /// 登记等待者占用的位图与每个被监听对象的 waiter_count（调用方须持有 `Arena.lock` 及对应对象锁）。
-    fn register_waiter_locked(&self, slot_idx: usize, client: u32, req: &Request) {
+    fn register_waiter_locked(&self, slot_idx: usize, client: u32, req: &Request) -> Registration {
         let slot = &self.waiters[slot_idx];
         slot.store_request(client, req);
-        slot.state.store(SLOT_WAITING, Ordering::Relaxed);
+        let epoch = slot.state.load(Ordering::Relaxed) & !PHASE_MASK;
+        slot.state.store(epoch | SLOT_WAITING, Ordering::Release);
         let word = slot_idx / 64;
         let bit = 1u64 << (slot_idx % 64);
         let prev = self.waiter_mask[word].load(Ordering::Relaxed);
@@ -266,6 +270,7 @@ impl Arena {
         {
             obj.inc_waiters();
         }
+        Registration { idx: slot_idx, epoch }
     }
 
     /// 解除等待者的位图占位与每个被监听对象的 waiter_count（调用方须持有 `Arena.lock` 及对应对象锁）。
@@ -308,53 +313,137 @@ impl Arena {
     /// Mark a deadline change even if the waiter has yet to enter futex_wait.
     pub(crate) fn recheck_timer_waiters(&self, handle: i32) {
         self.visit_waiters(|_, w| {
-            if w.state.load(Ordering::Relaxed) == SLOT_WAITING {
+            let state = w.state.load(Ordering::Relaxed);
+            if state & PHASE_MASK == SLOT_WAITING {
                 let req = w.load_request();
                 if req.objs[..req.count].contains(&handle) {
-                    w.state.store(SLOT_RECHECK, Ordering::Release);
-                    futex::wake(&w.state, 1);
+                    w.request_recheck(state, futex::wake_one);
                 }
             }
         });
     }
 
-    /// Complete pending waits under Arena.lock, including rechecks in flight.
     pub(crate) fn wake_waiters(&self) {
+        self.notify_waiters(None, futex::wake_one);
+    }
+
+    /// Deliver a pulse or a manual timer signal before it is reset.
+    pub(crate) fn wake_pulse_waiters(&self, handle: i32) {
+        self.notify_waiters(Some(handle), futex::wake_one);
+    }
+
+    fn notify_waiters(&self, transient: Option<i32>, wake: impl Fn(&AtomicU32) -> bool) {
+        use crate::object::ObjState;
         self.visit_waiters(|slot_idx, w| {
-            if !matches!(w.state.load(Ordering::Relaxed), SLOT_WAITING | SLOT_RECHECK) {
+            let state = w.state.load(Ordering::Relaxed);
+            if !matches!(state & PHASE_MASK, SLOT_WAITING | SLOT_RECHECK) {
                 return;
             }
             let req = w.load_request();
-            {
-                let _slots = MultiSlotGuard::lock_request_lenient(self, &req, None);
-                self.timers_locked(&req);
-                let Some(sat) = self.try_satisfy_locked(&req) else {
-                    return;
-                };
-                self.unregister_waiter_locked(slot_idx, &req);
-                w.index.store(sat.index, Ordering::Relaxed);
-                w.owner_dead
-                    .store(u32::from(sat.owner_dead), Ordering::Relaxed);
-                w.state.store(SLOT_DONE, Ordering::Release);
+            let slots = MultiSlotGuard::lock_request_lenient(self, &req, None);
+            self.timers_locked(&req);
+            let Some(index) = self.select_locked(&req) else {
+                return;
+            };
+            let selected = req.selected(index);
+            let pulse = transient.filter(|h| selected.contains(h));
+            let consumable = selected.iter().any(|&h| match self.state_locked(h) {
+                Ok((_, ObjState::Event { manual, .. })) => !manual,
+                Ok((_, ObjState::Timer(timer))) => !timer.manual,
+                _ => true,
+            });
+
+            // Publish RECHECK *before* FUTEX_WAKE. A waiter off the queue
+            // (including one inside Wine's suspend handler) cannot sleep on
+            // the old word. Leave its objects for the next eligible waiter.
+            // A dequeued thread must acquire Arena.lock before retrying.
+            // Dequeue only proves presence at this instant. Wine alone
+            // knows whether a later suspension or termination is pending.
+            let needs_receiver = pulse.is_none() && consumable;
+            if needs_receiver && !w.request_recheck(state, &wake) {
+                return;
             }
-            futex::wake(&w.state, 1);
+            let sat = self.acquire_locked(&req, index);
+            self.unregister_waiter_locked(slot_idx, &req);
+            if let Some(h) = pulse {
+                // Exclude the transient signal from dead-client restitution.
+                // The slot is off the bitmap and only cleanup reads it now.
+                if index == req.count {
+                    w.alert.store(0, Ordering::Relaxed);
+                } else if let Some(i) = req.objs[..req.count].iter().position(|&obj| obj == h) {
+                    w.objs[i].store(0, Ordering::Relaxed);
+                }
+            }
+            w.index.store(sat.index, Ordering::Relaxed);
+            w.owner_dead
+                .store(u32::from(sat.owner_dead), Ordering::Relaxed);
+            w.state
+                .store((state & !PHASE_MASK) | SLOT_DONE, Ordering::Release);
+            drop(slots);
+            if !needs_receiver {
+                futex::wake(&w.state, 1);
+            }
         });
     }
 
-    /// 清理某个客户端的等待者槽位（调用方持 `Arena.lock`）。
-    pub(crate) fn remove_client_waiters(&self, client: u32, dead_pid: Option<u32>) {
-        for (slot_idx, w) in self.waiters.iter().enumerate() {
-            let state = w.state.load(Ordering::Relaxed);
-            if state != SLOT_FREE && w.client.load(Ordering::Relaxed) == client {
-                if matches!(state, SLOT_WAITING | SLOT_RECHECK) {
-                    let req = w.load_request();
-                    let _slots = MultiSlotGuard::lock_request_lenient(self, &req, dead_pid);
-                    self.unregister_waiter_locked(slot_idx, &req);
+    // Only unclaimed results can be returned. Match handle generations,
+    // preserve newer signals, and abandon all recursion of a dead owner.
+    fn return_grant_locked(&self, req: &Request, index: usize) -> bool {
+        use crate::object::{self, ObjState};
+        let mut returned = false;
+        for &h in req.selected(index) {
+            let Ok((slot, mut state)) = self.state_locked(h) else {
+                continue;
+            };
+            match &mut state {
+                ObjState::Mutex { .. } => {
+                    if object::mutex_kill(&mut state, req.owner).is_err() {
+                        continue;
+                    }
                 }
-                w.state.store(SLOT_FREE, Ordering::Release);
-                futex::wake(&w.state, 1);
+                ObjState::Sem { count, max } if *count < *max => *count += 1,
+                ObjState::Event {
+                    manual: false,
+                    signaled,
+                } => *signaled = true,
+                ObjState::Timer(timer) if !timer.manual => timer.signaled = true,
+                _ => continue,
             }
+            slot.store(state);
+            returned = true;
         }
+        returned
+    }
+
+    /// Remove a dead client's registrations under Arena.lock. A concurrent
+    /// result claim and forced cleanup compete for exactly one DONE word.
+    pub(crate) fn remove_client_waiters(&self, client: u32, dead_pid: Option<u32>) -> bool {
+        let mut returned = false;
+        for (slot_idx, w) in self.waiters.iter().enumerate() {
+            let state = w.state.load(Ordering::Acquire);
+            if state & PHASE_MASK == SLOT_FREE || w.client.load(Ordering::Relaxed) != client {
+                continue;
+            }
+            let next = (state | PHASE_MASK).wrapping_add(1);
+            if w.state
+                .compare_exchange(state, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                continue; // The waiter already claimed the result.
+            }
+            let req = w.load_request();
+            let _slots = MultiSlotGuard::lock_request_lenient(self, &req, dead_pid);
+            if state & PHASE_MASK == SLOT_DONE {
+                let index = w.index.load(Ordering::Relaxed) as usize;
+                if index <= req.count {
+                    returned |= self.return_grant_locked(&req, index);
+                }
+            } else {
+                self.unregister_waiter_locked(slot_idx, &req);
+            }
+            futex::wake(&w.state, 1);
+        }
+        returned
     }
 
     /// 从 `args` 解析并校验等待请求。
@@ -462,7 +551,7 @@ impl Arena {
         }
 
         // 慢路径：需要睡眠登记，或是多对象 / alertable 等待。
-        let (slot_idx, sleep) = {
+        let (registration, sleep) = {
             let _g = self.lock.lock();
             let _slots = MultiSlotGuard::lock_request(self, &req, None)?;
             self.validate_request_locked(&req)?;
@@ -476,53 +565,59 @@ impl Arena {
             let slot_idx = self
                 .waiters
                 .iter()
-                .position(|w| w.state.load(Ordering::Acquire) == SLOT_FREE)
+                .position(|w| w.state.load(Ordering::Acquire) & PHASE_MASK == SLOT_FREE)
                 .ok_or(abi::ENOMEM)?;
-            self.register_waiter_locked(slot_idx, client, &req);
-            (slot_idx, deadline.earliest(timer))
+            let registration = self.register_waiter_locked(slot_idx, client, &req);
+            (registration, deadline.earliest(timer))
         };
 
-        finish(args, self.wait_registered(slot_idx, &req, deadline, sleep)?)
+        finish(args, self.wait_registered(registration, &req, deadline, sleep)?)
     }
 
-    // Wine 的挂起状态由服务器维护。futex 中断后仍使用原登记项和绝对期限，
-    // 恢复时优先读取信号方完成的获取结果，避免丢失互斥体所有权。
     fn wait_registered(
         &self,
-        slot_idx: usize,
+        registration: Registration,
+        req: &Request,
+        deadline: Deadline,
+        sleep: Deadline,
+    ) -> Result<Satisfied, i32> {
+        self.wait_registered_with(registration, req, deadline, sleep, futex::wait)
+    }
+
+    fn wait_registered_with(
+        &self,
+        registration: Registration,
         req: &Request,
         deadline: Deadline,
         mut sleep: Deadline,
+        mut park: impl FnMut(&AtomicU32, u32, Option<u64>, Clock) -> futex::WaitOutcome,
     ) -> Result<Satisfied, i32> {
-        let slot = &self.waiters[slot_idx];
+        let Registration { idx, epoch } = registration;
+        let slot = &self.waiters[idx];
+        let waiting = epoch | SLOT_WAITING;
         loop {
-            // A recheck just before this call changes the futex value, so
-            // the kernel cannot put us to sleep on the obsolete deadline.
-            if slot.state.load(Ordering::Acquire) == SLOT_WAITING {
-                futex::wait(&slot.state, SLOT_WAITING, sleep.at, sleep.clock);
+            if slot.state.load(Ordering::Acquire) == waiting {
+                // EINTR, timeout and a changed futex word all require the
+                // same arbitration. Wine ABI v2 does not retry -EINTR.
+                park(&slot.state, waiting, sleep.at, sleep.clock);
             }
-            // Keep completed handoffs independent of contention on Arena.lock.
-            match slot.state.load(Ordering::Acquire) {
-                SLOT_DONE => return Ok(slot.take_result()),
-                SLOT_FREE => return Err(abi::ETIMEDOUT),
-                _ => {}
+            if let Some(result) = slot.completed(epoch) {
+                return result;
             }
             let _g = self.lock.lock();
-            match slot.state.load(Ordering::Acquire) {
-                SLOT_DONE => return Ok(slot.take_result()),
-                SLOT_FREE => return Err(abi::ETIMEDOUT),
-                _ => {}
+            if let Some(result) = slot.completed(epoch) {
+                return result;
             }
             let _slots = MultiSlotGuard::lock_request_lenient(self, req, None);
             let timer = self.timers_locked(req);
             let result = self.try_satisfy_locked(req);
             if result.is_some() || deadline.expired() {
-                self.unregister_waiter_locked(slot_idx, req);
-                slot.state.store(SLOT_FREE, Ordering::Release);
+                self.unregister_waiter_locked(idx, req);
+                slot.state.store(epoch | SLOT_FREE, Ordering::Release);
                 return result.ok_or(abi::ETIMEDOUT);
             }
             sleep = deadline.earliest(timer);
-            slot.state.store(SLOT_WAITING, Ordering::Release);
+            slot.state.store(waiting, Ordering::Release);
         }
     }
 }
@@ -565,14 +660,38 @@ impl WaiterSlot {
         }
     }
 
-    /// 读取结果并释放槽位（只由等待者本人在看到 `SLOT_DONE` 后调用）。
-    fn take_result(&self) -> Satisfied {
+    fn request_recheck(&self, state: u32, wake: impl FnOnce(&AtomicU32) -> bool) -> bool {
+        if state & PHASE_MASK == SLOT_RECHECK {
+            return false;
+        }
+        self.state
+            .store((state & !PHASE_MASK) | SLOT_RECHECK, Ordering::Release);
+        wake(&self.state)
+    }
+
+    fn completed(&self, epoch: u32) -> Option<Result<Satisfied, i32>> {
+        let state = self.state.load(Ordering::Acquire);
+        if state & !PHASE_MASK != epoch || state & PHASE_MASK == SLOT_FREE {
+            return Some(Err(abi::ETIMEDOUT));
+        }
+        if state & PHASE_MASK != SLOT_DONE {
+            return None;
+        }
         let sat = Satisfied {
             index: self.index.load(Ordering::Relaxed),
             owner_dead: self.owner_dead.load(Ordering::Relaxed) != 0,
         };
-        self.state.store(SLOT_FREE, Ordering::Release);
-        sat
+        Some(
+            self.state
+                .compare_exchange(
+                    state,
+                    epoch | SLOT_FREE,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .map(|_| sat)
+                .map_err(|_| abi::ETIMEDOUT),
+        )
     }
 }
 
@@ -586,7 +705,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    fn args(objs: &[i32], timeout: u64, owner: u32, alert: i32) -> WaitArgs {
+    pub(super) fn args(objs: &[i32], timeout: u64, owner: u32, alert: i32) -> WaitArgs {
         WaitArgs {
             timeout,
             objs: objs.as_ptr() as u64,
@@ -599,7 +718,7 @@ mod tests {
         }
     }
 
-    fn after_ms(ms: u64) -> u64 {
+    pub(super) fn after_ms(ms: u64) -> u64 {
         now_ns(Clock::Monotonic) + ms * 1_000_000
     }
 
@@ -675,14 +794,13 @@ mod tests {
     }
 
     // Register before releasing the arena to control the race just before futex_wait.
-    fn register_timer(a: &Arena, h: i32) -> Request {
+    fn register_timer(a: &Arena, h: i32) -> (Registration, Request) {
         let objs = [h];
         // SAFETY: objs is valid while parse_request copies the handle.
         let req = unsafe { a.parse_request(&args(&objs, TIMEOUT_INFINITE, 1, 0), false) }.unwrap();
         let _guard = a.lock.lock();
         let _slots = MultiSlotGuard::lock_request(a, &req, None).unwrap();
-        a.register_waiter_locked(0, 7, &req);
-        req
+        (a.register_waiter_locked(0, 7, &req), req)
     }
 
     #[test]
@@ -691,13 +809,13 @@ mod tests {
             let t = TestArena::new();
             let a = t.arena();
             let h = a.create_timer(TimerArgs::default()).unwrap();
-            let req = register_timer(a, h);
+            let (registration, req) = register_timer(a, h);
             let caller = Deadline {
                 at: Some(after_ms(60)),
                 clock: Clock::Monotonic,
             };
             std::thread::scope(|scope| {
-                let waiter = scope.spawn(|| a.wait_registered(0, &req, caller, caller));
+                let waiter = scope.spawn(|| a.wait_registered(registration, &req, caller, caller));
                 a.timer_set(h, 5_000_000).unwrap();
                 while a.waiters[0].state.load(Ordering::Acquire) == SLOT_RECHECK
                     && !caller.expired()
@@ -762,12 +880,12 @@ mod tests {
         std::thread::sleep(Duration::from_millis(3));
         assert_eq!(a.timer_server_claim(h, true), Ok(true));
         assert_eq!(a.waiters[0].state.load(Ordering::Acquire), SLOT_DONE);
-        assert_eq!(a.waiters[0].take_result().index, 0);
+        assert_eq!(a.waiters[0].completed(0).unwrap().unwrap().index, 0);
         assert_eq!(a.timer_server_query(h).unwrap().signaled, 0);
         register_timer(a, h);
         a.timer_server_signal(h, false).unwrap();
         assert_eq!(a.waiters[0].state.load(Ordering::Acquire), SLOT_DONE);
-        assert_eq!(a.waiters[0].take_result().index, 0);
+        assert_eq!(a.waiters[0].completed(0).unwrap().unwrap().index, 0);
         assert_eq!(a.timer_query(h).unwrap().signaled, 1);
     }
 
@@ -781,9 +899,9 @@ mod tests {
             if state == SLOT_RECHECK {
                 a.timer_set(h, 500_000_000).unwrap();
             }
-            assert_eq!(a.waiters[0].state.load(Ordering::Acquire), state);
+            assert_eq!(a.waiters[0].state.load(Ordering::Acquire) & PHASE_MASK, state);
             a.cleanup_client(7).unwrap();
-            assert_eq!(a.waiters[0].state.load(Ordering::Acquire), SLOT_FREE);
+            assert_eq!(a.waiters[0].state.load(Ordering::Acquire) & PHASE_MASK, SLOT_FREE);
             assert_eq!(a.active_waiters.load(Ordering::Relaxed), 0);
             assert_eq!(a.waiter_mask[0].load(Ordering::Relaxed), 0);
             let obj = &a.objects[Arena::decode_handle(h).unwrap().0];
@@ -913,19 +1031,20 @@ mod tests {
         let mut w = args(&objs, TIMEOUT_INFINITE, 4, 0);
         // SAFETY: objs 在解析期间包含两个有效的 i32，长度与 w.count 相同。
         let req = unsafe { ARENA.parse_request(&w, false) }.unwrap();
-        {
+        let registration = {
             let _guard = ARENA.lock.lock();
             let _slots = MultiSlotGuard::lock_request(&ARENA, &req, None).unwrap();
-            ARENA.register_waiter_locked(0, 0, &req);
-        }
+            ARENA.register_waiter_locked(0, 0, &req)
+        };
 
-        // 模拟等待线程暂停执行，信号方完成交接之后，等待线程才在期限过后恢复。
+        // The waiter is outside futex. On resume the abandoned mutex
+        // still takes priority over the elapsed deadline.
         ARENA.mutex_kill(mutex, 3).unwrap();
         let expired = Deadline {
             at: Some(0),
             clock: Clock::Monotonic,
         };
-        let result = ARENA.wait_registered(0, &req, expired, expired).unwrap();
+        let result = ARENA.wait_registered(registration, &req, expired, expired).unwrap();
         assert_eq!(finish(&mut w, result), Err(abi::EOWNERDEAD));
         assert_eq!(w.index, 1);
         assert_eq!(ARENA.mutex_read(mutex).unwrap().0, MutexArgs { owner: 4, count: 1 });
@@ -1098,3 +1217,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod handoff;

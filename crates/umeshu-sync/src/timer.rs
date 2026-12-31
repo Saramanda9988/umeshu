@@ -211,7 +211,11 @@ impl Arena {
         if timer.signaled && slot.waiter_count() != 0 {
             // Give registered waits the old signal before a manual reset.
             drop(guard);
-            self.wake_waiters();
+            if timer.manual && matches!(op, Operation::Set(_) | Operation::Claim { .. }) {
+                self.wake_pulse_waiters(handle);
+            } else {
+                self.wake_waiters();
+            }
             guard = slot.lock.lock();
             // The last handoff may have enabled a concurrent slot-only update.
             (timer, now) = read_locked()?;

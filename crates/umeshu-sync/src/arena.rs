@@ -155,7 +155,7 @@ impl Arena {
         let dead_pid = entry.load(Ordering::Relaxed);
         let _g = self.lock.lock_recovering(Some(dead_pid));
         // 先移除等待者，以便按仍存活的对象槽准确递减 waiter_count。
-        self.remove_client_waiters(client, Some(dead_pid));
+        let returned = self.remove_client_waiters(client, Some(dead_pid));
         for slot in &self.objects {
             if !slot.is_free() || slot.lock.is_owned_by(dead_pid) {
                 let _og = slot.lock.lock_recovering(Some(dead_pid));
@@ -166,6 +166,11 @@ impl Arena {
             }
         }
         entry.store(0, Ordering::Relaxed);
+        // All dead registrations and any orphaned object locks must be gone
+        // before another client can receive an uncollected grant.
+        if returned {
+            self.wake_waiters();
+        }
         Ok(())
     }
 
@@ -348,7 +353,7 @@ impl Arena {
             slot.store(state);
             prev
         };
-        self.wake_waiters();
+        self.wake_pulse_waiters(handle);
         {
             let _og = slot.lock.lock();
             if slot.matches(generation)

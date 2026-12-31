@@ -56,6 +56,8 @@ pub enum WaitOutcome {
     Woken,
     /// 到达绝对超时。
     TimedOut,
+    /// A signal interrupted the sleep. The wait request is still valid.
+    Interrupted,
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -102,19 +104,18 @@ mod imp {
         }
         // 只读取 errno，不分配内存。
         let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-        if err == libc::ETIMEDOUT {
-            WaitOutcome::TimedOut
-        } else {
-            // EAGAIN（值已变化）、EINTR（信号，Wine 的 APC / 挂起都会走这里）：重新检查即可。
-            WaitOutcome::Woken
+        match err {
+            libc::ETIMEDOUT => WaitOutcome::TimedOut,
+            libc::EINTR => WaitOutcome::Interrupted,
+            _ => WaitOutcome::Woken,
         }
     }
 
-    pub fn wake(word: &AtomicU32, count: u32) {
+    pub fn wake(word: &AtomicU32, count: u32) -> bool {
         let n = count.min(i32::MAX as u32) as libc::c_int;
         // SAFETY: `word` 指向有效的共享内存；FUTEX_WAKE 不读取其余参数。
         unsafe {
-            libc::syscall(libc::SYS_futex, word.as_ptr(), FUTEX_WAKE, n);
+            libc::syscall(libc::SYS_futex, word.as_ptr(), FUTEX_WAKE, n) > 0
         }
     }
 }
@@ -137,7 +138,9 @@ mod imp {
         }
     }
 
-    pub fn wake(_word: &AtomicU32, _count: u32) {}
+    pub fn wake(_word: &AtomicU32, _count: u32) -> bool {
+        false // Polling has no kernel sleep queue.
+    }
 }
 
 /// 若 `*word == expected` 则阻塞，直到被唤醒或到达绝对超时 `deadline_ns`（`None` 表示无限）。
@@ -150,4 +153,9 @@ pub fn wait(word: &AtomicU32, expected: u32, deadline_ns: Option<u64>, clock: Cl
 /// 唤醒最多 `count` 个阻塞在 `word` 上的线程（可跨进程）。
 pub fn wake(word: &AtomicU32, count: u32) {
     imp::wake(word, count);
+}
+
+/// True only when the kernel actually dequeued a sleeper on this word.
+pub(crate) fn wake_one(word: &AtomicU32) -> bool {
+    imp::wake(word, 1)
 }
