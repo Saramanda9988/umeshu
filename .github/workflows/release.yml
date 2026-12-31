@@ -588,6 +588,7 @@ jobs:
     if: ${{ needs.prepare.outputs.build_macos == 'true' }}
     env:
       REQUIRE_FFMPEG: "1"
+      REQUIRE_FEX: ${{ needs.prepare.outputs.build_fex == 'true' && '1' || '0' }}
     strategy:
       fail-fast: true
       matrix:
@@ -619,7 +620,7 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install macOS Wine and DXMT build dependencies
+      - name: Install macOS Wine, FEX and DXMT build dependencies
         run: |
           if [ ! -f "$(xcrun --show-sdk-path)/usr/include/os/arch/arm64.h" ]; then
             for app in $(ls -d /Applications/Xcode_26.*.app /Applications/Xcode.app 2>/dev/null | sort -Vr); do
@@ -629,11 +630,11 @@ jobs:
               fi
             done
           fi
-          xcodebuild -version
+          xcodebuild -version 2>/dev/null || /usr/bin/clang --version
           test -f "$(xcrun --show-sdk-path)/usr/include/os/arch/arm64.h"
           git submodule update --init --depth 1 upstream/wine
           git submodule update --init --recursive --depth 1 upstream/dxmt
-          brew install vulkan-headers vulkan-loader freetype pkg-config bison
+          brew install vulkan-headers vulkan-loader freetype pkg-config bison cmake ninja
 
       - name: Resolve llvm-mingw release (macOS)
         id: mingw
@@ -667,7 +668,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: target/macos-runtime/wine
-          key: macos-wine-v1-${{ needs.prepare.outputs.wine_rev }}-${{ needs.prepare.outputs.wine_build_hash }}-${{ hashFiles('tools/build_macos.py') }}
+          key: macos-wine-v2-${{ needs.prepare.outputs.wine_rev }}-${{ needs.prepare.outputs.wine_build_hash }}-${{ hashFiles('tools/build_macos.py') }}
 
       - name: Build pinned FFmpeg and macOS Wine
         if: steps.macos-wine-cache.outputs.cache-hit != 'true'
@@ -679,6 +680,24 @@ jobs:
           export PATH="$(brew --prefix bison)/bin:$PATH"
           export LDFLAGS="-L$(brew --prefix vulkan-loader)/lib"
           sh target/macos-build/scripts/build_wine_macos.sh
+
+      - name: Cache macOS FEX PE DLLs
+        if: ${{ needs.prepare.outputs.build_fex == 'true' }}
+        id: macos-fex-cache
+        uses: actions/cache@v4
+        with:
+          path: target/macos-runtime/fex
+          key: macos-fex-pe-v1-${{ needs.prepare.outputs.fex_rev }}-${{ hashFiles('upstream/fex/patches/**', 'tools/build_android.py', 'tools/build_macos.py') }}
+
+      - name: Fetch pinned FEX source and build macOS PE DLLs
+        if: ${{ needs.prepare.outputs.build_fex == 'true' && steps.macos-fex-cache.outputs.cache-hit != 'true' }}
+        env:
+          LLVM_MINGW: ${{ runner.temp }}/llvm-mingw
+        run: |
+          python3 tools/upstream.py fetch --component fex
+          python3 tools/upstream.py verify-pins
+          python3 tools/build_macos.py fex
+          ls -lh target/macos-runtime/fex/
 
       - name: Build macOS DXMT bridge and x86 proxies
         env:
@@ -705,6 +724,12 @@ jobs:
           test -x "target/macos-build/${BUNDLE}/UmeshuPlayer.app/Contents/MacOS/umeshu-player"
           test -s "target/macos-build/${BUNDLE}/runtime/dxmt/libwine_dxmt_native.dylib"
           test -s "target/macos-build/${BUNDLE}/runtime/dxmt/x32-native/d3d11.dll"
+          if [ "${REQUIRE_FEX}" = "1" ]; then
+            test -s "target/macos-build/${BUNDLE}/runtime/fex/libwow64fex.dll"
+            test -s "target/macos-build/${BUNDLE}/runtime/fex/libarm64ecfex.dll"
+          fi
+          "target/macos-build/${BUNDLE}/runtime/wine/bin/wine" --version
+          "target/macos-build/${BUNDLE}/runtime/wine/lib/wine/aarch64-unix/wine.app/Contents/MacOS/wine" --version
           for file in libumeshu_display.dylib libumeshu_display_vk_layer.dylib umeshu_display_layer.json; do
             test -s "target/macos-build/${BUNDLE}/runtime/display/${file}"
           done

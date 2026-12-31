@@ -19,6 +19,18 @@ from ffmpeg_config import FFMPEG_FLAGS
 import upstream
 
 
+def make_pe_fixture(machine, *, wine_builtin=True):
+    """Build a minimal PE image with optional Wine builtin DLL signature."""
+    data = bytearray(0x100)
+    data[0:2] = b"MZ"
+    data[0x3C:0x40] = (0x80).to_bytes(4, "little")
+    if wine_builtin:
+        data[0x40:0x60] = build_android.WINE_BUILTIN_SIG
+    data[0x80:0x84] = b"PE\x00\x00"
+    data[0x84:0x86] = machine.to_bytes(2, "little")
+    return bytes(data)
+
+
 class RuntimeBuildTest(unittest.TestCase):
     def test_macos_ffmpeg_build_uses_pin_and_shared_profile(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -100,11 +112,11 @@ class RuntimeBuildTest(unittest.TestCase):
             self.assertEqual(build_macos.check_env(argparse.Namespace(strict=True)), 0)
             report = json.loads((Path(tmp) / "harness/macos-env.json").read_text())
             checks = {row["name"]: row for row in report["checks"]}
-            for name in ("meson", "ninja", "xcrun metal"):
+            for name in ("cmake", "meson", "ninja", "xcrun metal"):
                 self.assertTrue(checks[name]["optional"])
 
     def test_macos_bundle_checks_wine_ffmpeg_links_before_replacing_archive(self):
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {}, clear=True):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"REQUIRE_FEX": "0"}, clear=True):
             root = Path(tmp)
             runtime = root / "runtime"
             display = runtime / "display"
@@ -238,7 +250,7 @@ class RuntimeBuildTest(unittest.TestCase):
             mock.patch.object(build_macos, "check_pe_any"),
             mock.patch.object(build_macos, "check_wine_builtin_stamp"),
             mock.patch.object(build_macos, "PLATFORM", Path(tmp) / "platform"),
-            mock.patch.dict(os.environ, REQUIRE_FFMPEG="0"),
+            mock.patch.dict(os.environ, REQUIRE_FFMPEG="0", REQUIRE_FEX="0"),
             mock.patch("builtins.print") as output,
         ):
             root = Path(tmp)
@@ -360,6 +372,600 @@ class RuntimeBuildTest(unittest.TestCase):
         self.assertIn('CC="/usr/bin/clang" CXX="/usr/bin/clang++"', build_macos.WINE_COMMANDS)
         self.assertNotIn("xcrun --find clang", build_macos.WINE_COMMANDS)
         self.assertIn('--with-mingw=$LLVM_MINGW/bin/clang', build_macos.WINE_COMMANDS)
+        self.assertLess(build_macos.WINE_COMMANDS.index(build_macos.WINE_CODESIGN_ENV),
+                        build_macos.WINE_COMMANDS.index('"$src/configure" --build='))
+        self.assertGreater(build_macos.WINE_COMMANDS.index(build_macos.WINE_SIGN_INSTALLED),
+                           build_macos.WINE_COMMANDS.index('make install-lib'))
+        subprocess.run(["sh", "-n"], input=build_macos.WINE_CODESIGN_SETUP, text=True, check=True)
+
+    def test_macos_codesign_distinguishes_adhoc_and_formal_signing(self):
+        import plistlib
+
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(build_macos.codesign_identity(), "-")
+            self.assertFalse(build_macos.is_formal_codesign_identity())
+            cmd = build_macos.codesign_command("/tmp/wine", hardened_runtime=True, entitlements="/tmp/e.plist")
+            self.assertNotIn("--options", cmd)
+            self.assertEqual(cmd, ["codesign", "--force", "--sign", "-", "--entitlements", "/tmp/e.plist", "/tmp/wine"])
+        for blank in ("", "   ", "-"):
+            with mock.patch.dict(os.environ, {"CODESIGN_IDENTITY": blank}, clear=True):
+                self.assertEqual(build_macos.codesign_identity(), "-")
+                self.assertFalse(build_macos.is_formal_codesign_identity())
+                self.assertNotIn(
+                    "--options",
+                    build_macos.codesign_command("/tmp/wine", hardened_runtime=True),
+                )
+        formal = "Developer ID Application: Umeshu Test (TEAM123456)"
+        with mock.patch.dict(os.environ, {"CODESIGN_IDENTITY": f"  {formal}  "}, clear=True):
+            self.assertEqual(build_macos.codesign_identity(), formal)
+            self.assertTrue(build_macos.is_formal_codesign_identity())
+            self.assertEqual(
+                build_macos.codesign_command("/tmp/wine", hardened_runtime=True, entitlements="/tmp/e.plist"),
+                ["codesign", "--force", "--sign", formal, "--options", "runtime",
+                 "--entitlements", "/tmp/e.plist", "/tmp/wine"],
+            )
+            self.assertEqual(
+                build_macos.codesign_command("/tmp/lib.dylib", hardened_runtime=False),
+                ["codesign", "--force", "--sign", formal, "/tmp/lib.dylib"],
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scripts = root / "scripts"
+            with mock.patch.object(build_macos.upstream, "submodule_pin", return_value="a" * 40):
+                build_macos.wine_plan(argparse.Namespace(out_dir=scripts))
+            ent = plistlib.loads((scripts / "wine-entitlements.plist").read_bytes())
+            self.assertTrue(ent["com.apple.security.cs.allow-jit"])
+            self.assertTrue(ent["com.apple.security.cs.allow-unsigned-executable-memory"])
+            self.assertNotIn("com.apple.security.cs.disable-library-validation", ent)
+
+            # Exercise WINE_CODESIGN_SETUP with a recording fake codesign executable.
+            fake_bin = root / "fake-bin"
+            fake_bin.mkdir()
+            log_file = root / "codesign.log"
+            fake_cs = fake_bin / "codesign"
+            fake_cs.write_text(
+                "#!/bin/sh\n"
+                'printf "%s\\n" "$*" >> "$CODESIGN_LOG"\n',
+                encoding="utf-8",
+            )
+            fake_cs.chmod(0o755)
+
+            prefix = root / "wine"
+            unix = prefix / "lib/wine/aarch64-unix"
+            app_bin = unix / "wine.app/Contents/MacOS"
+            (prefix / "bin").mkdir(parents=True)
+            app_bin.mkdir(parents=True)
+            (app_bin.parent / "Info.plist").write_text("<plist/>", encoding="utf-8")
+            profile = root / "developer profile.provisionprofile"
+            profile.write_bytes(b"formal-profile")
+            embedded = app_bin.parent / "embedded.provisionprofile"
+            embedded.write_bytes(b"stale-profile")
+            for rel in (
+                "bin/wine",
+                "bin/wineserver",
+                "lib/wine/aarch64-unix/ntdll.so",
+                "lib/wine/aarch64-unix/win32u.so",
+                "lib/wine/aarch64-unix/libavcodec.61.dylib",
+                "lib/wine/aarch64-unix/wine.app/Contents/MacOS/wine",
+            ):
+                p = prefix / rel
+                p.write_bytes(b"macho")
+                p.chmod(0o755)
+            src = root / "src"
+            (src / "loader").mkdir(parents=True)
+            (src / "loader/wine_arm64_entitlements.plist").write_bytes(
+                plistlib.dumps({"com.apple.developer.cross-architecture-support": True})
+            )
+            work = root / "work"
+            work.mkdir()
+
+            def run_sign(extra_env):
+                if log_file.exists():
+                    log_file.unlink()
+                env = {
+                    "PATH": f"{fake_bin}:{os.environ.get('PATH', os.defpath)}",
+                    "CODESIGN_LOG": str(log_file),
+                    **extra_env,
+                }
+                preamble = (
+                    f"prefix={prefix}\n"
+                    f"scripts={scripts}\n"
+                    f"src={src}\n"
+                    f"work={work}\n"
+                )
+                return subprocess.run(
+                    ["sh", "-eu", "-c", preamble + build_macos.WINE_CODESIGN_SETUP],
+                    env=env, capture_output=True, text=True, check=True,
+                ), log_file.read_text(encoding="utf-8").splitlines()
+
+            # Ad-hoc (unset / blank / "-") never passes --options runtime and keeps JIT entitlements.
+            for extra in ({}, {"CODESIGN_IDENTITY": ""}, {"CODESIGN_IDENTITY": " - "}):
+                _, calls = run_sign(extra)
+                self.assertTrue(calls)
+                self.assertFalse(any("--options runtime" in line for line in calls), calls)
+                loader_calls = [line for line in calls if line.endswith("/bin/wine") or line.endswith("/wine.app")]
+                self.assertEqual(len(loader_calls), 2, calls)
+                for line in loader_calls:
+                    self.assertIn("--sign -", line)
+                    self.assertIn("--entitlements", line)
+                server_calls = [line for line in calls if line.endswith("/bin/wineserver")]
+                self.assertEqual(len(server_calls), 1, calls)
+                self.assertNotIn("--entitlements", server_calls[0])
+                self.assertTrue(any(line.endswith("/ntdll.so") for line in calls), calls)
+                self.assertTrue(any(line.endswith("/libavcodec.61.dylib") for line in calls), calls)
+
+            # Ad-hoc ignores PROVISIONING_PROFILE so restricted entitlements do not cause AMFI SIGKILL.
+            res, calls = run_sign({"PROVISIONING_PROFILE": "/tmp/dev.provisionprofile"})
+            self.assertIn("Ignoring PROVISIONING_PROFILE", res.stderr)
+            self.assertFalse(embedded.exists())
+            self.assertFalse(any("wine-merged-entitlements.plist" in line for line in calls))
+
+            # Formal identity preserves Hardened Runtime on executables and signs all Unix libs with same identity.
+            _, calls = run_sign({"CODESIGN_IDENTITY": formal, "PROVISIONING_PROFILE": str(profile)})
+            loader_calls = [line for line in calls if line.endswith("/bin/wine") or line.endswith("/wine.app")]
+            self.assertEqual(len(loader_calls), 2, calls)
+            for line in loader_calls:
+                self.assertIn(f"--sign {formal}", line)
+                self.assertIn("--options runtime", line)
+                if line.endswith("/wine.app"):
+                    self.assertIn("wine-merged-entitlements.plist", line)
+                else:
+                    self.assertIn("wine-entitlements.plist", line)
+            self.assertEqual(embedded.read_bytes(), profile.read_bytes())
+            merged = plistlib.loads((work / "wine-merged-entitlements.plist").read_bytes())
+            self.assertTrue(merged["com.apple.security.cs.allow-jit"])
+            self.assertTrue(merged["com.apple.security.cs.allow-unsigned-executable-memory"])
+            self.assertTrue(merged["com.apple.developer.cross-architecture-support"])
+            self.assertNotIn("com.apple.security.cs.disable-library-validation", merged)
+            server_calls = [line for line in calls if line.endswith("/bin/wineserver")]
+            self.assertEqual(len(server_calls), 1, calls)
+            self.assertIn("--options runtime", server_calls[0])
+            self.assertNotIn("--entitlements", server_calls[0])
+            for lib_suffix in ("/ntdll.so", "/win32u.so", "/libavcodec.61.dylib"):
+                lib_calls = [line for line in calls if line.endswith(lib_suffix)]
+                self.assertEqual(len(lib_calls), 1, calls)
+                self.assertIn(f"--sign {formal}", lib_calls[0])
+                self.assertNotIn("--options runtime", lib_calls[0])
+
+            # Reusing the installation with no profile must clear old authorization.
+            res, calls = run_sign({"CODESIGN_IDENTITY": formal})
+            self.assertIn("Development build", res.stderr)
+            self.assertFalse(embedded.exists())
+            self.assertFalse(any("wine-merged-entitlements.plist" in line for line in calls))
+
+    def test_macos_verify_wine_codesign_rejects_adhoc_runtime_and_team_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            wine = Path(tmp) / "wine"
+            unix = wine / "lib/wine/aarch64-unix"
+            (wine / "bin").mkdir(parents=True)
+            (unix / "wine.app/Contents/MacOS").mkdir(parents=True)
+            (wine / "bin/wine").write_bytes(b"loader")
+            (unix / "wine.app/Contents/MacOS/wine").write_bytes(b"loader")
+            (unix / "ntdll.so").write_bytes(b"ntdll")
+
+            def fake_proc(stderr):
+                return subprocess.CompletedProcess(["codesign"], 0, stdout="", stderr=stderr)
+
+            adhoc_runtime = (
+                "CodeDirectory v=20500 size=462 flags=0x10002(adhoc,runtime) hashes=3+7\n"
+                "Signature=adhoc\n"
+                "TeamIdentifier=not set\n"
+            )
+            adhoc_ok = (
+                "CodeDirectory v=20400 size=454 flags=0x2(adhoc) hashes=3+7\n"
+                "Signature=adhoc\n"
+                "TeamIdentifier=not set\n"
+            )
+            formal_team_a = (
+                "CodeDirectory v=20500 size=462 flags=0x10000(runtime) hashes=3+7\n"
+                "Authority=Developer ID Application: Umeshu (TEAMAAAAA1)\n"
+                "TeamIdentifier=TEAMAAAAA1\n"
+            )
+            formal_lib_a = (
+                "CodeDirectory v=20400 size=462 flags=0x0(none) hashes=3+7\n"
+                "Authority=Developer ID Application: Umeshu (TEAMAAAAA1)\n"
+                "TeamIdentifier=TEAMAAAAA1\n"
+            )
+
+            with mock.patch.object(build_macos.shutil, "which", return_value="/usr/bin/codesign"):
+                with mock.patch.object(subprocess, "run", side_effect=lambda cmd, **kw: fake_proc(
+                    adhoc_ok if cmd[-1].endswith("ntdll.so") else adhoc_runtime
+                )):
+                    with self.assertRaisesRegex(RuntimeError, "Hardened Runtime"):
+                        build_macos.verify_wine_codesign(wine)
+
+                with mock.patch.object(subprocess, "run", side_effect=lambda cmd, **kw: fake_proc(adhoc_ok)):
+                    build_macos.verify_wine_codesign(wine)
+
+                with mock.patch.object(subprocess, "run", side_effect=lambda cmd, **kw: fake_proc(
+                    formal_lib_a if cmd[-1].endswith("ntdll.so") else formal_team_a
+                )):
+                    build_macos.verify_wine_codesign(wine)
+
+                with mock.patch.object(subprocess, "run", side_effect=lambda cmd, **kw: fake_proc(
+                    adhoc_ok if cmd[-1].endswith("ntdll.so") else formal_team_a
+                )):
+                    with self.assertRaisesRegex(RuntimeError, "TeamIdentifier=TEAMAAAAA1"):
+                        build_macos.verify_wine_codesign(wine)
+
+    def test_macos_platform_makefile_respects_codesign_identity(self):
+        import plistlib
+
+        ent = plistlib.loads((ROOT / "platforms/macos/umeshu/entitlements.plist").read_bytes())
+        self.assertTrue(ent["com.apple.security.cs.allow-jit"])
+        self.assertTrue(ent["com.apple.security.cs.allow-unsigned-executable-memory"])
+        self.assertNotIn("com.apple.security.cs.disable-library-validation", ent)
+
+        def dry_run(extra_env):
+            env = {k: v for k, v in os.environ.items() if k != "CODESIGN_IDENTITY"}
+            env.update(extra_env)
+            proc = subprocess.run(
+                ["make", "-C", str(ROOT / "platforms/macos/umeshu"), "-n", "player-app"],
+                env=env, capture_output=True, text=True, check=True,
+            )
+            return [line.strip() for line in proc.stdout.splitlines() if "codesign" in line]
+
+        for extra in ({}, {"CODESIGN_IDENTITY": ""}, {"CODESIGN_IDENTITY": " - "}):
+            lines = dry_run(extra)
+            self.assertTrue(lines)
+            self.assertTrue(all('--sign "-"' in line for line in lines), lines)
+            self.assertFalse(any("--options runtime" in line for line in lines), lines)
+
+        # Include a standalone hyphen inside the identity to confirm full-string equality (not word filter).
+        formal = "Developer ID Application: Umeshu - Test (TEAM123456)"
+        lines = dry_run({"CODESIGN_IDENTITY": f"  {formal}  "})
+        self.assertTrue(lines)
+        self.assertTrue(all(f'--sign "{formal}"' in line for line in lines), lines)
+        self.assertFalse(any('--sign "-"' in line for line in lines), lines)
+        runtime_lines = [line for line in lines if "--options runtime" in line]
+        self.assertEqual(len(runtime_lines), 2, lines)
+        self.assertTrue(any("umeshu-backend" in line for line in runtime_lines), runtime_lines)
+        self.assertTrue(
+            any("--entitlements entitlements.plist" in line and "UmeshuPlayer.app" in line for line in runtime_lines),
+            runtime_lines,
+        )
+
+    def test_macos_bundle_formal_signing_consistency_and_rejections(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime = root / "runtime"
+            display = runtime / "display"
+            display.mkdir(parents=True)
+            for name in (build_macos.DISPLAY_LIB, build_macos.LAYER_LIB, build_macos.LAYER_JSON):
+                (display / name).write_bytes(b"display")
+
+            moltenvk = runtime / "moltenvk"
+            moltenvk.mkdir()
+            vk_real = moltenvk / "libvulkan.1.4.363.dylib"
+            vk_real.write_bytes(b"vulkan-loader")
+            vk_real.chmod(0o444)
+            (moltenvk / "libvulkan.1.dylib").symlink_to("libvulkan.1.4.363.dylib")
+            (moltenvk / "libMoltenVK.dylib").write_bytes(b"moltenvk")
+            (moltenvk / "MoltenVK_icd.json").write_text("{}", encoding="utf-8")
+
+            dxmt = runtime / "dxmt"
+            (dxmt / "x32-native").mkdir(parents=True)
+            for name in ("libwine_dxmt_native.dylib", "dxmt_native.so"):
+                (dxmt / name).write_bytes(b"dxmt-unix")
+            for name in (*build_macos.DXMT_PE_DLLS, "dxmt_native.dll"):
+                (dxmt / "x32-native" / name).write_bytes(b"PE")
+
+            midi = runtime / "midi"
+            midi.mkdir()
+            (midi / build_macos.MIDI_LIB).write_bytes(b"midi")
+            (midi / build_macos.SOUNDFONT).write_bytes(b"sf2")
+
+            wine = runtime / "wine"
+            unix = wine / "lib/wine/aarch64-unix"
+            wine_app = unix / "wine.app"
+            (wine / "bin").mkdir(parents=True)
+            (wine_app / "Contents/MacOS").mkdir(parents=True)
+            (wine_app / "Contents/Info.plist").write_text("<plist/>", encoding="utf-8")
+            (wine / "bin/wine").write_bytes(b"wine-loader")
+            (wine / "bin/wineserver").write_bytes(b"wineserver")
+            (wine_app / "Contents/MacOS/wine").write_bytes(b"wine-app-loader")
+            (unix / "ntdll.so").write_bytes(b"ntdll")
+
+            platform_dir = root / "platform"
+            fw = platform_dir / build_macos.FRAMEWORK
+            (fw / "Versions/A/Resources").mkdir(parents=True)
+            (fw / "Versions/A/Resources/Info.plist").write_text("<plist/>", encoding="utf-8")
+            (fw / "Versions/A/UmeshuRuntime").write_bytes(b"fw-bin")
+            (platform_dir / "libumeshu_host.dylib").write_bytes(b"host-lib")
+            (platform_dir / build_macos.DISPLAY_LIB).write_bytes(b"display-lib")
+
+            app = platform_dir / build_macos.PLAYER_APP
+            (app / "Contents/MacOS").mkdir(parents=True)
+            (app / "Contents/Frameworks" / build_macos.FRAMEWORK / "Versions/A/Resources").mkdir(parents=True)
+            (app / "Contents/Frameworks" / build_macos.FRAMEWORK / "Versions/A/Resources/Info.plist").write_text(
+                "<plist/>", encoding="utf-8"
+            )
+            (app / "Contents/Frameworks" / build_macos.FRAMEWORK / "Versions/A/UmeshuRuntime").write_bytes(b"fw-bin")
+            (app / "Contents/Frameworks/libumeshu_host.dylib").write_bytes(b"host-lib")
+            (app / "Contents/Frameworks" / build_macos.DISPLAY_LIB).write_bytes(b"display-lib")
+            (app / "Contents/Resources/runtime/display").mkdir(parents=True)
+            (app / "Contents/Resources/runtime/display" / build_macos.LAYER_LIB).write_bytes(b"layer-lib")
+            (app / "Contents/Info.plist").write_text("<plist/>", encoding="utf-8")
+            (app / "Contents/MacOS/umeshu-player").write_bytes(b"player")
+            (app / "Contents/MacOS/umeshu-backend").write_bytes(b"backend")
+
+            backend = root / "umeshu-backend"
+            backend.write_bytes(b"backend")
+            out = root / "out"
+            formal_id = "Developer ID Application: Umeshu Test (TEAMAAAAA1)"
+
+            def sig_output(team, *, hardened=False):
+                if team is None:
+                    flags = "0x10002(adhoc,runtime)" if hardened else "0x2(adhoc)"
+                    return f"CodeDirectory v=20400 flags={flags}\nSignature=adhoc\nTeamIdentifier=not set\n"
+                flags = "0x10000(runtime)" if hardened else "0x0(none)"
+                return f"CodeDirectory v=20500 flags={flags}\nAuthority={formal_id}\nTeamIdentifier={team}\n"
+
+            signed_state = {}
+            sign_calls = []
+            verify_failures = set()
+
+            def fake_codesign(cmd, **kwargs):
+                self.assertEqual(cmd[0], "codesign")
+                target = Path(cmd[-1])
+                # Key state by bundle-relative path so staged copies match logical component paths.
+                rel = str(target)
+                marker = f"/{build_macos.BUNDLE}/"
+                if marker in rel:
+                    rel = rel.split(marker, 1)[1]
+                if "--sign" in cmd:
+                    ident = cmd[cmd.index("--sign") + 1]
+                    hardened = "--options" in cmd and "runtime" in cmd
+                    ent = cmd[cmd.index("--entitlements") + 1] if "--entitlements" in cmd else None
+                    team = None if ident == "-" else "TEAMAAAAA1"
+                    signed_state[rel] = (team, hardened)
+                    sign_calls.append((rel, ident, hardened, ent))
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                if "--verify" in cmd:
+                    if rel in verify_failures:
+                        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="invalid Info.plist")
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                if "-dvv" in cmd:
+                    team, hardened = signed_state.get(rel, (None, False))
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr=sig_output(team, hardened=hardened))
+                raise AssertionError(f"Unexpected codesign command: {cmd}")
+
+            args = argparse.Namespace(
+                runtime_dir=runtime, out_dir=out, backend=backend,
+                display_dir=None, fex_dir=None, version="test",
+                framework=fw, player_app=app,
+            )
+
+            # Seed Wine as formally signed (as produced by WINE_CODESIGN_SETUP).
+            wine_formal_state = {
+                "runtime/wine/bin/wine": ("TEAMAAAAA1", True),
+                "runtime/wine/bin/wineserver": ("TEAMAAAAA1", True),
+                "runtime/wine/lib/wine/aarch64-unix/wine.app": ("TEAMAAAAA1", True),
+                "runtime/wine/lib/wine/aarch64-unix/ntdll.so": ("TEAMAAAAA1", False),
+            }
+
+            with (
+                mock.patch.object(build_macos.shutil, "which", return_value="/usr/bin/codesign"),
+                mock.patch.object(subprocess, "run", side_effect=fake_codesign),
+                mock.patch("builtins.print"),
+            ):
+                # Positive: formal bundle() signs moltenvk/display/dxmt/midi/backend/framework/player_app consistently.
+                signed_state.clear()
+                signed_state.update(wine_formal_state)
+                sign_calls.clear()
+                with mock.patch.dict(os.environ, {
+                    "REQUIRE_FFMPEG": "0", "REQUIRE_FEX": "0", "CODESIGN_IDENTITY": formal_id,
+                }, clear=True):
+                    build_macos.bundle(args)
+                signed_rels = [row[0] for row in sign_calls]
+                for expected in (
+                    "bin/umeshu-backend",
+                    "runtime/moltenvk/libvulkan.1.4.363.dylib",
+                    "runtime/moltenvk/libMoltenVK.dylib",
+                    "runtime/display/libumeshu_display.dylib",
+                    "runtime/display/libumeshu_display_vk_layer.dylib",
+                    "runtime/dxmt/libwine_dxmt_native.dylib",
+                    "runtime/dxmt/dxmt_native.so",
+                    "runtime/midi/libumeshu_midi.dylib",
+                    f"frameworks/{build_macos.FRAMEWORK}",
+                    build_macos.PLAYER_APP,
+                ):
+                    self.assertIn(expected, signed_rels)
+                # Must not attempt to codesign symlinks, JSON, SoundFont, or Windows PE DLLs.
+                self.assertFalse(any(r.endswith((".dll", ".json", ".sf2", "libvulkan.1.dylib")) for r in signed_rels))
+                # Source read-only moltenvk dylib remains untouched (0444); staged copy became writable.
+                self.assertEqual(vk_real.stat().st_mode & 0o777, 0o444)
+                staged_vk = out / build_macos.BUNDLE / "runtime/moltenvk/libvulkan.1.4.363.dylib"
+                self.assertTrue(staged_vk.stat().st_mode & 0o200)
+                # UmeshuPlayer.app signed last inside-out with Hardened Runtime + entitlements.plist.
+                app_call = [row for row in sign_calls if row[0] == build_macos.PLAYER_APP][0]
+                self.assertTrue(app_call[2])
+                self.assertTrue(app_call[3] and app_call[3].endswith("entitlements.plist"))
+                self.assertLess(
+                    signed_rels.index(f"{build_macos.PLAYER_APP}/Contents/MacOS/umeshu-backend"),
+                    signed_rels.index(build_macos.PLAYER_APP),
+                )
+
+                # Negative 1: formal Wine + ad-hoc moltenvk when CODESIGN_IDENTITY is unset fails verification.
+                signed_state.clear()
+                signed_state.update(wine_formal_state)
+                with mock.patch.dict(os.environ, {"REQUIRE_FFMPEG": "0", "REQUIRE_FEX": "0"}, clear=True):
+                    with self.assertRaisesRegex(RuntimeError, "libMoltenVK.dylib|libvulkan.1.4.363.dylib"):
+                        build_macos.bundle(args)
+
+                # Negative 2: foreign Team ID on any runtime library (moltenvk/display/dxmt/midi) is rejected.
+                all_formal = {
+                    **wine_formal_state,
+                    "runtime/moltenvk/libvulkan.1.4.363.dylib": ("TEAMAAAAA1", False),
+                    "runtime/moltenvk/libMoltenVK.dylib": ("TEAMAAAAA1", False),
+                    "runtime/display/libumeshu_display.dylib": ("TEAMAAAAA1", False),
+                    "runtime/display/libumeshu_display_vk_layer.dylib": ("TEAMAAAAA1", False),
+                    "runtime/dxmt/libwine_dxmt_native.dylib": ("TEAMAAAAA1", False),
+                    "runtime/dxmt/dxmt_native.so": ("TEAMAAAAA1", False),
+                    "runtime/midi/libumeshu_midi.dylib": ("TEAMAAAAA1", False),
+                }
+                for bad_rel in (
+                    "runtime/moltenvk/libvulkan.1.4.363.dylib",
+                    "runtime/display/libumeshu_display_vk_layer.dylib",
+                    "runtime/dxmt/dxmt_native.so",
+                    "runtime/midi/libumeshu_midi.dylib",
+                ):
+                    signed_state.clear()
+                    signed_state.update(all_formal)
+                    signed_state[bad_rel] = ("TEAMOTHER9", False)
+                    with self.assertRaisesRegex(RuntimeError, "TEAMOTHER9"):
+                        build_macos.verify_wine_codesign(
+                            out / build_macos.BUNDLE / "runtime/wine",
+                            runtime_dir=out / build_macos.BUNDLE / "runtime",
+                        )
+
+                # Negative 3: tampered wine.app bundle fails codesign --verify --deep --strict.
+                signed_state.clear()
+                signed_state.update(all_formal)
+                verify_failures.add("runtime/wine/lib/wine/aarch64-unix/wine.app")
+                try:
+                    with self.assertRaisesRegex(RuntimeError, "verification failed.*wine.app"):
+                        build_macos.verify_wine_codesign(
+                            out / build_macos.BUNDLE / "runtime/wine",
+                            runtime_dir=out / build_macos.BUNDLE / "runtime",
+                        )
+                finally:
+                    verify_failures.clear()
+
+                # Negative 4: formal CODESIGN_IDENTITY rejects ad-hoc Wine (never weakens formal requirement).
+                signed_state.clear()
+                with mock.patch.dict(os.environ, {
+                    "REQUIRE_FFMPEG": "0", "REQUIRE_FEX": "0", "CODESIGN_IDENTITY": formal_id,
+                }, clear=True):
+                    with self.assertRaisesRegex(RuntimeError, "ad-hoc signed.*formal CODESIGN_IDENTITY"):
+                        build_macos.bundle(args)
+
+                # Negative 5: ad-hoc UmeshuPlayer.app with Hardened Runtime is rejected.
+                signed_state.clear()
+                signed_state[build_macos.PLAYER_APP] = (None, True)
+                with self.assertRaisesRegex(RuntimeError, "ad-hoc signed with Hardened Runtime"):
+                    build_macos.verify_bundle_codesign(out / build_macos.BUNDLE, expected_formal=False)
+
+    def test_macos_fex_build_reuses_android_script_and_patches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "fex"
+            mingw_bin = root / "llvm-mingw/bin"
+            mingw_bin.mkdir(parents=True)
+            for tool in ("aarch64-w64-mingw32-clang", "arm64ec-w64-mingw32-clang", "llvm-strip"):
+                p = mingw_bin / tool
+                p.write_text("#!/bin/sh\n", encoding="utf-8")
+                p.chmod(0o755)
+
+            seen_scripts = []
+
+            def fake_run(cmd, **kwargs):
+                if cmd[:3] == ["sh", "-eu", "-c"]:
+                    script = cmd[3]
+                    seen_scripts.append(script)
+                    work_match = re.search(r"^work=(.+)$", script, re.MULTILINE)
+                    self.assertIsNotNone(work_match)
+                    work = Path(work_match.group(1).strip("'\""))
+                    (work / "wow64fex/Bin").mkdir(parents=True, exist_ok=True)
+                    (work / "arm64ecfex/Bin").mkdir(parents=True, exist_ok=True)
+                    (work / "wow64fex/Bin/libwow64fex.dll").write_bytes(make_pe_fixture(0xAA64))
+                    (work / "arm64ecfex/Bin/libarm64ecfex.dll").write_bytes(make_pe_fixture(0x8664))
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with (
+                mock.patch.dict(os.environ, {"LLVM_MINGW": str(root / "llvm-mingw")}, clear=False),
+                mock.patch.object(build_macos.shutil, "which", side_effect=lambda name, **kw: f"/usr/bin/{name}"),
+                mock.patch.object(upstream, "prepare_tree") as prepare,
+                mock.patch.object(build_macos, "_seed_local_fex_submodules"),
+                mock.patch.object(subprocess, "run", side_effect=fake_run),
+                mock.patch("builtins.print"),
+                mock.patch.object(sys, "argv", ["build_macos.py", "fex", "--out-dir", str(out)]),
+            ):
+                self.assertEqual(build_macos.main(), 0)
+
+            self.assertEqual(prepare.call_args.args[2], upstream.load_versions()["fex"]["rev"])
+            self.assertEqual(prepare.call_args.args[3], upstream.patches("fex"))
+            self.assertEqual(len(seen_scripts), 1)
+            self.assertIn(build_android.FEX_COMMANDS, seen_scripts[0])
+            build_macos.verify_fex_pe_set(out, check_headers=True)
+
+            # Missing cmake/ninja produces an actionable error.
+            with mock.patch.object(build_macos.shutil, "which", return_value=None):
+                with self.assertRaisesRegex(RuntimeError, "Missing FEX build tools: cmake, ninja"):
+                    build_macos.fex(argparse.Namespace(out_dir=out))
+
+    def test_macos_bundle_requires_and_verifies_fex_pe_set(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"REQUIRE_FFMPEG": "0"}, clear=True):
+            root = Path(tmp)
+            runtime = root / "runtime"
+            display = runtime / "display"
+            display.mkdir(parents=True)
+            for name in (build_macos.DISPLAY_LIB, build_macos.LAYER_LIB, build_macos.LAYER_JSON):
+                (display / name).write_bytes(b"display")
+            backend = root / "backend"
+            backend.write_bytes(b"backend")
+            args = argparse.Namespace(
+                runtime_dir=runtime, out_dir=root, backend=backend,
+                display_dir=None, fex_dir=None, version="test", framework=None, player_app=None,
+            )
+            with mock.patch.object(build_macos, "PLATFORM", root / "platform"):
+                with self.assertRaisesRegex(RuntimeError, "Missing FEX translators"):
+                    build_macos.bundle(args)
+
+                fex_dir = runtime / "fex"
+                fex_dir.mkdir()
+                (fex_dir / "libwow64fex.dll").write_bytes(make_pe_fixture(0xAA64))
+                with self.assertRaisesRegex(RuntimeError, "libarm64ecfex.dll"):
+                    build_macos.bundle(args)
+
+                # Reject missing Wine builtin stamp or wrong machine.
+                (fex_dir / "libarm64ecfex.dll").write_bytes(make_pe_fixture(0x8664, wine_builtin=False))
+                with self.assertRaisesRegex(RuntimeError, "Wine builtin DLL"):
+                    build_macos.bundle(args)
+
+                (fex_dir / "libarm64ecfex.dll").write_bytes(make_pe_fixture(0x014C))
+                with self.assertRaisesRegex(RuntimeError, "Expected PE machine"):
+                    build_macos.bundle(args)
+
+                (fex_dir / "libarm64ecfex.dll").write_bytes(make_pe_fixture(0x8664))
+                build_macos.bundle(args)
+                bundle = root / build_macos.BUNDLE
+                manifest = json.loads((bundle / "manifest.json").read_text())
+                self.assertIn("fex", manifest["components"])
+                build_macos.verify_fex_pe_set(bundle / "runtime/fex", check_headers=True)
+
+                # Support explicit --fex-dir override.
+                alt_fex = root / "alt-fex"
+                alt_fex.mkdir()
+                (alt_fex / "libwow64fex.dll").write_bytes(make_pe_fixture(0xAA64))
+                (alt_fex / "libarm64ecfex.dll").write_bytes(make_pe_fixture(0xAA64))
+                args.fex_dir = alt_fex
+                build_macos.bundle(args)
+                self.assertEqual(
+                    (bundle / "runtime/fex/libarm64ecfex.dll").read_bytes(),
+                    (alt_fex / "libarm64ecfex.dll").read_bytes(),
+                )
+
+    def test_release_builds_macos_fex_and_verifies_wine_executability(self):
+        release = (ROOT / ".github/workflows/release.yml").read_text()
+        desktop = release.split("\n  desktop-backend:", 1)[1].split("\n  fex-pe-arm64:", 1)[0]
+        self.assertIn("REQUIRE_FEX:", desktop)
+        self.assertIn("xcodebuild -version 2>/dev/null || /usr/bin/clang --version", desktop)
+        self.assertIn("cmake ninja", desktop)
+        self.assertIn("macos-fex-pe-v1-${{ needs.prepare.outputs.fex_rev }}", desktop)
+        self.assertIn("python3 tools/upstream.py fetch --component fex", desktop)
+        self.assertLess(desktop.index("python3 tools/build_macos.py fex"),
+                        desktop.index("python3 tools/build_macos.py bundle"))
+        self.assertIn('runtime/fex/libwow64fex.dll', desktop)
+        self.assertIn('runtime/fex/libarm64ecfex.dll', desktop)
+        self.assertIn('runtime/wine/bin/wine" --version', desktop)
+        self.assertIn('wine.app/Contents/MacOS/wine" --version', desktop)
+        # Ensure Android FEX job remains untouched and gated by build_android.
+        fex_android = release.split("\n  fex-pe-arm64:", 1)[1].split("\n  wine-android-arm64:", 1)[0]
+        self.assertIn("runs-on: ubuntu-24.04", fex_android)
+        self.assertIn("needs.prepare.outputs.build_android == 'true' && needs.prepare.outputs.build_fex == 'true'",
+                      fex_android)
 
     def test_cnc_ddraw_patch_series_is_repeatable(self):
         checkout = upstream.UPSTREAM / "src/cnc-ddraw"
