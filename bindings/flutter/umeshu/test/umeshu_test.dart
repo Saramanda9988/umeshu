@@ -127,6 +127,15 @@ class FakeHost extends Fake implements UmeshuHostApi {
 }
 
 void main() {
+  test('preserves optional diagnostics and unknown fields', () {
+    const details = {'primary_id': 7, 'future': true};
+    expect(UmeshuSessionResult.fromJson(session).diagnostics, isNull);
+    final result = UmeshuSessionResult.fromJson({
+      ...session,
+      'diagnostics': details,
+    });
+    expect(result.diagnostics, details);
+  });
   TestWidgetsFlutterBinding.ensureInitialized();
   late FakeHost host;
   late Umeshu api;

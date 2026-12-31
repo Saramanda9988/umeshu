@@ -300,6 +300,7 @@ class UmeshuPlugin : FlutterPlugin, ActivityAware, PluginRegistry.ActivityResult
                     "failed"
                 }
             }
+            state.diagnostics?.let { payload.put("diagnostics", it.toJson()) }
             emit("lifecycle", sessionId, payload.put("state", name))
         }
 

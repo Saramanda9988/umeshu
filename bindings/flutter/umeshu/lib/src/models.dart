@@ -140,12 +140,14 @@ class UmeshuSessionResult {
       summary = json['summary'] as String,
       exitCode = json['exit_code'] as int?,
       abnormal = json['abnormal'] as bool,
+      diagnostics = json['diagnostics'] as Map<String, Object?>?,
       logDir = json['log_dir'] as String?;
 
   final String sessionId, title, summary;
   final int? exitCode;
   final bool abnormal;
   final String? logDir;
+  final Map<String, Object?>? diagnostics;
 }
 
 sealed class UmeshuSessionEvent {
@@ -169,11 +171,13 @@ class UmeshuLifecycleEvent extends UmeshuSessionEvent {
     : state = UmeshuSessionState.values.byName(json['state'] as String),
       message = json['message'] as String?,
       winePid = json['wine_pid'] as int?,
+      diagnostics = json['diagnostics'] as Map<String, Object?>?,
       super(json['session_id'] as String);
 
   final UmeshuSessionState state;
   final String? message;
   final int? winePid;
+  final Map<String, Object?>? diagnostics;
 }
 
 class UmeshuFrameEvent extends UmeshuSessionEvent {
