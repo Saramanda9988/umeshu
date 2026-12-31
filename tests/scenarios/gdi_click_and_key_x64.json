@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "id": "gdi-click-and-key-x64",
+  "description": "GDI probe x64 counterpart verifying click, highlight, SPACE cycling, ESC exit, and clean shutdown.",
+  "fixture": "gdi_probe_x64",
+  "capabilities": ["capture", "input"],
+  "client_size": [640, 480],
+  "exclude_rects": [[0, 0, 640, 48]],
+  "timeout_ms": 30000,
+  "critical": true,
+  "steps": [
+    {"wait_output": "GDI_PROBE_READY", "label": "ready"},
+    {"wait_pixel": {"xy": [40, 80], "rgb": [150, 43, 51]}, "label": "tile0-initial"},
+    {"click": [40, 80], "label": "click-tile0"},
+    {"wait_output": "GDI_PROBE_CLICK tile=0 x=40 y=80 clicks=1", "label": "click-logged"},
+    {"wait_pixel": {"xy": [40, 80], "rgb": [202, 149, 153], "after": "click"}, "label": "tile0-highlighted"},
+    {"key": "SPACE", "label": "cycle-space"},
+    {
+      "wait_pixels": {
+        "after": "key",
+        "pixels": [
+          {"xy": [40, 80], "rgb": [150, 43, 51]},
+          {"xy": [200, 80], "rgb": [204, 163, 140]}
+        ]
+      },
+      "label": "tile1-highlighted"
+    },
+    {"key": "ESC", "label": "exit-key"},
+    {"wait_output": "UMESHU_GDI_PROBE_EXIT", "label": "exit-logged"},
+    {"assert_exit": {"code": 0, "private_server_stopped": true}, "label": "clean-exit"}
+  ]
+}
