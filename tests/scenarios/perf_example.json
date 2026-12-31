@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "id": "perf-story-segment",
+  "description": "Performance benchmark scenario run with screenshots and verbose tracing disabled.",
+  "fixture": "gdi_probe_x86",
+  "mock_mode": "perf_story",
+  "capabilities": ["input", "stats"],
+  "client_size": [640, 480],
+  "timeout_ms": 20000,
+  "perf": {
+    "title_checkpoint": "ready",
+    "fast_forward_label": "ff-advance"
+  },
+  "steps": [
+    {"wait_output": "GDI_PROBE_READY", "label": "ready"},
+    {"stats": true, "label": "stats-start"},
+    {"click": [40, 80], "label": "select-start"},
+    {"key": "SPACE", "label": "ff-advance"},
+    {"key": "SPACE", "label": "ff-advance"},
+    {"key": "SPACE", "label": "ff-advance"},
+    {"key": "SPACE", "label": "ff-advance"},
+    {"key": "SPACE", "label": "ff-advance"},
+    {"stats": true, "label": "stats-end"},
+    {"key": "ESC", "label": "exit"},
+    {"wait_output": "UMESHU_GDI_PROBE_EXIT", "label": "exit-logged"},
+    {"assert_exit": {"code": 0, "private_server_stopped": true}, "label": "clean-exit"}
+  ]
+}

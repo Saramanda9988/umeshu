@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "id": "dynamic-animation-and-mask",
+  "description": "Verifies dynamic motion detection, settling to stable state while excluding blinking cursor, static HUD color check, and audio sample presence.",
+  "fixture": "mock_animated",
+  "capabilities": ["capture", "stats", "audio"],
+  "client_size": [640, 480],
+  "exclude_rects": [[600, 10, 24, 24]],
+  "timeout_ms": 20000,
+  "steps": [
+    {"wait_output": "ANIM_READY", "label": "anim-ready"},
+    {
+      "wait_motion": {
+        "rect": [40, 120, 520, 120],
+        "min_changed_ratio": 0.02,
+        "min_changed_frames": 2,
+        "interval_ms": 20
+      },
+      "label": "sprite-moves"
+    },
+    {
+      "wait_stable": {
+        "rect": [0, 0, 640, 420],
+        "exclude_rects": [[600, 10, 24, 24]],
+        "stable_ms": 120,
+        "interval_ms": 25
+      },
+      "label": "scene-stabilizes-despite-cursor"
+    },
+    {
+      "wait_region": {
+        "rect": [0, 420, 640, 60],
+        "rgb": [40, 50, 70],
+        "tolerance": 0
+      },
+      "label": "static-hud-intact"
+    },
+    {"assert_audio": {"min_samples": 1000}, "label": "audio-non-zero"},
+    {"stop": true, "label": "stop-session"},
+    {"assert_exit": {"code": 0, "stopped": true, "abnormal": false}, "label": "stopped-cleanly"}
+  ]
+}

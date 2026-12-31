@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "public-smoke-matrix",
+  "device": "local-mock",
+  "repeats": 1,
+  "scenarios": [
+    {"path": "gdi_click_and_key_x86.json", "critical": true},
+    {"path": "gdi_click_and_key_x64.json", "critical": true},
+    {"path": "vn_save_load_example.json"},
+    {"path": "dynamic_animation_example.json"},
+    {"path": "diagnostics_missing_dll.json", "critical": true}
+  ]
+}
