@@ -810,13 +810,22 @@ mod tests {
             let a = t.arena();
             let h = a.create_timer(TimerArgs::default()).unwrap();
             let (registration, req) = register_timer(a, h);
-            let caller = Deadline {
-                at: Some(after_ms(60)),
-                clock: Clock::Monotonic,
-            };
+            let ready = &std::sync::Barrier::new(2);
+            let req = &req;
+            let (tx, rx) = std::sync::mpsc::channel();
             std::thread::scope(|scope| {
-                let waiter = scope.spawn(|| a.wait_registered(registration, &req, caller, caller));
-                a.timer_set(h, 5_000_000).unwrap();
+                let waiter = scope.spawn(move || {
+                    ready.wait();
+                    let caller = rx.recv().unwrap();
+                    a.wait_registered(registration, req, caller, caller)
+                });
+                ready.wait();
+                let caller = Deadline {
+                    at: Some(after_ms(220)),
+                    clock: Clock::Monotonic,
+                };
+                tx.send(caller).unwrap();
+                a.timer_set(h, 100_000_000).unwrap();
                 while a.waiters[0].state.load(Ordering::Acquire) == SLOT_RECHECK
                     && !caller.expired()
                 {
@@ -825,7 +834,7 @@ mod tests {
                 if cancel {
                     assert_eq!(a.timer_cancel(h), Ok(false));
                 } else {
-                    assert_eq!(a.timer_set(h, 500_000_000), Ok(false));
+                    assert_eq!(a.timer_set(h, 1_000_000_000), Ok(false));
                 }
                 assert_eq!(waiter.join().unwrap(), Err(abi::ETIMEDOUT));
                 assert!(caller.expired());
