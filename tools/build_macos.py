@@ -12,7 +12,10 @@ import subprocess
 import sys
 import tempfile
 
-from build_android import add_pe_commands, verify_dxvk_pe_set
+from build_android import (
+    DXVK_PE_DLLS, add_pe_commands, build_d3d10_frontend, check_pe_any,
+    check_wine_builtin_stamp, mingw, stage_file, verify_dxvk_pe_set,
+)
 from ffmpeg_config import FFMPEG_FLAGS
 import upstream
 
@@ -31,7 +34,11 @@ MIDI_LIB = "libumeshu_midi.dylib"
 SOUNDFONT = "TimGM6mb.sf2"
 LAYER_LIB = "libumeshu_display_vk_layer.dylib"
 LAYER_JSON = "umeshu_display_layer.json"
-COMPONENTS = ("wine", "fex", "dxvk", "cnc-ddraw", "moltenvk", "midi")
+COMPONENTS = ("wine", "fex", "dxvk", "dxmt", "cnc-ddraw", "moltenvk", "midi")
+DXMT_ARCHES = {"x32": "build-win32.txt", "x64": "build-win64.txt", "arm64ec": "build-arm64ec.txt"}
+DXMT_PE_DLLS = DXVK_PE_DLLS
+DXMT_BRIDGE = "libwine_dxmt_native.dylib"
+DXMT_NATIVE_LIBS = ("winemetal", "dxgi", "d3d11", "d3d10core", "d3d9", "d3d8")
 FFMPEG_LIBRARIES = ("avutil", "avcodec", "avformat")
 
 
@@ -69,6 +76,12 @@ def check_env(args):
     wine = ROOT / "upstream/wine"
     initialized = all((wine / name).is_file() for name in ("configure", "configure.ac"))
     record("upstream/wine", initialized, wine if initialized else "git submodule update --init upstream/wine")
+    dxmt_src = ROOT / "upstream/dxmt"
+    initialized = (dxmt_src / "meson.build").is_file()
+    record("upstream/dxmt", initialized,
+           dxmt_src if initialized else "git submodule update --init --recursive upstream/dxmt")
+    for name, available in dxmt_tools().items():
+        record(name, available, available or "optional for DXMT builds", optional=True)
     search = os.environ.get("PATH", os.defpath)
     if os.environ.get("LLVM_MINGW"):
         search = str(Path(os.environ["LLVM_MINGW"]) / "bin") + os.pathsep + search
@@ -90,7 +103,7 @@ def check_env(args):
 
 def output_dir(path):
     path = path.resolve()
-    for protected in (ROOT / "upstream/src", ROOT / "upstream/wine"):
+    for protected in (ROOT / "upstream/src", ROOT / "upstream/wine", ROOT / "upstream/dxmt"):
         if path.is_relative_to(protected.resolve()):
             raise RuntimeError(f"Cannot stage build output in an upstream checkout: {path}")
     path.mkdir(parents=True, exist_ok=True)
@@ -127,6 +140,169 @@ def midi(args):
         for item in sorted(stage.iterdir()):
             item.replace(out / item.name)
             print(out / item.name)
+    return 0
+
+
+def dxmt_tools():
+    metal = None
+    if shutil.which("xcrun"):
+        result = subprocess.run(["xcrun", "--sdk", "macosx", "--find", "metal"],
+                                text=True, capture_output=True)
+        if result.returncode == 0:
+            metal = result.stdout.strip()
+    llvm = dxmt_llvm_path()
+    return {"meson": shutil.which("meson"), "ninja": shutil.which("ninja"), "xcrun metal": metal,
+            "LLVM 15 (DXMT_LLVM_PATH)": str(llvm) if (llvm / "lib/libLLVMCore.a").is_file() else None}
+
+
+def dxmt_llvm_path():
+    return Path(os.environ.get("DXMT_LLVM_PATH", "/opt/homebrew/opt/llvm@15")).absolute()
+
+
+def require_dxmt_files(directory, names):
+    for name in names:
+        image = directory / name
+        if not image.is_file() or not image.stat().st_size or not image.resolve().is_relative_to(directory.resolve()):
+            raise RuntimeError(f"Incomplete DXMT component: missing, empty or external {image}")
+
+
+def verify_dxmt_pe_set(directory):
+    """Require all seven D3D/DXGI frontends in a distributed PE set."""
+    require_dxmt_files(directory, DXMT_PE_DLLS)
+
+
+def verify_dxmt_runtime(directory):
+    for arch in DXMT_ARCHES:
+        if (directory / arch).is_dir():
+            verify_dxmt_pe_set(directory / arch)
+            require_dxmt_files(directory / arch, ("winemetal.dll",))
+            require_dxmt_files(directory, ("winemetal.so",))
+    if any((directory / name).exists() for name in ("x32-native", DXMT_BRIDGE, "dxmt_native.so")):
+        require_dxmt_files(directory, (DXMT_BRIDGE, "dxmt_native.so"))
+    if (directory / "x32-native").is_dir():
+        require_dxmt_files(directory / "x32-native", ("dxmt_native.dll",))
+        verify_dxmt_pe_set(directory / "x32-native")
+    if any((directory / f"{lib}.dylib").exists() for lib in DXMT_NATIVE_LIBS):
+        require_dxmt_files(directory, (f"{lib}.dylib" for lib in DXMT_NATIVE_LIBS))
+
+
+def dxmt_meson(build, arch=None, *, wine=None, unix_only=False):
+    src = ROOT / "upstream/dxmt"
+    if not (src / "meson.build").is_file() or not (src / "include/native/directx/d3d11.h").is_file():
+        raise RuntimeError("Run git submodule update --init --recursive upstream/dxmt")
+    env = os.environ.copy()
+    if env.get("LLVM_MINGW"):
+        env["PATH"] = str(Path(env["LLVM_MINGW"]).resolve() / "bin") + os.pathsep + env.get("PATH", os.defpath)
+    llvm = dxmt_llvm_path()
+    options = ["--buildtype=release", "-Denable_d3d8=true", "-Denable_d3d9=true",
+               f"-Dnative_llvm_path={llvm}"]
+    targets = []
+    if arch:
+        options.extend(["--cross-file", src / DXMT_ARCHES[arch], "-Dwine_builtin_dll=false", wine])
+        # Only the ARM64EC cross file targets ARM64 for the WineMetal Unix module.
+        if arch == "arm64ec":
+            targets.append("src/winemetal/unix/winemetal.so")
+        if not unix_only:
+            targets.extend(["src/winemetal/winemetal.dll.postproc", "src/dxgi/dxgi.dll",
+                            "src/d3d11/d3d11.dll", "src/d3d10/d3d10core.dll",
+                            "src/d3d9/d3d9.dll", "src/d3d8/d3d8.dll"])
+    else:
+        # The bundled native libraries are siblings even though Meson builds them separately.
+        options.extend(["-Dcpp_link_args=-Wl,-rpath,@loader_path", "-Dc_link_args=-Wl,-rpath,@loader_path"])
+    subprocess.run(["meson", "setup", build, src, *options], env=env, check=True)
+    subprocess.run(["ninja", "-C", build, *targets], env=env, check=True)
+
+
+def dxmt_image(build, name):
+    image = next((p for p in build.rglob(name) if p.is_file() and p.stat().st_size), None)
+    if not image:
+        raise RuntimeError(f"DXMT build did not produce {name} in {build}")
+    return image
+
+
+def dxmt(args):
+    if not apple_silicon():
+        raise RuntimeError(f"Building DXMT requires a native {MACOS_TARGET} host")
+    missing = [name for name, path in dxmt_tools().items() if not path]
+    if missing:
+        raise RuntimeError("Missing DXMT tools: " + ", ".join(missing))
+    out = output_dir(args.out_dir)
+    arches = list(DXMT_ARCHES) if args.arch == "all" else [args.arch]
+    wine = (f"-Dwine_build_path={args.wine_build_path.resolve()}" if args.wine_build_path
+            else f"-Dwine_install_path={(args.wine_install_path or RUNTIME / 'wine').resolve()}")
+    with tempfile.TemporaryDirectory(prefix="dxmt-") as scratch:
+        images = []
+        for arch in dict.fromkeys([*arches, "arm64ec"]):
+            build = Path(scratch) / arch
+            dxmt_meson(build, arch, wine=wine, unix_only=arch not in arches)
+            if arch == "arm64ec":
+                unix = dxmt_image(build, "winemetal.so")
+                subprocess.run(["lipo", "-verify_arch", "arm64", unix], check=True)
+                images.append((unix, out / unix.name))
+            if arch not in arches:
+                continue
+            machines = {"x32": (0x14C,), "x64": (0x8664,), "arm64ec": (0xAA64, 0x8664, 0xA641)}
+            for name in (*DXMT_PE_DLLS, "winemetal.dll"):
+                if name in ("d3d10.dll", "d3d10_1.dll") and not any(build.rglob(name)):
+                    cpu = {"x32": "i686", "x64": "x86_64", "arm64ec": "arm64ec"}[arch]
+                    cc = mingw(cpu)
+                    if not cc:
+                        raise RuntimeError(f"Missing {cpu} MinGW compiler. Set LLVM_MINGW.")
+                    # The same D3D10CoreCreateDevice ABI is used by both backends.
+                    build_d3d10_frontend(cc, arch, build / name)
+                dll = dxmt_image(build, name)
+                check_pe_any(dll, machines[arch])
+                images.append((dll, out / arch / name))
+        for image, destination in images:
+            stage_file(image, destination)
+    for arch in arches:
+        verify_dxmt_pe_set(out / arch)
+    return 0
+
+
+def dxmt_native(args):
+    if not apple_silicon():
+        raise RuntimeError(f"Building native DXMT requires a native {MACOS_TARGET} host")
+    out = output_dir(args.out_dir)
+    with tempfile.TemporaryDirectory(prefix="dxmt-native-") as scratch:
+        build = Path(scratch) / "bridge"
+        make = ["make", "-C", ROOT / "crates/umeshu-dxmt", f"OUT_DIR={build}"]
+        subprocess.run([*make, "unix-dylib"], check=True)
+        require_dxmt_files(build, (DXMT_BRIDGE, "dxmt_native.so"))
+        subprocess.run(["lipo", "-verify_arch", "arm64", build / DXMT_BRIDGE], check=True)
+        for name in (DXMT_BRIDGE, "dxmt_native.so"):
+            stage_file(build / name, out / name)
+        if args.unix_only:
+            return 0
+
+        warnings = []
+        cc = mingw("i686", gcc=False)
+        if cc:
+            subprocess.run([*make, "pe-x86", f"CC_X86={cc}"], check=True)
+            verify_dxmt_pe_set(build)
+            check_wine_builtin_stamp(build / "dxmt_native.dll")
+            for name in (*DXMT_PE_DLLS, "dxmt_native.dll"):
+                check_pe_any(build / name, (0x14C,))
+            for name in (*DXMT_PE_DLLS, "dxmt_native.dll"):
+                stage_file(build / name, out / "x32-native" / name)
+        else:
+            warnings.append("x32-native proxies require i686-w64-mingw32-clang. Set LLVM_MINGW.")
+        missing = [name for name, path in dxmt_tools().items() if not path]
+        if missing:
+            warnings.append("Missing DXMT dylib prerequisites: " + ", ".join(missing)
+                            + ". Install Meson, Ninja and Xcode Metal tools and set DXMT_LLVM_PATH to LLVM 15.")
+        else:
+            native = Path(scratch) / "native"
+            dxmt_meson(native)
+            libraries = [dxmt_image(native, f"{lib}.dylib") for lib in DXMT_NATIVE_LIBS]
+            for library in libraries:
+                subprocess.run(["lipo", "-verify_arch", "arm64", library], check=True)
+                subprocess.run(["codesign", "--force", "--sign", "-", library], check=True)
+                stage_file(library, out / library.name)
+        if warnings and args.strict:
+            raise RuntimeError(" ".join(warnings))
+        for warning in warnings:
+            print(f"WARNING: {warning}", file=sys.stderr)
     return 0
 
 
@@ -399,6 +575,8 @@ def bundle(args):
         for name in COMPONENTS:
             source = runtime / name
             if source.is_dir():
+                if name == "dxmt":
+                    verify_dxmt_runtime(source)
                 if name == "dxvk":
                     for arch in ("x32", "x64", "arm64ec"):
                         if (source / arch).is_dir():
@@ -432,6 +610,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(required=True)
     add_pe_commands(commands, RUNTIME)
+    metal = commands.add_parser("dxmt", help="build DXMT PE DLLs and ARM64 WineMetal with LLVM 15 (DXMT_LLVM_PATH)")
+    metal.add_argument("--arch", choices=("all", *DXMT_ARCHES), default="all")
+    metal.add_argument("--out-dir", type=Path, default=RUNTIME / "dxmt")
+    wine_source = metal.add_mutually_exclusive_group()
+    wine_source.add_argument("--wine-build-path", type=Path)
+    wine_source.add_argument("--wine-install-path", type=Path)
+    metal.set_defaults(run=dxmt)
+    native = commands.add_parser("dxmt-native", help="build the ARM64 Wine bridge and optional DXMT libraries and proxies")
+    native.add_argument("--out-dir", type=Path, default=RUNTIME / "dxmt")
+    mode = native.add_mutually_exclusive_group()
+    mode.add_argument("--unix-only", action="store_true", help="build only the ARM64 bridge")
+    mode.add_argument("--strict", action="store_true", help="require the full native and x86 proxy sets")
+    native.set_defaults(run=dxmt_native)
     synth = commands.add_parser("midi", help="build the native DirectMusic synthesizer and stage a SoundFont")
     synth.add_argument("--out-dir", type=Path, default=RUNTIME / "midi")
     synth.add_argument("--soundfont", type=Path, help=f"override upstream/src/timgm6mb/{SOUNDFONT}")

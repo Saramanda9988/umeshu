@@ -62,11 +62,12 @@ def host(run):
         "python-syntax",
         [
             sys.executable, "-m", "py_compile",
-            "tools/build_android.py", "tools/build_macos.py", "tools/compile_display_shaders.py", "tools/upstream.py",
+            "tools/build_android.py", "tools/build_macos.py", "tools/compile_display_shaders.py", "tools/eval_dxmt_parity.py", "tools/upstream.py",
             "tools/wine_prune.py", "tools/verify.py",
             "tests/test_wine_prune.py", "tests/test_ffmpeg_codecs.py", "tests/test_display_shaders.py",
-            "tests/test_zink_android.py",
+            "tests/test_zink_android.py", "tests/test_runtime_builds.py",
             "crates/umeshu-dxvk/pe/stamp_wine_builtin.py",
+            "crates/umeshu-dxmt/pe/stamp_wine_builtin.py",
         ],
     )
     run.command(
@@ -98,6 +99,29 @@ def host(run):
                 "out = p.read_bytes(); assert out[0x40:0x60] == s.BUILTIN_SIG; td.cleanup()",
             ],
         )
+    if (ROOT / "crates/umeshu-dxmt/Makefile").is_file():
+        run.command("dxmt-native-host", ["make", "-C", "crates/umeshu-dxmt", "host-test"])
+        run.command(
+            "dxmt-native-stamp",
+            [
+                sys.executable, "-c",
+                "import struct, tempfile; from pathlib import Path; "
+                "import sys; sys.path.insert(0, 'crates/umeshu-dxmt/pe'); "
+                "import stamp_wine_builtin as s; "
+                "img = bytearray(0x80); img[0:2] = b'MZ'; struct.pack_into('<I', img, 0x3c, 0x60); "
+                "img[0x60:0x66] = b'PE\\x00\\x00' + struct.pack('<H', 0x014c); "
+                "td = tempfile.TemporaryDirectory(); p = Path(td.name) / 'dxmt_native.dll'; "
+                "p.write_bytes(img); s.stamp_pe(p, 0x014c); "
+                "out = p.read_bytes(); assert out[0x40:0x60] == s.BUILTIN_SIG; td.cleanup()",
+            ],
+        )
+        if sys.platform == "darwin":
+            run.command("dxmt-native-unix-dylib", ["make", "-C", "crates/umeshu-dxmt", "unix-dylib"])
+        if (ROOT / "tools/eval_dxmt_parity.py").is_file() and (ROOT / "crates/umeshu-dxvk/Makefile").is_file():
+            run.command(
+                "dxmt-dxvk-parity",
+                [sys.executable, "tools/eval_dxmt_parity.py", "--skip-rebuild", "--skip-rust"],
+            )
     if (ROOT / "upstream/src/dxvk/.git").exists():
         run.command(
             "dxvk-patch-check",

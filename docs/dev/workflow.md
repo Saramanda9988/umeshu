@@ -1,6 +1,6 @@
 # 变更流程、验证与自检清单
 
-> 最后更新：2026-12-29 01:56 +08:00
+> 最后更新：2026-12-31 14:15 +08:00
 
 ## 变更原则
 
@@ -21,7 +21,7 @@
 
 | 改动范围 | 必跑命令 | 产出与依据 |
 | --- | --- | --- |
-| Rust crate、C ABI 头文件、着色器、Wine 裁剪规则、构建脚本、`crates/umeshu-dxvk/` | `python3 tools/verify.py host` | 在 `target/harness/` 生成报告，覆盖 Python 语法与 `tests/test_*.py` 单测（含 `wine_prune` / `ffmpeg_codecs` / `display_shaders` / `zink_android` / `runtime_builds`）、Android & macOS Wine 裁剪校验、`umeshu-display` Vulkan 层测试、macOS 合成器测试（macOS 上）、`make -C crates/umeshu-dxvk host-test` + builtin 签名校验、DXVK 补丁试应用以及 `cargo check/clippy/test --workspace --locked` |
+| Rust crate、C ABI 头文件、着色器、Wine 裁剪规则、构建脚本、`crates/umeshu-dxvk/`、`crates/umeshu-dxmt/` | `python3 tools/verify.py host` | 在 `target/harness/` 生成报告，覆盖 Python 语法与 `tests/test_*.py` 单测（含 `wine_prune` / `ffmpeg_codecs` / `display_shaders` / `zink_android` / `runtime_builds`）、Android & macOS Wine 裁剪校验、`umeshu-display` Vulkan 层测试、macOS 合成器测试（macOS 上）、`make -C crates/umeshu-dxvk host-test` + `make -C crates/umeshu-dxmt host-test` + builtin 签名校验、`tools/eval_dxmt_parity.py` DXVK↔DXMT 对齐评测、DXVK 补丁试应用以及 `cargo check/clippy/test --workspace --locked` |
 | Wine 执行环境或基线改动 | `python3 tools/verify.py wine` | 在 `target/harness/` 生成独立报告（需将包内 `wine/bin` 置于 `PATH` 首位） |
 | `crates/umeshu-display/shaders/*.comp` 改动 | `python3 tools/compile_display_shaders.py --check`（修改后先重新生成再跑 `verify.py host`） | 确认生成的 `*_spv.h` 与 `src/shaders_spv.rs` 与 `.comp` 源码一致 |
 | Android 宿主 / JNI / AIDL / 插件 APK | `platforms/android/` 下 Gradle 构建与真机探针，必要时 `python3 tools/build_android.py collect-device` | 核对设备报告 JSON 落盘于 `target/harness/` |

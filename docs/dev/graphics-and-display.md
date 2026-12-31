@@ -1,7 +1,7 @@
 # 图形、显示与增量超分规范
 
-> 最后更新：2026-12-29 01:55 +08:00
-> 覆盖范围：`crates/umeshu-display`、`crates/umeshu-gl`、`crates/umeshu-dxvk/`、`platforms/android/umeshu/src/main/cpp/vk_loader/`。
+> 最后更新：2026-12-31 14:15 +08:00
+> 覆盖范围：`crates/umeshu-display`、`crates/umeshu-gl`、`crates/umeshu-dxvk/`、`crates/umeshu-dxmt/`、`platforms/android/umeshu/src/main/cpp/vk_loader/`。
 > 本文件只约束架构边界、同步不变量与校验规则，文件落点见 [anchors.md](anchors.md)。
 
 ## 职责边界与共享核心
@@ -34,6 +34,16 @@ Rust 库仅提供 ABI 常量和校验测试。Makefile 负责构建覆盖 D3D8 /
 - MUST 超过 4 GiB 地址空间的映射数据通过 x86 bounce-buffer 桥接，不得截断高 32 位指针；高频视频/纹理镜像上传应采用非阻塞镜像路径避免 1080p 视频 bounce-cache 抖动，D3D9 平面 4:2:0 锁定布局、`AddDirtyRect` 转发与 OM/RS 状态跟踪（`ReadPixels` 回读）保持与 Windows 语义一致。
 - MUST Wine builtin PE 桥接 DLL（`dxvk_native.dll` 等）必须带有 Wine builtin DOS stub 签名（`pe/stamp_wine_builtin.py`），不得跳过校验。
 - MUST 新增或修改 COM 接口/操作码时，同步维护 `backend_mock.cpp` 与 `tests/` 下的端到端宿主测试，确保 `make -C crates/umeshu-dxvk host-test`（`verify.py host` 自动执行）全通过。
+
+## `crates/umeshu-dxmt` 的 macOS 原生 DXMT/Metal 绑定
+
+与 `crates/umeshu-dxvk` 保持同等级 ABI v2 与 COM API 覆盖面（DXGI / D3D11 / D3D10 / D3D10.1 / D3D9 / D3D8 / Direct2D `GetDC` 互操作），为 macOS Apple Silicon 提供 32 位 x86 COM 代理 + Wine builtin PE 桥接（`dxmt_native.dll`）与 ARM64 原生 Mach-O 后端（`libwine_dxmt_native.dylib` / `dxmt_native.so`）。
+
+- MUST `include/umeshu_dxmt_abi.h` 与 `include/umeshu_dxmt_d3d*_defs.h` 保持跨 32/64 位零隐式填充布局，严格对齐 `umeshu-dxvk` 操作码并在 D3D9/DXGI 完整支持 `GetDC`/`ReleaseDC`。
+- MUST 严格遵守游戏进程内铁律：不安装信号处理器、不引入带运行时的依赖；严禁向 32 位客体暴露 64 位原生指针（所有对象引用经带 generation 句柄表隔离，超 4 GiB 映射经 bounce-buffer 桥接）。
+- MUST `unix/unix_dispatch.cpp` 通过统一的 `NativeBackend::dispatch` 分派三后端（`DXMT_NATIVE` 对接 `upstream/dxmt` 原生 ARM64 动态库与 `dxmt_umeshu_wsi_set_callbacks`、`METAL_DIRECT` 提供 Apple Silicon 真实 Metal 硬件执行与校验、`MOCK` 提供跨平台像素一致的确定性软光栅基线）。
+- MUST 与 Wine 12 `winemac.drv` 对接时仅经版本化窄接口 `umeshu_macdrv_metal_v1`（`get_client_size` / `resize_surface` 均约定成功返回 `0`、失败返回非 `0`），严禁直接按私有偏移解引用 `macdrv_win_data`。
+- MUST 修改接口或后端后同步确保 `make -C crates/umeshu-dxmt host-test`、`make -C crates/umeshu-dxmt unix-dylib`（macOS）与 `python3 tools/eval_dxmt_parity.py`（`verify.py host` 自动执行）全部通过。
 
 ## `vk_loader`（Android 进程内 Vulkan 加载器）
 

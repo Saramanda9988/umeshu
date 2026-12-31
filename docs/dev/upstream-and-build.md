@@ -1,12 +1,12 @@
 # 上游源码、Wine 裁剪与构建打包规范
 
-> 最后更新：2026-12-29 01:55 +08:00
+> 最后更新：2026-12-31 14:15 +08:00
 > 覆盖范围：`upstream/`、`tools/`、`.github/workflows/`。
 > 本文件只约束上游管理、裁剪规则、构建产物契约与脚本边界，文件落点见 [anchors.md](anchors.md)。
 
 ## 上游源码与版本固定规则
 
-- MUST Wine（`https://github.com/Saramanda9988/wine`，分支 `umeshu-12.0`）与 Mesa（`https://github.com/Saramanda9988/mesa`，分支 `umeshu-26.3.0`）在独立 fork 中维护，并通过 git submodule 固定在 `upstream/wine` 与 `upstream/mesa`；精确提交由主仓 gitlink 决定。
+- MUST Wine（`https://github.com/Saramanda9988/wine`，分支 `umeshu-12.0`）、Mesa（`https://github.com/Saramanda9988/mesa`，分支 `umeshu-26.3.0`）与 DXMT（`https://github.com/Saramanda9988/dxmt`，分支 `umeshu-0.81`）在独立 fork 中维护，并通过 git submodule 固定在 `upstream/wine`、`upstream/mesa` 与 `upstream/dxmt`；精确提交由主仓 gitlink 决定。
 - MUST Wine 与 Mesa 的模块裁剪只通过 `configure` / Meson 构建开关与 `tools/wine_prune.py` 白名单进行，MUST NOT 直接删除 `upstream/wine` 或 `upstream/mesa` 中的上游源码目录。
 - MUST FEX、DXVK（含 `dxvk-arm64ec`）、MoltenVK、`cnc-ddraw`、FreeType、FFmpeg、`zstd`、`timgm6mb` 不直接修改上游源码本身，不将完整上游源码提交入主仓；所有改动必须以有序补丁存放于 `upstream/<名称>/patches/`，且版本标签、精确提交号（或 SHA-256）与许可声明统一固定在 `upstream/versions.toml`。
 - MUST 升级任一上游组件时，同时更新 `upstream/versions.toml`、重验 `upstream/<名称>/patches/` 可干净应用，并核对对应第三方许可合规性。

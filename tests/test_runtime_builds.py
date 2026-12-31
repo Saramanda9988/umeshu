@@ -93,7 +93,15 @@ class RuntimeBuildTest(unittest.TestCase):
             self.assertEqual(build_macos.check_env(argparse.Namespace(strict=False)), 0)
             self.assertEqual(build_macos.check_env(argparse.Namespace(strict=True)), 2)
             (wine / "configure").touch()
+            self.assertEqual(build_macos.check_env(argparse.Namespace(strict=True)), 2)
+            dxmt = Path(tmp) / "upstream/dxmt"
+            dxmt.mkdir()
+            (dxmt / "meson.build").touch()
             self.assertEqual(build_macos.check_env(argparse.Namespace(strict=True)), 0)
+            report = json.loads((Path(tmp) / "harness/macos-env.json").read_text())
+            checks = {row["name"]: row for row in report["checks"]}
+            for name in ("meson", "ninja", "xcrun metal"):
+                self.assertTrue(checks[name]["optional"])
 
     def test_macos_bundle_checks_wine_ffmpeg_links_before_replacing_archive(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {}, clear=True):
@@ -177,6 +185,162 @@ class RuntimeBuildTest(unittest.TestCase):
             args = parser.parse_args(["cnc-ddraw"])
             self.assertIs(args.run, build_android.cnc_ddraw)
             self.assertEqual(args.out_dir, stage / "cnc-ddraw")
+
+    def test_macos_dxmt_pe_build_and_verification(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(build_macos, "apple_silicon", return_value=True),
+            mock.patch.object(build_macos, "dxmt_tools", return_value={"meson": "meson"}),
+            mock.patch.object(build_macos, "mingw", return_value="clang"),
+            mock.patch.object(build_macos, "check_pe_any"),
+            mock.patch.object(build_macos, "ROOT", Path(tmp)),
+            mock.patch("builtins.print"),
+        ):
+            src = Path(tmp) / "upstream/dxmt"
+            (src / "include/native/directx").mkdir(parents=True)
+            (src / "include/native/directx/d3d11.h").touch()
+            (src / "meson.build").touch()
+            out = Path(tmp) / "dxmt"
+            def run(cmd, **kwargs):
+                if cmd[0] == "ninja":
+                    for name in cmd[3:]:
+                        dest = cmd[2] / name.removesuffix(".postproc")
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        dest.write_bytes(b"image")
+                elif cmd[0] == "clang":
+                    cmd[-1].write_bytes(b"frontend")
+
+            with (mock.patch.object(subprocess, "run", side_effect=run) as runner,
+                  mock.patch.object(sys, "argv", ["build_macos.py", "dxmt", "--out-dir", str(out)])):
+                self.assertEqual(build_macos.main(), 0)
+            setups = [call.args[0] for call in runner.call_args_list if call.args[0][0] == "meson"]
+            self.assertEqual([cmd[cmd.index("--cross-file") + 1].name for cmd in setups],
+                             ["build-win32.txt", "build-win64.txt", "build-arm64ec.txt"])
+            self.assertTrue((out / "winemetal.so").is_file())
+            for arch in ("x32", "x64", "arm64ec"):
+                directory = out / arch
+                build_macos.verify_dxmt_pe_set(directory)
+                self.assertTrue((directory / "winemetal.dll").is_file())
+                for dll in ("d3d8", "d3d9", "d3d10", "d3d10_1", "d3d10core", "d3d11", "dxgi"):
+                    image = directory / f"{dll}.dll"
+                    original = image.read_bytes()
+                    image.write_bytes(b"")
+                    with self.assertRaisesRegex(RuntimeError, image.name):
+                        build_macos.verify_dxmt_pe_set(directory)
+                    image.write_bytes(original)
+
+    def test_macos_dxmt_native_build_modes_and_proxy_bundle(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(build_macos, "apple_silicon", return_value=True),
+            mock.patch.object(build_macos, "dxmt_tools", return_value={"meson": None}) as tools,
+            mock.patch.object(build_macos, "mingw", return_value=None) as cc,
+            mock.patch.object(build_macos, "check_pe_any"),
+            mock.patch.object(build_macos, "check_wine_builtin_stamp"),
+            mock.patch.object(build_macos, "PLATFORM", Path(tmp) / "platform"),
+            mock.patch.dict(os.environ, REQUIRE_FFMPEG="0"),
+            mock.patch("builtins.print") as output,
+        ):
+            root = Path(tmp)
+            runtime = root / "runtime"
+            out = runtime / "dxmt"
+
+            def run(cmd, **kwargs):
+                if cmd[0] == "make":
+                    directory = Path(cmd[3].split("=", 1)[1])
+                    directory.mkdir(exist_ok=True)
+                    if cmd[4] == "unix-dylib":
+                        (directory / "libwine_dxmt_native.dylib").write_bytes(b"ARM64")
+                        (directory / "dxmt_native.so").write_bytes(b"ARM64")
+                    elif cmd[4] == "pe-x86":
+                        for name in (*build_macos.DXMT_PE_DLLS, "dxmt_native.dll"):
+                            (directory / name).write_bytes(b"PE")
+
+            def meson(build):
+                build.mkdir()
+                for name in ("winemetal", "dxgi", "d3d11", "d3d10core", "d3d9", "d3d8"):
+                    (build / f"{name}.dylib").write_bytes(b"Metal")
+
+            with (mock.patch.object(subprocess, "run", side_effect=run),
+                  mock.patch.object(build_macos, "dxmt_meson", side_effect=meson)):
+                argv = ["build_macos.py", "dxmt-native", "--out-dir", str(out)]
+                with mock.patch.object(sys, "argv", argv + ["--unix-only"]):
+                    self.assertEqual(build_macos.main(), 0)
+                tools.assert_not_called()
+                with mock.patch.object(sys, "argv", argv):
+                    self.assertEqual(build_macos.main(), 0)
+                self.assertIn("i686-w64-mingw32-clang", str(output.call_args_list))
+                self.assertTrue((out / "dxmt_native.so").is_file())
+                args = argparse.Namespace(out_dir=out, unix_only=False, strict=True)
+                with self.assertRaisesRegex(RuntimeError, "meson"):
+                    build_macos.dxmt_native(args)
+                tools.return_value = {"meson": "meson", "ninja": "ninja", "xcrun metal": "metal"}
+                cc.return_value = "i686-w64-mingw32-clang"
+                self.assertEqual(build_macos.dxmt_native(args), 0)
+            display = runtime / "display"
+            display.mkdir()
+            for name in (build_macos.DISPLAY_LIB, build_macos.LAYER_LIB, build_macos.LAYER_JSON):
+                (display / name).write_bytes(b"display")
+            args = argparse.Namespace(runtime_dir=runtime, out_dir=root, backend=root / "backend",
+                                      display_dir=None, version="test", framework=None, player_app=None)
+            args.backend.write_bytes(b"backend")
+            build_macos.bundle(args)
+            bundle = root / build_macos.BUNDLE
+            self.assertIn("dxmt", json.loads((bundle / "manifest.json").read_text())["components"])
+            for name in ("libwine_dxmt_native.dylib", "dxmt_native.so", "x32-native/dxmt_native.dll",
+                         "x32-native/d3d9.dll", "d3d8.dylib"):
+                self.assertTrue((bundle / "runtime/dxmt" / name).is_file())
+                source = out / name
+                content = source.read_bytes()
+                source.write_bytes(b"")
+                with self.assertRaisesRegex(RuntimeError, name):
+                    build_macos.bundle(args)
+                source.write_bytes(content)
+                self.assertEqual((bundle / "runtime/dxmt" / name).read_bytes(), content)
+            (out / "arm64ec").mkdir()
+            with self.assertRaisesRegex(RuntimeError, "arm64ec"):
+                build_macos.bundle(args)
+
+    def test_release_builds_dxmt_before_desktop_bundle(self):
+        release = (ROOT / ".github/workflows/release.yml").read_text()
+        desktop = release.split("\n  desktop-backend:", 1)[1].split("\n  fex-pe-arm64:", 1)[0]
+        self.assertLess(desktop.index("upstream/dxmt"), desktop.index("python3 tools/build_macos.py dxmt-native"))
+        self.assertLess(desktop.index("python3 tools/build_macos.py dxmt-native"),
+                        desktop.index("python3 tools/build_macos.py bundle"))
+        self.assertIn("runtime/dxmt/libwine_dxmt_native.dylib", desktop)
+        self.assertIn("runtime/dxmt/x32-native/d3d11.dll", desktop)
+
+    def test_release_supports_selecting_android_and_macos_platforms(self):
+        release = (ROOT / ".github/workflows/release.yml").read_text()
+        for token in (
+            "build_android:",
+            "build_macos:",
+            "needs.prepare.outputs.build_android == 'true'",
+            "needs.prepare.outputs.build_macos == 'true'",
+            "At least one platform (build_android or build_macos) must be enabled",
+            "(needs.prepare.outputs.build_android != 'true' || needs.android-packages.result == 'success')",
+            "(needs.prepare.outputs.build_macos != 'true' || needs.desktop-backend.result == 'success')",
+        ):
+            self.assertIn(token, release)
+        try:
+            import yaml
+        except ImportError:
+            yaml = None
+        if yaml is not None:
+            data = yaml.safe_load(release)
+            inputs = data[True]["workflow_dispatch"]["inputs"]
+            self.assertTrue(inputs["build_android"]["default"])
+            self.assertTrue(inputs["build_macos"]["default"])
+            jobs = data["jobs"]
+            for android_job in (
+                "pe-probes", "dxvk-pe", "dxvk-native-arm64", "turnip-arm64",
+                "zink-arm64", "rust-host-arm64", "fex-pe-arm64",
+                "wine-android-arm64", "wine-prefix-template", "android-packages",
+            ):
+                self.assertIn("build_android == 'true'", str(jobs[android_job].get("if", "")), android_job)
+            self.assertIn("build_macos == 'true'", str(jobs["desktop-backend"].get("if", "")))
+            self.assertIn("always()", str(jobs["publish-release"].get("if", "")))
+            self.assertIn("always()", str(jobs["cleanup-handoff-caches"].get("if", "")))
 
     def test_cnc_ddraw_patch_series_is_repeatable(self):
         checkout = upstream.UPSTREAM / "src/cnc-ddraw"

@@ -1,6 +1,6 @@
 # 关键文件落点（Anchors）
 
-> 最后更新：2026-12-30 23:40 +08:00
+> 最后更新：2026-12-31 14:15 +08:00
 > 路径均相对仓库根目录。先查本表定位职责，再读对应领域规范与源码。
 
 ## Rust Workspace（`crates/`）
@@ -22,6 +22,7 @@
 | 8×8 分块变化跟踪、多区域脏区债务、去抖动/复古风格着色器、Vulkan 显示核心与 Present Layer | `crates/umeshu-display/src/`、`crates/umeshu-display/shaders/`、`crates/umeshu-display/cpp/`（含 `damage_regions.hpp`）、`crates/umeshu-display/include/umeshu_display.h` | [graphics-and-display.md](graphics-and-display.md) |
 | 原生 ARM64 OpenGL（EGL/Zink）桥接、WGL 状态机与帧率控制 | `crates/umeshu-gl/src/`、`crates/umeshu-gl/include/umeshu_gl.h` | [graphics-and-display.md](graphics-and-display.md) |
 | 32 位 x86 D3D8–D3D11/DXGI/Direct2D 互操作 COM 代理、Wine builtin PE 桥接与 ARM64 原生 DXVK Unix 后端 | `crates/umeshu-dxvk/`（`src/lib.rs`、`include/`、`pe/`、`unix/`、`tests/`） | [graphics-and-display.md](graphics-and-display.md) |
+| macOS ARM64 原生 DXMT 绑定（32 位 x86 D3D8–D3D11/DXGI/Direct2D COM 代理、`dxmt_native.dll`、原生 DXMT/Metal/Mock 三后端） | `crates/umeshu-dxmt/`（`src/lib.rs`、`include/`、`pe/`、`unix/`、`tests/`） | [graphics-and-display.md](graphics-and-display.md) |
 
 ## 平台宿主
 
@@ -40,10 +41,10 @@
 
 | 职责 | 路径 | 所属领域规范 |
 | --- | --- | --- |
-| Wine 与 Mesa fork 子模块（`umeshu-12.0`、`umeshu-26.3.0`） | `upstream/wine`、`upstream/mesa` | [upstream-and-build.md](upstream-and-build.md) |
+| Wine、Mesa 与 DXMT fork 子模块（`umeshu-12.0`、`umeshu-26.3.0`、`umeshu-0.81`） | `upstream/wine`、`upstream/mesa`、`upstream/dxmt` | [upstream-and-build.md](upstream-and-build.md) |
 | 上游组件版本、提交号、校验和与许可清单 | `upstream/versions.toml` | [upstream-and-build.md](upstream-and-build.md) |
 | 上游补丁目录（DXVK / FreeType / FFmpeg 等） | `upstream/<名称>/patches/` | [upstream-and-build.md](upstream-and-build.md) |
-| 宿主与 Wine 统一验证入口 | `tools/verify.py` | [workflow.md](workflow.md) |
+| 宿主与 Wine 统一验证入口、DXVK↔DXMT 对齐评测工具 | `tools/verify.py`、`tools/eval_dxmt_parity.py` | [workflow.md](workflow.md) |
 | Android / macOS 构建、打包、共享 FFmpeg 配置与设备报告采集脚本 | `tools/build_android.py`、`tools/build_macos.py`、`tools/build_prefix_template.py`、`tools/ffmpeg_config.py` | [upstream-and-build.md](upstream-and-build.md) |
 | 上游拉取与 pin 校验、Wine 裁剪与 NLS 同步、着色器编译生成 | `tools/upstream.py`、`tools/wine_prune.py`、`tools/compile_display_shaders.py` | [upstream-and-build.md](upstream-and-build.md) |
 | 真机差异对比与 PC 只读游戏串流调试工具 | `tools/diff_compare.py`、`tools/pc_game_bridge.py` | [workflow.md](workflow.md) |
