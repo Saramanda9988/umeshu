@@ -10,6 +10,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
+#include <limits.h>
+#include <unistd.h>
 #include <vector>
 
 @interface UmeshuMetalView ()
@@ -697,6 +700,10 @@ struct Compositor {
     uint32_t passthrough_slot = 0;
     CALayer *layer = nil;
     __weak UmeshuMetalView *view = nil;
+    // Retained reference to the most recently presented output (IOSurface or
+    // CGImage) for zero-overhead on-demand frame capture without extra draws.
+    id last_image = nil;
+    uint32_t last_w = 0, last_h = 0;
     std::array<Surface, slots> pool;
     Metal gpu;
     CpuUpscaler cpu;
@@ -1007,6 +1014,9 @@ struct Compositor {
                         return fallback(in, w, h, false);
                     passthrough_slot = (passthrough_slot + 1) % slots;
                     slot.borders = Regions{};
+                    last_image = slot.image;
+                    last_w = ow;
+                    last_h = oh;
                     commit(slot.image);
                     stats.last_dirty_tiles = cols * rows;
                     stats.last_total_tiles = cols * rows;
@@ -1069,6 +1079,9 @@ struct Compositor {
         }
         valid = true;
         passthrough_slot = (plan.output_slot + 1) % slots;
+        last_image = image;
+        last_w = ow;
+        last_h = oh;
         commit(image);
         ++stats.presented_frames;
         if (plan.action == UMESHU_DISPLAY_ACTION_INCREMENTAL) ++stats.incremental_frames;
@@ -1231,6 +1244,195 @@ int32_t umeshu_macos_host_get_stats(const UmeshuMacHost *host, umeshu_macos_stat
     std::lock_guard lock(host->display->mutex);
     *out = host->display->stats;
     return 1;
+}
+
+static bool copyPresentedBgraToRgba(id image, uint32_t width, uint32_t height, uint8_t *dst) {
+    if (!image || !width || !height || !dst) return false;
+    CFTypeRef ref = (__bridge CFTypeRef)image;
+    const auto copyRow = [](uint8_t *out, const uint8_t *in, uint32_t w) {
+        for (uint32_t x = 0; x < w; ++x) {
+            out[x * 4 + 0] = in[x * 4 + 2];
+            out[x * 4 + 1] = in[x * 4 + 1];
+            out[x * 4 + 2] = in[x * 4 + 0];
+            out[x * 4 + 3] = in[x * 4 + 3];
+        }
+    };
+    if (CFGetTypeID(ref) == IOSurfaceGetTypeID()) {
+        IOSurfaceRef surface = (__bridge IOSurfaceRef)image;
+        if (IOSurfaceGetWidth(surface) != width || IOSurfaceGetHeight(surface) != height ||
+            IOSurfaceGetPixelFormat(surface) != 'BGRA')
+            return false;
+        const size_t pitch = IOSurfaceGetBytesPerRow(surface);
+        if (pitch < size_t(width) * 4 || pitch > IOSurfaceGetAllocSize(surface) / height) return false;
+        if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr)) return false;
+        const auto *base = static_cast<const uint8_t *>(IOSurfaceGetBaseAddress(surface));
+        for (uint32_t y = 0; y < height; ++y)
+            copyRow(dst + size_t(y) * width * 4, base + size_t(y) * pitch, width);
+        IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr);
+        return true;
+    }
+    if (CFGetTypeID(ref) == CGImageGetTypeID()) {
+        CGImageRef bitmap = (__bridge CGImageRef)image;
+        if (CGImageGetWidth(bitmap) != width || CGImageGetHeight(bitmap) != height ||
+            CGImageGetBitsPerPixel(bitmap) != 32)
+            return false;
+        CFDataRef data = CGDataProviderCopyData(CGImageGetDataProvider(bitmap));
+        if (!data) return false;
+        const size_t pitch = CGImageGetBytesPerRow(bitmap);
+        const size_t length = size_t(CFDataGetLength(data));
+        const uint8_t *base = CFDataGetBytePtr(data);
+        bool ok = base && pitch >= size_t(width) * 4 && pitch <= length / height;
+        if (ok) {
+            for (uint32_t y = 0; y < height; ++y)
+                copyRow(dst + size_t(y) * width * 4, base + size_t(y) * pitch, width);
+        }
+        CFRelease(data);
+        return ok;
+    }
+    return false;
+}
+
+static void compositePopupRgba(uint8_t *dst, uint32_t dst_w, uint32_t dst_h, uint32_t content_w,
+                               uint32_t content_h, const Compositor::Popup &popup) {
+    if (!content_w || !content_h || !popup.canvas || !popup.canvas->last_image ||
+        !popup.canvas->last_w || !popup.canvas->last_h)
+        return;
+    const uint32_t pw = popup.canvas->last_w, ph = popup.canvas->last_h;
+    std::vector<uint8_t> src(size_t(pw) * ph * 4);
+    if (!copyPresentedBgraToRgba(popup.canvas->last_image, pw, ph, src.data())) return;
+    const auto &g = popup.geometry;
+    const double sx = double(dst_w) / double(content_w);
+    const double sy = double(dst_h) / double(content_h);
+    const int64_t x0 = std::llround(double(g.client_x) * sx);
+    const int64_t y0 = std::llround(double(g.client_y) * sy);
+    const int64_t x1 = std::llround((double(g.client_x) + double(g.width)) * sx);
+    const int64_t y1 = std::llround((double(g.client_y) + double(g.height)) * sy);
+    const int64_t rw = x1 - x0, rh = y1 - y0;
+    if (rw <= 0 || rh <= 0) return;
+    const int64_t cx0 = std::max<int64_t>(0, x0), cy0 = std::max<int64_t>(0, y0);
+    const int64_t cx1 = std::min<int64_t>(dst_w, x1), cy1 = std::min<int64_t>(dst_h, y1);
+    for (int64_t y = cy0; y < cy1; ++y) {
+        const uint32_t sy_idx = uint32_t(std::min<int64_t>(ph - 1, ((y - y0) * int64_t(ph)) / rh));
+        uint8_t *out_row = dst + size_t(y) * dst_w * 4;
+        const uint8_t *in_row = src.data() + size_t(sy_idx) * pw * 4;
+        for (int64_t x = cx0; x < cx1; ++x) {
+            const uint32_t sx_idx = uint32_t(std::min<int64_t>(pw - 1, ((x - x0) * int64_t(pw)) / rw));
+            const uint8_t *sp = in_row + size_t(sx_idx) * 4;
+            uint8_t *dp = out_row + size_t(x) * 4;
+            const uint8_t sa = sp[3];
+            if (sa == 255 || (sa == 0 && (sp[0] || sp[1] || sp[2]))) {
+                dp[0] = sp[0];
+                dp[1] = sp[1];
+                dp[2] = sp[2];
+                dp[3] = 255;
+            } else if (sa > 0) {
+                const uint32_t inv = 255 - sa;
+                dp[0] = uint8_t((uint32_t(sp[0]) * sa + uint32_t(dp[0]) * inv + 127) / 255);
+                dp[1] = uint8_t((uint32_t(sp[1]) * sa + uint32_t(dp[1]) * inv + 127) / 255);
+                dp[2] = uint8_t((uint32_t(sp[2]) * sa + uint32_t(dp[2]) * inv + 127) / 255);
+                dp[3] = 255;
+            }
+        }
+    }
+}
+
+static int32_t captureSnapshotLocked(const UmeshuMacHost *host, const Compositor &main,
+                                     uint8_t *out_rgba, size_t capacity,
+                                     umeshu_macos_capture_info *out_info) {
+    if (!main.last_image || !main.last_w || !main.last_h || !main.stats.presented_frames) return -ENOENT;
+    umeshu_macos_capture_info info{
+        main.stats.presented_frames,
+        main.last_w,
+        main.last_h,
+        host->generation.load(std::memory_order_acquire),
+    };
+    if (out_info) *out_info = info;
+    if (!out_rgba) return 0;
+    const size_t needed = size_t(info.width) * info.height * 4;
+    if (capacity < needed) return -ENOSPC;
+    if (!copyPresentedBgraToRgba(main.last_image, info.width, info.height, out_rgba)) return -EIO;
+    for (const auto &popup : main.popups)
+        compositePopupRgba(out_rgba, info.width, info.height, main.stats.content_width,
+                           main.stats.content_height, popup);
+    return 0;
+}
+
+int32_t umeshu_macos_host_capture_rgba(const UmeshuMacHost *host, uint8_t *out_rgba, size_t capacity,
+                                       umeshu_macos_capture_info *out_info) {
+    if (!host) return -EINVAL;
+    try {
+        std::lock_guard lock(host->display->mutex);
+        return captureSnapshotLocked(host, *host->display, out_rgba, capacity, out_info);
+    } catch (const std::bad_alloc &) {
+        return -ENOMEM;
+    }
+}
+
+int32_t umeshu_macos_host_capture_png(const UmeshuMacHost *host, const char *path,
+                                      umeshu_macos_capture_info *out_info) {
+    if (!host || !path || !*path) return -EINVAL;
+    umeshu_macos_capture_info info{};
+    std::vector<uint8_t> rgba;
+    try {
+        std::lock_guard lock(host->display->mutex);
+        const auto &main = *host->display;
+        if (!main.last_image || !main.last_w || !main.last_h || !main.stats.presented_frames) return -ENOENT;
+        rgba.resize(size_t(main.last_w) * main.last_h * 4);
+        int32_t rc = captureSnapshotLocked(host, main, rgba.data(), rgba.size(), &info);
+        if (rc) return rc;
+    } catch (const std::bad_alloc &) {
+        return -ENOMEM;
+    }
+    @autoreleasepool {
+        // Encode opaque 24-bit RGB so GDI RGBX frames with alpha=0 remain visible.
+        std::vector<uint8_t> rgb;
+        try {
+            rgb.resize(size_t(info.width) * info.height * 3);
+        } catch (const std::bad_alloc &) {
+            return -ENOMEM;
+        }
+        const size_t pixels = size_t(info.width) * info.height;
+        for (size_t i = 0; i < pixels; ++i) {
+            rgb[i * 3 + 0] = rgba[i * 4 + 0];
+            rgb[i * 3 + 1] = rgba[i * 4 + 1];
+            rgb[i * 3 + 2] = rgba[i * 4 + 2];
+        }
+        unsigned char *planes[1] = {rgb.data()};
+        NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:planes
+                                                                        pixelsWide:info.width
+                                                                        pixelsHigh:info.height
+                                                                     bitsPerSample:8
+                                                                   samplesPerPixel:3
+                                                                          hasAlpha:NO
+                                                                          isPlanar:NO
+                                                                    colorSpaceName:NSDeviceRGBColorSpace
+                                                                       bytesPerRow:NSInteger(info.width) * 3
+                                                                      bitsPerPixel:24];
+        NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+        if (!png || !png.length) return -EIO;
+        char tmp[PATH_MAX];
+        if (snprintf(tmp, sizeof(tmp), "%s.XXXXXX", path) >= int(sizeof(tmp))) return -ENAMETOOLONG;
+        int fd = mkstemp(tmp);
+        if (fd < 0) return -errno;
+        int rc = 0;
+        const auto *bytes = static_cast<const uint8_t *>(png.bytes);
+        size_t left = png.length;
+        while (left) {
+            ssize_t n = write(fd, bytes, left);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                rc = -errno;
+                break;
+            }
+            bytes += n;
+            left -= size_t(n);
+        }
+        if (close(fd) && !rc) rc = -errno;
+        if (!rc && rename(tmp, path)) rc = -errno;
+        if (rc) unlink(tmp);
+        if (!rc && out_info) *out_info = info;
+        return rc;
+    }
 }
 
 static int submit(UmeshuMacHost *host, Input in, uint32_t w, uint32_t h, const umeshu_dirty_rect *rects,
@@ -1445,7 +1647,8 @@ int presentPopup(UmeshuMacHost *host, uint32_t pid, uint64_t window, const uint8
         if (!event.scrollingDeltaY) return;
         value = event.scrollingDeltaY > 0 ? 120 : -120;
     }
-    umeshu_macos_host_send_input(_host, kind, x, y, code, value);
+    if (umeshu_macos_host_send_input_checked(_host, kind, x, y, code, value) == 0)
+        _host->notifyInput(kind, x, y, code, value);
 }
 - (void)mouseMoved:(NSEvent *)e {
     [self pointer:e kind:UMESHU_INPUT_POINTER_MOVE];

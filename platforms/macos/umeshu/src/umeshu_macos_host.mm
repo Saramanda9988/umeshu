@@ -15,6 +15,14 @@
 namespace {
 constexpr uint32_t iosf = 0x494F5346u;
 constexpr uint32_t rgba8888 = 1;
+#ifndef UMESHU_FEATURE_FRAME_RELEASE
+#define UMESHU_FEATURE_FRAME_RELEASE (1u << 2)
+#endif
+#ifndef UMESHU_ROLE_FLAG_FRAME_RELEASE
+#define UMESHU_ROLE_FLAG_FRAME_RELEASE 0x80000000u
+#endif
+static_assert(UMESHU_FEATURE_FRAME_RELEASE == (1u << 2));
+static_assert(UMESHU_ROLE_FLAG_FRAME_RELEASE == 0x80000000u);
 using umeshu_host::DeferredGdi;
 using umeshu_host::same_primary;
 
@@ -55,6 +63,7 @@ struct Slot {
 struct Peer {
     int fd;
     uint32_t pid = 0, role = 0;
+    bool frame_release = false;
     uint64_t primary_window_id = 0;
     bool primary_disabled = false;
     int64_t deadline = umeshu_sock_deadline(5000);
@@ -108,6 +117,7 @@ struct HostServer {
     };
     std::vector<Popup> popups; // Back to front, same order as the content sublayers.
     DeferredGdi deferred;
+    uint64_t deferred_ack_window_id = 0;
     Peer *last_source = nullptr;
     uint64_t last_window = 0;
     uint32_t last_backend = 0;
@@ -133,16 +143,66 @@ struct HostServer {
         return sources[UmeshuMacHost::fastButton] != 0;
     }
 
-    // Return the transition to the caller so it can notify after unlocking.
-    bool releaseKeys() {
+    struct ReleasedKeys {
+        bool fast_forward = false;
+        std::array<uint8_t, 256> vks{};
+        size_t count = 0;
+    };
+
+    // Return the transitions to the caller so it can notify after unlocking.
+    ReleasedKeys releaseKeys() {
         std::lock_guard lock(mutex);
-        bool released = fastForwardHeld();
+        ReleasedKeys result{};
+        result.fast_forward = fastForwardHeld();
         for (unsigned vk = 0; vk < held.size(); ++vk) {
-            if (held[vk].count) held[vk].send(UMESHU_INPUT_KEY_UP, vk);
+            if (held[vk].count) {
+                held[vk].send(UMESHU_INPUT_KEY_UP, vk);
+                result.vks[result.count++] = uint8_t(vk);
+            }
         }
         held = {};
         sources.fill(0);
-        return released;
+        return result;
+    }
+
+    bool sendFrameReleaseLocked(Peer &p, uint64_t window_id, const umeshu_frame_present_payload &f,
+                                int32_t status) {
+        if (!p.frame_release) return true;
+        umeshu_surface_ack_payload ack{
+            window_id,
+            f.frame_digest,
+            f.generation,
+            UMESHU_SURFACE_ACK_FRAME_PRESENTED,
+            f.backend,
+            p.pid,
+            0,
+            status,
+        };
+        return p.send(UMESHU_MSG_SURFACE_ACK, ack) == 0;
+    }
+
+    bool sendFrameRelease(Peer &p, uint64_t window_id, const umeshu_frame_present_payload &f,
+                          int32_t status) {
+        if (!p.frame_release) return true;
+        std::lock_guard lock(mutex);
+        return sendFrameReleaseLocked(p, window_id, f, status);
+    }
+
+    void discardDeferredLocked(int32_t status, const Peer *skip_peer = nullptr) {
+        if (deferred.fd < 0) return;
+        const int fd = std::exchange(deferred.fd, -1);
+        const auto frame = deferred.frame;
+        const uint64_t ack_win = std::exchange(deferred_ack_window_id, 0);
+        for (auto &peer : peers) {
+            if (peer->fd != fd) continue;
+            if (peer.get() != skip_peer) sendFrameReleaseLocked(*peer, ack_win, frame, status);
+            break;
+        }
+    }
+
+    void discardDeferred(int32_t status) {
+        std::lock_guard lock(mutex);
+        discardDeferredLocked(status);
     }
 
     ~HostServer() {
@@ -175,7 +235,8 @@ struct HostServer {
     bool admit(Peer &p) {
         if (p.reader.header.kind != UMESHU_MSG_HANDSHAKE || p.reader.fd_count) return false;
         auto hello = p.read<umeshu_handshake_payload>();
-        auto role = hello.client_role;
+        const bool frame_release = (hello.client_role & UMESHU_ROLE_FLAG_FRAME_RELEASE) != 0;
+        const uint32_t role = hello.client_role & ~UMESHU_ROLE_FLAG_FRAME_RELEASE;
         if (!hello.pid || hello.pid > INT_MAX ||
             (role != UMESHU_ROLE_WINEANDROID_DRV && role != UMESHU_ROLE_EXTERNAL_RENDERER &&
              role != UMESHU_ROLE_VULKAN_WSI))
@@ -195,6 +256,7 @@ struct HostServer {
             return false;
         p.pid = hello.pid;
         p.role = role;
+        p.frame_release = frame_release;
         return true;
     }
 
@@ -204,11 +266,12 @@ struct HostServer {
         });
     }
 
-    void forgetWindow(const Peer &p, uint64_t id) {
+    void forgetWindow(const Peer &p, uint64_t id, const Peer *dropping = nullptr) {
         for (auto &peer : peers) {
             if (peer->pid != p.pid) continue;
             peer->slots.erase(id);
-            if (deferred.fd == peer->fd && deferred.frame.window_id == id) deferred.fd = -1;
+            if (deferred.fd == peer->fd && deferred.frame.window_id == id)
+                discardDeferredLocked(-ECANCELED, dropping);
         }
         if (last_source && last_source->pid == p.pid && last_window == id) last_source = nullptr;
     }
@@ -245,7 +308,8 @@ struct HostServer {
                 setSwapchain(nullptr, 0);
             }
             if (g.state == UMESHU_WINDOW_DESTROYED) {
-                if (primary == &p && p.primary_window_id == g.window_id) deferred.fd = -1;
+                if (primary == &p && p.primary_window_id == g.window_id)
+                    discardDeferredLocked(-ECANCELED);
                 forgetWindow(p, g.window_id);
                 if (it != popups.end()) {
                     removePopup(host, p.pid, g.window_id);
@@ -277,7 +341,7 @@ struct HostServer {
             }
             if (primary && (primary->pid != p.pid || primary->primary_window_id != g.window_id ||
                             (deferred.fd >= 0 && (deferred.frame.width != g.width || deferred.frame.height != g.height))))
-                deferred.fd = -1;
+                discardDeferredLocked(-ECANCELED);
             primary = &p;
             p.primary_window_id = g.window_id;
             p.primary_disabled = g.reserved & UMESHU_WINDOW_FLAG_DISABLED;
@@ -325,34 +389,44 @@ struct HostServer {
         return target;
     }
 
-    bool present(Peer &p, umeshu_frame_present_payload f) {
-        if (f.generation != generation) return true;
-        if (f.slot_index >= UMESHU_MAX_SWAPCHAIN_SLOTS) return false;
+    bool present(Peer &p, umeshu_frame_present_payload f, uint64_t ack_window_id) {
+        if (f.generation != generation) return sendFrameRelease(p, ack_window_id, f, -ESTALE);
+        if (f.slot_index >= UMESHU_MAX_SWAPCHAIN_SLOTS) {
+            sendFrameRelease(p, ack_window_id, f, -EINVAL);
+            return false;
+        }
         auto slots = p.slots.find(f.window_id);
-        if (slots == p.slots.end()) return true;
+        if (slots == p.slots.end()) return sendFrameRelease(p, ack_window_id, f, -ENOENT);
         auto &slot = slots->second[f.slot_index];
         auto &r = slot.info;
         if (r.generation != f.generation || r.width != f.width || r.height != f.height ||
             r.window_id != f.window_id)
-            return true;
-        if (f.backend != UMESHU_BACKEND_GDI_SURFACE && f.backend != UMESHU_BACKEND_VULKAN_SWAPCHAIN)
+            return sendFrameRelease(p, ack_window_id, f, -EINVAL);
+        if (f.backend != UMESHU_BACKEND_GDI_SURFACE && f.backend != UMESHU_BACKEND_VULKAN_SWAPCHAIN) {
+            sendFrameRelease(p, ack_window_id, f, -EINVAL);
             return false;
+        }
         const bool vulkan = f.backend == UMESHU_BACKEND_VULKAN_SWAPCHAIN;
-        if (r.ahb_format == iosf && !vulkan) return false;
+        if (r.ahb_format == iosf && !vulkan) {
+            sendFrameRelease(p, ack_window_id, f, -EINVAL);
+            return false;
+        }
         // The socket worker is the sole writer of peer and popup state.
         if (auto it = findPopup(p, f.window_id); it != popups.end()) {
             if (it->source != &p || it->backend != f.backend) f.dirty_count = 0;
             it->source = &p;
             it->backend = f.backend;
-            presentPopup(host, p.pid, f.window_id, static_cast<const uint8_t *>(slot.mapping),
-                         r.ahb_format == iosf ? r.stride_pixels : 0, f.width, f.height, r.stride_pixels,
-                         f.dirty_rects, f.dirty_count);
-            return true;
+            int result = presentPopup(host, p.pid, f.window_id, static_cast<const uint8_t *>(slot.mapping),
+                                      r.ahb_format == iosf ? r.stride_pixels : 0, f.width, f.height,
+                                      r.stride_pixels, f.dirty_rects, f.dirty_count);
+            return sendFrameRelease(p, ack_window_id, f, result < 0 ? result : 0);
         }
         const bool same = swapchain_peer && swapchain_peer->pid == p.pid &&
                           same_primary(swapchain_window, f.window_id);
         if (!vulkan && same && DeferredGdi::remaining(last_vk_present_ms, umeshu_sock_now_ms())) {
+            discardDeferred(-ECANCELED);
             deferred.remember(p.fd, f);
+            deferred_ack_window_id = ack_window_id;
             return true;
         }
         if (last_source != &p || last_backend != f.backend || last_window != f.window_id)
@@ -368,13 +442,15 @@ struct HostServer {
         }
         if (result < 0) {
             last_source = nullptr;
-            return true;
+            return sendFrameRelease(p, ack_window_id, f, result);
         }
         last_source = &p;
         last_window = f.window_id;
         last_backend = f.backend;
-        if (!vulkan || !same) deferred.fd = -1;
         std::lock_guard lock(mutex);
+        // The delayed image is a fallback only while it is newer than the
+        // last accepted primary Present. Popups and failed frames exit above.
+        discardDeferredLocked(-ECANCELED);
         if (f.backend == UMESHU_BACKEND_VULKAN_SWAPCHAIN) {
             // A deduplicated Present (result == 0) still counts as activity.
             setSwapchain(&p, f.window_id, umeshu_sock_now_ms());
@@ -389,7 +465,7 @@ struct HostServer {
             p.primary_window_id = f.window_id;
             primary = &p;
         }
-        return true;
+        return sendFrameReleaseLocked(p, ack_window_id, f, 0);
     }
 
     bool handle(Peer &p) {
@@ -402,7 +478,12 @@ struct HostServer {
             if (r.generation != generation) return true;
             r.window_id = umeshu_host::window_id(r.window_id);
             if (!p.slots.count(r.window_id) && p.slots.size() >= 128) return false;
-            deferred.cancel_slot(p.fd, r);
+            if (deferred.fd == p.fd && deferred.frame.window_id == r.window_id &&
+                deferred.frame.slot_index == r.slot_index) {
+                discardDeferred(-ECANCELED);
+            } else {
+                deferred.cancel_slot(p.fd, r);
+            }
             return r.slot_index < UMESHU_MAX_SWAPCHAIN_SLOTS &&
                    p.slots[r.window_id][r.slot_index].load(r, p.reader);
         }
@@ -427,8 +508,9 @@ struct HostServer {
         }
         case UMESHU_MSG_FRAME_PRESENT: {
             auto f = p.read<umeshu_frame_present_payload>();
+            const uint64_t raw_window_id = f.window_id;
             f.window_id = umeshu_host::window_id(f.window_id);
-            return present(p, f);
+            return present(p, f, raw_window_id);
         }
         case UMESHU_MSG_INPUT_ACTIVITY:
         case UMESHU_MSG_PERF_REPORT:
@@ -446,9 +528,11 @@ struct HostServer {
             int timeout = deferred.timeout(last_vk_present_ms, umeshu_sock_now_ms());
             if (!timeout) {
                 const int source = std::exchange(deferred.fd, -1);
+                const auto frame = deferred.frame;
+                const uint64_t ack_win = std::exchange(deferred_ack_window_id, 0);
                 for (auto &p : peers) {
                     if (source != p->fd) continue;
-                    @autoreleasepool { present(*p, deferred.frame); }
+                    @autoreleasepool { present(*p, frame, ack_win); }
                     break;
                 }
                 continue;
@@ -461,7 +545,10 @@ struct HostServer {
             }
             int rc = poll(fds.data(), fds.size(), timeout);
             if (rc < 0 && errno == EINTR) continue;
-            if (rc < 0 || fds[0].revents) return;
+            if (rc < 0 || fds[0].revents) {
+                discardDeferred(-ECANCELED);
+                return;
+            }
             if (fds[1].revents & POLLIN) {
                 int fd = accept(listener, nullptr, nullptr);
                 if (fd >= 0) {
@@ -486,12 +573,15 @@ struct HostServer {
                 if (drop || (!p.pid && umeshu_sock_now_ms() >= p.deadline)) {
                     std::unique_lock lock(mutex);
                     bool wasHeld = fastForwardHeld();
-                    if (deferred.fd == p.fd) deferred.fd = -1;
+                    if (deferred.fd == p.fd) {
+                        deferred.fd = -1;
+                        deferred_ack_window_id = 0;
+                    }
                     if (last_source == &p) last_source = nullptr;
                     for (auto it = popups.begin(); it != popups.end();) {
                         if (it->source == &p) it->source = nullptr;
                         if (it->owner != &p) { ++it; continue; }
-                        forgetWindow(p, it->geometry.window_id);
+                        forgetWindow(p, it->geometry.window_id, &p);
                         removePopup(host, p.pid, it->geometry.window_id);
                         it = popups.erase(it);
                     }
@@ -528,8 +618,8 @@ uint64_t testSocketEvents(UmeshuMacHost *host) {
 void startSocketPairs(UmeshuMacHost *host, const std::array<int, 3> &fds) {
     auto s = std::make_shared<HostServer>();
     s->host = host;
-    s->generation = ++host->generation;
-    s->display = {640, 480, 120000, 0};
+    s->generation = host->generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+    s->display = {640, 480, 120000, UMESHU_FEATURE_FRAME_RELEASE};
     if (pipe(s->wake)) abort();
     for (int fd : fds)
         s->peers.push_back(std::make_unique<Peer>(fd));
@@ -538,21 +628,26 @@ void startSocketPairs(UmeshuMacHost *host, const std::array<int, 3> &fds) {
 }
 #endif
 
+uint32_t umeshu_macos_host_get_generation(const UmeshuMacHost *host) {
+    return host ? host->generation.load(std::memory_order_acquire) : 0;
+}
+
 int32_t umeshu_macos_host_start_socket(UmeshuMacHost *host, const char *path, uint32_t w, uint32_t h,
                                        uint32_t mhz) {
     if (!host || !w || !h) return -EINVAL;
     std::lock_guard lock(host->socket_mutex);
     if (host->server) return -EALREADY;
-    if (host->generation == UINT32_MAX) return -EOVERFLOW;
+    const uint32_t current = host->generation.load(std::memory_order_acquire);
+    if (current == UINT32_MAX) return -EOVERFLOW;
     try {
         auto server = std::make_shared<HostServer>();
         server->host = host;
-        server->display = {w, h, mhz, 0};
-        server->generation = host->generation + 1;
+        server->display = {w, h, mhz, UMESHU_FEATURE_FRAME_RELEASE};
+        server->generation = current + 1;
         int rc = server->start(path);
         if (rc) return rc;
         host->server = server;
-        ++host->generation;
+        host->generation.store(current + 1, std::memory_order_release);
         return 0;
     } catch (const std::system_error &e) {
         return -e.code().value();
@@ -570,17 +665,23 @@ void umeshu_macos_host_stop_socket(UmeshuMacHost *host) {
         std::lock_guard lock(host->socket_mutex);
         server = std::move(host->server);
     }
-    if (server && server->releaseKeys()) host->notifyFastForward(false);
+    if (!server) return;
+    auto released = server->releaseKeys();
+    for (size_t i = 0; i < released.count; ++i)
+        host->notifyInput(UMESHU_INPUT_KEY_UP, 0, 0, released.vks[i], 0);
+    if (released.fast_forward) host->notifyFastForward(false);
 }
 
 void umeshu_macos_host_release_held_inputs(UmeshuMacHost *host) {
     if (!host) return;
-    bool released;
+    HostServer::ReleasedKeys released{};
     {
         std::lock_guard control(host->socket_mutex);
-        released = host->server && host->server->releaseKeys();
+        if (host->server) released = host->server->releaseKeys();
     }
-    if (released) host->notifyFastForward(false);
+    for (size_t i = 0; i < released.count; ++i)
+        host->notifyInput(UMESHU_INPUT_KEY_UP, 0, 0, released.vks[i], 0);
+    if (released.fast_forward) host->notifyFastForward(false);
 }
 
 void umeshu_macos_host_set_fast_forward_callback(UmeshuMacHost *host, void (*callback)(void *, int32_t),
@@ -589,6 +690,14 @@ void umeshu_macos_host_set_fast_forward_callback(UmeshuMacHost *host, void (*cal
     std::lock_guard lock(host->callback_mutex);
     host->fast_forward_callback = callback;
     host->fast_forward_context = callback ? context : nullptr;
+}
+
+void umeshu_macos_host_set_input_callback(UmeshuMacHost *host,
+    void (*callback)(void *, uint8_t, int32_t, int32_t, uint32_t, int32_t), void *context) {
+    if (!host) return;
+    std::lock_guard lock(host->callback_mutex);
+    host->input_callback = callback;
+    host->input_context = callback ? context : nullptr;
 }
 
 void UmeshuMacHost::notifyFastForward(bool held) {
@@ -605,6 +714,17 @@ void UmeshuMacHost::notifyFastForward(bool held) {
     if (callback) callback(context, held);
 }
 
+void UmeshuMacHost::notifyInput(uint8_t kind, int32_t x, int32_t y, uint32_t code, int32_t value) {
+    void (*callback)(void *, uint8_t, int32_t, int32_t, uint32_t, int32_t);
+    void *context;
+    {
+        std::lock_guard lock(callback_mutex);
+        callback = input_callback;
+        context = input_context;
+    }
+    if (callback) callback(context, kind, x, y, code, value);
+}
+
 bool UmeshuMacHost::fastForwardHeld() {
     std::lock_guard control(socket_mutex);
     if (!server) return false;
@@ -613,53 +733,82 @@ bool UmeshuMacHost::fastForwardHeld() {
 }
 
 void UmeshuMacHost::key(uint16_t source, uint8_t vk, bool down, bool repeat, bool toggle) {
-    std::unique_lock control(socket_mutex);
-    if (!server || source > fastButton || (down && !vk)) return;
-    std::unique_lock lock(server->mutex);
-    auto &pressed = server->sources[source];
-    bool wasHeld = pressed != 0;
-    if (toggle && pressed) down = false;
-    if (!down) {
-        if (!pressed) return;
-        auto &key = server->held[pressed];
-        if (!--key.count) {
-            key.send(UMESHU_INPUT_KEY_UP, pressed);
-            key = {};
-        }
-        pressed = 0;
-    } else if (pressed) {
-        if (repeat) server->held[pressed].send(UMESHU_INPUT_KEY_DOWN, pressed);
-    } else if (!repeat) {
-        auto &key = server->held[vk];
-        if (!key.count) {
-            key.peer = server->inputTarget(UMESHU_INPUT_KEY_DOWN, 0, 0, key.window);
-            if (!key.peer || !key.send(UMESHU_INPUT_KEY_DOWN, vk)) {
+    uint8_t sent_kind = 0;
+    uint32_t sent_vk = 0;
+    bool notify_ff = false;
+    bool is_held = false;
+    {
+        std::unique_lock control(socket_mutex);
+        if (!server || source > fastButton || (down && !vk)) return;
+        std::unique_lock lock(server->mutex);
+        auto &pressed = server->sources[source];
+        bool wasHeld = pressed != 0;
+        if (toggle && pressed) down = false;
+        if (!down) {
+            if (!pressed) return;
+            auto &key = server->held[pressed];
+            if (!--key.count) {
+                key.send(UMESHU_INPUT_KEY_UP, pressed);
+                sent_kind = UMESHU_INPUT_KEY_UP;
+                sent_vk = pressed;
                 key = {};
-                return;
             }
+            pressed = 0;
+        } else if (pressed) {
+            if (repeat && server->held[pressed].send(UMESHU_INPUT_KEY_DOWN, pressed)) {
+                sent_kind = UMESHU_INPUT_KEY_DOWN;
+                sent_vk = pressed;
+            }
+        } else if (!repeat) {
+            auto &key = server->held[vk];
+            if (!key.count) {
+                key.peer = server->inputTarget(UMESHU_INPUT_KEY_DOWN, 0, 0, key.window);
+                if (!key.peer || !key.send(UMESHU_INPUT_KEY_DOWN, vk)) {
+                    key = {};
+                    return;
+                }
+                sent_kind = UMESHU_INPUT_KEY_DOWN;
+                sent_vk = vk;
+            }
+            ++key.count;
+            pressed = vk;
         }
-        ++key.count;
-        pressed = vk;
+        is_held = pressed != 0;
+        notify_ff = source == fastButton && is_held != wasHeld;
     }
-    bool isHeld = pressed != 0;
-    if (source != fastButton || isHeld == wasHeld) return;
-    lock.unlock();
-    control.unlock();
-    notifyFastForward(isHeld);
+    if (sent_kind) notifyInput(sent_kind, 0, 0, sent_vk, 0);
+    if (notify_ff) notifyFastForward(is_held);
 }
 
-int32_t umeshu_macos_host_send_input(UmeshuMacHost *host, uint8_t kind, int32_t x, int32_t y, uint32_t code,
-                                     int32_t value) {
+static int32_t sendInput(UmeshuMacHost *host, uint8_t kind, int32_t x, int32_t y, uint32_t code,
+                         int32_t value, bool checked) {
     if (!host || kind < UMESHU_INPUT_POINTER_MOVE || kind > UMESHU_INPUT_UNICODE_CHAR) return -EINVAL;
     std::lock_guard control(host->socket_mutex);
     if (!host->server) return -ENOTCONN;
     auto &s = *host->server;
     std::lock_guard lock(s.mutex);
     uint64_t window;
+    if (checked) {
+        if (s.lifecycle.command == UMESHU_LIFECYCLE_PREPARE_BACKGROUND ||
+            s.lifecycle.command == UMESHU_LIFECYCLE_REQUEST_SHUTDOWN) return -EAGAIN;
+        // During startup the compatibility API can target a peer before it
+        // announces a window. A test must never count that as delivered.
+        if (!s.primary && s.popups.empty()) return -ENOTCONN;
+    }
     Peer *target = s.inputTarget(kind, x, y, window);
-    if (!target) return 0;
+    if (!target) return checked ? -ENOTCONN : 0;
     return target->send(UMESHU_MSG_INPUT_EVENT,
                         umeshu_input_event_payload{window, x, y, code, value, kind, {}});
+}
+
+int32_t umeshu_macos_host_send_input(UmeshuMacHost *host, uint8_t kind, int32_t x, int32_t y, uint32_t code,
+                                     int32_t value) {
+    return sendInput(host, kind, x, y, code, value, false);
+}
+
+int32_t umeshu_macos_host_send_input_checked(UmeshuMacHost *host, uint8_t kind, int32_t x, int32_t y,
+                                             uint32_t code, int32_t value) {
+    return sendInput(host, kind, x, y, code, value, true);
 }
 
 int32_t umeshu_macos_host_send_lifecycle(UmeshuMacHost *host, uint32_t cmd, uint32_t epoch) {
