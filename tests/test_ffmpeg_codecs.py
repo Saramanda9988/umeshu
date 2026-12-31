@@ -72,13 +72,13 @@ class FfmpegCodecsConfigTest(unittest.TestCase):
     def test_target_components_present(self) -> None:
         lists = _extract_ffmpeg_lists()
 
-        expected_demuxers = {"flv", "bink", "smacker", "ivf", "obu", "flac"}
+        expected_demuxers = {"asf", "asf_o", "avi", "wav", "flv", "bink", "smacker", "ivf", "obu", "flac"}
         self.assertTrue(
             expected_demuxers.issubset(lists["demuxer"]),
             f"missing demuxers: {sorted(expected_demuxers - set(lists['demuxer']))}",
         )
 
-        expected_parsers = {"av1", "opus", "vp8", "vp9", "flac", "mjpeg", "ac3"}
+        expected_parsers = {"av1", "opus", "vp8", "vp9", "flac", "mjpeg", "ac3", "vc1"}
         self.assertTrue(
             expected_parsers.issubset(lists["parser"]),
             f"missing parsers: {sorted(expected_parsers - set(lists['parser']))}",
@@ -91,6 +91,10 @@ class FfmpegCodecsConfigTest(unittest.TestCase):
             "vp6",
             "vp6f",
             "vp6a",
+            "msmpeg4v1", "msmpeg4v2", "msmpeg4v3",
+            "wmv1", "wmv2", "wmv3", "vc1",
+            "wmav1", "wmav2", "wmapro", "wmavoice", "wmalossless",
+            "adpcm_ms",
             "msvideo1",
             "msrle",
             "huffyuv",

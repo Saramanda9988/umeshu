@@ -23,11 +23,14 @@ class WinePrunePolicyTest(unittest.TestCase):
                 self.assertEqual(len(all_seeds), len(set(all_seeds)), "duplicate module in SEED_KEEP_GROUPS")
 
     def test_visual_novel_imports_on_both_platforms(self) -> None:
-        required = {"dlls/d2d1", "dlls/oleacc", "dlls/xaudio2_8", "dlls/hhctrl.ocx", "dlls/winspool.drv"}
+        required = {
+            "dlls/d2d1", "dlls/oleacc", "dlls/xaudio2_8", "dlls/hhctrl.ocx", "dlls/winspool.drv",
+            "dlls/wbemprox", "dlls/mfmediaengine", "dlls/msvcr110", "dlls/msvcp110",
+        }
         for platform in ("android", "macos"):
             with self.subTest(platform=platform):
-                self.assertTrue(required.issubset(_all_seed_modules(platform)))
-                self.assertTrue(required.isdisjoint(wine_prune.I386_ONLY_MODULES))
+                self.assertEqual(required.difference(_all_seed_modules(platform)), set())
+                self.assertEqual(required.intersection(wine_prune.I386_ONLY_MODULES), set())
         self.assertIn("c_10000.nls", wine_prune.KEEP_NLS_FILES)
 
     def test_platform_drivers_and_configure_flags(self) -> None:

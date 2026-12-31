@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import platform
 import plistlib
+import re
 import shlex
 import shutil
 import subprocess
@@ -31,6 +32,7 @@ SOUNDFONT = "TimGM6mb.sf2"
 LAYER_LIB = "libumeshu_display_vk_layer.dylib"
 LAYER_JSON = "umeshu_display_layer.json"
 COMPONENTS = ("wine", "fex", "dxvk", "cnc-ddraw", "moltenvk", "midi")
+FFMPEG_LIBRARIES = ("avutil", "avcodec", "avformat")
 
 
 def vulkan_include():
@@ -170,13 +172,41 @@ def ffmpeg(args):
         subprocess.run(["make", "-j" + os.environ.get("JOBS", str(os.cpu_count() or 2))], cwd=src, check=True)
         output_dir(prefix)
         subprocess.run(["make", "install"], cwd=src, check=True)
-    for lib in ("avutil", "avcodec", "avformat"):
+    for lib in FFMPEG_LIBRARIES:
         dylib = prefix / "lib" / f"lib{lib}.dylib"
         subprocess.run(["lipo", "-verify_arch", "arm64", dylib], check=True)
         subprocess.run(["codesign", "--force", "--sign", os.environ.get("CODESIGN_IDENTITY", "-"),
                         dylib.resolve(strict=True)], check=True)
     print(prefix)
     return 0
+
+
+WINE_FFMPEG_SETUP = r'''
+ff_prefix="${FFMPEG_PREFIX:-$root/target/macos-runtime/ffmpeg}"
+ff_libs="@FFMPEG_LIBRARIES@"
+ff_hint="Run python3 tools/build_macos.py ffmpeg or set FFMPEG_PREFIX."
+if [ -d "$ff_prefix" ]; then
+    for lib in $ff_libs; do
+        for file in "lib/lib$lib.dylib" "lib/pkgconfig/lib$lib.pc" "include/lib$lib/$lib.h"; do
+            if [ ! -f "$ff_prefix/$file" ] || [ ! -s "$ff_prefix/$file" ]; then
+                echo "ERROR: Missing or empty FFmpeg input: $ff_prefix/$file. $ff_hint" >&2
+                exit 1
+            fi
+        done
+    done
+    export PKG_CONFIG_PATH="$ff_prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+    export FFMPEG_CFLAGS="-I$ff_prefix/include"
+    export FFMPEG_LIBS="-L$ff_prefix/lib -lavformat -lavcodec -lavutil"
+    media_flags="--with-ffmpeg --without-gstreamer --with-umeshu-media"
+elif [ "${REQUIRE_FFMPEG:-1}" = 0 ]; then
+    media_flags="--without-ffmpeg"
+    echo "WARNING: Missing $ff_prefix. Building development Wine without FFmpeg video support. $ff_hint" >&2
+    ff_prefix=""
+else
+    echo "ERROR: FFmpeg required at $ff_prefix. $ff_hint Use REQUIRE_FFMPEG=0 only for development." >&2
+    exit 1
+fi
+'''.replace("@FFMPEG_LIBRARIES@", shlex.join(FFMPEG_LIBRARIES))
 
 
 WINE_COMMANDS = r'''
@@ -197,23 +227,7 @@ cd "$work"
 python3 "$root/tools/wine_prune.py" --platform macos verify
 # Includes --disable-win16 --disable-po --without-x --without-wayland and --with-coreaudio.
 flags=$(python3 "$root/tools/wine_prune.py" --platform macos flags)
-ff_prefix="${FFMPEG_PREFIX:-$root/target/macos-runtime/ffmpeg}"
-media_flags="--without-ffmpeg"
-if [ -d "$ff_prefix" ]; then
-    for lib in avutil avcodec avformat; do
-        test -s "$ff_prefix/lib/lib$lib.dylib"
-        test -s "$ff_prefix/lib/pkgconfig/lib$lib.pc"
-    done
-    export PKG_CONFIG_PATH="$ff_prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-    export FFMPEG_CFLAGS="-I$ff_prefix/include"
-    export FFMPEG_LIBS="-L$ff_prefix/lib -lavformat -lavcodec -lavutil"
-    media_flags="--with-ffmpeg --without-gstreamer --with-umeshu-media"
-elif [ "${REQUIRE_FFMPEG:-0}" = 1 ]; then
-    echo "ERROR: FFMPEG_PREFIX not found at $ff_prefix and REQUIRE_FFMPEG=1. Run python3 tools/build_macos.py ffmpeg or set FFMPEG_PREFIX." >&2
-    exit 1
-else
-    echo "WARNING: FFMPEG_PREFIX not found; building macOS Wine without FFmpeg/umeshu-media video support. Run python3 tools/build_macos.py ffmpeg or set FFMPEG_PREFIX (checked $ff_prefix)." >&2
-fi
+''' + WINE_FFMPEG_SETUP + r'''
 # win32u.so opens Vulkan from wine/lib/wine/aarch64-unix. Prefer the Vulkan
 # loader for layer support and keep its name relative when the bundle moves.
 for lib in libvulkan.1.dylib libvulkan.dylib libMoltenVK.dylib; do
@@ -229,35 +243,40 @@ CC="$(xcrun --find clang)" CXX="$(xcrun --find clang++)" \
     LDFLAGS="${LDFLAGS:-} $frameworks" \
     "$src/configure" --build="$target" --prefix="$prefix" --enable-archs=arm64ec,aarch64,i386 \
     --disable-tests --with-vulkan $media_flags $flags
-if [ -d "$ff_prefix" ]; then
-    grep -q '^#define HAVE_FFMPEG 1$' include/config.h
+if [ -n "$ff_prefix" ] && ! grep -q '^#define HAVE_FFMPEG 1$' include/config.h; then
+    echo "ERROR: Wine configure did not enable FFmpeg. Check $work/config.log and FFMPEG_PREFIX=$ff_prefix." >&2
+    exit 1
 fi
 make -j"${JOBS:-$(sysctl -n hw.ncpu)}" all
 make install-lib
-if [ -d "$ff_prefix" ]; then
+if [ -n "$ff_prefix" ]; then
     # The codecs refer to one another by @loader_path. Keep one copy beside
     # both Wine consumers so these names also resolve after bundle relocation.
     unix_dir="$prefix/lib/wine/aarch64-unix"
-    for lib in avutil avcodec avformat; do
+    for lib in $ff_libs; do
         dylib="$ff_prefix/lib/lib$lib.dylib"
         id=$(otool -D "$dylib" | tail -n 1)
         case "$id" in
             @loader_path/lib"$lib".*.dylib) ;;
-            *) echo "Unexpected FFmpeg install name: $id" >&2; exit 1 ;;
+            *) echo "ERROR: Unexpected FFmpeg install name for $dylib: $id. $ff_hint" >&2; exit 1 ;;
         esac
         cp -L "$dylib" "$unix_dir/${id#@loader_path/}"
     done
     for module in winedmo winegstreamer; do
         image="$unix_dir/$module.so"
-        otool -L "$image" | grep -Fq '@loader_path/libavcodec.'
+        if ! otool -L "$image" | grep -Fq '@loader_path/libavcodec.'; then
+            echo "ERROR: Missing $image or missing FFmpeg linkage. Check $work/config.log and rebuild Wine." >&2
+            exit 1
+        fi
         codesign --force --sign "${CODESIGN_IDENTITY:--}" "$image"
     done
 fi
 python3 "$root/tools/wine_prune.py" --platform macos prune-nls "$prefix"
-test -x "$prefix/bin/wineserver"
 # Wine 12 installs the ARM64 macOS loader inside wine.app.
 arm64_loader="$prefix/lib/wine/aarch64-unix/wine.app/Contents/MacOS/wine"
-test -x "$arm64_loader"
+for executable in "$prefix/bin/wineserver" "$arm64_loader"; do
+    test -x "$executable" || { echo "ERROR: Missing Wine executable: $executable. Check make install-lib in $work." >&2; exit 1; }
+done
 entitlements="$scripts/wine-entitlements.plist"
 if [ -n "${PROVISIONING_PROFILE:-}" ] && [ -f "$src/loader/wine_arm64_entitlements.plist" ]; then
     entitlements="$work/wine-merged-entitlements.plist"
@@ -332,6 +351,28 @@ def platform_product(args):
     return 0
 
 
+def verify_wine_media(wine):
+    """Check the actual Mach-O dependencies in the relocatable Wine tree."""
+    unix = wine / "lib/wine/aarch64-unix"
+    hint = ("Run python3 tools/build_macos.py ffmpeg, python3 tools/build_macos.py wine-plan "
+            "and sh target/macos-build/scripts/build_wine_macos.sh.")
+    for module in ("winedmo.so", "winegstreamer.so"):
+        image = unix / module
+        if not image.is_file() or not image.stat().st_size or not image.resolve().is_relative_to(unix):
+            raise RuntimeError(f"Missing, empty or external Wine FFmpeg module: {image}. {hint}")
+        try:
+            links = subprocess.check_output(["otool", "-L", image], text=True)
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(f"Cannot inspect FFmpeg dependencies of {image}. {hint}") from exc
+        for lib in FFMPEG_LIBRARIES:
+            match = re.search(rf"^\s+@loader_path/(lib{lib}\.\d+\.dylib)\s", links, re.MULTILINE)
+            if not match:
+                raise RuntimeError(f"{image} lacks a relocatable link to lib{lib}. {hint}")
+            dylib = unix / match[1]
+            if not dylib.is_file() or not dylib.stat().st_size or not dylib.resolve().is_relative_to(unix):
+                raise RuntimeError(f"Missing, empty or external FFmpeg library: {dylib} required by {image}. {hint}")
+
+
 def bundle(args):
     out = output_dir(args.out_dir)
     destination = out / BUNDLE
@@ -342,6 +383,10 @@ def bundle(args):
             raise RuntimeError(f"Missing or empty bundle input: {source}")
     if destination.exists() and not (destination / "manifest.json").is_file():
         raise RuntimeError(f"Refusing to replace an unrecognized directory: {destination}")
+    require_ffmpeg = os.environ.get("REQUIRE_FFMPEG") != "0"
+    if require_ffmpeg and not (runtime / "wine").is_dir():
+        raise RuntimeError(f"Missing Wine runtime at {runtime / 'wine'}. Stage Wine with FFmpeg or use "
+                           "REQUIRE_FFMPEG=0 for a development bundle.")
 
     with tempfile.TemporaryDirectory(dir=out) as scratch:
         stage = Path(scratch) / BUNDLE
@@ -360,6 +405,8 @@ def bundle(args):
                             verify_dxvk_pe_set(source / arch)
                 shutil.copytree(source, stage / "runtime" / name, symlinks=True)
                 components.append(name)
+        if require_ffmpeg:
+            verify_wine_media(stage / "runtime/wine")
         manifest = dict(version=args.version, target=MACOS_TARGET, backend="bin/umeshu-backend",
                         runtime="runtime", components=components)
         for key, override, relative in (
@@ -406,11 +453,12 @@ def main():
     plan = commands.add_parser("wine-plan", help="generate a pinned out-of-tree Wine build and JIT entitlements")
     plan.add_argument("--out-dir", type=Path, default=BUILD / "scripts")
     plan.set_defaults(run=wine_plan)
-    package = commands.add_parser("bundle", help=f"assemble {BUNDLE} from staged files")
+    package = commands.add_parser("bundle", help=f"assemble {BUNDLE} from staged files",
+                                  description="Require Wine with FFmpeg unless REQUIRE_FFMPEG=0 for development.")
     package.add_argument("--version", default="0.1.0")
     package.add_argument("--backend", type=Path, default=TARGET / "release/umeshu-backend")
     package.add_argument("--runtime-dir", type=Path, default=RUNTIME,
-                         help="staging root with display and optional " + ", ".join(COMPONENTS))
+                         help="staging root with display, Wine and optional " + ", ".join(COMPONENTS[1:]))
     package.add_argument("--display-dir", type=Path, help="override the staged display directory")
     package.add_argument("--framework", type=Path, help=f"include {FRAMEWORK} (auto-detect in target/macos-platform)")
     package.add_argument("--player-app", type=Path, help=f"include {PLAYER_APP} (auto-detect in target/macos-platform)")

@@ -69,8 +69,7 @@ jobs:
       dxvk_rev: ${{ steps.meta.outputs.dxvk_rev }}
       mesa_rev: ${{ steps.meta.outputs.mesa_rev }}
       fex_rev: ${{ steps.meta.outputs.fex_rev }}
-      freetype_rev: ${{ steps.meta.outputs.freetype_rev }}
-      ffmpeg_rev: ${{ steps.meta.outputs.ffmpeg_rev }}
+      wine_build_hash: ${{ steps.meta.outputs.wine_build_hash }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -80,6 +79,7 @@ jobs:
       - name: Validate channel, codename and SemVer
         id: meta
         env:
+          WINE_BUILD_HASH: ${{ hashFiles('upstream/versions.toml', 'upstream/freetype/patches/**', 'upstream/ffmpeg/patches/**', 'tools/wine_prune.py', 'tools/build_android.py', 'tools/ffmpeg_config.py') }}
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_CHANNEL: ${{ inputs.channel }}
@@ -167,8 +167,7 @@ jobs:
               "dxvk_rev": versions["dxvk"]["rev"],
               "mesa_rev": mesa_rev,
               "fex_rev": versions["fex"]["rev"],
-              "freetype_rev": versions["freetype"]["rev"],
-              "ffmpeg_rev": versions["ffmpeg"]["rev"],
+              "wine_build_hash": os.environ["WINE_BUILD_HASH"],
           }
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
               for key, value in outputs.items():
@@ -516,6 +515,8 @@ jobs:
   desktop-backend:
     name: Build desktop backend (${{ matrix.target }})
     needs: [prepare]
+    env:
+      REQUIRE_FFMPEG: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -547,8 +548,18 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install Vulkan headers
-        run: brew install vulkan-headers
+      - name: Install macOS Wine build dependencies
+        run: |
+          git submodule update --init --depth 1 upstream/wine
+          brew install vulkan-headers vulkan-loader bison llvm lld
+
+      - name: Build pinned FFmpeg and macOS Wine
+        run: |
+          python3 tools/build_macos.py ffmpeg
+          python3 tools/build_macos.py wine-plan
+          export PATH="$(brew --prefix bison)/bin:$(brew --prefix llvm)/bin:$(brew --prefix lld)/bin:$PATH"
+          export LDFLAGS="-L$(brew --prefix vulkan-loader)/lib"
+          sh target/macos-build/scripts/build_wine_macos.sh
 
       - name: Build desktop runtime (${{ matrix.target }})
         run: |
@@ -726,12 +737,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: /tmp/wine-ccache
-          key: wine-ccache-${{ env.ANDROID_NDK_VERSION }}-${{ steps.mingw.outputs.tag }}-${{ needs.prepare.outputs.wine_rev }}-${{ needs.prepare.outputs.freetype_rev }}-${{ needs.prepare.outputs.ffmpeg_rev }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: wine-ccache-${{ env.ANDROID_NDK_VERSION }}-${{ steps.mingw.outputs.tag }}-${{ needs.prepare.outputs.wine_rev }}-${{ needs.prepare.outputs.wine_build_hash }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            wine-ccache-${{ env.ANDROID_NDK_VERSION }}-${{ steps.mingw.outputs.tag }}-${{ needs.prepare.outputs.wine_rev }}-${{ needs.prepare.outputs.freetype_rev }}-${{ needs.prepare.outputs.ffmpeg_rev }}-
-            wine-ccache-${{ env.ANDROID_NDK_VERSION }}-${{ steps.mingw.outputs.tag }}-
-            wine-ccache-${{ env.ANDROID_NDK_VERSION }}-${{ steps.mingw.outputs.tag }}-${{ hashFiles('upstream/versions.toml') }}-
-            wine-ccache-${{ env.ANDROID_NDK_VERSION }}-${{ steps.mingw.outputs.tag }}-
+            wine-ccache-${{ env.ANDROID_NDK_VERSION }}-${{ steps.mingw.outputs.tag }}-${{ needs.prepare.outputs.wine_rev }}-${{ needs.prepare.outputs.wine_build_hash }}-
 
       - name: Fetch pinned Wine source and build arm64-v8a Bionic binaries
         env:
@@ -821,19 +829,19 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: /tmp/wine-ccache
-          key: wine-ccache-${{ env.ANDROID_NDK_VERSION }}-${{ steps.mingw.outputs.tag }}-${{ needs.prepare.outputs.wine_rev }}-${{ needs.prepare.outputs.freetype_rev }}-${{ needs.prepare.outputs.ffmpeg_rev }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: wine-ccache-${{ env.ANDROID_NDK_VERSION }}-${{ steps.mingw.outputs.tag }}-${{ needs.prepare.outputs.wine_rev }}-${{ needs.prepare.outputs.wine_build_hash }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Save Wine jniLibs cache for fast APK-only rebuilds
         uses: actions/cache/save@v4
         with:
           path: target/android-artifacts/wine/jniLibs/arm64-v8a
-          key: wine-jnilibs-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.wine_rev }}-${{ hashFiles('upstream/versions.toml', 'upstream/freetype/patches/**', 'upstream/ffmpeg/patches/**', 'tools/wine_prune.py', 'tools/build_android.py') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: wine-jnilibs-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.wine_rev }}-${{ needs.prepare.outputs.wine_build_hash }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Save Wine PE archive cache for fast releases
         uses: actions/cache/save@v4
         with:
           path: target/android-artifacts/wine/wine-android-arm64-v8a.tar.xz
-          key: wine-pe-archive-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.wine_rev }}-${{ hashFiles('upstream/versions.toml', 'upstream/freetype/patches/**', 'upstream/ffmpeg/patches/**', 'tools/wine_prune.py', 'tools/build_android.py') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: wine-pe-archive-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.wine_rev }}-${{ needs.prepare.outputs.wine_build_hash }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Save Wine Android arm64-v8a outputs to run handoff cache
         uses: actions/cache/save@v4
@@ -1178,18 +1186,18 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: target/android-artifacts/wine/jniLibs/arm64-v8a
-          key: wine-jnilibs-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.wine_rev }}-${{ hashFiles('upstream/versions.toml', 'upstream/freetype/patches/**', 'upstream/ffmpeg/patches/**', 'tools/wine_prune.py', 'tools/build_android.py') }}-
+          key: wine-jnilibs-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.wine_rev }}-${{ needs.prepare.outputs.wine_build_hash }}-
           restore-keys: |
-            wine-jnilibs-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.wine_rev }}-${{ hashFiles('upstream/versions.toml', 'upstream/freetype/patches/**', 'upstream/ffmpeg/patches/**', 'tools/wine_prune.py', 'tools/build_android.py') }}-
+            wine-jnilibs-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.wine_rev }}-${{ needs.prepare.outputs.wine_build_hash }}-
 
       - name: Restore cached Wine PE archive (when build_wine is false)
         if: ${{ needs.wine-android-arm64.result != 'success' }}
         uses: actions/cache/restore@v4
         with:
           path: target/android-artifacts/wine/wine-android-arm64-v8a.tar.xz
-          key: wine-pe-archive-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.wine_rev }}-${{ hashFiles('upstream/versions.toml', 'upstream/freetype/patches/**', 'upstream/ffmpeg/patches/**', 'tools/wine_prune.py', 'tools/build_android.py') }}-
+          key: wine-pe-archive-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.wine_rev }}-${{ needs.prepare.outputs.wine_build_hash }}-
           restore-keys: |
-            wine-pe-archive-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.wine_rev }}-${{ hashFiles('upstream/versions.toml', 'upstream/freetype/patches/**', 'upstream/ffmpeg/patches/**', 'tools/wine_prune.py', 'tools/build_android.py') }}-
+            wine-pe-archive-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.wine_rev }}-${{ needs.prepare.outputs.wine_build_hash }}-
 
       - name: Stage Wine Unix libraries into the single runtime AAR
         run: |
