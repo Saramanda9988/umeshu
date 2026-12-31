@@ -1,0 +1,66 @@
+diff --git a/Source/Windows/Common/Logging.h b/Source/Windows/Common/Logging.h
+--- a/Source/Windows/Common/Logging.h
++++ b/Source/Windows/Common/Logging.h
+@@ -3,4 +3,5 @@
+ 
+ namespace FEX::Windows::Logging {
+ void Init();
++void ReportForcedAssert();
+ } // namespace FEX::Windows::Logging
+diff --git a/Source/Windows/Common/Logging.cpp b/Source/Windows/Common/Logging.cpp
+--- a/Source/Windows/Common/Logging.cpp
++++ b/Source/Windows/Common/Logging.cpp
+@@ -12,6 +12,8 @@
+ namespace {
+ void (*WineDbgOut)(const char* Message);
+ FILE* LogFile;
++// Resolve at startup. Exception handling must never acquire the loader lock.
++void (*ReportDiagnostic)(const char* UnimplementedFunction);
+ 
+ static void MsgHandler(LogMan::DebugLevels Level, const char* Message) {
+   const auto Output = fextl::fmt::format("{} {:X} {}\n", LogMan::DebugLevelStr(Level), GetCurrentThreadId(), Message);
+@@ -34,12 +36,22 @@
+ 
+ 
+ namespace FEX::Windows::Logging {
++void ReportForcedAssert() {
++  if (ReportDiagnostic) {
++    ReportDiagnostic(nullptr);
++  }
++}
+ void UnimplementedLog(const char* Func) {
++  if (ReportDiagnostic) {
++    ReportDiagnostic(Func);
++  }
+   LogMan::Msg::DFmt("Unimplemented Function in: {}", Func);
+ }
+ } // namespace FEX::Windows::Logging
+ namespace FEX::Windows::Logging {
+ void Init() {
++  ReportDiagnostic = reinterpret_cast<decltype(ReportDiagnostic)>(
++    GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "__wine_umeshu_fex_diagnostic"));
+   FEX_CONFIG_OPT(SilentLog, SILENTLOG);
+   if (SilentLog()) {
+     return;
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -904,6 +904,7 @@
+   }
+ 
+   if (NativeContext->Pc == reinterpret_cast<uint64_t>(&FEXCore::Assert::ForcedAssert)) {
++    FEX::Windows::Logging::ReportForcedAssert();
+     LogMan::Msg::DFmt("FEX: Forced assert");
+     NtTerminateProcess(NtCurrentProcess(), 0x42);
+   }
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -834,6 +834,7 @@
+   }
+ 
+   if (Context->Pc == reinterpret_cast<uint64_t>(&FEXCore::Assert::ForcedAssert)) {
++    FEX::Windows::Logging::ReportForcedAssert();
+     LogMan::Msg::DFmt("FEX: Forced assert");
+     NtTerminateProcess(NtCurrentProcess(), 0x42);
+   }
