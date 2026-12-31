@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "id": "diagnostics-missing-required-dll",
+  "description": "Expected-failure diagnostics probe: host exits abnormally due to missing required DLL while preserving secondary cleanup failure; scenario verdict passes because diagnostics match contract.",
+  "fixture": "mock_missing_dll",
+  "capabilities": ["diagnostics"],
+  "timeout_ms": 15000,
+  "steps": [
+    {"wait_event": "launched", "label": "launched"},
+    {
+      "assert_exit": {
+        "code": 1,
+        "abnormal": true,
+        "diagnostics": {
+          "min_coverage": "partial",
+          "max_dropped_count": 0,
+          "require_producer_evidence": true,
+          "primary_code": "dll_not_found",
+          "primary_source": "wine.loader",
+          "primary_phase": "guest_load",
+          "primary_severity": "error",
+          "primary_native_code": {"domain": "ntstatus", "value": "0xC0000135"},
+          "primary_details": {"module": "example.dll", "importer": "game.exe"},
+          "has_events": [
+            {"code": "loader_init_failed", "phase": "guest_load", "severity": "fatal"},
+            {"code": "host.disc.unmount_failed", "phase": "cleanup", "severity": "error"}
+          ]
+        }
+      },
+      "label": "verify-diagnostics"
+    }
+  ]
+}

@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "id": "diagnostics-missing-dll-x86",
+  "description": "Run the x86 Windows import probe under Wine with diagnostic logging disabled.",
+  "fixture": "missing_dll_x86",
+  "capabilities": [
+    "diagnostics"
+  ],
+  "timeout_ms": 120000,
+  "steps": [
+    {
+      "wait_event": "launched",
+      "label": "launched",
+      "timeout_ms": 90000
+    },
+    {
+      "assert_exit": {
+        "abnormal": true,
+        "diagnostics": {
+          "min_coverage": "partial",
+          "max_dropped_count": 0,
+          "require_producer_evidence": true,
+          "primary_code": "dll_not_found",
+          "primary_source": "wine.loader",
+          "primary_phase": "guest_load",
+          "primary_severity": "error",
+          "primary_native_code": {
+            "domain": "ntstatus",
+            "value": "0xC0000135"
+          },
+          "primary_details": {
+            "module": "umeshu_probe_missing.dll",
+            "importer": "missing.exe"
+          },
+          "has_events": [
+            {
+              "code": "loader_init_failed",
+              "severity": "fatal",
+              "evidence": "producer"
+            }
+          ]
+        },
+        "private_server_stopped": true
+      },
+      "label": "verify-diagnostics",
+      "timeout_ms": 30000
+    }
+  ],
+  "settings": {
+    "env_overrides": {
+      "WINEDEBUG": "-all"
+    }
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "id": "audio-samples-x86",
+  "fixture": "audio_probe_x86",
+  "capabilities": ["audio", "stats"],
+  "settings": {"env_overrides": {"WINEDEBUG": "-all", "UMESHU_AUDIO_METRICS_MUTE": "1"}},
+  "args": ["silent"],
+  "timeout_ms": 120000,
+  "steps": [
+    {"wait_output": "PCM_SILENT_DONE", "timeout_ms": 45000},
+    {"assert_audio": {"min_samples": 0, "max_samples": 0}},
+    {"assert_exit": {"code": 0, "private_server_stopped": true}},
+    {"relaunch": {"args": []}},
+    {"wait_output": "PCM_NONZERO_DONE", "timeout_ms": 45000},
+    {"assert_audio": {"min_samples": 1000}},
+    {"assert_exit": {"code": 0, "private_server_stopped": true}}
+  ]
+}
