@@ -9,6 +9,17 @@ use std::{
 };
 use umeshu_launch::{AvailableComponents, DeviceCaps, HostArch, Platform, SystemFontInfo};
 
+pub(crate) const DXMT_UNIX: &[&str] = &[
+    "dxmt/libwine_dxmt_native.dylib",
+    "libwine_dxmt_native.dylib",
+    "dxmt/dxmt_native.so",
+    "wine/lib/wine/aarch64-unix/dxmt_native.so",
+];
+pub(crate) const DXMT_BRIDGE: &[&str] = &[
+    "dxmt/x32-native/dxmt_native.dll",
+    "wine/lib/wine/i386-windows/dxmt_native.dll",
+];
+
 /// Tool and component locations resolved once for a desktop request.
 #[derive(Debug, Clone)]
 pub struct Runtime {
@@ -165,6 +176,27 @@ impl Runtime {
                 && has(&format!("dxvk/x32-native/{name}.dll"))
                 && has(&format!("libdxvk_{name}.so"))
         };
+        let dxmt_winemetal = has("dxmt/winemetal.so");
+        let dxmt = |arch: &str| {
+            dxmt_winemetal
+                && ["dxgi", "d3d11", "d3d9", "winemetal"]
+                    .iter()
+                    .all(|dll| has(&format!("dxmt/{arch}/{dll}.dll")))
+        };
+        let dxmt_bridge =
+            DXMT_UNIX.iter().any(|path| has(path)) && DXMT_BRIDGE.iter().any(|path| has(path));
+        let metal_direct = DXMT_UNIX
+            .iter()
+            .any(|path| path.ends_with(".dylib") && has(path));
+        let dxmt_native_proxy = |name: &str| {
+            dxmt_bridge
+                && has(&format!("dxmt/x32-native/{name}.dll"))
+                && (metal_direct
+                    || ["dxmt/", ""].iter().any(|dir| {
+                        has(&format!("{dir}libdxmt_{name}.dylib"))
+                            || has(&format!("{dir}{name}.dylib"))
+                    }))
+        };
         let wine_vulkan = has("wine/lib/wine/aarch64-unix/winevulkan.so")
             || has("libwine_winevulkan.so");
         let opengl_native = has("libumeshu_gl.so");
@@ -185,6 +217,15 @@ impl Runtime {
                 dxvk_x86_native_d3d9: Some(native_proxy("d3d9")),
                 dxvk_x64: dxvk("x64"),
                 dxvk_arm64ec: dxvk("arm64ec"),
+                dxmt_x86: dxmt("x32"),
+                dxmt_x86_native: dxmt_bridge
+                    && has("dxmt/x32-native/d3d11.dll")
+                    && has("dxmt/x32-native/dxgi.dll"),
+                dxmt_x86_native_d3d8: Some(dxmt_native_proxy("d3d8")),
+                dxmt_x86_native_d3d9: Some(dxmt_native_proxy("d3d9")),
+                dxmt_x64: dxmt("x64"),
+                dxmt_arm64ec: dxmt("arm64ec"),
+                dxmt_winemetal,
                 moltenvk: has("moltenvk/MoltenVK_icd.json") && has("moltenvk/libMoltenVK.dylib"),
                 display_vk_layer: has("display/umeshu_display_layer.json")
                     && has("display/libumeshu_display_vk_layer.dylib"),

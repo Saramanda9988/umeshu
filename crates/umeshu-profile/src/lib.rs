@@ -526,6 +526,35 @@ mod tests {
     }
 
     #[test]
+    fn migrates_dxmt_and_loads_old_v1_settings() {
+        let legacy = r#"{"executable":"game.exe","graphics":"dxmt_metal",
+            "dxmt_conf_overrides":{"d3d9.maxFrameRate":"30"},
+            "winedlloverrides":"dxgi=n;d3d8=n,b;dxmt_native=b;version=n,b"}"#;
+        let profile = migrate_legacy_profile_json(legacy).unwrap();
+        assert_eq!(profile.facts.recommended_graphics, GraphicsPath::DxmtMetal);
+        assert_eq!(profile.settings.graphics_override, GraphicsOverride::Dxmt);
+        assert_eq!(
+            profile.settings.dxmt_conf_overrides["d3d9.maxFrameRate"],
+            "30"
+        );
+        assert_eq!(profile.settings.dll_overrides.len(), 1);
+        assert_eq!(profile.settings.dll_overrides["version"], "n,b");
+        let mut v1 = serde_json::to_value(&profile).unwrap();
+        assert_eq!(v1["settings"]["graphics_override"], "dxmt");
+        assert_eq!(
+            migrate_legacy_profile_json(&v1.to_string()).unwrap(),
+            profile
+        );
+        v1["settings"]
+            .as_object_mut()
+            .unwrap()
+            .remove("dxmt_conf_overrides");
+        let old = migrate_legacy_profile_json(&v1.to_string()).unwrap();
+        assert!(old.settings.dxmt_conf_overrides.is_empty());
+        assert_eq!(old.settings.schema_version, 1);
+    }
+
+    #[test]
     fn scaling_modes_roundtrip_in_settings() {
         assert_eq!(GameSettings::default().scaling, ScalingMode::Fit);
         for (wire, mode) in [
@@ -1376,6 +1405,48 @@ mod tests {
         assert_eq!(facts.engine_version.as_deref(), Some("alicesoft_sys4"));
         assert_eq!(facts.archive_formats, ["afa2", "cpz5"]);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn d3d7_imports_require_wine_ddraw_even_with_bundled_ini() {
+        let dir = temp_test_dir("d3d7");
+        fs::write(dir.join("ddraw.ini"), b"[ddraw]").unwrap();
+        for dll in ["D3DIM700.dll", "d3dim.dll"] {
+            fs::write(
+                dir.join("Game.exe"),
+                build_synthetic_pe_with_imports(false, &["ddraw.dll", dll]),
+            )
+            .unwrap();
+            assert_eq!(
+                detect_facts(&dir).unwrap().recommended_graphics,
+                GraphicsPath::GdiDirtySurface
+            );
+        }
+        fs::write(
+            dir.join("Launcher_chs.exe"),
+            build_synthetic_pe_with_imports(true, &["kernel32.dll"]),
+        )
+        .unwrap();
+        let launched = detect_facts(&dir).unwrap();
+        assert_eq!(launched.primary_executable, "Launcher_chs.exe");
+        assert_eq!(launched.recommended_graphics, GraphicsPath::GdiDirtySurface);
+        fs::remove_file(dir.join("Game.exe")).unwrap();
+        fs::write(
+            dir.join("renderer.tpm"),
+            build_synthetic_pe_with_imports(false, &["d3dim.dll"]),
+        )
+        .unwrap();
+        assert_eq!(
+            detect_facts(&dir).unwrap().recommended_graphics,
+            GraphicsPath::GdiDirtySurface
+        );
+        fs::remove_file(dir.join("renderer.tpm")).unwrap();
+        fs::write(dir.join("D3DIM700.dll"), b"").unwrap();
+        assert_eq!(
+            detect_facts(&dir).unwrap().recommended_graphics,
+            GraphicsPath::GdiDirtySurface
+        );
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

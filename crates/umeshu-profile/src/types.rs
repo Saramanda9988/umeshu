@@ -194,6 +194,8 @@ pub enum GraphicsPath {
     CncDdraw,
     /// 启用 DXVK，通过 Wine 显示驱动创建 Vulkan 表面。
     DxvkVulkan,
+    /// macOS 上通过 DXMT 将 Direct3D 转换为 Metal。
+    DxmtMetal,
     /// 桌面 OpenGL 通过 `umeshu-gl` + Mesa Zink 转译到 Vulkan。
     #[serde(rename = "opengl_vulkan", alias = "open_gl_vulkan")]
     OpenGlVulkan,
@@ -212,6 +214,8 @@ pub enum GraphicsOverride {
     CncDdraw,
     /// 强制使用 DXVK Vulkan 通路。
     Dxvk,
+    /// 强制使用 DXMT Metal。
+    Dxmt,
     /// 强制使用原生 OpenGL（Zink -> Vulkan）通路。
     #[serde(rename = "opengl", alias = "open_gl")]
     OpenGl,
@@ -503,6 +507,9 @@ pub struct GameSettings {
     pub fex_x87_reduced_precision: TriState,
     /// 额外的 `dxvk.conf` 键值对覆盖。
     pub dxvk_conf_overrides: BTreeMap<String, String>,
+    /// 额外的 dxmt.conf 键值对覆盖。
+    #[serde(default)]
+    pub dxmt_conf_overrides: BTreeMap<String, String>,
     /// 覆盖 `WINEDEBUG` 环境变量；`None` 时默认使用 `"-all,err+all"`。
     pub wine_debug: Option<String>,
 }
@@ -538,6 +545,7 @@ impl Default for GameSettings {
             fex_tso: TriState::Auto,
             fex_x87_reduced_precision: TriState::Auto,
             dxvk_conf_overrides: BTreeMap::new(),
+            dxmt_conf_overrides: BTreeMap::new(),
             wine_debug: None,
         }
     }

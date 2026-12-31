@@ -32,6 +32,8 @@ struct LegacyLaunchProfile {
     #[serde(default)]
     graphics: Option<GraphicsPath>,
     #[serde(default)]
+    dxmt_conf_overrides: BTreeMap<String, String>,
+    #[serde(default)]
     dll_overrides: Vec<LegacyDllOverride>,
     #[serde(default)]
     winedlloverrides: Option<String>,
@@ -203,6 +205,7 @@ fn migrate_legacy_struct(legacy: LegacyLaunchProfile) -> Result<MigratedProfile,
             GraphicsPath::GdiDirtySurface => GraphicsOverride::Gdi,
             GraphicsPath::CncDdraw => GraphicsOverride::CncDdraw,
             GraphicsPath::DxvkVulkan => GraphicsOverride::Dxvk,
+            GraphicsPath::DxmtMetal => GraphicsOverride::Dxmt,
             GraphicsPath::OpenGlVulkan => GraphicsOverride::OpenGl,
         }
     } else {
@@ -236,6 +239,7 @@ fn migrate_legacy_struct(legacy: LegacyLaunchProfile) -> Result<MigratedProfile,
         extra_args: legacy.extra_args,
         dll_overrides: user_dll_overrides,
         graphics_override,
+        dxmt_conf_overrides: legacy.dxmt_conf_overrides,
         turnip,
         fex_tso,
         ..GameSettings::default()
@@ -258,12 +262,30 @@ fn is_default_disabled(name: &str, mode: &str) -> bool {
 }
 
 fn is_backend_dll(graphics: GraphicsPath, name: &str, mode: &str) -> bool {
+    if graphics == GraphicsPath::DxmtMetal && mode == "b" {
+        return matches!(name, "dxmt_native" | "winemetal");
+    }
+    if graphics == GraphicsPath::DxmtMetal && mode == "n" {
+        return matches!(name, "dxgi" | "d3d11" | "dxmt_native" | "winemetal");
+    }
     if mode != "n,b" {
         return false;
     }
     match graphics {
         GraphicsPath::CncDdraw => name == "ddraw",
         GraphicsPath::DxvkVulkan => matches!(name, "d3d9" | "d3d11" | "dxgi" | "d3d10core"),
+        GraphicsPath::DxmtMetal => matches!(
+            name,
+            "d3d8"
+                | "d3d9"
+                | "d3d10"
+                | "d3d10_1"
+                | "d3d10core"
+                | "d3d11"
+                | "dxgi"
+                | "winemetal"
+                | "dxmt_native"
+        ),
         GraphicsPath::GdiDirtySurface | GraphicsPath::OpenGlVulkan => false,
     }
 }

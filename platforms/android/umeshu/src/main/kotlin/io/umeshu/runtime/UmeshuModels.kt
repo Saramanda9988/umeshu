@@ -245,6 +245,7 @@ data class GameSettings(
     val dxvkConfOverrides: Map<String, String> = emptyMap(),
     val wineDebug: String? = null,
     val windowsVersion: String? = null,
+    val dxmtConfOverrides: Map<String, String> = emptyMap(),
 ) {
     val upscalerMode: UpscalerMode get() = UpscalerMode.fromWire(upscaler)
 
@@ -277,6 +278,7 @@ data class GameSettings(
         put("fex_tso", fexTso)
         put("fex_x87_reduced_precision", fexX87ReducedPrecision)
         put("dxvk_conf_overrides", mapToJson(dxvkConfOverrides))
+        put("dxmt_conf_overrides", mapToJson(dxmtConfOverrides))
         put("wine_debug", wineDebug ?: JSONObject.NULL)
     }
 
@@ -310,6 +312,7 @@ data class GameSettings(
             fexTso = obj.optStringOrDefault("fex_tso", "auto"),
             fexX87ReducedPrecision = obj.optStringOrDefault("fex_x87_reduced_precision", "auto"),
             dxvkConfOverrides = obj.optStringMap("dxvk_conf_overrides"),
+            dxmtConfOverrides = obj.optStringMap("dxmt_conf_overrides"),
             wineDebug = obj.optNullableString("wine_debug"),
         )
 
@@ -375,6 +378,13 @@ data class AvailableComponents(
     val fexArm64ec: Boolean = false,
     val dxvkX86NativeD3d8: Boolean? = null,
     val dxvkX86NativeD3d9: Boolean? = null,
+    val dxmtX86: Boolean = false,
+    val dxmtX86Native: Boolean = false,
+    val dxmtX86NativeD3d8: Boolean? = null,
+    val dxmtX86NativeD3d9: Boolean? = null,
+    val dxmtX64: Boolean = false,
+    val dxmtArm64ec: Boolean = false,
+    val dxmtWinemetal: Boolean = false,
 ) {
     companion object {
         fun fromJson(obj: JSONObject): AvailableComponents = AvailableComponents(
@@ -393,6 +403,13 @@ data class AvailableComponents(
             fexArm64ec = obj.optBoolean("fex_arm64ec", false),
             dxvkX86NativeD3d8 = obj.optNullableBoolean("dxvk_x86_native_d3d8"),
             dxvkX86NativeD3d9 = obj.optNullableBoolean("dxvk_x86_native_d3d9"),
+            dxmtX86 = obj.optBoolean("dxmt_x86", false),
+            dxmtX86Native = obj.optBoolean("dxmt_x86_native", false),
+            dxmtX86NativeD3d8 = obj.optNullableBoolean("dxmt_x86_native_d3d8"),
+            dxmtX86NativeD3d9 = obj.optNullableBoolean("dxmt_x86_native_d3d9"),
+            dxmtX64 = obj.optBoolean("dxmt_x64", false),
+            dxmtArm64ec = obj.optBoolean("dxmt_arm64ec", false),
+            dxmtWinemetal = obj.optBoolean("dxmt_winemetal", false),
         )
 
         fun fromJson(json: String): AvailableComponents = fromJson(JSONObject(json))
@@ -414,6 +431,13 @@ data class AvailableComponents(
         .put("fex_arm64ec", fexArm64ec)
         .put("dxvk_x86_native_d3d8", dxvkX86NativeD3d8)
         .put("dxvk_x86_native_d3d9", dxvkX86NativeD3d9)
+        .put("dxmt_x86", dxmtX86)
+        .put("dxmt_x86_native", dxmtX86Native)
+        .put("dxmt_x86_native_d3d8", dxmtX86NativeD3d8)
+        .put("dxmt_x86_native_d3d9", dxmtX86NativeD3d9)
+        .put("dxmt_x64", dxmtX64)
+        .put("dxmt_arm64ec", dxmtArm64ec)
+        .put("dxmt_winemetal", dxmtWinemetal)
 }
 
 data class VulkanCaps(

@@ -92,6 +92,27 @@ pub struct AvailableComponents {
     pub dxvk_x64: bool,
     /// 是否已暂存桌面 ARM64EC DXVK 核心 DLL。
     pub dxvk_arm64ec: bool,
+    /// 32 位 DXMT PE 组件与 WineMetal 是否齐备。
+    #[serde(default)]
+    pub dxmt_x86: bool,
+    /// ARM64 DXMT 桥与核心 x86 代理是否齐备。
+    #[serde(default)]
+    pub dxmt_x86_native: bool,
+    /// x86 D3D8 代理及原生实现是否齐备，旧探针省略此项。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dxmt_x86_native_d3d8: Option<bool>,
+    /// x86 D3D9 代理及原生实现是否齐备，旧探针省略此项。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dxmt_x86_native_d3d9: Option<bool>,
+    /// 64 位 DXMT PE 组件与 WineMetal 是否齐备。
+    #[serde(default)]
+    pub dxmt_x64: bool,
+    /// ARM64EC DXMT PE 组件与 WineMetal 是否齐备。
+    #[serde(default)]
+    pub dxmt_arm64ec: bool,
+    /// WineMetal Unix 模块是否存在。
+    #[serde(default)]
+    pub dxmt_winemetal: bool,
     /// 是否已暂存 Mesa Turnip Vulkan ICD。
     pub turnip: bool,
     /// 是否已暂存 ARM64 原生 Wine Vulkan Unix 实现。
@@ -278,6 +299,8 @@ pub enum SurfaceBackendKind {
     Cpu,
     /// Vulkan 交换链呈现，供 DXVK 和 Android OpenGL 使用。
     Vulkan,
+    /// DXMT 的 Metal 呈现表面。
+    Metal,
 }
 
 /// 运行期可动态调节的控制接口描述。
@@ -468,7 +491,7 @@ pub fn plan_with_overrides(
 
     let arch = resolve_arch(facts, settings);
     let effective_locale = locale::resolve_locale(facts, settings);
-    let graphics_path = graphics::resolve_graphics_path(facts, settings);
+    validate::validate_dxmt_conf(&settings.dxmt_conf_overrides)?;
 
     let mut env = BTreeMap::new();
     let mut prefix_env_paths = BTreeMap::new();
@@ -538,7 +561,24 @@ pub fn plan_with_overrides(
         );
     }
 
-    // 4. 图形通路规划（GDI / cnc-ddraw / DXVK）
+    // 4. 按宿主能力选择 Direct3D 实现，保留跨位数启动器所需的组件。
+    let mut graphics_path = graphics::resolve_graphics_path(facts, settings);
+    let components = &caps.available_components;
+    if settings.graphics_override == umeshu_profile::GraphicsOverride::Auto
+        && graphics_path == GraphicsPath::DxvkVulkan
+        && caps.platform == Platform::Macos
+        && caps.host_arch == HostArch::Aarch64
+        && (components.dxmt_x86_native
+            || components.dxmt_x86
+            || components.dxmt_arm64ec
+            || components.dxmt_x64)
+    {
+        graphics_path = GraphicsPath::DxmtMetal;
+    }
+    if graphics_path == GraphicsPath::DxmtMetal && caps.platform == Platform::Android {
+        warnings.push("DXMT requires macOS Metal; using DXVK on Android".into());
+        graphics_path = GraphicsPath::DxvkVulkan;
+    }
     let gfx = graphics::plan_graphics(graphics_path, arch, facts, settings, caps);
     let mut live_controls = gfx.live_controls;
     if live_controls.initial_target_fps.is_none() && settings.frame_rate_cap.is_some() {
@@ -1792,6 +1832,172 @@ mod tests {
             },
             ..DeviceCaps::default()
         }
+    }
+
+    #[test]
+    fn dxmt_selection_respects_platform_arch_and_manual_backend() {
+        let facts = base_facts(
+            EngineKind::GenericWindows,
+            ExecutableArch::X86,
+            GraphicsPath::DxvkVulkan,
+        );
+        let mut caps = macos_caps();
+        let s = GameSettings::default();
+        let c = &mut caps.available_components;
+        c.dxmt_x86 = true;
+        c.dxmt_x64 = true;
+        let p = plan(&facts, &s, &caps).unwrap();
+        assert_eq!(p.graphics, GraphicsPath::DxmtMetal);
+        assert_eq!(p.surface_backend, SurfaceBackendKind::Metal);
+        assert!(!p.use_turnip);
+        for key in [
+            "UMESHU_MOLTENVK",
+            "VK_INSTANCE_LAYERS",
+            "UMESHU_DXMT_NATIVE",
+            "DXVK_LOG_PATH",
+        ] {
+            assert!(!p.env.contains_key(key));
+        }
+        for variant in ["x32", "x64"] {
+            for dll in [
+                "dxgi",
+                "d3d11",
+                "d3d9",
+                "winemetal",
+                "d3d10core",
+                "d3d10",
+                "d3d10_1",
+                "d3d8",
+            ] {
+                assert!(p.stage_files.iter().any(|f| f.asset_id
+                    == format!("dxmt/{variant}/{dll}.dll")
+                    && f.optional == matches!(dll, "d3d10core" | "d3d10" | "d3d10_1" | "d3d8")));
+            }
+        }
+        let explicit = GameSettings {
+            graphics_override: GraphicsOverride::Dxvk,
+            ..s.clone()
+        };
+        assert_eq!(
+            plan(&facts, &explicit, &caps).unwrap().graphics,
+            GraphicsPath::DxvkVulkan
+        );
+        caps.host_arch = HostArch::X86_64;
+        assert_eq!(
+            plan(&facts, &s, &caps).unwrap().graphics,
+            GraphicsPath::DxvkVulkan
+        );
+        let explicit = GameSettings {
+            graphics_override: GraphicsOverride::Dxmt,
+            ..s
+        };
+        let p = plan(&facts, &explicit, &android_caps()).unwrap();
+        assert_eq!(p.graphics, GraphicsPath::DxvkVulkan);
+        assert!(
+            p.warnings
+                .iter()
+                .any(|w| w.contains("DXMT") && w.contains("Android"))
+        );
+        assert!(
+            !p.stage_files
+                .iter()
+                .any(|f| f.asset_id.starts_with("dxmt/"))
+        );
+    }
+
+    #[test]
+    fn dxmt_native_skips_unavailable_optional_proxies_and_supports_mixed_launchers() {
+        let mut facts = base_facts(
+            EngineKind::GenericWindows,
+            ExecutableArch::X86,
+            GraphicsPath::DxvkVulkan,
+        );
+        let mut caps = macos_caps();
+        caps.available_components.dxmt_x86_native = true;
+        for d3d8 in [false, true] {
+            caps.available_components.dxmt_x86_native_d3d8 = Some(d3d8);
+            caps.available_components.dxmt_x86_native_d3d9 = Some(!d3d8);
+            let p = plan(&facts, &GameSettings::default(), &caps).unwrap();
+            let dlls = &p.env["WINEDLLOVERRIDES"];
+            for (name, available) in [("d3d8", d3d8), ("d3d9", !d3d8)] {
+                let mode = if available { "n,b" } else { "b" };
+                assert!(dlls.split(';').any(|rule| rule == format!("{name}={mode}")));
+                assert_eq!(
+                    p.stage_files
+                        .iter()
+                        .any(|f| f.asset_id == format!("dxmt/x32-native/{name}.dll")),
+                    available
+                );
+            }
+        }
+        facts.arch = ExecutableArch::X64;
+        let p = plan(&facts, &GameSettings::default(), &caps).unwrap();
+        assert_eq!(p.graphics, GraphicsPath::DxmtMetal);
+        assert!(p.warnings.iter().any(|w| w.contains("DXMT X64")));
+        assert!(
+            p.stage_files
+                .iter()
+                .any(|f| f.asset_id == "dxmt/x32-native/dxgi.dll")
+        );
+    }
+
+    #[test]
+    fn dxmt_overrides_and_validation_cover_settings_and_existing_plans() {
+        let facts = base_facts(
+            EngineKind::GenericWindows,
+            ExecutableArch::X86,
+            GraphicsPath::CncDdraw,
+        );
+        let mut caps = macos_caps();
+        caps.available_components.dxmt_x86 = true;
+        let mut settings = GameSettings {
+            graphics_override: GraphicsOverride::Dxmt,
+            dxmt_conf_overrides: BTreeMap::from([(
+                "dxmt.metalSpatialUpscaleFactor".into(),
+                "1.5".into(),
+            )]),
+            ..Default::default()
+        };
+        let mut overrides: LaunchOverrides = serde_json::from_str(
+            r#"{"frame_rate_cap":45,"dxmt_conf_overrides":{"d3d9.maxFrameRate":"30","dxmt.test":"yes"}}"#
+        ).unwrap();
+        let base = plan(&facts, &settings, &caps).unwrap();
+        for mut p in [
+            plan_with_overrides(&facts, &settings, Some(&overrides), &caps).unwrap(),
+            apply_overrides(base.clone(), &overrides).unwrap(),
+        ] {
+            let conf = &p
+                .write_files
+                .iter()
+                .find(|f| f.target_in_prefix == "dxmt.conf")
+                .unwrap()
+                .contents;
+            for line in [
+                "d3d11.preferredMaxFrameRate = 45",
+                "d3d9.maxFrameRate = 30",
+                "dxmt.metalSpatialUpscaleFactor = 1.5",
+                "dxmt.test = yes",
+            ] {
+                assert!(conf.lines().any(|l| l == line));
+            }
+            assert_eq!(conf.matches("d3d9.maxFrameRate").count(), 1);
+            p.surface_backend = SurfaceBackendKind::Vulkan;
+            assert!(validate_plan(&p).is_err());
+        }
+        let select: LaunchOverrides =
+            serde_json::from_str(r#"{"graphics_override":"dxmt"}"#).unwrap();
+        let selected =
+            plan_with_overrides(&facts, &GameSettings::default(), Some(&select), &caps).unwrap();
+        assert_eq!(selected.graphics, GraphicsPath::DxmtMetal);
+        assert!(apply_overrides(base.clone(), &select).is_err());
+        settings
+            .dxmt_conf_overrides
+            .insert("bad=key".into(), "0".into());
+        assert!(plan(&facts, &settings, &caps).is_err());
+        overrides
+            .dxmt_conf_overrides
+            .insert("bad".into(), "1\nother = 2".into());
+        assert!(apply_overrides(base, &overrides).is_err());
     }
 
     #[test]

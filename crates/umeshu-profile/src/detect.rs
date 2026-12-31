@@ -323,8 +323,14 @@ fn imports_dxvk_api(import_dlls: &[String]) -> bool {
     })
 }
 
+fn uses_legacy_d3d(dlls: &[String]) -> bool {
+    dlls.iter()
+        .any(|dll| matches!(dll.as_str(), "d3dim.dll" | "d3dim700.dll"))
+}
+
 fn imports_any_graphics_api(import_dlls: &[String]) -> bool {
-    imports_dxvk_api(import_dlls)
+    uses_legacy_d3d(import_dlls)
+        || imports_dxvk_api(import_dlls)
         || import_dlls
             .iter()
             .any(|d| matches!(d.as_str(), "opengl32.dll" | "ddraw.dll"))
@@ -341,7 +347,9 @@ pub fn prefers_opengl_vulkan(import_dlls: &[String]) -> bool {
     if !has_opengl {
         return false;
     }
-    !imports_dxvk_api(import_dlls) && !import_dlls.iter().any(|d| d == "ddraw.dll")
+    !uses_legacy_d3d(import_dlls)
+        && !imports_dxvk_api(import_dlls)
+        && !import_dlls.iter().any(|d| d == "ddraw.dll")
 }
 
 /// 根据引擎与可执行文件位数返回默认推荐的图形通路。
@@ -388,7 +396,9 @@ fn build_facts(
     let engine = evidence.engine;
     let detected_locale = detect_locale(engine, &primary_executable, &lower_names, locale_fallback);
     let has_ddraw_ini = lower_names.iter().any(|p| p == "ddraw.ini");
-    let recommended_graphics = if has_ddraw_ini {
+    let recommended_graphics = if uses_legacy_d3d(&lower_names) {
+        GraphicsPath::GdiDirtySurface
+    } else if has_ddraw_ini {
         GraphicsPath::CncDdraw
     } else {
         recommended_graphics_for(engine, arch)
@@ -758,7 +768,9 @@ pub fn detect_facts(game_dir: &Path) -> Result<GameFacts, ProfileError> {
         EngineKind::Kirikiri | EngineKind::GenericWindows
     );
     let mut plugin_d2d = false;
+    let mut plugin_d3d7 = false;
     let mut primary_imports = Vec::new();
+    let mut companion_d3d7 = false;
     let mut companion_gl = false;
     let mut companion_ddraw = false;
     let mut directx = false;
@@ -794,9 +806,9 @@ pub fn detect_facts(game_dir: &Path) -> Result<GameFacts, ProfileError> {
                     ext.eq_ignore_ascii_case("dll") || ext.eq_ignore_ascii_case("tpm")
                 })
             {
-                plugin_d2d = read_pe_import_dlls(&game_dir.join(path))
-                    .iter()
-                    .any(|dll| dll == "d2d1.dll");
+                let imports = read_pe_import_dlls(&game_dir.join(path));
+                plugin_d2d = imports.iter().any(|dll| dll == "d2d1.dll");
+                plugin_d3d7 |= uses_legacy_d3d(&imports);
             }
             continue;
         }
@@ -816,6 +828,7 @@ pub fn detect_facts(game_dir: &Path) -> Result<GameFacts, ProfileError> {
         if entry.rel_path == facts.primary_executable {
             primary_imports = imports;
         } else {
+            companion_d3d7 |= uses_legacy_d3d(&imports);
             companion_gl |= prefers_opengl_vulkan(&imports);
             companion_ddraw |= prefers_ddraw_only(&imports);
         }
@@ -824,7 +837,14 @@ pub fn detect_facts(game_dir: &Path) -> Result<GameFacts, ProfileError> {
     facts.missing_runtime_dlls.dedup();
     let thin_launcher = !imports_any_graphics_api(&primary_imports);
     // 吉里吉里绘图插件显式选择 Direct2D，优先级高于随包的 DirectDraw 配置。
-    if plugin_d2d {
+    // cnc-ddraw 缺少 IDirect3D7::CreateDevice，保留 Wine 内置 DirectDraw。
+    if uses_legacy_d3d(&primary_imports)
+        || (thin_launcher && companion_d3d7)
+        || (plugin_d3d7 && !plugin_d2d && !directx)
+        || facts.recommended_graphics == GraphicsPath::GdiDirtySurface
+    {
+        facts.recommended_graphics = GraphicsPath::GdiDirtySurface;
+    } else if plugin_d2d {
         facts.recommended_graphics = GraphicsPath::DxvkVulkan;
     } else if facts.bundled_configs.has_ddraw_ini {
         facts.recommended_graphics = GraphicsPath::CncDdraw;

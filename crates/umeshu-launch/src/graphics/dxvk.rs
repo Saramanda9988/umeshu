@@ -1,19 +1,17 @@
 //! DXVK Vulkan 图形通路、Turnip 驱动选择与 `dxvk.conf` 生成逻辑。
 
-use super::{GraphicsPlanOutput, effective_fps_cap};
+use super::{
+    D3D_CORE_DLLS, D3D_NATIVE_REQUIRED_DLLS, D3D_OPTIONAL_DLLS, GraphicsPlanOutput,
+    effective_fps_cap,
+};
 use crate::{
-    DeviceCaps, HostArch, LiveControlsPlan, Platform, StageFile, StageMode, SurfaceBackendKind,
-    VulkanCaps, WriteFile,
+    DeviceCaps, HostArch, LiveControlsPlan, Platform, SurfaceBackendKind, VulkanCaps, WriteFile,
 };
 use std::collections::BTreeMap;
 use umeshu_profile::{ExecutableArch, GameSettings, TriState};
 
 pub(crate) const VK_API_VERSION_1_1: u32 = (1 << 22) | (1 << 12);
 pub(crate) const VK_API_VERSION_1_3: u32 = (1 << 22) | (3 << 12);
-
-const DXVK_CORE_DLLS: &[&str] = &["d3d9.dll", "d3d11.dll", "dxgi.dll"];
-const DXVK_NATIVE_REQUIRED_DLLS: &[&str] = &["dxgi.dll", "d3d11.dll"];
-const DXVK_OPTIONAL_DLLS: &[&str] = &["d3d10core.dll", "d3d8.dll", "d3d10.dll", "d3d10_1.dll"];
 
 /// 生成 DXVK Vulkan 通路的 DLL 暂存、环境变量、`dxvk.conf` 与 Turnip 控制计划。
 pub(crate) fn plan_dxvk(
@@ -42,7 +40,8 @@ pub(crate) fn plan_dxvk(
         env.insert("DXVK_WSI_DRIVER".to_string(), "Umeshu".to_string());
     }
     if has_x86_dxvk {
-        stage_dxvk_set(
+        super::stage_d3d_set(
+            "dxvk",
             if use_x86_native { "x32-native" } else { "x32" },
             "drive_c/windows/syswow64",
             arch == ExecutableArch::X86,
@@ -52,7 +51,8 @@ pub(crate) fn plan_dxvk(
     }
     let x64_variant = select_x64_variant(caps);
     if x64_variant.1 {
-        stage_dxvk_set(
+        super::stage_d3d_set(
+            "dxvk",
             x64_variant.0,
             "drive_c/windows/system32",
             arch == ExecutableArch::X64,
@@ -76,10 +76,10 @@ pub(crate) fn plan_dxvk(
 
     if has_x86_dxvk || has_x64_dxvk {
         // Native readiness guarantees only the required x86 proxies.
-        for dll in DXVK_CORE_DLLS.iter().chain(DXVK_OPTIONAL_DLLS) {
+        for dll in D3D_CORE_DLLS.iter().chain(D3D_OPTIONAL_DLLS) {
             let native_only = arch == ExecutableArch::X86
                 && use_x86_native
-                && DXVK_NATIVE_REQUIRED_DLLS.contains(dll);
+                && D3D_NATIVE_REQUIRED_DLLS.contains(dll);
             let mode = if arch == ExecutableArch::X86 && unavailable_proxy(dll) {
                 // An older prefix may still contain a proxy without its native library.
                 "b"
@@ -170,41 +170,6 @@ fn select_x64_variant(caps: &DeviceCaps) -> (&'static str, bool) {
         return ("arm64ec", true);
     }
     ("x64", caps.available_components.dxvk_x64)
-}
-
-fn stage_dxvk_set(
-    arch_dir: &str,
-    windows_dir: &str,
-    copy_to_overrides: bool,
-    unavailable: impl Fn(&str) -> bool,
-    out: &mut Vec<StageFile>,
-) {
-    let required = if arch_dir == "x32-native" {
-        DXVK_NATIVE_REQUIRED_DLLS
-    } else {
-        DXVK_CORE_DLLS
-    };
-    for dll in DXVK_CORE_DLLS.iter().chain(DXVK_OPTIONAL_DLLS) {
-        if unavailable(dll) {
-            continue;
-        }
-        let optional = !required.contains(dll);
-        let asset_id = format!("dxvk/{arch_dir}/{dll}");
-        out.push(StageFile {
-            asset_id: asset_id.clone(),
-            target_in_prefix: format!("{windows_dir}/{dll}"),
-            mode: StageMode::Copy,
-            optional,
-        });
-        if copy_to_overrides {
-            out.push(StageFile {
-                asset_id,
-                target_in_prefix: format!("umeshu-overrides/{dll}"),
-                mode: StageMode::Copy,
-                optional,
-            });
-        }
-    }
 }
 
 fn vulkan_caps_meets(vk: &VulkanCaps, min_api_version: u32) -> bool {

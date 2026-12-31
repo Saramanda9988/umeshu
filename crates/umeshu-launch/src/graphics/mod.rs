@@ -1,11 +1,12 @@
-//! 四条图形通路（GDI、cnc-ddraw、DXVK、OpenGL/Zink）的纯规划子模块。
+//! 图形通路（GDI、cnc-ddraw、DXVK、DXMT、OpenGL/Zink）的纯规划子模块。
 
 pub mod cnc_ddraw;
+pub mod dxmt;
 pub mod dxvk;
 pub mod gdi;
 pub mod opengl;
 
-use crate::{DeviceCaps, LiveControlsPlan, StageFile, SurfaceBackendKind, WriteFile};
+use crate::{DeviceCaps, LiveControlsPlan, StageFile, StageMode, SurfaceBackendKind, WriteFile};
 use std::collections::BTreeMap;
 use umeshu_profile::{
     ExecutableArch, GameFacts, GameSettings, GraphicsOverride, GraphicsPath,
@@ -31,6 +32,7 @@ pub fn resolve_graphics_path(facts: &GameFacts, settings: &GameSettings) -> Grap
         GraphicsOverride::Auto => facts.recommended_graphics,
         GraphicsOverride::Gdi => GraphicsPath::GdiDirtySurface,
         GraphicsOverride::CncDdraw => GraphicsPath::CncDdraw,
+        GraphicsOverride::Dxmt => GraphicsPath::DxmtMetal,
         GraphicsOverride::Dxvk => GraphicsPath::DxvkVulkan,
         GraphicsOverride::OpenGl => GraphicsPath::OpenGlVulkan,
     }
@@ -66,9 +68,73 @@ pub(crate) fn plan_graphics(
     caps: &DeviceCaps,
 ) -> GraphicsPlanOutput {
     match graphics {
-        GraphicsPath::GdiDirtySurface => gdi::plan_gdi(),
+        GraphicsPath::GdiDirtySurface => {
+            let mut output = gdi::plan_gdi();
+            if facts.recommended_graphics == GraphicsPath::GdiDirtySurface
+                && (facts.bundled_configs.has_ddraw_ini
+                    || facts.proxy_dlls.iter().any(|name| name == "ddraw"))
+            {
+                // A bundled ddraw proxy can also lack IDirect3D7::CreateDevice.
+                output
+                    .backend_dll_overrides
+                    .push(("ddraw".into(), "b".into()));
+            }
+            output
+        }
+        GraphicsPath::DxmtMetal => dxmt::plan_dxmt(arch, settings, caps),
         GraphicsPath::CncDdraw => cnc_ddraw::plan_cnc_ddraw(arch, facts, settings, caps),
         GraphicsPath::DxvkVulkan => dxvk::plan_dxvk(arch, settings, caps),
         GraphicsPath::OpenGlVulkan => opengl::plan_opengl(arch, settings, caps),
+    }
+}
+
+pub(super) const D3D_CORE_DLLS: &[&str] = &["d3d9.dll", "d3d11.dll", "dxgi.dll"];
+pub(super) const D3D_NATIVE_REQUIRED_DLLS: &[&str] = &["dxgi.dll", "d3d11.dll"];
+pub(super) const D3D_OPTIONAL_DLLS: &[&str] =
+    &["d3d10core.dll", "d3d8.dll", "d3d10.dll", "d3d10_1.dll"];
+
+fn stage_d3d_set(
+    backend: &str,
+    arch_dir: &str,
+    windows_dir: &str,
+    copy_to_overrides: bool,
+    unavailable: impl Fn(&str) -> bool,
+    out: &mut Vec<StageFile>,
+) {
+    let required = if arch_dir == "x32-native" {
+        D3D_NATIVE_REQUIRED_DLLS
+    } else {
+        D3D_CORE_DLLS
+    };
+    let bridge = match (backend, arch_dir) {
+        ("dxmt", "x32-native") => Some("dxmt_native.dll"),
+        ("dxmt", _) => Some("winemetal.dll"),
+        _ => None,
+    };
+    for dll in D3D_CORE_DLLS
+        .iter()
+        .chain(D3D_OPTIONAL_DLLS)
+        .copied()
+        .chain(bridge)
+    {
+        if unavailable(dll) {
+            continue;
+        }
+        let optional = bridge != Some(dll) && !required.contains(&dll);
+        let asset_id = format!("{backend}/{arch_dir}/{dll}");
+        out.push(StageFile {
+            asset_id: asset_id.clone(),
+            target_in_prefix: format!("{windows_dir}/{dll}"),
+            mode: StageMode::Copy,
+            optional,
+        });
+        if copy_to_overrides {
+            out.push(StageFile {
+                asset_id,
+                target_in_prefix: format!("umeshu-overrides/{dll}"),
+                mode: StageMode::Copy,
+                optional,
+            });
+        }
     }
 }

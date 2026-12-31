@@ -4,7 +4,9 @@ use crate::graphics::cnc_ddraw;
 use crate::{LAUNCH_SCHEMA_VERSION, LaunchError, LaunchPlan, StageFile, WriteFile, validate_plan};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use umeshu_profile::{FastForwardMode, GameSettings, ScalingMode, TouchMode, UpscalerMode};
+use umeshu_profile::{
+    FastForwardMode, GameSettings, GraphicsOverride, ScalingMode, TouchMode, UpscalerMode,
+};
 
 /// 外部游戏管理器提供的声明式启动覆盖项。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,6 +31,11 @@ pub struct LaunchOverrides {
     pub extra_write_files: Vec<WriteFile>,
     /// 追加的 Wine 预处理命令列表。
     pub extra_pre_commands: Vec<Vec<String>>,
+    /// 生成新方案时选择图形后端。现有方案更换后端需要重新规划。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub graphics_override: Option<GraphicsOverride>,
+    /// 合并到受管 DXMT 配置的单行选项。
+    pub dxmt_conf_overrides: BTreeMap<String, String>,
     /// 覆盖画面缩放模式。
     pub scaling: Option<ScalingMode>,
     /// 覆盖超分辨率滤镜模式。
@@ -53,6 +60,8 @@ impl Default for LaunchOverrides {
             extra_stage_files: Vec::new(),
             extra_write_files: Vec::new(),
             extra_pre_commands: Vec::new(),
+            graphics_override: None,
+            dxmt_conf_overrides: BTreeMap::new(),
             scaling: None,
             upscaler: None,
             touch_mode: None,
@@ -78,6 +87,7 @@ impl LaunchOverrides {
                 "frame_rate_cap must be 0 or 15..120".into(),
             ));
         }
+        crate::validate::validate_dxmt_conf(&self.dxmt_conf_overrides)?;
         for (names, mode) in &self.dll_overrides {
             if names.contains([';', '=']) || mode.contains([';', '=']) {
                 return Err(LaunchError::InvalidDllOverrides(names.clone()));
@@ -97,6 +107,10 @@ impl LaunchOverrides {
         merged.extra_args.extend_from_slice(&self.extra_args);
         merged.env_overrides.extend(self.env_overrides.clone());
         // DLL maps stay separate until grouped names are expanded in precedence order.
+        merged.graphics_override = self.graphics_override.unwrap_or(merged.graphics_override);
+        merged
+            .dxmt_conf_overrides
+            .extend(self.dxmt_conf_overrides.clone());
         merged.scaling = self.scaling.unwrap_or(merged.scaling);
         merged.upscaler = self.upscaler.unwrap_or(merged.upscaler);
         merged.touch_mode = self.touch_mode.unwrap_or(merged.touch_mode);
@@ -181,6 +195,11 @@ pub fn apply_overrides(
     overrides: &LaunchOverrides,
 ) -> Result<LaunchPlan, LaunchError> {
     overrides.validate()?;
+    if overrides.graphics_override.is_some() {
+        return Err(LaunchError::InvalidArgument(
+            "graphics_override requires replanning with game facts and device capabilities".into(),
+        ));
+    }
     if let Some(version) = &overrides.windows_version {
         crate::locale::set_windows_version(&mut plan.registry, version);
         plan.font_stamp_key = crate::fonts::stamp_key(&plan.stage_files, &plan.registry);
@@ -224,6 +243,13 @@ pub fn apply_overrides(
             plan.env.insert("UMESHU_TARGET_FPS".into(), fps.to_string());
         }
         patch_fps_files(&mut plan.write_files, &plan.live_controls, fps);
+    }
+    if !overrides.dxmt_conf_overrides.is_empty() || overrides.frame_rate_cap.is_some() {
+        for file in &mut plan.write_files {
+            if file.target_in_prefix == "dxmt.conf" {
+                crate::graphics::dxmt::patch_config(file, overrides);
+            }
+        }
     }
     overrides.append_extras(&mut plan);
     validate_plan(&plan)?;

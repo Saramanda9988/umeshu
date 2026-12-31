@@ -1146,6 +1146,7 @@ class MainActivity : Activity() {
 
     private fun formatGraphicsOverride(value: String): String = when (value) {
         "dxvk" -> "DXVK"
+        "dxmt" -> "DXMT (Metal)"
         "cnc_ddraw" -> "cnc-ddraw"
         "gdi" -> "GDI"
         else -> "Auto"

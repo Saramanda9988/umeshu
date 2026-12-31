@@ -4,7 +4,7 @@ pub use crate::store::{PrefixInfo, PrefixStore, discover_save_dirs};
 use crate::{
     Result,
     paths::{location, reject_link, write_atomic},
-    probe::Runtime,
+    probe::{DXMT_BRIDGE, DXMT_UNIX, Runtime},
     registry,
     store::{PrefixLock, lock_prefix},
 };
@@ -23,7 +23,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use umeshu_host::prefix_ops;
-use umeshu_launch::{LaunchPlan, StageMode, validate_plan};
+use umeshu_launch::{LaunchPlan, StageMode, SurfaceBackendKind, validate_plan};
 
 /// Filesystem locations and runtime used by one launch or preparation.
 pub struct Executor<'a> {
@@ -96,12 +96,29 @@ fn asset(id: &str, game: &Path, runtime: &Runtime) -> Result<Option<PathBuf>> {
         let Some(dir) = runtime.runtime_dir.as_ref() else {
             return Ok(None);
         };
-        if id == "cnc-ddraw/ddraw.dll" && dir.join("ddraw.dll").is_file() {
+        let alternatives = match id {
+            "dxmt/dxmt_native.so" => DXMT_UNIX,
+            "dxmt/x32-native/dxmt_native.dll" => DXMT_BRIDGE,
+            _ => &[],
+        };
+        if let Some(path) = alternatives.iter().find(|path| dir.join(path).is_file()) {
+            resolve_inside_dir(dir, path)?
+        } else if id == "cnc-ddraw/ddraw.dll" && dir.join("ddraw.dll").is_file() {
             resolve_inside_dir(dir, "ddraw.dll")?
         } else if id == "cnc-ddraw/ddraw.dll"
-            || ["dxvk/x32/", "dxvk/x64/", "dxvk/arm64ec/", "fex/"]
-                .iter()
-                .any(|s| id.starts_with(s))
+            || id == "dxmt/winemetal.so"
+            || [
+                "dxvk/x32/",
+                "dxvk/x64/",
+                "dxvk/arm64ec/",
+                "fex/",
+                "dxmt/x32/",
+                "dxmt/x32-native/",
+                "dxmt/x64/",
+                "dxmt/arm64ec/",
+            ]
+            .iter()
+            .any(|s| id.starts_with(s))
         {
             resolve_inside_dir(dir, id)?
         } else {
@@ -148,6 +165,7 @@ pub fn build_desktop_env(
         .env
         .get("DXVK_WSI_DRIVER")
         .is_some_and(|v| v == "Umeshu");
+    let native_dxmt = plan.env.get("UMESHU_DXMT_NATIVE").is_some_and(|v| v == "1");
     for (key, rel) in &plan.prefix_env_paths {
         let target = resolve_target_in_prefix(prefix, rel)?;
         reject_link(&target)?;
@@ -155,7 +173,8 @@ pub fn build_desktop_env(
             key.as_str(),
             "DXVK_CONFIG_FILE" | "DXVK_STATE_CACHE_PATH" | "DXVK_SHADER_CACHE_PATH"
         );
-        let value = if dxvk_path && !native_dxvk {
+        let dxmt_path = matches!(key.as_str(), "DXMT_CONFIG_FILE" | "DXMT_SHADER_CACHE_PATH");
+        let value = if (dxvk_path && !native_dxvk) || (dxmt_path && !native_dxmt) {
             windows_path(&target)
         } else {
             target.display().to_string()
@@ -175,20 +194,27 @@ pub fn build_desktop_env(
     vars.extend(plan.env.clone());
     if let Some(root) = &runtime.runtime_dir {
         let root = std::path::absolute(root)?;
+        let dxmt = root.join("dxmt");
+        if dxmt.is_dir() {
+            vars.entry("UMESHU_DXMT_NATIVE_DIR".into())
+                .or_insert_with(|| dxmt.display().to_string());
+        }
+        let vulkan = plan.surface_backend == SurfaceBackendKind::Vulkan;
         let icd = root.join("moltenvk/MoltenVK_icd.json");
-        if icd.is_file() {
+        if vulkan && icd.is_file() {
             for key in ["VK_ICD_FILENAMES", "VK_DRIVER_FILES"] {
                 vars.entry(key.into())
                     .or_insert_with(|| icd.display().to_string());
             }
         }
         let vk_loader = root.join("moltenvk/libvulkan.1.dylib");
-        if vk_loader.is_file() {
+        if vulkan && vk_loader.is_file() {
             vars.entry("UMESHU_VULKAN_LIBRARY".into())
                 .or_insert_with(|| vk_loader.display().to_string());
         }
         let display = root.join("display");
-        if plan.env.contains_key("VK_INSTANCE_LAYERS")
+        if vulkan
+            && plan.env.contains_key("VK_INSTANCE_LAYERS")
             && display.join("umeshu_display_layer.json").is_file()
         {
             vars.entry("VK_LAYER_PATH".into())
@@ -202,7 +228,7 @@ pub fn build_desktop_env(
         {
             vars.insert(SOUNDFONT.into(), bank.display().to_string());
         }
-        let mut dirs: Vec<_> = ["wine/lib", "moltenvk", "display", "midi"]
+        let mut dirs: Vec<_> = ["wine/lib", "moltenvk", "display", "midi", "dxmt"]
             .iter()
             .map(|subdir| root.join(subdir))
             .filter(|dir| dir.is_dir())
@@ -767,7 +793,11 @@ pub fn launch(
     emit(json!({"event":"preparing","prefix_dir":report.prefix_dir,"log_dir":log}))?;
     let run = (|| -> Result<GameExit> {
         if skip_prepare {
-            prefix_ops::prepare_dxvk_cache_dirs(&report.prefix_dir, plan)?;
+            if plan.prefix_env_paths.contains_key("DXMT_SHADER_CACHE_PATH") {
+                prefix_ops::prepare_prefix_env_dirs(&report.prefix_dir, plan)?;
+            } else {
+                prefix_ops::prepare_dxvk_cache_dirs(&report.prefix_dir, plan)?;
+            }
             // The previous session released D: even if staging remains current.
             sync_disc(&report)?;
         } else {

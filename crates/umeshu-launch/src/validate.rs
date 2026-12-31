@@ -14,6 +14,14 @@ pub fn validate_plan(plan: &LaunchPlan) -> Result<(), LaunchError> {
         });
     }
 
+    if (plan.graphics == umeshu_profile::GraphicsPath::DxmtMetal)
+        != (plan.surface_backend == crate::SurfaceBackendKind::Metal)
+        || (plan.surface_backend == crate::SurfaceBackendKind::Metal && plan.use_turnip)
+    {
+        return Err(LaunchError::InvalidArgument(
+            "DXMT requires a Metal surface without Turnip".into(),
+        ));
+    }
     validate_prefix_id(&plan.prefix_id)?;
     // Both PE applications and batch scripts use the same game-relative boundary.
     validate_relative_path("executable", &plan.executable, false)?;
@@ -202,6 +210,24 @@ pub(crate) fn validate_relative_path(
                 value: value.to_string(),
                 reason: "empty path segment (leading/trailing/double '/') is not allowed",
             });
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_dxmt_conf(
+    entries: &std::collections::BTreeMap<String, String>,
+) -> Result<(), LaunchError> {
+    for (key, value) in entries {
+        if key.is_empty()
+            || !key
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+            || value.contains(['\0', '\r', '\n'])
+        {
+            return Err(LaunchError::InvalidArgument(
+                "dxmt_conf_overrides requires a valid option name and a single-line value".into(),
+            ));
         }
     }
     Ok(())

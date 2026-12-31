@@ -549,6 +549,181 @@ fn probe_respects_overrides_and_complete_component_sets() {
 }
 
 #[test]
+fn dxmt_probe_distinguishes_wine_unix_module_from_embedded_metal() {
+    let g = Game::new(0x14c);
+    let stage = |name: &str| {
+        let path = g.root.join("runtime").join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, name).unwrap();
+    };
+    for dll in ["dxgi", "d3d11", "d3d8", "d3d9"] {
+        stage(&format!("dxmt/x32-native/{dll}.dll"));
+    }
+    stage("wine/lib/wine/i386-windows/dxmt_native.dll");
+    stage("wine/lib/wine/aarch64-unix/dxmt_native.so");
+    stage("dxmt/libdxmt_d3d8.dylib");
+    let probe = || g.json(&["caps", "--runtime-dir", "runtime"]);
+    let caps = probe();
+    assert_eq!(caps["available_components"]["dxmt_x86_native"], true);
+    assert_eq!(caps["available_components"]["dxmt_x86_native_d3d8"], true);
+    assert_eq!(caps["available_components"]["dxmt_x86_native_d3d9"], false);
+    stage("dxmt/d3d9.dylib");
+    assert_eq!(
+        probe()["available_components"]["dxmt_x86_native_d3d9"],
+        true
+    );
+    fs::remove_file(g.root.join("runtime/dxmt/d3d9.dylib")).unwrap();
+    stage("libwine_dxmt_native.dylib");
+    assert_eq!(
+        probe()["available_components"]["dxmt_x86_native_d3d9"],
+        true
+    );
+}
+
+#[test]
+fn macos_dxmt_probe_plan_and_prepare_native_and_arm64ec() {
+    for (machine, variant, bridge) in [
+        (0x14c, "x32-native", "dxmt_native"),
+        (0x8664, "arm64ec", "winemetal"),
+    ] {
+        let g = Game::new(machine);
+        g.install_tools();
+        let root = g.root.join("runtime");
+        let stage = |file: &str| {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, file).unwrap();
+        };
+        for dir in ["x32-native", "x32", "x64", "arm64ec"] {
+            for name in [
+                "dxgi",
+                "d3d11",
+                "d3d9",
+                "d3d8",
+                "d3d10core",
+                "d3d10",
+                "d3d10_1",
+            ] {
+                stage(&format!("dxmt/{dir}/{name}.dll"));
+            }
+            if dir != "x32-native" {
+                stage(&format!("dxmt/{dir}/winemetal.dll"));
+            }
+        }
+        stage("dxmt/x32-native/dxmt_native.dll");
+        for file in [
+            "moltenvk/MoltenVK_icd.json",
+            "moltenvk/libMoltenVK.dylib",
+            "moltenvk/libvulkan.1.dylib",
+            "display/umeshu_display_layer.json",
+            "display/libumeshu_display_vk_layer.dylib",
+        ] {
+            stage(file);
+        }
+        let probe = || g.json(&["caps", "--runtime-dir", "runtime"]);
+        let before = probe();
+        assert_eq!(before["available_components"]["dxmt_x86_native"], false);
+        assert_eq!(before["available_components"]["dxmt_x64"], false);
+        stage("dxmt/libwine_dxmt_native.dylib");
+        stage("dxmt/winemetal.so");
+        let mut caps = probe();
+        for key in [
+            "dxmt_x86",
+            "dxmt_x86_native",
+            "dxmt_x86_native_d3d8",
+            "dxmt_x86_native_d3d9",
+            "dxmt_x64",
+            "dxmt_arm64ec",
+            "dxmt_winemetal",
+        ] {
+            assert_eq!(caps["available_components"][key], true, "{key}");
+        }
+        caps["system_fonts"] = json!([]);
+        caps["host_arch"] = json!("aarch64");
+        fs::write(g.root.join("caps.json"), caps.to_string()).unwrap();
+        let mut facts = g.json(&["detect", "game"]);
+        facts["recommended_graphics"] = json!("dxvk_vulkan");
+        fs::write(g.root.join("facts.json"), facts.to_string()).unwrap();
+        let plan = g.json(&[
+            "plan",
+            "--game-dir",
+            "game",
+            "--facts-file",
+            "facts.json",
+            "--caps-file",
+            "caps.json",
+            "--settings-json",
+            r#"{"frame_rate_cap":45,"dxmt_conf_overrides":{"d3d9.maxFrameRate":"30"}}"#,
+        ]);
+        assert_eq!(plan["graphics"], "dxmt_metal");
+        assert_eq!(plan["surface_backend"], "metal");
+        g.save_plan(&plan);
+        let mut args = g.run_args("prepare");
+        args.extend(["--runtime-dir", "runtime"]);
+        let report = g.json(&args);
+        let env = &report["env"];
+        let native = machine == 0x14c;
+        assert_eq!(env["UMESHU_DXMT_NATIVE"] == "1", native);
+        assert_eq!(env["UMESHU_DXMT_NATIVE_DIR"], json!(root.join("dxmt")));
+        assert!(
+            std::env::split_paths(env["DYLD_FALLBACK_LIBRARY_PATH"].as_str().unwrap())
+                .any(|d| d == root.join("dxmt"))
+        );
+        assert_eq!(env["DXMT_LOG_PATH"], "none");
+        assert_eq!(env["DXMT_LOG_LEVEL"], "warn");
+        for key in [
+            "VK_ICD_FILENAMES",
+            "VK_DRIVER_FILES",
+            "UMESHU_MOLTENVK",
+            "UMESHU_VULKAN_LIBRARY",
+            "VK_LAYER_PATH",
+            "VK_INSTANCE_LAYERS",
+        ] {
+            assert!(env.get(key).is_none(), "{key}");
+        }
+        for (key, path) in [
+            ("DXMT_CONFIG_FILE", "dxmt.conf"),
+            ("DXMT_SHADER_CACHE_PATH", "dxmt-cache"),
+        ] {
+            let unix = g.prefix().join(path).display().to_string();
+            let expected = if native {
+                unix
+            } else {
+                format!("Z:{}", unix.replace('/', "\\"))
+            };
+            assert_eq!(env[key], expected);
+        }
+        let overrides = g.prefix().join("umeshu-overrides");
+        for dll in [
+            "d3d8",
+            "d3d9",
+            "d3d10",
+            "d3d10_1",
+            "d3d10core",
+            "d3d11",
+            "dxgi",
+            bridge,
+        ] {
+            assert_eq!(
+                fs::read_to_string(overrides.join(format!("{dll}.dll"))).unwrap(),
+                format!("dxmt/{variant}/{dll}.dll")
+            );
+        }
+        assert!(
+            overrides
+                .join(format!("aarch64-unix/{bridge}.so"))
+                .is_file()
+        );
+        assert!(g.prefix().join("dxmt-cache").is_dir());
+        let conf = fs::read_to_string(g.prefix().join("dxmt.conf")).unwrap();
+        assert!(conf.starts_with("# umeshu-managed-v1\n"));
+        assert!(conf.contains("d3d9.maxFrameRate = 30\n"));
+        assert!(conf.contains("d3d11.preferredMaxFrameRate = 45\n"));
+        assert!(!g.game.join("dxmt.conf").exists());
+    }
+}
+
+#[test]
 fn plan_stages_all_x32_native_dxvk_proxies_and_overrides_on_arm64() {
     let g = Game::new(0x14c);
     fs::write(
