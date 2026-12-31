@@ -1072,6 +1072,17 @@ struct MockHostServer {
         return true;
     }
 
+    void notify_worker() {
+        if (wake[1] < 0) return;
+        const char b = '!';
+        ssize_t n;
+        do {
+            n = ::write(wake[1], &b, 1);
+        } while (n < 0 && errno == EINTR);
+        // A full nonblocking pipe already has a pending wakeup.
+        assert(n == 1 || (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)));
+    }
+
     static int connect_via_pair(const char *) {
         auto *self = current_instance();
         assert(self);
@@ -1081,8 +1092,7 @@ struct MockHostServer {
             std::lock_guard<std::mutex> lock(self->mutex);
             self->injected_peers.push_back(pair[1]);
         }
-        char b = '!';
-        (void)write(self->wake[1], &b, 1);
+        self->notify_worker();
         return pair[0];
     }
 
@@ -1135,8 +1145,7 @@ struct MockHostServer {
             std::lock_guard<std::mutex> lock(mutex);
             stop = true;
         }
-        char b = '!';
-        if (wake[1] >= 0) (void)write(wake[1], &b, 1);
+        notify_worker();
         if (worker.joinable()) worker.join();
         for (int fd : active_peers) close(fd);
         active_peers.clear();

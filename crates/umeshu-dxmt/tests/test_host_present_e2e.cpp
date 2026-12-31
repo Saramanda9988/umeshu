@@ -130,7 +130,11 @@ public:
         stop_flag_.store(true, std::memory_order_release);
         if (wake_[1] >= 0) {
             const char b = 'x';
-            (void)::write(wake_[1], &b, 1);
+            ssize_t n;
+            do {
+                n = ::write(wake_[1], &b, 1);
+            } while (n < 0 && errno == EINTR);
+            assert(n == 1 || (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)));
         }
         if (worker_.joinable()) worker_.join();
         if (peer_fd_ >= 0) { ::close(peer_fd_); peer_fd_ = -1; }
