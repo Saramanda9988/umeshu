@@ -96,6 +96,7 @@ mod tests {
             "tests/test_com_d3d8_e2e.c",
             "tests/test_com_d3d9_e2e.c",
             "tests/test_com_proxy_e2e.c",
+            "tests/test_host_present_e2e.cpp",
             "tests/test_metal_e2e.cpp",
             "tests/test_native_backend.cpp",
             "unix/backend_d3d10_dxmt.cpp",

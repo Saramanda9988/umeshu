@@ -8,9 +8,9 @@ COMMON_CXXFLAGS := -std=c++17 -O2 -Wall -Wextra -Werror -Iinclude -Iunix
 
 UNIX_OBJS := $(patsubst unix/%.cpp,$(OUT_DIR)/%.o,$(wildcard unix/*.cpp))
 PE_OBJS := $(patsubst pe/%.c,$(OUT_DIR)/%.o,pe/proxy_common.c $(wildcard pe/*_proxy.c))
-HEADERS := $(wildcard include/*.h unix/*.hpp pe/*.h tests/*.h ../../upstream/dxmt/src/winemetal/umeshu_wsi.h)
+HEADERS := $(wildcard include/*.h unix/*.hpp pe/*.h tests/*.h ../umeshu-display/cpp/macos_frame_sender.hpp ../umeshu-protocol/include/umeshu_protocol.h ../../upstream/dxmt/src/winemetal/umeshu_wsi.h)
 COM_TESTS := test_com_proxy_e2e test_com_d3d10_e2e test_com_d3d9_e2e test_com_d3d8_e2e
-TESTS := test_abi_layout test_native_backend $(COM_TESTS)
+TESTS := test_abi_layout test_native_backend test_host_present_e2e $(COM_TESTS)
 LIBS := -lpthread -ldl
 COMMON_CXXFLAGS += -fPIC -fvisibility=hidden
 ifeq ($(shell uname -s),Darwin)
@@ -48,6 +48,9 @@ $(OUT_DIR)/dxmt_fixture.dylib: tests/dxmt_fixture.cpp $(HEADERS) $(wildcard ../.
 $(OUT_DIR)/test_native_backend: tests/test_native_backend.cpp $(UNIX_OBJS) $(OUT_DIR)/proxy_common.o $(OUT_DIR)/dxmt_fixture.dylib
 	$(CXX) $(COMMON_CXXFLAGS) -Ipe -DDXMT_FIXTURE='"$(abspath $(OUT_DIR))/dxmt_fixture.dylib"' \
 		$< $(filter %.o,$^) $(LIBS) -o "$@"
+
+$(OUT_DIR)/test_host_present_e2e: tests/test_host_present_e2e.cpp $(UNIX_OBJS) $(OUT_DIR)/proxy_common.o
+	$(CXX) $(COMMON_CXXFLAGS) -Ipe -Wl,-export_dynamic $< $(filter %.o,$^) $(LIBS) -o "$@"
 
 $(OUT_DIR)/test_com_%.o: tests/test_com_%.c $(HEADERS) | $(OUT_DIR)
 	$(CC) $(COMMON_CFLAGS) -DUMESHU_DXMT_HOST_TEST -c "$<" -o "$@"
