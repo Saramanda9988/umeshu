@@ -58,18 +58,20 @@ def require(*names):
 
 def host(run):
     require("cargo", "rustc", "cc", "c++", "make", "mktemp")
-    run.command(
-        "python-syntax",
-        [
-            sys.executable, "-m", "py_compile",
-            "tools/build_android.py", "tools/build_macos.py", "tools/compile_display_shaders.py", "tools/eval_dxmt_parity.py", "tools/upstream.py",
-            "tools/wine_prune.py", "tools/verify.py",
-            "tests/test_wine_prune.py", "tests/test_ffmpeg_codecs.py", "tests/test_display_shaders.py",
-            "tests/test_zink_android.py", "tests/test_runtime_builds.py",
-            "crates/umeshu-dxvk/pe/stamp_wine_builtin.py",
-            "crates/umeshu-dxmt/pe/stamp_wine_builtin.py",
-        ],
-    )
+    py_sources = [
+        "tools/build_android.py", "tools/build_macos.py", "tools/compile_display_shaders.py",
+        "tools/diff_compare.py", "tools/eval_dxmt_parity.py", "tools/upstream.py",
+        "tools/wine_prune.py", "tools/verify.py",
+        "tests/test_wine_prune.py", "tests/test_ffmpeg_codecs.py", "tests/test_display_shaders.py",
+        "tests/test_zink_android.py", "tests/test_runtime_builds.py",
+        "crates/umeshu-dxvk/pe/stamp_wine_builtin.py",
+        "crates/umeshu-dxmt/pe/stamp_wine_builtin.py",
+    ]
+    for extra in sorted((ROOT / "tools" / "scenarios").glob("*.py")):
+        py_sources.append(extra.relative_to(ROOT).as_posix())
+    for extra in sorted((ROOT / "tests").glob("test_scenarios*.py")):
+        py_sources.append(extra.relative_to(ROOT).as_posix())
+    run.command("python-syntax", [sys.executable, "-m", "py_compile", *py_sources])
     run.command(
         "wine-prune-unittest",
         [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py", "-v"],
@@ -195,17 +197,111 @@ def wine(run):
                 run.command("wait-private-server", ["wineserver", "-w"], env=env, timeout=30)
 
 
-def main():
+def scenario(run, args):
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from tools.scenarios import VERDICT_EXIT_CODES
+    from tools.scenarios.cli import build_driver
+    from tools.scenarios.matrix import run_matrix
+    from tools.scenarios.perf import run_perf_benchmark
+    from tools.scenarios.runner import ScenarioRunner
+    from tools.scenarios.schema import load_manifest
+
+    manifest = load_manifest(args.manifest)
+    out_dir = run.directory / "scenario-run"
+    if args.scenario is not None:
+        if args.perf and (args.repeats or 1) > 1:
+            res = run_perf_benchmark(
+                args.scenario,
+                lambda: build_driver(args),
+                repeats=args.repeats,
+                manifest=manifest,
+                output_dir=out_dir,
+                runtime_dir=args.runtime_dir,
+                seed_dir=args.seed_dir,
+            )
+            status = "passed" if res.get("all_passed") else "failed"
+            run.report["scenario_result"] = res
+            return status, VERDICT_EXIT_CODES[status]
+        drv = build_driver(args)
+        runner = ScenarioRunner(
+            drv,
+            manifest=manifest,
+            output_dir=out_dir,
+            runtime_dir=args.runtime_dir,
+            seed_dir=args.seed_dir,
+            perf_mode=args.perf,
+        )
+        res = runner.run(args.scenario)
+        run.report["scenario_result"] = {
+            "scenario_id": res.get("scenario_id"),
+            "status": res.get("status"),
+            "reason": (res.get("verdict") or {}).get("reason"),
+            "result_json": res.get("result_json_path"),
+            "report_html": res.get("report_html_path"),
+            "host_outcome": json.loads(Path(res["result_json_path"]).read_text(encoding="utf-8"))["host_outcome"],
+        }
+        if (res.get("verdict") or {}).get("reason"):
+            run.report["reason"] = res["verdict"]["reason"]
+        st = res.get("status", "error")
+        return st, VERDICT_EXIT_CODES.get(st, 3)
+
+    matrix_path = args.matrix or (ROOT / "tests" / "scenarios" / "matrix_example.json")
+    if not matrix_path.is_file():
+        raise MissingTool(f"Default scenario matrix not found: {matrix_path}")
+    res = run_matrix(
+        matrix_path,
+        lambda entry: build_driver(args, mock_mode_override=entry.get("mock_mode")),
+        manifest=manifest,
+        repeats=args.repeats,
+        output_dir=out_dir,
+        runtime_dir=args.runtime_dir,
+        perf_mode=args.perf,
+    )
+    run.report["matrix_result"] = {
+        "matrix_id": res.get("matrix_id"),
+        "status": res.get("status"),
+        "coverage": res.get("coverage"),
+        "matrix_result_json": res.get("matrix_result_json"),
+        "matrix_report_html": res.get("matrix_report_html"),
+    }
+    st = res.get("status", "error")
+    if st != "passed":
+        run.report["reason"] = f"matrix {res.get('matrix_id')} ended with status={st}"
+    return st, VERDICT_EXIT_CODES.get(st, 3)
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("suite", choices=("host", "wine"))
-    suite = parser.parse_args().suite
+    parser.add_argument("suite", choices=("host", "wine", "scenario"))
+    parser.add_argument("--scenario", type=Path, default=None, help="[scenario] Single scenario JSON path.")
+    parser.add_argument("--matrix", type=Path, default=None, help="[scenario] Batch matrix JSON path.")
+    parser.add_argument("--driver", choices=("mock", "macos", "android"), default="mock", help="[scenario] Driver backend.")
+    parser.add_argument("--manifest", type=Path, default=None, help="[scenario] Private game manifest JSON.")
+    parser.add_argument("--runtime-dir", type=Path, default=None, help="[scenario] macOS runtime directory.")
+    parser.add_argument("--player-bin", default="umeshu-player", help="[scenario] macOS umeshu-player executable.")
+    parser.add_argument("--serial", default=None, help="[scenario] Android adb serial.")
+    parser.add_argument("--adb-bin", default="adb", help="[scenario] Path to adb executable.")
+    parser.add_argument("--android-package", default="io.umeshu.mobile")
+    parser.add_argument("--android-activity", default="io.umeshu.mobile/.AutomationActivity")
+    parser.add_argument("--run-id", default=None, help="[scenario] Android run_id.")
+    parser.add_argument("--keep-remote", action="store_true")
+    parser.add_argument("--mock-mode", default=None, help="[scenario] Mock simulator mode override.")
+    parser.add_argument("--seed-dir", type=Path, default=None, help="[scenario] Save seed directory.")
+    parser.add_argument("--repeats", type=int, default=None, help="[scenario] Repeat count.")
+    parser.add_argument("--perf", action="store_true", help="[scenario] Performance mode (disables screenshots).")
+    args = parser.parse_args(argv)
+    suite = args.suite
     run = Run(suite)
     try:
         require("git")
         run.command("revision", ["git", "rev-parse", "HEAD"])
         run.command("working-tree", ["git", "status", "--short"])
-        {"host": host, "wine": wine}[suite](run)
-        status, code = "passed", 0
+        if suite == "scenario":
+            status, code = scenario(run, args)
+        else:
+            {"host": host, "wine": wine}[suite](run)
+            status, code = "passed", 0
     except MissingTool as exc:
         status, code = "blocked", 2
         run.report["reason"] = str(exc)
