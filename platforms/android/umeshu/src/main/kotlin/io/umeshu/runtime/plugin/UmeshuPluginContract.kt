@@ -1,5 +1,6 @@
 package io.umeshu.runtime.plugin
 
+import io.umeshu.runtime.sessionDiagnostics
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.FileNotFoundException
@@ -47,7 +48,9 @@ object UmeshuPluginContract {
             is UnsupportedOperationException -> "unsupported"
             else -> code
         }
-        errorEnvelope(errorCode, e.message ?: e.javaClass.simpleName)
+        JSONObject().put("error", JSONObject().put("code", errorCode)
+            .put("message", e.message ?: e.javaClass.simpleName)
+            .put("diagnostics", e.sessionDiagnostics("request").toJson())).toString()
     } catch (e: LinkageError) {
         errorEnvelope("unsupported", e.message ?: "Runtime library unavailable")
     }

@@ -20,7 +20,11 @@ internal object PluginSessionRegistry : UmeshuSessionListener {
     }
 
     fun runtime(context: Context) = UmeshuSessions.runtime(context)
-    fun activeSessionJson(): JSONObject? = UmeshuSessions.activeSession()?.toJson()
+    fun activeSessionJson(): JSONObject? = UmeshuSessions.activeSession()?.let { session ->
+        session.toJson().apply {
+            UmeshuSessions.activeDiagnostics(session.sessionId)?.let { put("diagnostics", it.toJson()) }
+        }
+    }
     fun updateLiveSettings(id: String?, patch: LiveSettingsPatch) = UmeshuSessions.updateLiveSettings(id, patch)
     fun stopSession(id: String?) = UmeshuSessions.stopSession(id)
 
