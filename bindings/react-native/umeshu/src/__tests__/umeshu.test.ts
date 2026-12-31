@@ -453,3 +453,14 @@ describe('Umeshu React Native Nitro binding', () => {
     )
   })
 })
+
+it('preserves diagnostic extensions on exit and lifecycle messages', () => {
+  const diagnostics = { primary_id: 7, future: true }
+  const result = { ...SESSION_RESULT, diagnostics }
+  const exit = parseSessionEvent({ type: 'exit', session_id: 's1', result })
+  assert.ok(exit?.type === 'exit')
+  assert.deepEqual(exit.result.diagnostics, diagnostics)
+  const state = parseSessionEvent({ type: 'lifecycle', session_id: 's1', state: 'failed', diagnostics })
+  assert.ok(state?.type === 'lifecycle')
+  assert.deepEqual(state.diagnostics, diagnostics)
+})

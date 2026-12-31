@@ -97,6 +97,7 @@ export interface UmeshuPrefixInfo {
 }
 
 export interface UmeshuSessionResult {
+  diagnostics?: JsonObject
   sessionId: string
   title: string
   summary: string
@@ -106,6 +107,7 @@ export interface UmeshuSessionResult {
 }
 
 export interface UmeshuLifecycleEvent {
+  diagnostics?: JsonObject
   type: 'lifecycle'
   sessionId: string
   state: UmeshuSessionState
@@ -250,6 +252,13 @@ export function parsePrefixInfo(json: JsonObject): UmeshuPrefixInfo {
   }
 }
 
+function diagnosticFields(json: JsonObject): { diagnostics?: JsonObject } {
+  const value = json.diagnostics
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? { diagnostics: value as JsonObject }
+    : {}
+}
+
 export function parseSessionResult(json: JsonObject): UmeshuSessionResult {
   return {
     sessionId: String(json.session_id),
@@ -257,6 +266,7 @@ export function parseSessionResult(json: JsonObject): UmeshuSessionResult {
     summary: String(json.summary),
     exitCode: typeof json.exit_code === 'number' ? json.exit_code : null,
     abnormal: Boolean(json.abnormal),
+    ...diagnosticFields(json),
     logDir: typeof json.log_dir === 'string' ? json.log_dir : null,
   }
 }
@@ -280,6 +290,7 @@ export function parseSessionEvent(json: JsonObject): UmeshuSessionEvent | null {
     if (!VALID_STATES.has(state)) return null
     return {
       type: 'lifecycle',
+      ...diagnosticFields(json),
       sessionId: String(json.session_id),
       state: state as UmeshuSessionState,
       message: typeof json.message === 'string' ? json.message : null,
