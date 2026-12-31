@@ -28,9 +28,18 @@ const EXCLUDED_EXE_KEYWORDS: &[&str] = &[
     "dxsetup",
 ];
 
-/// Common non-builtin runtime imports that merit a launch diagnostic.
+/// Common runtime imports without an application-local copy that merit a launch diagnostic.
 const RUNTIME_DLLS: &[&str] = &[
-    "mfc42.dll", "mfc42u.dll", "mfc140.dll", "mfc140u.dll", "mscoree.dll",
+    "mfc42.dll",
+    "mfc42u.dll",
+    "mfc140.dll",
+    "mfc140u.dll",
+    "mscoree.dll",
+    "msvcr110.dll",
+    "msvcp110.dll",
+    "msxml3.dll",
+    "msxml6.dll",
+    "wmp.dll",
 ];
 
 /// 游戏目录随包字体扩展名。
@@ -74,6 +83,7 @@ struct PeSection {
 
 /// PE 数据目录的位置与节区表。
 struct PeDirectoryLayout {
+    image_base: u64,
     directory_rva: u32,
     directory_size: u32,
     sections: Vec<PeSection>,
@@ -174,7 +184,21 @@ fn parse_pe_directory(header_bytes: &[u8], index: usize) -> Option<PeDirectoryLa
         });
     }
 
+    let image_base = if opt_magic == 0x010b {
+        u64::from(u32::from_le_bytes(
+            header_bytes[opt_offset + 28..opt_offset + 32]
+                .try_into()
+                .ok()?,
+        ))
+    } else {
+        u64::from_le_bytes(
+            header_bytes[opt_offset + 24..opt_offset + 32]
+                .try_into()
+                .ok()?,
+        )
+    };
     Some(PeDirectoryLayout {
+        image_base,
         directory_rva,
         directory_size,
         sections,
@@ -200,38 +224,57 @@ impl PeDirectoryLayout {
     }
 }
 
-fn parse_import_dlls_with_reader<F>(layout: &PeDirectoryLayout, mut read_at: F) -> Vec<String>
+fn parse_import_dlls_with_reader<F>(header: &[u8], mut read_at: F) -> Vec<String>
 where
     F: FnMut(u64, &mut [u8]) -> Option<usize>,
 {
-    let Some(base_off) = layout.rva_to_offset(layout.directory_rva) else {
-        return Vec::new();
-    };
-    let max_by_size = if layout.directory_size >= 20 {
-        (layout.directory_size as usize / 20).min(MAX_IMPORT_DESCRIPTORS)
-    } else {
-        MAX_IMPORT_DESCRIPTORS
-    };
-
     let mut dlls = Vec::new();
-    let mut desc = [0u8; 20];
-    let mut name_buf = [0u8; MAX_IMPORT_DLL_NAME_LEN];
+    for index in [1, 13] {
+        if let Some(layout) = parse_pe_directory(header, index) {
+            scan_imports(&layout, index == 13, &mut read_at, &mut dlls);
+        }
+    }
+    dlls
+}
 
-    for i in 0..max_by_size {
-        let Some(desc_off) = (i as u64)
-            .checked_mul(20)
-            .and_then(|d| base_off.checked_add(d))
-        else {
+fn scan_imports<F>(layout: &PeDirectoryLayout, delay: bool, read_at: &mut F, dlls: &mut Vec<String>)
+where
+    F: FnMut(u64, &mut [u8]) -> Option<usize>,
+{
+    let stride = if delay { 32 } else { 20 };
+    let count = match layout.directory_size {
+        0 if !delay => MAX_IMPORT_DESCRIPTORS,
+        size => (size as usize / stride).min(MAX_IMPORT_DESCRIPTORS),
+    };
+    let mut desc = [0u8; 32];
+    let desc = &mut desc[..stride];
+    let mut name_buf = [0u8; MAX_IMPORT_DLL_NAME_LEN];
+    for i in 0..count {
+        let Some(desc_rva) = layout.directory_rva.checked_add((i * stride) as u32) else {
             break;
         };
-        if read_at(desc_off, &mut desc) != Some(20) {
+        let Some(desc_off) = layout.rva_to_offset(desc_rva) else {
+            break;
+        };
+        if read_at(desc_off, desc) != Some(stride) || desc.iter().all(|&b| b == 0) {
             break;
         }
-        // All-zero IMAGE_IMPORT_DESCRIPTOR terminates the table.
-        if desc.iter().all(|&b| b == 0) {
-            break;
-        }
-        let name_rva = u32::from_le_bytes([desc[12], desc[13], desc[14], desc[15]]);
+        let name_rva = if delay {
+            let name = u32::from_le_bytes(desc[4..8].try_into().unwrap());
+            match u32::from_le_bytes(desc[..4].try_into().unwrap()) {
+                1 => name,
+                // Legacy ImgDelayDescr stores an absolute VA in a DWORD.
+                0 => {
+                    let Some(rva) = u64::from(name).checked_sub(layout.image_base) else {
+                        continue;
+                    };
+                    rva as u32
+                }
+                _ => continue,
+            }
+        } else {
+            u32::from_le_bytes(desc[12..16].try_into().unwrap())
+        };
         if name_rva == 0 {
             continue;
         }
@@ -241,7 +284,9 @@ where
         let Some(n) = read_at(name_off, &mut name_buf) else {
             continue;
         };
-        let nul_pos = name_buf[..n].iter().position(|&b| b == 0).unwrap_or(n);
+        let Some(nul_pos) = name_buf[..n].iter().position(|&b| b == 0) else {
+            continue;
+        };
         if nul_pos == 0 {
             continue;
         }
@@ -254,18 +299,13 @@ where
             dlls.push(lower);
         }
     }
-
-    dlls
 }
 
-/// 解析 PE32 / PE32+ 静态导入表中的所有 DLL 名称（统一小写、去重，防御畸形输入）。
+/// 解析 PE32 / PE32+ 常规与延迟导入表中的所有 DLL 名称（统一小写、去重，防御畸形输入）。
 #[must_use]
 pub fn parse_pe_import_dlls(bytes: &[u8]) -> Vec<String> {
     let header_len = bytes.len().min(PE_HEADER_READ_LIMIT);
-    let Some(layout) = parse_pe_directory(&bytes[..header_len], 1) else {
-        return Vec::new();
-    };
-    parse_import_dlls_with_reader(&layout, |offset, buf| {
+    parse_import_dlls_with_reader(&bytes[..header_len], |offset, buf| {
         let start = usize::try_from(offset).ok()?;
         let available = bytes.get(start..)?;
         let len = available.len().min(buf.len());
@@ -294,7 +334,7 @@ fn prefers_ddraw_only(import_dlls: &[String]) -> bool {
     import_dlls.iter().any(|d| d == "ddraw.dll") && !imports_dxvk_api(import_dlls)
 }
 
-/// 判断静态导入表是否直接导入 `opengl32.dll` 且未导入 Direct3D、DXGI、Direct2D 或 DirectDraw。
+/// 判断常规导入表或延迟导入表是否包含 `opengl32.dll` 且未导入 Direct3D、DXGI、Direct2D 或 DirectDraw。
 #[must_use]
 pub fn prefers_opengl_vulkan(import_dlls: &[String]) -> bool {
     let has_opengl = import_dlls.iter().any(|d| d == "opengl32.dll");
@@ -313,7 +353,8 @@ pub(crate) const fn recommended_graphics_for(
         EngineKind::UnityIl2Cpp
         | EngineKind::UnityMono
         | EngineKind::SiglusEngine
-        | EngineKind::Artemis => GraphicsPath::DxvkVulkan,
+        | EngineKind::Artemis
+        | EngineKind::YuRis => GraphicsPath::DxvkVulkan,
         EngineKind::Kirikiri | EngineKind::Bgi | EngineKind::CatSystem2 => GraphicsPath::CncDdraw,
         _ => match arch {
             ExecutableArch::X64 => GraphicsPath::DxvkVulkan,
@@ -895,6 +936,10 @@ fn read_exe_arch(path: &Path) -> Option<ExecutableArch> {
 // Fetch only the DOS, COFF, optional and section headers, even when a game
 // embeds large archives or places its resource tree far from the PE header.
 fn read_pe_directory(file: &mut fs::File, index: usize) -> Option<PeDirectoryLayout> {
+    parse_pe_directory(&read_pe_header(file)?, index)
+}
+
+fn read_pe_header(file: &mut fs::File) -> Option<Vec<u8>> {
     let mut dos = [0; 64];
     file.read_exact(&mut dos).ok()?;
     if &dos[..2] != b"MZ" {
@@ -921,17 +966,17 @@ fn read_pe_directory(file: &mut fs::File, index: usize) -> Option<PeDirectoryLay
     header[..dos.len()].copy_from_slice(&dos);
     header[offset..optional].copy_from_slice(&coff);
     file.read_exact(&mut header[optional..]).ok()?;
-    parse_pe_directory(&header, index)
+    Some(header)
 }
 
 fn read_pe_import_dlls(path: &Path) -> Vec<String> {
     let Ok(mut file) = fs::File::open(path) else {
         return Vec::new();
     };
-    let Some(layout) = read_pe_directory(&mut file, 1) else {
+    let Some(header) = read_pe_header(&mut file) else {
         return Vec::new();
     };
-    parse_import_dlls_with_reader(&layout, |offset, buf| {
+    parse_import_dlls_with_reader(&header, |offset, buf| {
         file.seek(SeekFrom::Start(offset)).ok()?;
         let mut total = 0usize;
         while total < buf.len() {

@@ -76,6 +76,7 @@ fn from_version(info: &VersionInfo) -> Option<Model> {
         ("rpgmaker2003", RpgMaker, Some("rpg_maker_2003")),
         ("rpgツクール2003", RpgMaker, Some("rpg_maker_2003")),
         ("catsystem2", CatSystem2, None),
+        ("cyberworkscsystem", CSystem, None),
         ("ethornell", Bgi, None),
         ("tyranoscript", Tyrano, None),
         ("tyranobuilder", Tyrano, None),
@@ -84,6 +85,16 @@ fn from_version(info: &VersionInfo) -> Option<Model> {
         if contains(tag) {
             return Some((kind, version));
         }
+    }
+    if info
+        .company_name
+        .as_deref()
+        .is_some_and(|company| company.to_ascii_lowercase().contains("cyberworks"))
+        && names
+            .iter()
+            .any(|name| matches!(name.as_str(), "csystem" | "csystem.exe"))
+    {
+        return Some((CSystem, None));
     }
     info.original_filename
         .as_ref()
@@ -146,7 +157,7 @@ impl<'a> Names<'a> {
     fn by_layout(&self, memory_only: bool) -> Model {
         let has = |name| self.has(name);
         let ext = |name| self.ext(name);
-        let path = |name| self.paths.iter().any(|p| p == name);
+        let path = |name: &str| self.paths.iter().any(|p| p == name);
         if ext("xp3") {
             (Kirikiri, None)
         } else if ext("pfs") {
@@ -209,6 +220,16 @@ impl<'a> Names<'a> {
             || (path("resources/app.asar") && self.files.iter().any(|s| s.contains("tyrano")))
         {
             (Tyrano, None)
+        } else if self.paths.iter().any(|p| {
+            let Some(dir) = p.strip_suffix("chakracore.dll") else {
+                return false;
+            };
+            (dir.is_empty() || dir.ends_with('/'))
+                && ["csystem.exe", "csystem.dll"]
+                    .iter()
+                    .any(|file| path(&format!("{dir}{file}")))
+        }) {
+            (CSystem, None)
         } else if memory_only {
             // 目录摘要缺少字节样本，仅接受引擎专用扩展名。共享扩展名仍需额外证据。
             [
@@ -522,6 +543,23 @@ fn inspect(names: &Names<'_>, sample: &Sample, result: &mut Evidence) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn csystem_metadata_requires_corroboration() {
+        let mut info = VersionInfo {
+            product_name: Some("CSystem".into()),
+            ..Default::default()
+        };
+        assert_eq!(from_version(&info), None);
+        info.company_name = Some("Cyberworks".into());
+        assert_eq!(from_version(&info), Some((CSystem, None)));
+        info.product_name = Some("CatSystem2".into());
+        assert_eq!(from_version(&info), Some((CatSystem2, None)));
+        assert_eq!(
+            serde_json::to_string(&CSystem).unwrap(),
+            format!("\"{}\"", CSystem.as_str())
+        );
+    }
 
     #[test]
     fn sampling_is_bounded_and_independent_of_directory_order() {

@@ -87,10 +87,32 @@ impl Runtime {
 
     /// Query plugin metadata. Only this operation invokes Wine for its version.
     pub fn info(&self) -> DesktopBackendInfo {
-        let missing_components = [("wine", &self.wine), ("wineserver", &self.wineserver)]
+        let mut missing_components = [("wine", &self.wine), ("wineserver", &self.wineserver)]
             .into_iter()
             .filter_map(|(name, path)| path.is_none().then_some(name))
             .collect::<Vec<_>>();
+        // Standalone tool overrides have no bundled PE module tree to inspect.
+        if let Some(root) = &self.runtime_dir {
+            let modules = root.join("wine/lib/wine");
+            if modules.is_dir() {
+                for arch in ["aarch64-windows", "i386-windows"] {
+                    let dir = modules.join(arch);
+                    if [
+                        "ntdll.dll",
+                        "kernel32.dll",
+                        "evr.dll",
+                        "dxva2.dll",
+                        "winegstreamer.dll",
+                    ]
+                    .iter()
+                    .any(|file| {
+                        !fs::metadata(dir.join(file)).is_ok_and(|m| m.is_file() && m.len() > 0)
+                    }) {
+                        missing_components.push(arch);
+                    }
+                }
+            }
+        }
         let wine_version = self
             .wine
             .as_ref()
@@ -131,11 +153,18 @@ impl Runtime {
                 .iter()
                 .all(|dll| has(&format!("dxvk/{arch}/{dll}.dll")))
         };
+        let native_unix =
+            has("libwine_dxvk_native.so") || has("wine/lib/wine/aarch64-unix/dxvk_native.so");
         let dxvk_x86_native = ["d3d11", "dxgi"]
             .iter()
             .all(|dll| has(&format!("dxvk/x32-native/{dll}.dll")))
-            && (has("libwine_dxvk_native.so")
-                || has("wine/lib/wine/aarch64-unix/dxvk_native.so"));
+            && native_unix;
+        let native_proxy = |name: &str| {
+            has("wine/lib/wine/i386-windows/dxvk_native.dll")
+                && native_unix
+                && has(&format!("dxvk/x32-native/{name}.dll"))
+                && has(&format!("libdxvk_{name}.so"))
+        };
         let wine_vulkan = has("wine/lib/wine/aarch64-unix/winevulkan.so")
             || has("libwine_winevulkan.so");
         let opengl_native = has("libumeshu_gl.so");
@@ -152,6 +181,8 @@ impl Runtime {
                 cnc_ddraw: has("ddraw.dll") || has("cnc-ddraw/ddraw.dll"),
                 dxvk_x86: dxvk("x32"),
                 dxvk_x86_native,
+                dxvk_x86_native_d3d8: Some(native_proxy("d3d8")),
+                dxvk_x86_native_d3d9: Some(native_proxy("d3d9")),
                 dxvk_x64: dxvk("x64"),
                 dxvk_arm64ec: dxvk("arm64ec"),
                 moltenvk: has("moltenvk/MoltenVK_icd.json") && has("moltenvk/libMoltenVK.dylib"),

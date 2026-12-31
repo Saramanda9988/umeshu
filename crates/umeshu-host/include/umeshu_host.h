@@ -133,6 +133,16 @@ int32_t umeshu_host_prefix_reset(const char *prefix_root, const char *prefix_id,
  * 失败返回负值（-1 表示参数无效，-3 表示 I/O 或序列化失败）并写出 {"error": "<message>"}。 */
 int32_t umeshu_host_prefix_discover_saves_json(const char *prefix_root, const char *prefix_id,
                                                char **out_json);
+/* Include existing save folders under game_dir. Same result and ownership as above. */
+int32_t umeshu_host_prefix_discover_saves_with_game_json(const char *prefix_root, const char *prefix_id,
+                                                         const char *game_dir, char **out_json);
+/* Both disc operations take an exclusive prefix lock. Stop wineserver first.
+ * Inputs are nonempty UTF-8 paths. Return 0 on success, -1 on invalid arguments,
+ * -3 on lock or I/O failure. Free returned strings with umeshu_host_free_string.
+ * Mount requires out_json and writes {"ok":"D:"} or {"error":"..."}.
+ * Unmount is idempotent and writes NULL or plain text to optional out_error. */
+int32_t umeshu_host_mount_disc_image_json(const char *prefix, const char *source, char **out_json);
+int32_t umeshu_host_unmount_prefix_discs(const char *prefix, char **out_error);
 /* 从已剥离二进制的模板目录克隆 prefix，创建标准目录与 dosdevices 链接，
  * 同步 Wine 运行时模块链接，原子复制基础注册表并禁用 Wine 自动更新。
  * 成功返回 0 并将非空 out_error 置为 NULL；

@@ -167,7 +167,18 @@ impl Server {
                 Ok(json!({"deleted":true}))
             }
             "prefix.reset" => Ok(serde_json::to_value(store()?.reset_prefix(id()?)?)?),
-            "prefix.saves" => Ok(serde_json::to_value(store()?.discover_save_dirs(id()?)?)?),
+            "prefix.saves" => {
+                let store = store()?;
+                let saves = if p.get("game_dir").is_some() {
+                    umeshu_host::prefix_store::discover_save_dirs_with_game_dir(
+                        &store.prefix_dir(id()?)?,
+                        Path::new(required(&p, "game_dir")?),
+                    )?
+                } else {
+                    store.discover_save_dirs(id()?)?
+                };
+                Ok(serde_json::to_value(saves)?)
+            }
             "live.set_fps" => {
                 let plan = request_plan(&p)?;
                 let fps = serde_json::from_value(p.get("fps").cloned().ok_or("fps required")?)?;

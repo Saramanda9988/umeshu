@@ -80,8 +80,14 @@ pub struct AvailableComponents {
     pub cnc_ddraw: bool,
     /// 是否已暂存 32 位 DXVK 核心 DLL。
     pub dxvk_x86: bool,
-    /// 是否已暂存 ARM64 原生 DXVK 后端及 32 位 x86 PE 代理 DLL（`dxgi`/`d3d11`/`d3d10`/`d3d9`/`d3d8`）。
+    /// ARM64 原生 DXVK 后端及 dxgi、d3d11 代理是否齐备。
     pub dxvk_x86_native: bool,
+    /// Native D3D8 bridge, library and x86 proxy readiness. Older probes omit it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dxvk_x86_native_d3d8: Option<bool>,
+    /// Native D3D9 bridge, library and x86 proxy readiness. Older probes omit it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dxvk_x86_native_d3d9: Option<bool>,
     /// 是否已暂存 64 位 DXVK 核心 DLL。
     pub dxvk_x64: bool,
     /// 是否已暂存桌面 ARM64EC DXVK 核心 DLL。
@@ -473,6 +479,11 @@ pub fn plan_with_overrides(
     if !facts.missing_runtime_dlls.is_empty() {
         let mut runtimes = Vec::new();
         for (prefix, runtime) in [
+            ("msvcr110", "Visual C++ 2012 Redistributable"),
+            ("msvcp110", "Visual C++ 2012 Redistributable"),
+            ("msxml3", "Microsoft XML Core Services (MSXML 3.0)"),
+            ("msxml6", "Microsoft XML Core Services (MSXML 6.0)"),
+            ("wmp", "Windows Media Player"),
             ("mfc42", "MFC42 (Visual C++ 6.0)"),
             ("mfc140", "MFC140 (Visual C++ 2015–2022 Redistributable)"),
             (
@@ -484,11 +495,22 @@ pub fn plan_with_overrides(
                 .missing_runtime_dlls
                 .iter()
                 .any(|dll| dll.starts_with(prefix))
+                && !runtimes.contains(&runtime)
             {
                 runtimes.push(runtime);
             }
         }
-        warnings.push(format!("Game imports {}. If startup fails, install the matching runtime in this prefix: {}. A protected launcher may also require its original runtime.", facts.missing_runtime_dlls.join(", "), runtimes.join(", ")));
+        let mut message = format!(
+            "No game-local copy found for {}. Wine or the prefix may already provide these imports.",
+            facts.missing_runtime_dlls.join(", ")
+        );
+        if !runtimes.is_empty() {
+            message.push_str(&format!(
+                " If loading fails, check {} in this prefix and match the importing program's architecture.",
+                runtimes.join(", ")
+            ));
+        }
+        warnings.push(message);
     }
 
     // 1. 区域与代码页环境变量
@@ -1428,7 +1450,7 @@ mod tests {
                     && r.value == RegistryValue::String("android".to_string())
             }));
             assert!(
-                p.font_stamp_key.starts_with("v6|"),
+                p.font_stamp_key.starts_with("v7|"),
                 "expected bumped font_stamp_key version, got {}",
                 p.font_stamp_key
             );
@@ -1654,6 +1676,12 @@ mod tests {
             "MS Gothic",
             "MS Mincho",
             "MingLiU",
+            "宋体",
+            "新宋体",
+            "細明體",
+            "ＭＳ 明朝",
+            "ＭＳ ゴシック",
+            "新細明體",
             "Courier New",
             "Times New Roman",
             "Verdana",
@@ -1669,8 +1697,16 @@ mod tests {
             else {
                 panic!("missing substitution");
             };
-            if ["SimSun", "NSimSun", "MS Gothic", "MS Mincho", "MingLiU"].contains(&alias) {
-                assert!(target.contains("Mono"));
+            match alias {
+                "宋体" | "新宋体" | "SimSun" | "NSimSun" => {
+                    assert_eq!(target, "Noto Sans Mono CJK SC")
+                }
+                "ＭＳ 明朝" | "ＭＳ ゴシック" | "MS Gothic" | "MS Mincho" => {
+                    assert_eq!(target, "Noto Sans Mono CJK JP")
+                }
+                "細明體" | "MingLiU" => assert_eq!(target, "Noto Sans Mono CJK TC"),
+                "新細明體" => assert!(!target.contains("Mono")),
+                _ => {}
             }
             assert!(
                 p.registry
@@ -1699,9 +1735,18 @@ mod tests {
             ExecutableArch::X86,
             GraphicsPath::DxvkVulkan,
         );
-        facts.missing_runtime_dlls = ["mfc42u.dll", "mfc140.dll", "mscoree.dll"]
-            .map(String::from)
-            .into();
+        facts.missing_runtime_dlls = [
+            "mfc42u.dll",
+            "mfc140.dll",
+            "mscoree.dll",
+            "msvcr110.dll",
+            "msvcp110.dll",
+            "msxml3.dll",
+            "msxml6.dll",
+            "wmp.dll",
+        ]
+        .map(String::from)
+        .into();
         facts.disc_images = vec!["disc.cue".into(), "disc.ISO".into()];
         let mut caps = macos_caps();
         caps.available_components.dxvk_x86 = true;
@@ -1720,7 +1765,15 @@ mod tests {
                     .any(|s| s.asset_id == format!("dxvk/x32/{dll}.dll") && s.optional)
             );
         }
-        for hint in ["MFC42", "MFC140", ".NET CLR"] {
+        for hint in [
+            "MFC42",
+            "MFC140",
+            ".NET CLR",
+            "Visual C++ 2012",
+            "MSXML 3.0",
+            "MSXML 6.0",
+            "Windows Media Player",
+        ] {
             assert!(p.warnings.iter().any(|w| w.contains(hint)));
         }
     }
@@ -1933,6 +1986,25 @@ mod tests {
 
         let p = plan(&facts, &GameSettings::default(), &caps).unwrap();
         assert_native_plan(&p);
+        for available in [false, true] {
+            caps.available_components.dxvk_x86_native_d3d8 = Some(available);
+            caps.available_components.dxvk_x86_native_d3d9 = Some(!available);
+            let p = plan(&facts, &GameSettings::default(), &caps).unwrap();
+            for (dll, ready) in [("d3d8", available), ("d3d9", !available)] {
+                assert_eq!(
+                    p.stage_files
+                        .iter()
+                        .any(|s| s.asset_id == format!("dxvk/x32-native/{dll}.dll")),
+                    ready
+                );
+                let mode = if ready { "n,b" } else { "b" };
+                assert!(
+                    p.env["WINEDLLOVERRIDES"]
+                        .split(';')
+                        .any(|e| e == format!("{dll}={mode}"))
+                );
+            }
+        }
 
         let mut mac_caps = macos_caps();
         mac_caps.available_components.dxvk_x86_native = true;

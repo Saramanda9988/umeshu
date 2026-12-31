@@ -15,7 +15,7 @@ use std::{
     env,
     fs::{self, File},
     io,
-    os::unix::process::ExitStatusExt,
+    os::unix::process::{CommandExt, ExitStatusExt},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::mpsc::{Receiver, RecvTimeoutError},
@@ -503,6 +503,15 @@ fn remove_file(path: &Path) -> Result<()> {
     }
 }
 
+fn sync_disc(report: &DryRunReport) -> io::Result<()> {
+    if let Some(disc) = &report.disc_image {
+        umeshu_host::disc_image::mount_iso(&report.prefix_dir, disc)?;
+    } else {
+        umeshu_host::disc_image::unmount_managed_iso(&report.prefix_dir)?;
+    }
+    Ok(())
+}
+
 fn prepare_locked(plan: &LaunchPlan, report: &DryRunReport, log: &Path) -> Result<()> {
     let prefix = &report.prefix_dir;
     let wine = &report.env["WINELOADER"];
@@ -563,11 +572,7 @@ fn prepare_locked(plan: &LaunchPlan, report: &DryRunReport, log: &Path) -> Resul
         if needs_wine || report.disc_image.is_some() {
             stop_server(report, log)?;
         }
-        if let Some(disc) = &report.disc_image {
-            umeshu_host::disc_image::mount_iso(prefix, disc)?;
-        } else {
-            umeshu_host::disc_image::unmount_managed_iso(prefix)?;
-        }
+        sync_disc(report)?;
         for (i, args) in plan.pre_commands.iter().enumerate() {
             run_setup(
                 report,
@@ -681,6 +686,26 @@ fn wait_child_with_controls(
     }
 }
 
+struct GameExit {
+    entry: ExitStatus,
+    stopped: bool,
+    handed_off: bool,
+}
+
+impl GameExit {
+    fn abnormal(&self) -> bool {
+        !self.stopped
+            && !self.entry.success()
+            && (!self.handed_off || self.entry.signal().is_some())
+    }
+}
+
+fn group_has_descendants(leader: u32) -> bool {
+    // The leader has been reaped. Wine's private server was started separately.
+    // SAFETY: signal zero probes the private game process group without signalling it.
+    unsafe { libc::killpg(leader as libc::pid_t, 0) == 0 }
+}
+
 fn wait_game(
     child: &mut Child,
     report: &DryRunReport,
@@ -688,15 +713,21 @@ fn wait_game(
     mut controls: Option<&Receiver<String>>,
     plan: &LaunchPlan,
     emit: &mut impl FnMut(Value) -> Result<()>,
-) -> Result<(ExitStatus, bool)> {
-    let (status, stopped) =
+) -> Result<GameExit> {
+    let (entry, stopped) =
         wait_child_with_controls(child, &mut controls, plan, &report.prefix_dir, emit)?;
-    if stopped || !status.success() {
-        return Ok((status, stopped));
+    let mut exit = GameExit {
+        entry,
+        stopped,
+        handed_off: false,
+    };
+    if stopped {
+        return Ok(exit);
     }
-    // Entry process exited cleanly (for example, a launcher that spawned the
-    // real game process). Keep supervising the private Wine session until all
-    // user processes in this prefix exit or the manager requests a stop.
+    exit.handed_off = group_has_descendants(child.id());
+    // Detached Wine clients can leave the process group before connecting to
+    // the renderer. Always let the prefix-specific server settle, even on error.
+    // A successful -w alone is insufficient evidence to suppress an entry error.
     let wait_log = log_file(log, "wineserver-session-wait.log")?;
     let mut waiter = Process(
         command(
@@ -709,9 +740,13 @@ fn wait_game(
         .stderr(wait_log)
         .spawn()?,
     );
-    let (_, stopped_during_session) =
+    let (wait_status, stopped_during_session) =
         wait_child_with_controls(&mut waiter.0, &mut controls, plan, &report.prefix_dir, emit)?;
-    Ok((status, stopped_during_session))
+    if !stopped_during_session && !wait_status.success() {
+        return Err(format!("wineserver -w exited with {wait_status}").into());
+    }
+    exit.stopped = stopped_during_session;
+    Ok(exit)
 }
 
 /// Emit a dry-run report or supervise a game to exit, with optional NDJSON controls.
@@ -730,9 +765,11 @@ pub fn launch(
     }
     let (_guard, log) = exec.begin(&report.prefix_dir)?;
     emit(json!({"event":"preparing","prefix_dir":report.prefix_dir,"log_dir":log}))?;
-    let run = (|| -> Result<(ExitStatus, bool)> {
+    let run = (|| -> Result<GameExit> {
         if skip_prepare {
             prefix_ops::prepare_dxvk_cache_dirs(&report.prefix_dir, plan)?;
+            // The previous session released D: even if staging remains current.
+            sync_disc(&report)?;
         } else {
             prepare_locked(plan, &report, &log)?;
         }
@@ -751,6 +788,7 @@ pub fn launch(
                 &report.working_dir,
                 &report.env,
             )
+            .process_group(0)
             .stdout(log_file(&log, "stdout.log")?)
             .stderr(log_file(&log, "stderr.log")?)
             .spawn()?,
@@ -758,14 +796,17 @@ pub fn launch(
         emit(json!({"event":"launched","pid":child.0.id()}))?;
         wait_game(&mut child.0, &report, &log, controls, plan, &mut emit)
     })();
-    let cleanup = stop_server(&report, &log);
-    let (code, stopped, signal) = run
+    let cleanup = stop_server(&report, &log).and_then(|()| {
+        umeshu_host::disc_image::unmount_managed_iso(&report.prefix_dir)?;
+        Ok(())
+    });
+    let (code, stopped, signal, handed_off) = run
         .as_ref()
-        .map(|(s, stop)| (s.code(), *stop, s.signal()))
+        .map(|s| (s.entry.code(), s.stopped, s.entry.signal(), s.handed_off))
         .unwrap_or_default();
+    let abnormal = cleanup.is_err() || run.as_ref().map_or(true, |exit| exit.abnormal());
     let failure = run.err().or_else(|| cleanup.err());
-    let abnormal = failure.is_some() || (!stopped && code != Some(0));
-    let session = json!({"exit_code":code,"signal":signal,"stopped":stopped,"abnormal":abnormal,"error":failure.as_ref().map(ToString::to_string),
+    let session = json!({"handed_off":handed_off,"exit_code":code,"signal":signal,"stopped":stopped,"abnormal":abnormal,"error":failure.as_ref().map(ToString::to_string),
         "game_dir":exec.game_dir,"prefix_dir":report.prefix_dir,"log_dir":log,"plan":plan,"command":report.command});
     let path = log.join("session-report.json");
     write_atomic(&path, &serde_json::to_vec_pretty(&session)?)?;
@@ -779,4 +820,25 @@ pub fn launch(
         return Err(format!("Wine exited abnormally; see {}", path.display()).into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handoff_preserves_signals_and_distinguishes_launcher_failure_from_stop() {
+        let mut exit = GameExit {
+            entry: ExitStatus::from_raw(7 << 8),
+            handed_off: false,
+            stopped: false,
+        };
+        assert!(exit.abnormal());
+        exit.handed_off = true;
+        assert!(!exit.abnormal());
+        exit.entry = ExitStatus::from_raw(libc::SIGSEGV);
+        assert!(exit.abnormal());
+        exit.stopped = true;
+        assert!(!exit.abnormal());
+    }
 }

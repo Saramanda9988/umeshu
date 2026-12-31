@@ -4,14 +4,14 @@
 //! Because all faces in a `.ttc` share glyph tables (`CFF `, `glyf`, `cmap`,
 //! `hmtx`, `GSUB`, `GPOS`, etc.) by file offset, appending virtual alias faces
 //! from [`crate::catalog::COMPAT_TTC_ALIASES`] with freshly generated `name`
-//! tables adds only ~18 KB overhead while preserving every original face
+//! tables and coverage-checked OS/2 slices preserves every original face
 //! untouched. The synthesized collection is cached once in a shared directory
 //! across prefixes and symlinked into each Wine prefix.
 
-use crate::catalog::{COMPAT_TTC_ALIASES, select_missing_compat_aliases};
+use crate::catalog::{COMPAT_TTC_ALIASES, CompatAlias, missing_with_coverage};
 use crate::sfnt::{
-    NAME_TAG, ParsedFace, TTC_MAGIC, TableRecord, align4, build_name_table, opentype_checksum,
-    parse_font_faces, write_sfnt_directory,
+    Coverage, NAME_TAG, OS2_TAG, ParsedFace, TTC_MAGIC, TableRecord, align4, build_name_table,
+    opentype_checksum, parse_font_faces, write_sfnt_directory,
 };
 use std::fs::{self, File};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
-const CACHE_SCHEMA_VERSION: &str = "v1";
+const CACHE_SCHEMA_VERSION: &str = "v2";
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -67,7 +67,11 @@ pub fn ensure_compat_cjk_ttc(prefix: &Path, source: &Path) -> io::Result<Option<
     let Some(faces) = parse_font_faces(&mut src_file, src_len)? else {
         return Ok(None);
     };
-    let aliases = select_missing_compat_aliases(&faces);
+    let coverage = faces
+        .iter()
+        .map(|face| Coverage::read(&mut src_file, face))
+        .collect::<io::Result<Vec<_>>>()?;
+    let aliases = missing_with_coverage(&faces, &coverage);
     if aliases.is_empty() {
         return Ok(None);
     }
@@ -93,7 +97,14 @@ pub fn ensure_compat_cjk_ttc(prefix: &Path, source: &Path) -> io::Result<Option<
     let write_res = (|| -> io::Result<()> {
         let out_file = File::create(&tmp_path)?;
         let mut writer = BufWriter::with_capacity(64 * 1024, out_file);
-        write_compat_ttc(&mut src_file, src_len, &faces, &aliases, &mut writer)?;
+        write_compat_ttc(
+            &mut src_file,
+            src_len,
+            &faces,
+            &aliases,
+            &coverage,
+            &mut writer,
+        )?;
         writer.flush()?;
         Ok(())
     })();
@@ -165,18 +176,10 @@ fn write_compat_ttc<W: Write>(
     src_file: &mut File,
     src_len: u64,
     orig_faces: &[ParsedFace],
-    aliases: &[(&str, usize)],
+    aliases: &[(CompatAlias, usize)],
+    coverage: &[Coverage],
     writer: &mut W,
 ) -> io::Result<()> {
-    let alias_name_tables: Vec<(Vec<u8>, u32)> = aliases
-        .iter()
-        .map(|(alias, _)| {
-            let bytes = build_name_table(alias);
-            let checksum = opentype_checksum(&bytes);
-            (bytes, checksum)
-        })
-        .collect();
-
     let total_faces = orig_faces.len() + aliases.len();
     let ttc_header_len = 12 + total_faces * 4;
 
@@ -196,14 +199,29 @@ fn write_compat_ttc<W: Write>(
         cursor += 12 + count * 16;
     }
 
-    let mut alias_name_offsets: Vec<u32> = Vec::with_capacity(aliases.len());
-    for (bytes, _) in &alias_name_tables {
-        cursor = align4(cursor);
-        alias_name_offsets.push(cursor as u32);
-        cursor += align4(bytes.len());
-    }
-
-    let raw_payload_offset = align4(cursor);
+    let mut payload = Vec::new();
+    let mut append_table = |tag, bytes: Vec<u8>| {
+        let rec = TableRecord {
+            tag,
+            offset: (cursor + payload.len()) as u32,
+            length: bytes.len() as u32,
+            checksum: opentype_checksum(&bytes),
+        };
+        payload.extend_from_slice(&bytes);
+        payload.resize(align4(payload.len()), 0);
+        rec
+    };
+    let replacements: Vec<_> = aliases
+        .iter()
+        .map(|(alias, i)| {
+            let name = append_table(NAME_TAG, build_name_table(alias.family));
+            let os2 = coverage[*i]
+                .alias_os2(alias.region.page())
+                .map(|data| append_table(OS2_TAG, data));
+            (name, os2)
+        })
+        .collect();
+    let raw_payload_offset = cursor + payload.len();
     let total_output_len = (raw_payload_offset as u64)
         .checked_add(src_len)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "font size overflow"))?;
@@ -239,19 +257,17 @@ fn write_compat_ttc<W: Write>(
 
     for (idx, &(_, template_idx)) in aliases.iter().enumerate() {
         let template = &orig_faces[template_idx];
-        let (name_bytes, name_checksum) = &alias_name_tables[idx];
-        let name_rec = TableRecord {
-            tag: NAME_TAG,
-            checksum: *name_checksum,
-            offset: alias_name_offsets[idx],
-            length: name_bytes.len() as u32,
-        };
+        let (name_rec, os2) = &replacements[idx];
         let mut records: Vec<TableRecord> = Vec::with_capacity(alias_table_counts[idx]);
         let mut replaced = false;
         for r in &template.tables {
             if r.tag == NAME_TAG {
                 records.push(name_rec.clone());
                 replaced = true;
+            } else if r.tag == OS2_TAG
+                && let Some(rec) = os2
+            {
+                records.push(rec.clone());
             } else {
                 records.push(TableRecord {
                     tag: r.tag,
@@ -262,21 +278,13 @@ fn write_compat_ttc<W: Write>(
             }
         }
         if !replaced {
-            records.push(name_rec);
+            records.push(name_rec.clone());
             records.sort_by_key(|r| r.tag);
         }
         write_sfnt_directory(writer, template.sfnt_version, &records)?;
     }
 
-    let zero_pad = [0u8; 3];
-    for (bytes, _) in &alias_name_tables {
-        writer.write_all(bytes)?;
-        let pad = align4(bytes.len()) - bytes.len();
-        if pad > 0 {
-            writer.write_all(&zero_pad[..pad])?;
-        }
-    }
-
+    writer.write_all(&payload)?;
     src_file.seek(SeekFrom::Start(0))?;
     let copied = io::copy(src_file, writer)?;
     if copied != src_len {
@@ -502,5 +510,77 @@ mod tests {
         fs::write(&src, b"not-a-real-font-file").unwrap();
         assert_eq!(ensure_compat_cjk_ttc(&prefix, &src).unwrap(), None);
         assert!(read_font_families(&src).unwrap().is_empty());
+    }
+
+    #[test]
+    fn alias_pages_and_checksums_preserve_source_tables() {
+        use crate::sfnt::{BIG5, GBK, JIS};
+        let tmp = TempDir::new("coverage");
+        let src = tmp.0.join("source.ttf");
+        let mut os2 = vec![0; 96];
+        os2[1] = 4;
+        os2[81] = 1;
+        os2[82] = 0x80;
+        let mut chars: Vec<_> = "あいアカ日本語中国汉语简体中國漢語繁體".chars().collect();
+        chars.sort();
+        chars.dedup();
+        let count = chars.len() as u32;
+        let mut cmap: Vec<u8> = [0u16, 1, 3, 10, 0, 12, 12, 0]
+            .into_iter()
+            .flat_map(u16::to_be_bytes)
+            .collect();
+        for word in [16 + 12 * count, 0, count] {
+            cmap.extend(word.to_be_bytes());
+        }
+        for c in chars {
+            for word in [c as u32, c as u32, 1] {
+                cmap.extend(word.to_be_bytes());
+            }
+        }
+        let mut raw = Vec::new();
+        let recs = [
+            TableRecord {
+                tag: OS2_TAG,
+                offset: 44,
+                length: 96,
+                checksum: opentype_checksum(&os2),
+            },
+            TableRecord {
+                tag: *b"cmap",
+                offset: 140,
+                length: cmap.len() as u32,
+                checksum: opentype_checksum(&cmap),
+            },
+        ];
+        write_sfnt_directory(&mut raw, SFNT_TRUETYPE, &recs).unwrap();
+        raw.extend(&os2);
+        raw.extend(&cmap);
+        fs::write(&src, &raw).unwrap();
+        let path = ensure_compat_cjk_ttc(&tmp.0, &src).unwrap().unwrap();
+        let bytes = fs::read(&path).unwrap();
+        assert!(bytes.ends_with(&raw));
+        assert_eq!(fs::read(&src).unwrap(), raw);
+        let mut file = File::open(&path).unwrap();
+        let faces = parse_font_faces(&mut file, bytes.len() as u64)
+            .unwrap()
+            .unwrap();
+        for face in &faces {
+            let bit = match face.family_name.as_deref() {
+                Some("MS Gothic") => JIS,
+                Some("SimSun") => GBK,
+                Some("MingLiU") => BIG5,
+                None | Some("Gulim") => 0,
+                _ => continue,
+            };
+            let c = Coverage::read(&mut file, face).unwrap();
+            assert_eq!(c.pages, [1 | bit, 0x80000000]);
+            let rec = face.tables.iter().find(|t| t.tag == OS2_TAG).unwrap();
+            let off = rec.offset as usize;
+            let mut expected = os2.clone();
+            expected[78..82].copy_from_slice(&(1 | bit).to_be_bytes());
+            assert_eq!(&bytes[off..off + 96], &expected);
+            assert_eq!(rec.checksum, opentype_checksum(&expected));
+            assert_eq!(rec.offset % 4, 0);
+        }
     }
 }

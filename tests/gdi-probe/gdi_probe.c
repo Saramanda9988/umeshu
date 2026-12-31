@@ -44,6 +44,62 @@ static int win_error(const char *operation)
     return 1;
 }
 
+struct font_counts { unsigned total, matches; };
+
+static int CALLBACK count_sjis(const LOGFONTW *font, const TEXTMETRICW *metrics,
+                               DWORD type, LPARAM data)
+{
+    const ENUMLOGFONTEXW *entry = (const ENUMLOGFONTEXW *)font;
+    struct font_counts *counts = (struct font_counts *)data;
+    (void)metrics;
+    (void)type;
+    if (font->lfCharSet == SHIFTJIS_CHARSET && font->lfFaceName[0]) {
+        ++counts->total;
+        if (lstrcmpW((LPCWSTR)entry->elfFullName, font->lfFaceName) == 0) ++counts->matches;
+    }
+    return 1;
+}
+
+static int check_fonts(void)
+{
+    static const struct { LPCWSTR name; BYTE charset; const char *label; } faces[] = {
+        {L"MS Gothic", SHIFTJIS_CHARSET, "MS-Gothic"},
+        {L"\u5b8b\u4f53", GB2312_CHARSET, "SimSun-local"},
+        {L"\u65b0\u5b8b\u4f53", GB2312_CHARSET, "NSimSun-local"},
+        {L"\u7d30\u660e\u9ad4", CHINESEBIG5_CHARSET, "MingLiU-local"}
+    };
+    HDC dc = CreateCompatibleDC(NULL);
+    if (!dc) return win_error("CreateCompatibleDC");
+    LOGFONTW query = {0};
+    query.lfCharSet = SHIFTJIS_CHARSET;
+    struct font_counts counts = {0};
+    EnumFontFamiliesExW(dc, &query, count_sjis, (LPARAM)&counts, 0);
+    char line[192];
+    snprintf(line, sizeof(line), "GDI_SJIS total=%u full_name_matches=%u hit_rate=%.2f%%\n",
+             counts.total, counts.matches, counts.total ? 100.0 * counts.matches / counts.total : 0.0);
+    write_line(STD_OUTPUT_HANDLE, line);
+    int failed = !counts.matches;
+    for (size_t i = 0; i < sizeof(faces) / sizeof(faces[0]); ++i) {
+        HFONT font = CreateFontW(-32, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, faces[i].charset,
+                                 OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,
+                                 FIXED_PITCH, faces[i].name);
+        HGDIOBJ old = font ? SelectObject(dc, font) : NULL;
+        SIZE half = {0}, full = {0}, narrow = {0};
+        int ok = old && GetTextExtentPoint32W(dc, L"A", 1, &half) &&
+                 GetTextExtentPoint32W(dc, L"i", 1, &narrow) &&
+                 GetTextExtentPoint32W(dc, L"\uff21", 1, &full) && half.cx > 0 &&
+                 narrow.cx == half.cx && labs(full.cx - 2 * half.cx) <= 1;
+        snprintf(line, sizeof(line), "GDI_MONO face=%s half=%ld full=%ld ratio=%.2f ok=%d\n",
+                 faces[i].label, half.cx, full.cx, half.cx ? (double)full.cx / half.cx : 0.0, ok);
+        write_line(STD_OUTPUT_HANDLE, line);
+        failed |= !ok;
+        if (old) SelectObject(dc, old);
+        if (font) DeleteObject(font);
+    }
+    DeleteDC(dc);
+    return failed;
+}
+
 static RECT header_rect(RECT client)
 {
     if (client.bottom > HEADER_HEIGHT) client.bottom = HEADER_HEIGHT;
@@ -213,6 +269,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPAR
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && strcmp(argv[1], "--check-fonts") == 0) return check_fonts();
     int width = 640, height = 480;
     UINT exit_ms = 0;
     for (int i = 1; i < argc; i += 2) {
@@ -275,6 +332,6 @@ done:
     if (header_font) DeleteObject(header_font);
     return result;
 usage:
-    write_line(STD_ERROR_HANDLE, "Usage: gdi_probe [--width N] [--height N] [--auto-exit-ms N]\n");
+    write_line(STD_ERROR_HANDLE, "Usage: gdi_probe --check-fonts | [--width N] [--height N] [--auto-exit-ms N]\n");
     return 1;
 }

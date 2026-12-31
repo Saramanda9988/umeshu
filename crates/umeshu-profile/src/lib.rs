@@ -619,6 +619,58 @@ mod tests {
     }
 
     #[test]
+    fn delay_imports_merge_with_static_and_drive_preflight() {
+        let dir = temp_test_dir("delay");
+        for (pe64, legacy) in [(false, false), (true, false), (false, true)] {
+            let mut pe = build_synthetic_pe_with_imports(pe64, &["USER32.dll"]);
+            let opt = 0x98;
+            let dirs = opt + if pe64 { 112 } else { 96 };
+            let delay = dirs + 13 * 8;
+            pe[delay..delay + 4].copy_from_slice(&0x1200u32.to_le_bytes());
+            pe[delay + 4..delay + 8].copy_from_slice(&(6u32 * 32).to_le_bytes());
+            let base = if legacy { 0x400000u32 } else { 0 };
+            if legacy {
+                pe[opt + 28..opt + 32].copy_from_slice(&base.to_le_bytes());
+            }
+            for (i, name) in [
+                "MFC42.dll",
+                "D3D8.dll",
+                "d3d9.dll",
+                "D2D1.dll",
+                "user32.DLL",
+            ]
+            .iter()
+            .enumerate()
+            {
+                let desc = 0x400 + i * 32;
+                pe[desc] = u8::from(!legacy);
+                pe[desc + 4..desc + 8]
+                    .copy_from_slice(&(base + 0x1400 + i as u32 * 16).to_le_bytes());
+                let start = 0x600 + i * 16;
+                pe[start..start + name.len()].copy_from_slice(name.as_bytes());
+            }
+            assert_eq!(
+                parse_pe_import_dlls(&pe),
+                [
+                    "user32.dll",
+                    "mfc42.dll",
+                    "d3d8.dll",
+                    "d3d9.dll",
+                    "d2d1.dll"
+                ]
+            );
+            pe[dirs + 8..dirs + 16].fill(0);
+            fs::write(dir.join("game.exe"), &pe).unwrap();
+            let facts = detect_facts(&dir).unwrap();
+            assert_eq!(facts.missing_runtime_dlls, ["mfc42.dll"]);
+            assert_eq!(facts.recommended_graphics, GraphicsPath::DxvkVulkan);
+            pe[delay + 4..delay + 8].copy_from_slice(&31u32.to_le_bytes());
+            assert!(parse_pe_import_dlls(&pe).is_empty());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn pe_import_detection_recommends_opengl_vulkan_and_handles_malformed() {
         let pe32_gl = build_synthetic_pe_with_imports(false, &["KERNEL32.dll", "OPENGL32.dll"]);
         assert_eq!(
@@ -674,6 +726,11 @@ mod tests {
             "mfc140.dll",
             "MFC140U.DLL",
             "mscoree.dll",
+            "msvcr110.dll",
+            "msvcp110.dll",
+            "msxml3.dll",
+            "msxml6.dll",
+            "wmp.dll",
         ];
         for exe in ["Launcher.exe", "Game.exe"] {
             fs::write(
@@ -686,7 +743,17 @@ mod tests {
         let facts = detect_facts(&dir).unwrap();
         assert_eq!(
             facts.missing_runtime_dlls,
-            ["mfc140.dll", "mfc140u.dll", "mfc42u.dll", "mscoree.dll"]
+            [
+                "mfc140.dll",
+                "mfc140u.dll",
+                "mfc42u.dll",
+                "mscoree.dll",
+                "msvcp110.dll",
+                "msvcr110.dll",
+                "msxml3.dll",
+                "msxml6.dll",
+                "wmp.dll"
+            ]
         );
         let mut old = serde_json::to_value(&facts).unwrap();
         old.as_object_mut().unwrap().remove("missing_runtime_dlls");
@@ -1071,6 +1138,11 @@ mod tests {
             ("Gameexe.ini voice/test.ovk", RealLive, Some("real_live")),
             ("data/ysbin.ypf", YuRis, None),
             ("yscfg.ybn", YuRis, None),
+            ("ChakraCore.dll CSystem.exe", CSystem, None),
+            ("bin/ChakraCore.dll bin/CSystem.dll", CSystem, None),
+            ("ChakraCore.dll", GenericWindows, None),
+            ("bin/ChakraCore.dll CSystem.exe", GenericWindows, None),
+            ("ChakraCore.dll cs2.exe", CatSystem2, None),
             ("System40.exe", AliceSoft, Some("alicesoft_sys4")),
             ("game.ald", AliceSoft, Some("alicesoft_sys3")),
             ("Sys42VM.dll game.ain", AliceSoft, Some("alicesoft_sys4")),
@@ -1240,6 +1312,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(detect_facts(&dir).unwrap().engine, EngineKind::LiveMaker);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn yuris_defaults_to_dxvk_but_honors_directdraw() {
+        let dir = temp_test_dir("yuris");
+        let exe = dir.join("YuRis.exe");
+        fs::write(&exe, fake_pe_header(0x14c)).unwrap();
+        assert_eq!(
+            detect_facts(&dir).unwrap().recommended_graphics,
+            GraphicsPath::DxvkVulkan
+        );
+        fs::write(&exe, build_synthetic_pe_with_imports(false, &["ddraw.dll"])).unwrap();
+        assert_eq!(
+            detect_facts(&dir).unwrap().recommended_graphics,
+            GraphicsPath::CncDdraw
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 

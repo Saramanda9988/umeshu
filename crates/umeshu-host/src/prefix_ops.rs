@@ -225,7 +225,9 @@ fn normalize_wine_user(raw: &str) -> Option<&str> {
 #[cfg(unix)]
 fn unix_passwd_user() -> Option<String> {
     use std::ffi::CStr;
+    // SAFETY: getuid takes no arguments and returns a scalar.
     let uid = unsafe { libc::getuid() };
+    // SAFETY: The selector is a valid sysconf constant with no pointer arguments.
     let mut buf_len = match unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) } {
         n if n > 0 && n <= 65_536 => n as usize,
         _ => 1024,
@@ -234,6 +236,8 @@ fn unix_passwd_user() -> Option<String> {
         let mut pwd = std::mem::MaybeUninit::<libc::passwd>::zeroed();
         let mut buf = vec![0u8; buf_len];
         let mut result: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: pwd, result and the buffer are disjoint writable storage.
+        // buf.len() is the byte capacity passed to getpwuid_r.
         let rc = unsafe {
             libc::getpwuid_r(
                 uid,
@@ -250,10 +254,12 @@ fn unix_passwd_user() -> Option<String> {
         if rc != 0 || result.is_null() {
             return None;
         }
+        // SAFETY: On success a non-null result points at the initialized pwd.
         let pw_name = unsafe { (*result).pw_name };
         if pw_name.is_null() {
             return None;
         }
+        // SAFETY: pw_name is a non-null NUL-terminated field in the live buffer.
         let name = unsafe { CStr::from_ptr(pw_name) }.to_string_lossy();
         return (!name.is_empty()).then(|| name.into_owned());
     }

@@ -29,6 +29,14 @@ pub(crate) fn plan_dxvk(
     let mut warnings = Vec::new();
 
     let use_x86_native = select_x86_native(caps);
+    let unavailable_proxy = |dll: &str| {
+        use_x86_native
+            && match dll {
+                "d3d8.dll" => caps.available_components.dxvk_x86_native_d3d8 == Some(false),
+                "d3d9.dll" => caps.available_components.dxvk_x86_native_d3d9 == Some(false),
+                _ => false,
+            }
+    };
     let has_x86_dxvk = use_x86_native || caps.available_components.dxvk_x86;
     if use_x86_native {
         env.insert("DXVK_WSI_DRIVER".to_string(), "Umeshu".to_string());
@@ -38,6 +46,7 @@ pub(crate) fn plan_dxvk(
             if use_x86_native { "x32-native" } else { "x32" },
             "drive_c/windows/syswow64",
             arch == ExecutableArch::X86,
+            unavailable_proxy,
             &mut stage_files,
         );
     }
@@ -47,6 +56,7 @@ pub(crate) fn plan_dxvk(
             x64_variant.0,
             "drive_c/windows/system32",
             arch == ExecutableArch::X64,
+            |_| false,
             &mut stage_files,
         );
     }
@@ -70,7 +80,14 @@ pub(crate) fn plan_dxvk(
             let native_only = arch == ExecutableArch::X86
                 && use_x86_native
                 && DXVK_NATIVE_REQUIRED_DLLS.contains(dll);
-            let mode = if native_only { "n" } else { "n,b" };
+            let mode = if arch == ExecutableArch::X86 && unavailable_proxy(dll) {
+                // An older prefix may still contain a proxy without its native library.
+                "b"
+            } else if native_only {
+                "n"
+            } else {
+                "n,b"
+            };
             let name = dll.trim_end_matches(".dll");
             backend_dll_overrides.push((name.to_string(), mode.to_string()));
         }
@@ -159,6 +176,7 @@ fn stage_dxvk_set(
     arch_dir: &str,
     windows_dir: &str,
     copy_to_overrides: bool,
+    unavailable: impl Fn(&str) -> bool,
     out: &mut Vec<StageFile>,
 ) {
     let required = if arch_dir == "x32-native" {
@@ -167,6 +185,9 @@ fn stage_dxvk_set(
         DXVK_CORE_DLLS
     };
     for dll in DXVK_CORE_DLLS.iter().chain(DXVK_OPTIONAL_DLLS) {
+        if unavailable(dll) {
+            continue;
+        }
         let optional = !required.contains(dll);
         let asset_id = format!("dxvk/{arch_dir}/{dll}");
         out.push(StageFile {

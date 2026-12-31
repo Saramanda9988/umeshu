@@ -1102,6 +1102,31 @@ pub unsafe extern "C" fn umeshu_host_prefix_discover_saves_json(
     prefix_id: *const c_char,
     out_json: *mut *mut c_char,
 ) -> i32 {
+    // SAFETY: Forward the same C string and output guarantees.
+    unsafe { discover_saves_json(prefix_root, prefix_id, None, out_json) }
+}
+
+/// Include game-local save folders in the prefix save directory JSON array.
+///
+/// # Safety
+/// Inputs must be readable NUL-terminated strings and the output writable and independent.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_host_prefix_discover_saves_with_game_json(
+    prefix_root: *const c_char,
+    prefix_id: *const c_char,
+    game_dir: *const c_char,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    // SAFETY: Forward the same C string and output guarantees.
+    unsafe { discover_saves_json(prefix_root, prefix_id, Some(game_dir), out_json) }
+}
+
+unsafe fn discover_saves_json(
+    prefix_root: *const c_char,
+    prefix_id: *const c_char,
+    game_dir: Option<*const c_char>,
+    out_json: *mut *mut c_char,
+) -> i32 {
     if out_json.is_null() {
         return -1;
     }
@@ -1128,7 +1153,20 @@ pub unsafe extern "C" fn umeshu_host_prefix_discover_saves_json(
         }
     };
     let safe_id = prefix_store::safe_prefix_id(id);
-    match store.discover_save_dirs(&safe_id) {
+    let result = if let Some(game) = game_dir {
+        // SAFETY: The caller supplies a readable string or null.
+        let Some(game) = (unsafe { read_non_empty_utf8_cstr(game) }) else {
+            // SAFETY: The output is non-null and writable.
+            unsafe { write_plan_error(out_json, "game_dir must be non-empty UTF-8") };
+            return -1;
+        };
+        store
+            .prefix_dir(&safe_id)
+            .and_then(|dir| prefix_store::discover_save_dirs_with_game_dir(&dir, Path::new(game)))
+    } else {
+        store.discover_save_dirs(&safe_id)
+    };
+    match result {
         Ok(saves) => {
             // SAFETY: `out_json` 已判空，调用方保证其有效可写。
             unsafe { write_json_ok(out_json, &saves) }
@@ -1136,6 +1174,78 @@ pub unsafe extern "C" fn umeshu_host_prefix_discover_saves_json(
         Err(err) => {
             // SAFETY: `out_json` 已判空，调用方保证其有效可写。
             unsafe { write_plan_error(out_json, &err.to_string()) };
+            -3
+        }
+    }
+}
+
+/// Mount an ISO as managed D: under a temporary exclusive prefix lock.
+/// The prefix's wineserver must be offline.
+///
+/// # Safety
+/// Non-null inputs must be NUL-terminated. The output must be independent and writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_host_mount_disc_image_json(
+    prefix: *const c_char,
+    source: *const c_char,
+    out_json: *mut *mut c_char,
+) -> i32 {
+    if out_json.is_null() {
+        return -1;
+    }
+    // SAFETY: Inputs are readable C strings or null by contract.
+    let args = unsafe { read_non_empty_utf8_cstr(prefix).zip(read_non_empty_utf8_cstr(source)) };
+    let Some((prefix, source)) = args else {
+        // SAFETY: Output is non-null and writable.
+        unsafe { write_plan_error(out_json, "prefix and source must be non-empty UTF-8") };
+        return -1;
+    };
+    let prefix = Path::new(prefix);
+    let result = std::panic::catch_unwind(|| {
+        let _lock = prefix_store::lock_prefix(prefix)?;
+        crate::disc_image::mount_iso(prefix, Path::new(source))
+    })
+    .unwrap_or_else(|_| Err(io::Error::other("disc mount failed")));
+    match result {
+        // SAFETY: Output is non-null and writable.
+        Ok(()) => unsafe { write_json_ok(out_json, "D:") },
+        Err(err) => {
+            // SAFETY: Output is non-null and writable.
+            unsafe { write_plan_error(out_json, &err.to_string()) };
+            -3
+        }
+    }
+}
+
+/// Remove the managed disc while the prefix's wineserver is offline.
+///
+/// # Safety
+/// A non-null input must be NUL-terminated. Any output must be independent and writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_host_unmount_prefix_discs(
+    prefix: *const c_char,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    // SAFETY: Optional output is writable and prefix is a readable string or null.
+    let Some(prefix) = (unsafe {
+        init_optional_out(out_error);
+        read_non_empty_utf8_cstr(prefix)
+    }) else {
+        // SAFETY: The optional output is writable.
+        unsafe { write_optional_error(out_error, "prefix must be non-empty UTF-8") };
+        return -1;
+    };
+    let prefix = Path::new(prefix);
+    let result = std::panic::catch_unwind(|| {
+        let _lock = prefix_store::lock_prefix(prefix)?;
+        crate::disc_image::unmount_managed_iso(prefix)
+    })
+    .unwrap_or_else(|_| Err(io::Error::other("disc unmount failed")));
+    match result {
+        Ok(_) => 0,
+        Err(err) => {
+            // SAFETY: The optional output is writable.
+            unsafe { write_optional_error(out_error, &err.to_string()) };
             -3
         }
     }
@@ -2614,6 +2724,96 @@ mod tests {
                 assert!(pruned.contains("\"Start\"=dword:00000004"));
                 assert!(!pruned.contains("winemenubuilder"));
             }
+        });
+    }
+
+    #[test]
+    fn c_disc_and_game_save_extensions() {
+        with_game_dir(|dir| {
+            let prefix = dir.join("prefix");
+            let game = dir.join("game");
+            std::fs::create_dir_all(game.join("Save")).unwrap();
+            std::fs::create_dir(&prefix).unwrap();
+            let source = game.join("disc.iso");
+            let mut iso = vec![0; 19 * 2048];
+            for (sector, kind) in [(16, 1), (17, 255)] {
+                let block = &mut iso[sector * 2048..];
+                block[0] = kind;
+                block[1..6].copy_from_slice(b"CD001");
+                block[6] = 1;
+            }
+            let desc = &mut iso[16 * 2048..];
+            desc[128..132].copy_from_slice(&[0, 8, 8, 0]);
+            desc[156] = 34;
+            desc[158..162].copy_from_slice(&18u32.to_le_bytes());
+            desc[166..170].copy_from_slice(&2048u32.to_le_bytes());
+            desc[181] = 2;
+            desc[188] = 1;
+            std::fs::write(&source, &iso).unwrap();
+            let [root, p, g, src] = [dir, prefix.as_path(), game.as_path(), source.as_path()]
+                .map(|path| CString::new(path.to_str().unwrap()).unwrap());
+            let mut out = ptr::dangling_mut();
+            // SAFETY: Inputs are live NUL-terminated strings or null, outputs are independent.
+            unsafe {
+                assert_eq!(
+                    umeshu_host_prefix_discover_saves_with_game_json(
+                        root.as_ptr(),
+                        c"prefix".as_ptr(),
+                        g.as_ptr(),
+                        &mut out
+                    ),
+                    0
+                );
+                let value: serde_json::Value = serde_json::from_str(&take_c_string(out)).unwrap();
+                assert_eq!(
+                    value["ok"],
+                    serde_json::json!([game.canonicalize().unwrap().join("Save")])
+                );
+                assert_eq!(
+                    umeshu_host_prefix_discover_saves_with_game_json(
+                        root.as_ptr(),
+                        c"prefix".as_ptr(),
+                        ptr::null(),
+                        &mut out
+                    ),
+                    -1
+                );
+                assert!(take_c_string(out).contains("error"));
+                assert_eq!(
+                    umeshu_host_mount_disc_image_json(p.as_ptr(), src.as_ptr(), ptr::null_mut()),
+                    -1
+                );
+                assert_eq!(
+                    umeshu_host_mount_disc_image_json(p.as_ptr(), c"\xff".as_ptr(), &mut out),
+                    -1
+                );
+                assert!(take_c_string(out).contains("error"));
+                assert_eq!(
+                    umeshu_host_mount_disc_image_json(p.as_ptr(), g.as_ptr(), &mut out),
+                    -3
+                );
+                assert!(take_c_string(out).contains("error"));
+                assert_eq!(
+                    umeshu_host_mount_disc_image_json(p.as_ptr(), src.as_ptr(), &mut out),
+                    0
+                );
+                assert_eq!(take_c_string(out), r#"{"ok":"D:"}"#);
+                assert!(prefix.join("dosdevices/d:").is_dir());
+                let guard = prefix_store::lock_prefix(&prefix).unwrap();
+                assert_eq!(umeshu_host_unmount_prefix_discs(p.as_ptr(), &mut out), -3);
+                assert!(!take_c_string(out).is_empty());
+                drop(guard);
+                assert_eq!(umeshu_host_unmount_prefix_discs(p.as_ptr(), &mut out), 0);
+                assert!(out.is_null());
+                assert!(!prefix.join("dosdevices/d:").is_symlink());
+                assert_eq!(
+                    umeshu_host_unmount_prefix_discs(p.as_ptr(), ptr::null_mut()),
+                    0
+                );
+                assert_eq!(umeshu_host_unmount_prefix_discs(ptr::null(), &mut out), -1);
+                assert!(!take_c_string(out).is_empty());
+            }
+            assert_eq!(std::fs::read(source).unwrap(), iso);
         });
     }
 

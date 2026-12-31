@@ -330,7 +330,7 @@ fn read_family_name(file: &mut File, offset: u32, length: u32) -> io::Result<Opt
             continue;
         };
 
-        let (priority, decoded) = if matches!(platform, 0 | 3) && str_len % 2 == 0 {
+        let (priority, decoded) = if matches!(platform, 0 | 3) && str_len.is_multiple_of(2) {
             let units: Vec<u16> = slice
                 .chunks_exact(2)
                 .map(|c| u16::from_be_bytes([c[0], c[1]]))
@@ -398,4 +398,210 @@ fn sfnt_search_params(num_tables: u16) -> (u16, u16, u16) {
     let search_range = max_pow2 * 16;
     let range_shift = num_tables * 16 - search_range;
     (search_range, entry_selector, range_shift)
+}
+
+pub(crate) const OS2_TAG: [u8; 4] = *b"OS/2";
+pub(crate) const JIS: u32 = 1 << 17;
+pub(crate) const GBK: u32 = 1 << 18;
+pub(crate) const BIG5: u32 = 1 << 20;
+
+#[derive(Default)]
+pub(crate) struct Coverage {
+    pub pages: [u32; 2],
+    pub glyphs: u32,
+    os2: Vec<u8>,
+}
+
+impl Coverage {
+    pub fn read(file: &mut File, face: &ParsedFace) -> io::Result<Self> {
+        let mut table = |tag, limit| -> io::Result<Vec<u8>> {
+            let Some(rec) = face
+                .tables
+                .iter()
+                .find(|t| t.tag == tag && t.length <= limit)
+            else {
+                return Ok(Vec::new());
+            };
+            let mut buf = vec![0; rec.length as usize];
+            read_exact_at(file, rec.offset.into(), &mut buf)?;
+            Ok(buf)
+        };
+        let os2 = table(OS2_TAG, 4096)?;
+        let pages = if os2.len() >= 86 && read_u16_be(&os2, 0) != Some(0) {
+            [
+                read_u32_be(&os2, 78).unwrap(),
+                read_u32_be(&os2, 82).unwrap(),
+            ]
+        } else {
+            [0; 2]
+        };
+        let cmap = table(*b"cmap", 4 * 1024 * 1024)?;
+        Ok(Self {
+            pages,
+            glyphs: cmap_coverage(&cmap),
+            os2,
+        })
+    }
+
+    pub fn alias_os2(&self, bit: u32) -> Option<Vec<u8>> {
+        if self.glyphs & bit == 0 || self.pages[0] & bit != 0 {
+            return None;
+        }
+        let mut bytes = self.os2.clone();
+        match read_u16_be(&bytes, 0)? {
+            0 if bytes.len() == 78 => {
+                bytes[..2].copy_from_slice(&1u16.to_be_bytes());
+                bytes.resize(86, 0);
+            }
+            1..=5 if bytes.len() >= 86 => {}
+            _ => return None,
+        }
+        bytes[78..82].copy_from_slice(&(self.pages[0] | bit).to_be_bytes());
+        Some(bytes)
+    }
+}
+
+fn cmap_coverage(cmap: &[u8]) -> u32 {
+    if read_u16_be(cmap, 0) != Some(0) {
+        return 0;
+    }
+    let mut mask = 0;
+    for i in 0..read_u16_be(cmap, 2).unwrap_or(0).min(64) {
+        let rec = 4 + usize::from(i) * 8;
+        if !matches!(
+            (read_u16_be(cmap, rec), read_u16_be(cmap, rec + 2)),
+            (Some(0), _) | (Some(3), Some(1 | 10))
+        ) {
+            continue;
+        }
+        let Some(sub) = read_u32_be(cmap, rec + 4).and_then(|off| cmap.get(off as usize..)) else {
+            continue;
+        };
+        let len = match read_u16_be(sub, 0) {
+            Some(4) => read_u16_be(sub, 2).map(u32::from),
+            Some(12) => read_u32_be(sub, 4),
+            _ => None,
+        };
+        let Some(sub) = len.and_then(|l| sub.get(..l as usize)) else {
+            continue;
+        };
+        for (bit, sample) in [
+            (JIS, "あいアカ日本語"),
+            (GBK, "中国汉语简体"),
+            (BIG5, "中國漢語繁體"),
+        ] {
+            if sample
+                .encode_utf16()
+                .all(|c| cmap_glyph(sub, c).is_some_and(|g| g != 0))
+            {
+                mask |= bit;
+            }
+        }
+    }
+    mask
+}
+
+// Look up BMP samples in Unicode subtables. Zero denotes .notdef even when
+// the code point lies inside a segment with a nonzero idDelta.
+fn cmap_glyph(sub: &[u8], code: u16) -> Option<u16> {
+    match read_u16_be(sub, 0)? {
+        4 => {
+            let segments = read_u16_be(sub, 6)?;
+            if !segments.is_multiple_of(2) {
+                return None;
+            }
+            let n = usize::from(segments) / 2;
+            sub.get(..16 + 8 * n)?;
+            let ends = sub.get(14..14 + 2 * n)?.as_chunks::<2>().0;
+            let i = ends.partition_point(|v| u16::from_be_bytes(*v) < code);
+            ends.get(i)?;
+            let start = read_u16_be(sub, 16 + 2 * n + 2 * i)?;
+            let distance = usize::from(code.checked_sub(start)?);
+            let delta = read_u16_be(sub, 16 + 4 * n + 2 * i)?;
+            let pos = 16 + 6 * n + 2 * i;
+            let offset = usize::from(read_u16_be(sub, pos)?);
+            let glyph = if offset == 0 {
+                code
+            } else {
+                let at = pos + offset + 2 * distance;
+                if !offset.is_multiple_of(2) || at < 16 + 8 * n {
+                    return None;
+                }
+                let g = read_u16_be(sub, at)?;
+                if g == 0 {
+                    return None;
+                }
+                g
+            };
+            Some(glyph.wrapping_add(delta))
+        }
+        12 => {
+            let count = read_u32_be(sub, 12)? as usize;
+            let groups = sub.get(16..)?.as_chunks::<12>().0.get(..count)?;
+            let code = u32::from(code);
+            let i = groups.partition_point(|g| read_u32_be(g, 4).unwrap() < code);
+            let group = groups.get(i)?;
+            let distance = code.checked_sub(read_u32_be(group, 0)?)?;
+            u16::try_from(read_u32_be(group, 8)?.checked_add(distance)?).ok()
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format4_delta_and_indirect_missing_glyphs() {
+        let mut sub: Vec<u8> = [
+            4u16, 36, 0, 4, 4, 1, 0, 66, 65535, 0, 65, 65535, 2, 1, 4, 0, 7, 0,
+        ]
+        .into_iter()
+        .flat_map(u16::to_be_bytes)
+        .collect();
+        assert_eq!(cmap_glyph(&sub, 65), Some(9));
+        assert_eq!(cmap_glyph(&sub, 66), None);
+        assert_eq!(cmap_glyph(&sub[..33], 65), None);
+        sub[28..30].fill(0);
+        assert_eq!(cmap_glyph(&sub, 65), Some(67));
+    }
+
+    #[test]
+    fn incomplete_kana_and_truncated_cmap_never_authorize_jis() {
+        let mut cmap: Vec<_> = [0u16, 1, 3, 10, 0, 12, 12, 0]
+            .into_iter()
+            .flat_map(u16::to_be_bytes)
+            .collect();
+        for word in [28u32, 0, 1, 0x4e00, 0x9fff, 1] {
+            cmap.extend(word.to_be_bytes());
+        }
+        assert_eq!(cmap_coverage(&cmap), GBK | BIG5);
+        for end in 0..cmap.len() {
+            assert_eq!(cmap_coverage(&cmap[..end]), 0);
+        }
+        let c = Coverage {
+            pages: [GBK, 0],
+            glyphs: GBK,
+            os2: vec![0; 86],
+        };
+        assert!(c.alias_os2(GBK).is_none());
+        assert!(c.alias_os2(JIS).is_none());
+    }
+
+    #[test]
+    fn os2_v0_upgrade_requires_coverage() {
+        let mut c = Coverage {
+            os2: vec![0; 78],
+            glyphs: JIS,
+            ..Default::default()
+        };
+        assert!(c.alias_os2(GBK).is_none());
+        let patched = c.alias_os2(JIS).unwrap();
+        assert_eq!(patched.len(), 86);
+        assert_eq!(read_u16_be(&patched, 0), Some(1));
+        assert_eq!(read_u32_be(&patched, 78), Some(JIS));
+        c.os2.truncate(77);
+        assert!(c.alias_os2(JIS).is_none());
+    }
 }

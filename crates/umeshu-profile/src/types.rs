@@ -89,6 +89,8 @@ pub enum EngineKind {
     Artemis,
     /// CatSystem2（`.int` + `cs2.exe`）。
     CatSystem2,
+    /// Cyberworks CSystem。
+    CSystem,
     /// Unity（Mono 脚本后端）。
     UnityMono,
     /// Unity（IL2CPP 原生编译后端）。
@@ -152,6 +154,7 @@ impl EngineKind {
             Self::Bgi => "bgi",
             Self::Artemis => "artemis",
             Self::CatSystem2 => "cat_system2",
+            Self::CSystem => "c_system",
             Self::UnityMono => "unity_mono",
             Self::UnityIl2Cpp => "unity_il2cpp",
             Self::GenericWindows => "generic_windows",
@@ -428,7 +431,7 @@ pub struct GameFacts {
     /// 游戏目录自带的图形配置文件状态与内容。
     #[serde(default)]
     pub bundled_configs: BundledConfigs,
-    /// 主程序或伴随程序静态导入且游戏未随附的 MFC 或 CLR 模块。
+    /// 主程序或伴随程序常规导入或延迟导入、且游戏未随附的运行库模块。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_runtime_dlls: Vec<String>,
     /// 扫描深度 2 以内发现的光盘镜像相对路径（`.iso` / `.cue` / `.mdf` / `.mds` / `.img`）。

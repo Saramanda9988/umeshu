@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashSet};
 use umeshu_profile::{FontSmoothing, TextLocale};
 
 /// Stamp schema version prefix bumped whenever font staging/registry format changes.
-pub const FONT_STAMP_VERSION: &str = "v6";
+pub const FONT_STAMP_VERSION: &str = "v7";
 
 /// Root Windows NT `CurrentVersion` registry key for font tables.
 pub const FONT_REG_ROOT: &str = r"HKEY_LOCAL_MACHINE\Software\Microsoft\Windows NT\CurrentVersion";

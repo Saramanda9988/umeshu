@@ -287,6 +287,41 @@ pub fn discover_save_dirs(prefix: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(saves)
 }
 
+/// Include existing game-local save folders without following links or
+/// traversing unrelated game assets. The prefix-only inventory stays unchanged.
+pub fn discover_save_dirs_with_game_dir(
+    prefix: &Path,
+    game_dir: &Path,
+) -> io::Result<Vec<PathBuf>> {
+    let mut saves = discover_save_dirs(prefix)?;
+    reject_link(game_dir)?;
+    let root = location(game_dir)?;
+    let mut dirs = vec![root.clone()];
+    while let Some(dir) = dirs.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            other => other?,
+        };
+        for entry in entries {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_ascii_lowercase();
+            match name.to_str() {
+                Some("data") if dir == root => dirs.push(entry.path()),
+                Some("save" | "saves" | "savedata" | "save_data" | "savegame" | "savegames") => {
+                    saves.push(entry.path())
+                }
+                _ => {}
+            }
+        }
+    }
+    saves.sort();
+    saves.dedup();
+    Ok(saves)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -415,5 +450,45 @@ mod tests {
         drop(guard);
         store.delete_prefix("active").unwrap();
         assert!(store.get_prefix_opt("active").unwrap().is_none());
+    }
+
+    #[test]
+    fn game_saves_are_read_only_and_skip_links_and_unrelated_folders() {
+        let tmp = TempDir::new("game-saves");
+        let prefix = tmp.path().join("prefix");
+        let game = tmp.path().join("game");
+        let user = prefix.join("drive_c/users/game/Documents");
+        fs::create_dir_all(&user).unwrap();
+        for name in [
+            "Data/SaVe",
+            "SaveData",
+            "saves",
+            "assets/save",
+            "Data/data/save",
+        ] {
+            fs::create_dir_all(game.join(name)).unwrap();
+        }
+        symlink(&user, game.join("save")).unwrap();
+        fs::write(game.join("savegame"), b"file").unwrap();
+        let mut expected = vec![
+            user.clone(),
+            game.join("Data/SaVe"),
+            game.join("SaveData"),
+            game.join("saves"),
+        ];
+        expected.sort();
+        assert_eq!(
+            discover_save_dirs_with_game_dir(&prefix, &game).unwrap(),
+            expected
+        );
+        assert_eq!(discover_save_dirs(&prefix).unwrap(), [user]);
+        let absent = tmp.path().join("absent");
+        assert!(
+            discover_save_dirs_with_game_dir(&absent, &absent)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!absent.exists());
+        assert_eq!(fs::read(game.join("savegame")).unwrap(), b"file");
     }
 }

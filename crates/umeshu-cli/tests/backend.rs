@@ -477,6 +477,8 @@ fn probe_respects_overrides_and_complete_component_sets() {
         "dxvk/x32-native/d3d9.dll",
         "dxvk/x32-native/d3d8.dll",
         "libwine_dxvk_native.so",
+        "wine/lib/wine/i386-windows/dxvk_native.dll",
+        "libdxvk_d3d9.so",
         "dxvk/x64/d3d9.dll",
         "dxvk/x64/d3d11.dll",
         "dxvk/x64/dxgi.dll",
@@ -497,6 +499,44 @@ fn probe_respects_overrides_and_complete_component_sets() {
     assert_eq!(a["cnc_ddraw"], true);
     assert_eq!(a["dxvk_x86"], true);
     assert_eq!(a["dxvk_x86_native"], true);
+    assert_eq!(a["dxvk_x86_native_d3d8"], false);
+    assert_eq!(a["dxvk_x86_native_d3d9"], true);
+    let info_args = [
+        "info",
+        "--runtime-dir",
+        "assets",
+        "--wine",
+        "./wine",
+        "--wineserver",
+        "./wineserver",
+    ];
+    assert_eq!(
+        g.json(&info_args)["missing_components"],
+        json!(["aarch64-windows", "i386-windows"])
+    );
+    for arch in ["aarch64-windows", "i386-windows"] {
+        let dir = g.root.join("assets/wine/lib/wine").join(arch);
+        fs::create_dir_all(&dir).unwrap();
+        for dll in [
+            "ntdll.dll",
+            "kernel32.dll",
+            "evr.dll",
+            "dxva2.dll",
+            "winegstreamer.dll",
+        ] {
+            fs::write(dir.join(dll), b"module").unwrap();
+        }
+    }
+    assert_eq!(g.json(&info_args)["ready"], true);
+    fs::write(
+        g.root.join("assets/wine/lib/wine/i386-windows/evr.dll"),
+        b"",
+    )
+    .unwrap();
+    assert_eq!(
+        g.json(&info_args)["missing_components"],
+        json!(["i386-windows"])
+    );
     assert_eq!(a["dxvk_x64"], true);
     assert_eq!(a["dxvk_arm64ec"], true);
     assert_eq!(a["wine_vulkan"], true);
@@ -932,6 +972,7 @@ fn rpc_recovers_from_errors_and_dispatches_all_manager_methods() {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
+    fs::create_dir(g.game.join("Save")).unwrap();
     let calls = [
         ("info", json!({})),
         ("caps", json!({})),
@@ -946,6 +987,10 @@ fn rpc_recovers_from_errors_and_dispatches_all_manager_methods() {
         ("prefix.list", json!({})),
         ("prefix.info", json!({"id":"default"})),
         ("prefix.saves", json!({"prefix_id":"default"})),
+        (
+            "prefix.saves",
+            json!({"prefix_id":"default","game_dir":"game"}),
+        ),
         ("prefix.reset", json!({"id":"default"})),
         ("prefix.delete", json!({"id":"default"})),
         ("other", json!({})),
@@ -964,6 +1009,10 @@ fn rpc_recovers_from_errors_and_dispatches_all_manager_methods() {
             "other" => assert_eq!(reply["error"]["code"], "method_not_found"),
             "plan" => assert_eq!(reply["ok"]["prefix_id"], "rpc"),
             "live.set_fps" => assert_eq!(reply["ok"]["fps"], 15),
+            "prefix.saves" if params.get("game_dir").is_some() => {
+                assert_eq!(reply["ok"], json!([g.game.join("Save")]))
+            }
+            "prefix.saves" => assert_eq!(reply["ok"], json!([])),
             _ => assert!(reply.get("ok").is_some(), "{reply}"),
         }
     }
@@ -1066,6 +1115,47 @@ fn process_failures_and_usage_errors_have_distinct_exit_status() {
             "usage_error"
         );
     }
+}
+
+#[test]
+fn nonzero_launcher_hands_off_without_killing_its_game() {
+    let g = Game::new(0x8664);
+    g.script(
+        "wine",
+        r#"#!/bin/sh
+if test "$1" = --version; then echo wine-test; exit; fi
+(sleep 0.3; touch "$WINEPREFIX/done") &
+exit 7
+"#,
+    );
+    g.script(
+        "wineserver",
+        r#"#!/bin/sh
+case "$1" in
+-k) test -f "$WINEPREFIX/done" || touch "$WINEPREFIX/killed-early";;
+-w) for i in 1 2 3 4 5 6 7 8 9 10; do
+        test -f "$WINEPREFIX/done" && exit 0
+        sleep 0.1
+    done
+    exit 1;;
+esac
+"#,
+    );
+    fs::create_dir_all(g.prefix()).unwrap();
+    g.save_plan(&fps_plan(&g));
+    let mut args = g.run_args("launch");
+    args.extend(["--skip-prepare", "--log-dir", "logs"]);
+    let out = g.output(&args);
+    assert!(!g.prefix().join("killed-early").exists());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = read_json(&g.root.join("logs/session-report.json")).unwrap();
+    assert_eq!(report["exit_code"], 7);
+    assert_eq!(report["abnormal"], false);
+    assert_eq!(report["handed_off"], true);
 }
 
 #[test]
@@ -1240,6 +1330,8 @@ fn prepares_detected_disc_and_launches_explicit_batch_with_raised_soft_limit() {
             .contains("\"d:\"=\"cdrom\"")
     );
     assert_eq!(fs::read(g.game.join("Disc.ISO")).unwrap(), iso);
+    let drive = g.prefix().join("dosdevices/d:");
+    let cache = drive.canonicalize().unwrap();
     let external = g.root.join("external.iso");
     fs::write(&external, iso).unwrap();
     let mut explicit = g.run_args("prepare");
@@ -1271,8 +1363,7 @@ fn prepares_detected_disc_and_launches_explicit_batch_with_raised_soft_limit() {
         soft.trim().parse::<u64>().unwrap(),
         hard.trim().parse::<u64>().unwrap_or(u64::MAX).min(8192)
     );
-    let drive = g.prefix().join("dosdevices/d:");
-    let cache = drive.canonicalize().unwrap();
+    assert!(!drive.is_symlink());
     p["disc_image"] = Value::Null;
     g.save_plan(&p);
     g.json(&g.run_args("prepare"));

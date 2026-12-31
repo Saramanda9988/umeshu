@@ -2,7 +2,7 @@
 //! alias mappings and regional CJK face matching.
 
 use crate::plan::SystemFontInfo;
-use crate::sfnt::ParsedFace;
+use crate::sfnt::{BIG5, Coverage, GBK, JIS, ParsedFace};
 use std::collections::HashSet;
 
 /// Regional CJK / UI glyph shaping preference for a synthesized alias face.
@@ -105,9 +105,12 @@ pub const EXTRA_LINK_ALIASES: &[&str] = &["Roboto", "DejaVu Sans", "Liberation S
 
 /// Fixed-width CJK aliases routed to a host monospace CJK font when present.
 pub const MONO_REGION_ALIASES: &[(&str, &[&str])] = &[
-    ("SC", &["SimSun", "NSimSun"]),
-    ("JP", &["MS Gothic", "MS Mincho"]),
-    ("TC", &["MingLiU"]),
+    ("SC", &["SimSun", "NSimSun", "宋体", "新宋体"]),
+    (
+        "JP",
+        &["MS Gothic", "MS Mincho", "ＭＳ ゴシック", "ＭＳ 明朝"],
+    ),
+    ("TC", &["MingLiU", "細明體"]),
 ];
 
 /// Windows / Unity / Visual Novel hardcoded family names synthesized as
@@ -339,24 +342,66 @@ pub fn matches_region(family_lower: &str, region: AliasRegion) -> bool {
 
 /// Pick the best source face index in `faces` to back an alias in `region`.
 pub fn pick_template_face(faces: &[ParsedFace], region: AliasRegion) -> usize {
-    let find_region = |target: AliasRegion| {
-        faces.iter().position(|face| {
-            face.family_name
-                .as_deref()
-                .is_some_and(|name| matches_region(&name.to_ascii_lowercase(), target))
-        })
-    };
+    pick_with_coverage(faces, &[], region, false)
+}
+
+impl AliasRegion {
+    pub(crate) fn page(self) -> u32 {
+        match self {
+            Self::Jp => JIS,
+            Self::Sc => GBK,
+            Self::Tc => BIG5,
+            Self::Kr => 0,
+        }
+    }
+}
+
+fn pick_with_coverage(
+    faces: &[ParsedFace],
+    coverage: &[Coverage],
+    region: AliasRegion,
+    mono: bool,
+) -> usize {
+    let bit = region.page();
     let order: &[AliasRegion] = match region {
         AliasRegion::Sc => &[AliasRegion::Sc, AliasRegion::Jp],
         AliasRegion::Jp => &[AliasRegion::Jp, AliasRegion::Sc],
         AliasRegion::Tc => &[AliasRegion::Tc, AliasRegion::Sc, AliasRegion::Jp],
         AliasRegion::Kr => &[AliasRegion::Kr, AliasRegion::Sc, AliasRegion::Jp],
     };
-    order.iter().find_map(|&r| find_region(r)).unwrap_or(0)
+    faces
+        .iter()
+        .enumerate()
+        .min_by_key(|(i, face)| {
+            let name = face
+                .family_name
+                .as_deref()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let (mapped, declared) = coverage.get(*i).map_or((false, false), |c| {
+                (c.glyphs & bit != 0, c.pages[0] & bit != 0)
+            });
+            let rank = order
+                .iter()
+                .position(|&r| matches_region(&name, r))
+                .unwrap_or(order.len());
+            (!mapped, !declared, rank, mono != name.contains("mono"))
+        })
+        .map_or(0, |(i, _)| i)
 }
 
 /// Return the missing [`COMPAT_TTC_ALIASES`] entries paired with their template face index.
 pub fn select_missing_compat_aliases(faces: &[ParsedFace]) -> Vec<(&'static str, usize)> {
+    missing_with_coverage(faces, &[])
+        .into_iter()
+        .map(|(entry, i)| (entry.family, i))
+        .collect()
+}
+
+pub(crate) fn missing_with_coverage(
+    faces: &[ParsedFace],
+    coverage: &[Coverage],
+) -> Vec<(CompatAlias, usize)> {
     let existing: HashSet<String> = faces
         .iter()
         .filter_map(|f| f.family_name.as_deref())
@@ -366,6 +411,45 @@ pub fn select_missing_compat_aliases(faces: &[ParsedFace]) -> Vec<(&'static str,
     COMPAT_TTC_ALIASES
         .iter()
         .filter(|entry| !existing.contains(&entry.family.to_ascii_lowercase()))
-        .map(|entry| (entry.family, pick_template_face(faces, entry.region)))
+        .map(|entry| {
+            let mono = MONO_REGION_ALIASES
+                .iter()
+                .any(|(_, names)| names.contains(&entry.family));
+            (
+                *entry,
+                pick_with_coverage(faces, coverage, entry.region, mono),
+            )
+        })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glyphs_then_page_then_region_determine_source() {
+        let faces = ["Noto Sans CJK JP", "Fallback"].map(|name| ParsedFace {
+            family_name: Some(name.into()),
+            tables: vec![],
+            sfnt_version: crate::sfnt::SFNT_TRUETYPE,
+        });
+        let mut coverage = [Coverage::default(), Coverage::default()];
+        coverage[0].glyphs = JIS;
+        coverage[1].pages[0] = JIS;
+        assert_eq!(
+            pick_with_coverage(&faces, &coverage, AliasRegion::Jp, false),
+            0
+        );
+        coverage[1].glyphs = JIS;
+        assert_eq!(
+            pick_with_coverage(&faces, &coverage, AliasRegion::Jp, false),
+            1
+        );
+        coverage[0].pages[0] = JIS;
+        assert_eq!(
+            pick_with_coverage(&faces, &coverage, AliasRegion::Jp, false),
+            0
+        );
+    }
 }
