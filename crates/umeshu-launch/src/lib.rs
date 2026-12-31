@@ -591,7 +591,17 @@ pub fn plan_with_overrides(
     write_files.extend(gfx.write_files);
     warnings.extend(gfx.warnings);
 
-    if caps.platform == Platform::Macos && gfx.surface_backend == SurfaceBackendKind::Vulkan {
+    // A GDI launcher may create a Vulkan child or load Vulkan after its first frame.
+    let macos_host = caps.platform == Platform::Macos
+        && settings.env_overrides.get("UMESHU_MACOS_PRESENT").is_some_and(|v| v == "host");
+    let needs_cocoa = macos_host && graphics::requires_cocoa_opengl(graphics_path, &write_files);
+    if needs_cocoa {
+        warnings.push("OpenGL requires Wine presentation on macOS. Host capture and input are unavailable.".into());
+    }
+    if caps.platform == Platform::Macos && !needs_cocoa
+        && (gfx.surface_backend == SurfaceBackendKind::Vulkan
+            || (macos_host && components.moltenvk && components.display_vk_layer))
+    {
         if caps.available_components.moltenvk {
             env.insert("UMESHU_MOLTENVK".into(), "1".into());
         } else {
@@ -2051,6 +2061,28 @@ mod tests {
         let p = plan(&facts, &settings, &caps).unwrap();
         assert!(!p.env.keys().any(|key| key.starts_with("FEX_")));
         assert!(!p.stage_files.iter().any(|s| s.asset_id.starts_with("fex/")));
+    }
+
+    #[test]
+    fn macos_host_supports_late_vulkan_and_identifies_cocoa_only_renderers() {
+        let mut facts = base_facts(
+            EngineKind::GenericWindows,
+            ExecutableArch::X86,
+            GraphicsPath::GdiDirtySurface,
+        );
+        let mut settings = GameSettings::default();
+        settings.env_overrides.insert("UMESHU_MACOS_PRESENT".into(), "host".into());
+        let caps = macos_caps();
+        let p = plan(&facts, &settings, &caps).unwrap();
+        assert_eq!(p.surface_backend, SurfaceBackendKind::Cpu);
+        assert_eq!(p.env["VK_INSTANCE_LAYERS"], "VK_LAYER_UMESHU_display");
+        facts.bundled_configs.ddraw_ini_content = Some("[ddraw]\nrenderer = OpenGL ; comment".into());
+        for graphics in [GraphicsPath::CncDdraw, GraphicsPath::OpenGlVulkan] {
+            facts.recommended_graphics = graphics;
+            let p = plan(&facts, &settings, &caps).unwrap();
+            assert!(!p.env.contains_key("VK_INSTANCE_LAYERS"));
+            assert!(p.warnings.iter().any(|s| s.contains("Wine presentation")));
+        }
     }
 
     #[test]

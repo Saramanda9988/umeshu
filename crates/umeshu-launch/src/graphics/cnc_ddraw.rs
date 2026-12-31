@@ -135,6 +135,13 @@ pub(crate) fn is_ini_fragment_with_key(content: &str, key: &str) -> bool {
     ddraw_section(content).is_some_and(|s| s.start == 0) && find_ini_key(content, key).is_some()
 }
 
+pub(super) fn uses_opengl(content: &str) -> bool {
+    find_ini_key(content, "renderer").is_some_and(|range| {
+        let renderer = content[range].split([';', '#']).next().unwrap_or_default().trim();
+        renderer.eq_ignore_ascii_case("opengl") || renderer.eq_ignore_ascii_case("openglcore")
+    })
+}
+
 fn find_ini_key(content: &str, key: &str) -> Option<std::ops::Range<usize>> {
     let section = ddraw_section(content)?;
     let mut offset = section.start;

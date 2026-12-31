@@ -38,6 +38,17 @@ pub fn resolve_graphics_path(facts: &GameFacts, settings: &GameSettings) -> Grap
     }
 }
 
+/// The macOS offscreen driver has no WGL surface. Keep OpenGL on Wine's Cocoa driver.
+#[must_use]
+pub fn requires_cocoa_opengl(graphics: GraphicsPath, writes: &[WriteFile]) -> bool {
+    graphics == GraphicsPath::OpenGlVulkan
+        || (graphics == GraphicsPath::CncDdraw
+            && writes.iter().any(|file| {
+                file.target_in_prefix.ends_with("/ddraw.ini")
+                    && cnc_ddraw::uses_opengl(&file.contents)
+            }))
+}
+
 /// 解析生效的帧率上限：
 /// - `None` 表示默认 `60` FPS；
 /// - `Some(0)` 表示不限帧（返回 `0`）；
