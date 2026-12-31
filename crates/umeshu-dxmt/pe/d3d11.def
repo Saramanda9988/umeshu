@@ -1,0 +1,7 @@
+LIBRARY d3d11.dll
+EXPORTS
+    D3D11CoreCreateDevice @18
+    D3D11CreateDevice @22
+    D3D11CreateDeviceAndSwapChain @23
+    umeshu_wrap_d3d11_texture2d
+    umeshu_wrap_d3d11_device

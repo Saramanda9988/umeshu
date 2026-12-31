@@ -1,0 +1,10 @@
+[package]
+name = "umeshu-dxmt"
+description = "32-bit x86 COM proxies and ARM64 native DXMT Unix backend for Wine"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
