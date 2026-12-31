@@ -1,6 +1,6 @@
 # 上游组件版本清单。
 #
-# Wine 与 Mesa 由 Umeshu 维护独立 fork，并以 git submodule 形式固定在 upstream/wine 与 upstream/mesa（精确提交由仓库 gitlink 决定）。
+# Wine、Mesa 与 DXMT 由 Umeshu 维护独立 fork，并以 git submodule 形式固定在 upstream/（精确提交由仓库 gitlink 决定）。
 # 其余上游源码不进入本仓库：构建脚本按这里的版本拉取到 upstream/src/，再按顺序应用 upstream/<名称>/patches/ 下的补丁。
 # 补丁目录在出现第一个补丁时创建。升级某个上游时，同时改这里的版本并重新验证它的补丁。
 # version 为发布标签，rev 为该标签对应的提交号。待选组件在接入时固定两者。
@@ -75,6 +75,15 @@ version = "mesa-26.3.0"
 upstream_rev = "0a6fa60abb737d26ac8a316a4aad7c9ddf64f9e4"
 license = "MIT"
 role = "Android 骁龙设备的 Adreno Turnip Vulkan 驱动与 Zink OpenGL-on-Vulkan 运行时（保留完整上游目录，通过 Meson 开关裁剪）"
+
+[dxmt]
+url = "https://github.com/Saramanda9988/dxmt.git"
+submodule = "upstream/dxmt"
+branch = "umeshu-0.81"
+version = "v0.81-umeshu"
+upstream_rev = "f9bff574266e135291e00099de2268738b1f72ce"
+license = "LGPL-2.1-or-later"
+role = "macOS Apple Silicon 上将 D3D8/D3D9/D3D10/D3D11/DXGI 直接转换为 Metal 的原生与 PE 运行时（整合 D3D9 与 D3D8 前端）"
 
 [gstreamer]
 url = "https://gitlab.freedesktop.org/gstreamer/gstreamer.git"

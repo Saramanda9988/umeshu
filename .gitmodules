@@ -8,3 +8,8 @@
 	path = upstream/mesa
 	url = https://github.com/Saramanda9988/mesa.git
 	branch = umeshu-26.3.0
+[submodule "upstream/dxmt"]
+	path = upstream/dxmt
+	url = https://github.com/Saramanda9988/dxmt.git
+	branch = umeshu-0.81
+	shallow = true
