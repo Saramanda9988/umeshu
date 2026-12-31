@@ -37,7 +37,22 @@ class UmeshuSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
             }
         }
 
-    private var session = 0L
+    @Volatile private var session = 0L
+    /** Opt into acquire-fence tracking before attaching a session. */
+    var captureContent = false
+
+    /** Returns the submitted content layer, or null for the CPU SurfaceView fallback.
+     * The caller closes the buffer. Metadata is frame, generation, source LTRB,
+     * output width/height, AHB flag, and the complete presentation sequence. */
+    fun contentBuffer(meta: LongArray): android.hardware.HardwareBuffer? =
+        Host.nativeContentBuffer(session, meta)
+
+    fun isContentFrameCurrent(meta: LongArray): Boolean {
+        val current = LongArray(8)
+        return meta.size >= 10 && Host.nativeGetHostSnapshot(session, current) &&
+            current[0] == meta[9] && current[5] == meta[1]
+    }
+
     private var delivery: ISurfaceDelivery? = null
     private var foreground = false
     private var closed = false
@@ -110,6 +125,7 @@ class UmeshuSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
         require(handle != 0L) { "Expected a connected host session" }
         detachSession()
         session = handle
+        if (captureContent) Host.nativeEnableContentCapture(handle)
         delivery = surfaceDelivery
         Host.nativeSetScalingMode(session, snapshot.scalingMode.nativeId, viewport)
         Host.nativeSetUpscalerMode(session, snapshot.upscalerMode.nativeId)

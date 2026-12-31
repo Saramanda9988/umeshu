@@ -22,6 +22,8 @@ object UmeshuHostBridge {
     external fun nativeMapTouch(handle: Long, viewX: Float, viewY: Float, outMapped: IntArray): Boolean
     external fun nativeAttachHostSurface(handle: Long, surface: Surface, generation: Int, viewW: Int, viewH: Int, producer: Int, flags: Int): Int
     external fun nativeDetachHostSurface(handle: Long, generation: Int, reason: Int): Int
+    external fun nativeEnableContentCapture(handle: Long)
+    external fun nativeContentBuffer(handle: Long, meta: LongArray): android.hardware.HardwareBuffer?
     external fun nativeGetHostSnapshot(handle: Long, outStats: LongArray): Boolean
     external fun nativeSetVideoHint(handle: Long, active: Boolean): Boolean
     external fun nativeGetPresenterDiagnostic(handle: Long): String?

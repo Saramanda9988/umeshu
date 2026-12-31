@@ -21,6 +21,8 @@
 #include <cmath>
 #include <android/data_space.h>
 #include <android/hardware_buffer.h>
+#include <android/hardware_buffer_jni.h>
+#include <fcntl.h>
 #include <android/log.h>
 #include <android/sharedmem.h>
 #include <android/surface_control.h>
@@ -145,6 +147,7 @@ struct PendingPresent {
 struct Session {
     ~Session() {
         if (listener >= 0) close(listener);
+        if (capture_fence >= 0) close(capture_fence);
 #ifdef UMESHU_HAS_RUST_HOST
         umeshu_host_session_free(geometry);
 #endif
@@ -202,6 +205,9 @@ struct Session {
     ASurfaceControl *vk_surface = nullptr;
     int32_t bg_w = 0, bg_h = 0;
     AHardwareBuffer *vk_current_ahb = nullptr;
+    bool capture_enabled = false;
+    int capture_fence = -1;
+    uint64_t content_frame = 0;
     std::unique_ptr<umeshu_host::HostVulkanPresenter> vk_presenter;
     std::shared_ptr<umeshu_host::OutputRelease> vk_current_release;
     static constexpr size_t kGdiAhbSlots = 4;
@@ -589,6 +595,9 @@ void set_swapchain_owner(Session &s, const Peer *peer, uint64_t window_id) {
 }
 
 void release_vk_surface(Session &s) {
+    if (s.capture_fence >= 0) close(s.capture_fence);
+    s.capture_fence = -1;
+    s.content_frame = 0;
     set_swapchain_owner(s, nullptr, 0);
     s.vk_current_release.reset();
     s.vk_src_w = s.vk_src_h = 0;
@@ -1014,6 +1023,11 @@ bool submit_ahb(Session &s, AHardwareBuffer *ahb, int32_t w, int32_t h, int fenc
             ASurfaceTransaction_setVisibility(tx, s.vk_surface, ASURFACE_TRANSACTION_VISIBILITY_HIDE);
         }
     }
+    if (s.capture_enabled) {
+        if (s.capture_fence >= 0) close(s.capture_fence);
+        s.capture_fence = fence_fd < 0 ? -1 : fcntl(fence_fd, F_DUPFD_CLOEXEC, 0);
+        if (fence_fd >= 0 && s.capture_fence < 0) s.capture_fence = -2;
+    }
     ASurfaceTransaction_setBuffer(tx, s.vk_surface, ahb, fence_fd); // Transfers fd ownership.
     if (!configure_layer && outcome.damage_count && outcome.damage_count <= outcome.damage.size()) {
         using SetDamage = void (*)(ASurfaceTransaction *, ASurfaceControl *, const ARect *, uint32_t);
@@ -1056,7 +1070,7 @@ bool submit_ahb(Session &s, AHardwareBuffer *ahb, int32_t w, int32_t h, int fenc
     }
     s.vk_visible = true;
     s.vk_geom_dirty = false;
-    ++s.presented_frames;
+    s.content_frame = ++s.presented_frames;
     s.stat_frames.store(s.presented_frames, std::memory_order_relaxed);
     return true;
 }
@@ -1299,7 +1313,7 @@ void present_shared_frame(Session &s, Peer &peer, const umeshu_frame_present_pay
     if (ANativeWindow_unlockAndPost(s.host_window) == 0 && valid) {
         if (s.vk_surface) release_vk_surface(s);
         if (s.root_surface || s.bg_surface) release_root_surfaces(s);
-        ++s.presented_frames;
+        s.content_frame = ++s.presented_frames;
         s.stat_frames.store(s.presented_frames, std::memory_order_relaxed);
         if (s.cleared_buffers && --s.cleared_buffers == 0) s.needs_full_clear = false;
     }
@@ -1324,8 +1338,6 @@ void present_ahb_frame(Session &s, Peer &peer, const Peer::Slot &slot, const ume
     if (!prepare_vk_surface(s)) return;
     if (!s.vk_swapchain_active || s.swapchain_peer_fd != peer.fd || s.swapchain_window != f.window_id)
         set_swapchain_owner(s, &peer, f.window_id);
-    // A deduplicated Present still means the game is driving the swapchain.
-    s.last_vk_present_ms = umeshu_sock_now_ms();
     clear_vk_background(s);
     umeshu_host::PresentOutcome outcome;
     if (s.vk_presenter && s.vk_presenter->available()) {
@@ -1337,19 +1349,24 @@ void present_ahb_frame(Session &s, Peer &peer, const Peer::Slot &slot, const ume
     if (outcome.action != PresentAction::FallbackPassthrough) fence.fd = -1;
     switch (outcome.action) {
     case PresentAction::Skip:
-        return;
+        break; // Deduplicated primary Present still claims the canvas.
     case PresentAction::PresentOutputAhb:
-        submit_ahb(s, outcome.output_ahb, outcome.output_w, outcome.output_h,
-                   outcome.release_fence_fd, outcome, f.slot_index);
-        return;
+        if (!submit_ahb(s, outcome.output_ahb, outcome.output_w, outcome.output_h,
+                        outcome.release_fence_fd, outcome, f.slot_index)) return;
+        break;
     case PresentAction::PresentOriginal:
-        submit_ahb(s, slot.ahb, slot.width, slot.height, outcome.release_fence_fd, outcome, f.slot_index);
-        return;
+        if (!submit_ahb(s, slot.ahb, slot.width, slot.height, outcome.release_fence_fd, outcome, f.slot_index))
+            return;
+        break;
     case PresentAction::FallbackPassthrough:
-        submit_ahb(s, slot.ahb, slot.width, slot.height, fence.fd, outcome, f.slot_index);
-        fence.fd = -1;
-        return;
+        if (!submit_ahb(s, slot.ahb, slot.width, slot.height, std::exchange(fence.fd, -1), outcome, f.slot_index))
+            return;
+        break;
     }
+    // A newer primary frame supersedes pending GDI even when the window
+    // and producer are unchanged. Popups and failed submissions exit above.
+    s.deferred.fd = -1;
+    s.last_vk_present_ms = umeshu_sock_now_ms();
 }
 
 template<class T>
@@ -2134,6 +2151,49 @@ extern "C" JNIEXPORT jint JNICALL HOST(nativeDetachHostSurface)(JNIEnv *, jobjec
     s->vk_geom_dirty = true;
     s->surface_active = false;
     return 0;
+}
+
+// The game layer is a child of the SurfaceView. Window PixelCopy reads a
+// different buffer. Sample the actual submitted layer and its geometry under
+// the same lock, and keep GPU fences separate from SurfaceFlinger's ownership.
+extern "C" JNIEXPORT void JNICALL HOST(nativeEnableContentCapture)(JNIEnv *, jobject, jlong handle) {
+    auto s = lookup(handle);
+    if (!s) return;
+    std::lock_guard render(s->render_mutex);
+    s->capture_enabled = true;
+}
+
+extern "C" JNIEXPORT jobject JNICALL HOST(nativeContentBuffer)(JNIEnv *env, jobject, jlong handle, jlongArray meta) {
+    auto s = lookup(handle);
+    if (!s || !meta || env->GetArrayLength(meta) < 10) return nullptr;
+    std::lock_guard render(s->render_mutex);
+    if (!s->capture_enabled || !s->surface_active || !s->content_frame) return nullptr;
+    jlong values[10] = {jlong(s->content_frame), s->surface_gen, 0, 0, 0, 0, s->width, s->height, 0, 0};
+    jobject result = nullptr;
+    if (s->vk_visible && s->vk_current_ahb) {
+        umeshu_host::SurfaceRect src{}, dst{};
+        pollfd fence{s->capture_fence, POLLIN, 0};
+        const bool ready = s->capture_fence == -1 ||
+            (s->capture_fence >= 0 && poll(&fence, 1, 0) == 1 && (fence.revents & POLLIN));
+        values[8] = 1;
+        if (ready && umeshu_host::clip_surface_geometry(s->vk_src_w, s->vk_src_h, s->vp_rect,
+                                                       s->view_w, s->view_h, src, dst)) {
+            values[2] = src.left;
+            values[3] = src.top;
+            values[4] = src.right;
+            values[5] = src.bottom;
+            if (src.left || src.top || src.right != s->vk_src_w || src.bottom != s->vk_src_h) {
+                values[6] = dst.right - dst.left;
+                values[7] = dst.bottom - dst.top;
+            }
+            // Java receives its own reference. The caller copies the buffer,
+            // then checks the frame/generation again before publishing pixels.
+            result = AHardwareBuffer_toHardwareBuffer(env, s->vk_current_ahb);
+        }
+    }
+    values[9] = s->presented_frames;
+    if (!env->ExceptionCheck()) env->SetLongArrayRegion(meta, 0, 10, values);
+    return result;
 }
 
 extern "C" JNIEXPORT jboolean JNICALL HOST(nativeGetHostSnapshot)(JNIEnv *env, jobject, jlong handle, jlongArray out) {
