@@ -26,7 +26,10 @@ impl Drop for Game {
 }
 impl Game {
     fn new(machine: u16) -> Self {
-        let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
+        Self::new_in(machine, &std::env::temp_dir())
+    }
+    fn new_in(machine: u16, parent: &Path) -> Self {
+        let root = parent.canonicalize().unwrap().join(format!(
             "umeshu-cli-test-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
@@ -228,12 +231,16 @@ fn overrides_merge_grouped_dlls_files_commands_and_presentation() {
 
 #[test]
 fn bundled_discovery_ignores_path_and_honors_tool_and_directory_overrides() {
-    let g = Game::new(0x8664);
+    // A parallel fork can inherit a copy's write handle and make exec fail with
+    // ETXTBSY on Linux. Link the built binary within its own filesystem, even
+    // when the system temporary directory is on a separate mount.
+    let built = Path::new(env!("CARGO_BIN_EXE_umeshu-backend"));
+    let g = Game::new_in(0x8664, built.parent().unwrap());
     g.install_tools();
     let bin = g.root.join("bin");
     fs::create_dir(&bin).unwrap();
     let backend = bin.join("umeshu-backend");
-    fs::copy(env!("CARGO_BIN_EXE_umeshu-backend"), &backend).unwrap();
+    fs::hard_link(built, &backend).unwrap();
     let info = || {
         let mut cmd = g.backend(&backend);
         cmd.env("PATH", &g.root).arg("info");
