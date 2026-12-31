@@ -9,13 +9,53 @@ import java.io.IOException
 import java.nio.file.Files
 import java.util.concurrent.TimeUnit
 
+internal class DiscImageBridge(
+    val mount: (prefix: String, source: String) -> String,
+    val unmount: (prefix: String) -> String?,
+)
+
 internal class PrefixManager(
     private val context: Context,
     private val config: UmeshuRuntimeConfig = UmeshuRuntimeConfig.default(context),
     private val checkCancelled: () -> Unit = {},
+    private val discs: DiscImageBridge? = DiscImageBridge(
+        mount = { prefix, source -> UmeshuHostBridge.nativeMountDiscImage(prefix, source) },
+        unmount = { prefix -> UmeshuHostBridge.nativeUnmountPrefixDiscs(prefix) },
+    ),
 ) {
     constructor(context: Context, checkCancelled: () -> Unit) :
         this(context, UmeshuRuntimeConfig.default(context), checkCancelled)
+
+    private var mountedDisc = false
+
+    private fun prepareDisc(prefix: File, gameDir: File, plan: LaunchPlan, onProgress: (String) -> Unit) {
+        val image = plan.discImage
+        val bridge = discs ?: run {
+            if (image != null) onProgress("Disc image support is unavailable in this Android host")
+            return
+        }
+        if (image == null) {
+            bridge.unmount(prefix.path)?.let { throw IOException(it) }
+            return
+        }
+        val source = if (File(image).isAbsolute) File(image).canonicalFile else {
+            val root = gameDir.canonicalFile
+            val file = resolveInsideDir(root, image).canonicalFile
+            require(file.toPath().startsWith(root.toPath())) { "Disc image escapes game directory" }
+            file
+        }
+        require(source.isFile) { "Missing ISO image $source" }
+        onProgress("Mounting disc image")
+        val result = JSONObject(bridge.mount(prefix.path, source.path))
+        if (!result.has("ok")) throw IOException(result.optString("error", "Cannot mount disc image"))
+        mountedDisc = true
+    }
+
+    fun releaseDisc(prefix: File) {
+        if (!mountedDisc) return
+        checkNotNull(discs).unmount(prefix.path)?.let { throw IOException(it) }
+        mountedDisc = false
+    }
 
     private val staged get() = StagedRuntime(context, config)
 
@@ -248,6 +288,7 @@ internal class PrefixManager(
         checkCancelled()
         // Shared prefix preparation creates the DXVK cache before any pre-commands.
         preparePlannedFiles(prefix, plan)
+        prepareDisc(prefix, gameDir, plan, onProgress)
 
         if (plan.preCommands.isNotEmpty()) {
             onProgress("Running prefix commands")
@@ -532,6 +573,11 @@ internal class PrefixManager(
                 cancellable = false,
             )
         }
+        // Offline registry changes require wineserver to finish flushing its hives.
+        runCommand(
+            listOf(env.getValue("WINESERVER"), "-w"), env, prefix,
+            File("/dev/null"), 10, cancellable = false,
+        )
     }
 
     fun runCommand(

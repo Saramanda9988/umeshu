@@ -135,10 +135,13 @@ internal class StagedRuntime(
     val dxvkNativeD3d9Present get() = File(nativeDir, "libdxvk_d3d9.so").isFile
     val dxvkNativeD3d8Present get() = File(nativeDir, "libdxvk_d3d8.so").isFile
     val dxvkNativeBridgePe = File(wineDir, "lib/wine/i386-windows/dxvk_native.dll").takeIf { it.isFile }
+    private val nativeBridgeReady get() = dxvkNativeUnix != null && dxvkNativeBridgePe != null
+    val dxvkX86NativeD3d8Ready get() =
+        nativeBridgeReady && dxvkNativeD3d8Present && hasDxvk("x32-native", listOf("d3d8.dll"))
+    val dxvkX86NativeD3d9Ready get() =
+        nativeBridgeReady && dxvkNativeD3d9Present && hasDxvk("x32-native", listOf("d3d9.dll"))
     val dxvkX86NativeReady get() =
-        dxvkNativeUnix != null &&
-            dxvkNativeCorePresent &&
-            dxvkNativeBridgePe != null &&
+        nativeBridgeReady && dxvkNativeCorePresent &&
             hasDxvk("x32-native", DXVK_NATIVE_REQUIRED_DLLS)
     val turnip = listOf(turnipDir, nativeDir).firstNotNullOfOrNull { dir ->
         listOf("libvulkan_freedreno.so", "libvulkan_turnip.so").map { File(dir, it) }.firstOrNull { it.isFile }
@@ -150,6 +153,7 @@ object DeviceProbe {
     private val systemFontCandidates = listOf(
         "NotoSansCJK-Regular.ttc",
         "NotoSerifCJK-Regular.ttc",
+        "NotoSansMonoCJK-Regular.ttc",
         "DroidSansFallback.ttf",
         "Roboto-Regular.ttf",
     )
@@ -214,14 +218,10 @@ object DeviceProbe {
                 nativeReady && staged.dxvkNativeD3d10Present &&
                     staged.hasDxvk("x32-native", listOf("d3d10core.dll", "d3d10.dll", "d3d10_1.dll")),
             )
-            put(
-                "dxvkX86NativeD3d9Staged",
-                nativeReady && staged.dxvkNativeD3d9Present && staged.hasDxvk("x32-native", listOf("d3d9.dll")),
-            )
-            put(
-                "dxvkX86NativeD3d8Staged",
-                nativeReady && staged.dxvkNativeD3d8Present && staged.hasDxvk("x32-native", listOf("d3d8.dll")),
-            )
+            put("dxvkNativeD3d9Present", staged.dxvkNativeD3d9Present)
+            put("dxvkNativeD3d8Present", staged.dxvkNativeD3d8Present)
+            put("dxvkX86NativeD3d9Staged", staged.dxvkX86NativeD3d9Ready)
+            put("dxvkX86NativeD3d8Staged", staged.dxvkX86NativeD3d8Ready)
             put("dxvkX64Staged", staged.hasDxvk("x64"))
             put("turnipStaged", staged.turnip != null)
             put("vkLoaderStaged", staged.vkLoader != null)
@@ -264,6 +264,8 @@ object DeviceProbe {
             cncDdraw = runCatching { staged.ensureCncDdraw() != null }.getOrDefault(false),
             dxvkX86 = staged.hasDxvk("x86"),
             dxvkX86Native = staged.dxvkX86NativeReady,
+            dxvkX86NativeD3d8 = staged.dxvkX86NativeD3d8Ready,
+            dxvkX86NativeD3d9 = staged.dxvkX86NativeD3d9Ready,
             dxvkX64 = staged.hasDxvk("x64"),
             turnip = staged.turnip != null,
             wineVulkan = staged.wineVulkanUnix != null,

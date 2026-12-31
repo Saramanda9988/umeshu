@@ -93,14 +93,19 @@ struct Output {
     std::shared_ptr<OutputRelease> release;
 };
 
-bool wait_fd(int fd) {
+bool wait_fd(int fd, int timeout_ms = 1000) {
     pollfd p{fd, POLLIN, 0};
     int rc;
-    do { rc = poll(&p, 1, 1000); } while (rc < 0 && errno == EINTR);
-    return rc > 0 && (p.revents & POLLIN);
+    do { rc = poll(&p, 1, timeout_ms); } while (timeout_ms && rc < 0 && errno == EINTR);
+    return rc == 1 && p.revents == POLLIN;
 }
 
 } // namespace
+
+bool OutputRelease::ready() const {
+    const int fence = fd.load();
+    return fence == -1 || (fence >= 0 && wait_fd(fence, 0));
+}
 
 OutputRelease::~OutputRelease() {
     const int fence = fd.load();

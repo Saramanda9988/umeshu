@@ -9,6 +9,7 @@ static const char help[] = R"(Usage: umeshu-player [--game-dir DIR] [--exe PATH]
   --backend PATH          Default: umeshu-backend beside this executable
   --prefix-root DIR       Default: ~/Library/Application Support/Umeshu/Prefixes
   --prefix-id ID          Override the game's prefix identifier
+  --extra-arg ARG         Append one game argument, repeatable
   --title TEXT            Window title
   --icon PATH             Dock icon
   --codepage auto|932|936|950|utf8
@@ -52,6 +53,13 @@ static NSMutableDictionary *parse(NSArray<NSString *> *args) {
     ];
     for (NSUInteger i = 1; i < args.count; ++i) {
         NSString *arg = args[i];
+        if ([arg isEqual:@"--help"] || [arg isEqual:@"-h"]) return [@{@"help": @YES} mutableCopy];
+        if ([arg isEqual:@"--extra-arg"]) {
+            if (++i >= args.count) return nil;
+            if (!opts[@"extra_args"]) opts[@"extra_args"] = [NSMutableArray array];
+            [opts[@"extra_args"] addObject:args[i]];
+            continue;
+        }
         if (![arg hasPrefix:@"--"]) return nil;
         NSString *key = [arg substringFromIndex:2];
         if ([@[ @"self-test", @"damage-overlay", @"fast-forward-toggle", @"dedither" ] containsObject:key]) {
@@ -115,7 +123,9 @@ static int selfTest() {
     int32_t rect[4]{}, x, y;
     uint8_t pixels[32 * 16 * 4]{};
     auto present = [&] { return umeshu_macos_host_present_rgba(host, pixels, 32, 16, 32, nullptr, 0); };
-    bool ok = dir && host && umeshu_macos_host_attach_layer(host, (__bridge void *)layer) &&
+    auto parsed = parse(@[@"player", @"--extra-arg", @"--help", @"--extra-arg", @"two words"]);
+    bool ok = [parsed[@"extra_args"] isEqual:@[@"--help", @"two words"]] &&
+              !parse(@[@"player", @"--extra-arg"]) && dir && host && umeshu_macos_host_attach_layer(host, (__bridge void *)layer) &&
               umeshu_macos_host_set_view_size(host, 128, 128, 2, rect) && rect[1] == 32 &&
               umeshu_macos_host_map_pointer(host, 64, 64, &x, &y) && x == 16 && y == 8 && present() == 1 &&
               present() == 0;
@@ -426,6 +436,7 @@ struct DisplaySettings {
         @"fast_forward_mode" : _options[@"fast-forward-toggle"] ? @"toggle" : @"hold"
     } mutableCopy];
     settings[@"prefix_id"] = _options[@"prefix-id"];
+    settings[@"extra_args"] = _options[@"extra_args"];
     settings[@"executable"] = _options[@"exe"];
     settings[@"text_locale"] = locales()[_options[@"codepage"]];
     settings[@"frame_rate_cap"] = _options[@"fps"];
@@ -555,11 +566,11 @@ struct DisplaySettings {
 int main() {
     @autoreleasepool {
         NSArray *args = NSProcessInfo.processInfo.arguments;
-        if ([args containsObject:@"--help"] || [args containsObject:@"-h"]) {
+        NSMutableDictionary *opts = parse(args);
+        if (opts[@"help"]) {
             puts(help);
             return 0;
         }
-        NSMutableDictionary *opts = parse(args);
         if (!opts) {
             fputs(help, stderr);
             return 2;

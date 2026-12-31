@@ -4,6 +4,7 @@ import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 import java.io.RandomAccessFile
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
@@ -173,8 +174,21 @@ class RuntimeComponentManager(
         return null
     }
 
+    private fun missingWineModule(dir: File, arch: String): String? {
+        for (name in listOf("ntdll.dll", "kernel32.dll", "evr.dll", "dxva2.dll", "winegstreamer.dll")) {
+            val path = "lib/wine/$arch/$name"
+            val module = File(dir, path)
+            if (!Files.isRegularFile(module.toPath(), NOFOLLOW_LINKS) || module.length() == 0L) return path
+        }
+        return null
+    }
+
+    private fun missingBundledModule(dir: File, components: JSONObject): String? =
+        missingWineModule(dir, "aarch64-windows")
+            ?: if (components.has(FEX_WOW64.id)) missingWineModule(dir, "i386-windows") else null
+
     private fun payload(kind: RuntimeComponentKind, dir: File): File? = when (kind) {
-        WINE_PE -> File(dir, "lib/wine/aarch64-windows/ntdll.dll").takeIf { it.isFile }?.let { dir }
+        WINE_PE -> dir.takeIf { missingWineModule(it, "aarch64-windows") == null }
         DXVK_X86, DXVK_X64 -> dir.takeIf { StagedRuntime.DXVK_CORE_DLLS.all { name -> File(dir, name).isFile } }
         DXVK_X86_NATIVE -> dir.takeIf { StagedRuntime.DXVK_NATIVE_REQUIRED_DLLS.all { name -> File(dir, name).isFile } }
         MIDI_SOUNDFONT -> listOf(primaryName(kind), "2.312/FluidR3Mono_GM.sf3", "FluidR3Mono_GM.sf3")
@@ -200,8 +214,8 @@ class RuntimeComponentManager(
         if (!Files.isRegularFile(stampFile.toPath(), NOFOLLOW_LINKS)) return false
         val stamp = runCatching { JSONObject(stampFile.readText()) }.getOrNull() ?: return false
         if (!stamp.optString("sha256").equals(expectedSha, ignoreCase = true)) return false
-        val comps = manifest.optJSONObject("components") ?: return true
-        if (comps.has(WINE_PE.id) && payload(WINE_PE, config.wineDir) == null) return false
+        val comps = manifest.optJSONObject("components") ?: return payload(WINE_PE, config.wineDir) != null
+        if (comps.has(WINE_PE.id) && missingBundledModule(config.wineDir, comps) != null) return false
         if (comps.has("prefix-template") && !File(config.wineDir, "prefix-template/system.reg").isFile) return false
         if (comps.has(FEX_WOW64.id) && payload(FEX_WOW64, config.fexDir) == null) return false
         if (comps.has(FEX_ARM64EC.id) && payload(FEX_ARM64EC, config.fexDir) == null) return false
@@ -295,7 +309,14 @@ class RuntimeComponentManager(
                 val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
                 require(actualSha.equals(expectedSha, ignoreCase = true)) { "Runtime bundle SHA-256 mismatch" }
 
-                if (wineFiles.isNotEmpty()) {
+                val replacesWine = components.has(WINE_PE.id) || wineFiles.any { it.endsWith("/ntdll.dll") }
+                if (replacesWine) {
+                    missingBundledModule(stageWine, components)?.let { throw IOException("Incomplete Wine PE bundle, missing or empty $it") }
+                }
+                if (wineFiles.isNotEmpty() && !replacesWine) {
+                    // A DXVK-only update may include the bridge DLL under wine/lib/wine.
+                    moveStageTree(stageWine, writableRoot(WINE_PE))
+                } else if (replacesWine) {
                     val wineRoot = writableRoot(WINE_PE)
                     Files.createDirectories(wineRoot.toPath())
                     val oldLibWine = File(wineRoot, "lib/wine")
@@ -391,7 +412,7 @@ class RuntimeComponentManager(
         fun installed(kind: RuntimeComponentKind) = statuses.getValue(kind).installed
         fun missing(translator: RuntimeComponentKind) = RuntimeComponentKind.entries.filter {
             (it.requiredForBasicLaunch || it == translator) && (!installed(it) ||
-                (it == WINE_PE && translator == FEX_WOW64 && !File(config.wineDir, "lib/wine/i386-windows/kernel32.dll").isFile))
+                (it == WINE_PE && translator == FEX_WOW64 && missingWineModule(config.wineDir, "i386-windows") != null))
         }.map { it.id }
         val x86 = missing(FEX_WOW64)
         val x64 = missing(FEX_ARM64EC)

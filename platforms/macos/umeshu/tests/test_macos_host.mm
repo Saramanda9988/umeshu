@@ -6,6 +6,7 @@
 #import <IOKit/hidsystem/IOLLEvent.h>
 #import <Metal/Metal.h>
 #include "umeshu_socket.h"
+#include "frame_policy.hpp"
 #include <cassert>
 #include <thread>
 #include <vector>
@@ -771,6 +772,7 @@ static void keyboardTest(UmeshuMacHost *host, int fd) {
 }
 
 static void socketTest(UmeshuMacHost *host, CALayer *layer, IOSurfaceRef surface) {
+    assert(umeshu_macos_host_set_upscaler_mode(host, UMESHU_DISPLAY_UPSCALER_OFF));
     char dir[] = "/tmp/umeshu-host.XXXXXX";
     assert(mkdtemp(dir));
     char path[104];
@@ -883,7 +885,34 @@ static void socketTest(UmeshuMacHost *host, CALayer *layer, IOSurfaceRef surface
     geometry(pending, popup);
     ++n;
     assert(stats(host).presented_frames == n);
-    assert(pixel(layer, 0, 0) == 0xff776655);
+    auto mainImage = snapshot(layer, 16, 16);
+    assert(mainImage[0] == 0xff332211 && stats(host).content_width == 16 && stats(host).content_height == 16);
+    CALayer *dialog = layer.sublayers.lastObject;
+    assert(dialog && !dialog.opaque && pixel(dialog, 0, 0) == 0xff776655);
+    double sx = layer.bounds.size.width / 16, sy = layer.bounds.size.height / 16;
+    assert(CGRectEqualToRect(dialog.frame, CGRectMake(2*sx, 7*sy, 5*sx, 6*sy)));
+    // A nested modal overlaps the first popup and reuses the same local slot.
+    umeshu_window_geometry_payload nested{12, 4, 5, 3, 3, UMESHU_WINDOW_VISIBLE_POPUP, UMESHU_WINDOW_FLAG_MODAL};
+    geometry(pending, nested);
+    char nestedFile[] = "/tmp/umeshu-nested.XXXXXX";
+    int nestedBuffer = mkstemp(nestedFile);
+    assert(nestedBuffer >= 0 && !unlink(nestedFile));
+    uint32_t nestedPixels[9] = {0xffaabbcc};
+    assert(write(nestedBuffer, nestedPixels, sizeof(nestedPixels)) == sizeof(nestedPixels));
+    registerFd(pending, nestedBuffer, {12, 0, gen, 3, 3, 3, 1});
+    close(nestedBuffer);
+    sendPacket(pending, UMESHU_MSG_FRAME_PRESENT,
+               umeshu_frame_present_payload{12, 0, 0, gen, 3, 3, UMESHU_BACKEND_GDI_SURFACE, 0, {}});
+    geometry(pending, nested);
+    ++n;
+    assert(stats(host).presented_frames == n && layer.sublayers.count == 2);
+    assert(pixel(layer.sublayers.lastObject, 0, 0) == 0xffccbbaa);
+    assert(pixel(dialog, 0, 0) == 0xff776655 && snapshot(layer, 16, 16) == mainImage);
+    expectInput(pending, 12, UMESHU_INPUT_MOUSE_DOWN, 4, 5);
+    expectBlocked(UMESHU_INPUT_MOUSE_DOWN, 2, 3);
+    geometry(pending, {12, 0, 0, 0, 0, UMESHU_WINDOW_DESTROYED, 0});
+    assert(layer.sublayers.count == 1 && layer.sublayers.firstObject == dialog);
+    expectDuplicate(pending, popupFrame);
     expectInput(pending, 11, UMESHU_INPUT_POINTER_MOVE, 2, 3);
     expectInput(fd, 7, UMESHU_INPUT_MOUSE_WHEEL, 7, 3);
     expectInput(fd, 7, UMESHU_INPUT_KEY_DOWN, 2, 3);
@@ -908,6 +937,7 @@ static void socketTest(UmeshuMacHost *host, CALayer *layer, IOSurfaceRef surface
     sendPacket(pending, UMESHU_MSG_FRAME_PRESENT, popupFrame);
     geometry(pending, {11, 0, 0, 0, 0, UMESHU_WINDOW_DESTROYED, 0});
     assert(stats(host).presented_frames == n);
+    assert(!layer.sublayers.count && snapshot(layer, 16, 16) == mainImage);
     expectInput(fd, 7, UMESHU_INPUT_MOUSE_DOWN, 4, 4);
     // A popup can also share the primary's connection.
     geometry(fd, popup);
@@ -925,7 +955,7 @@ static void socketTest(UmeshuMacHost *host, CALayer *layer, IOSurfaceRef surface
     assert(!umeshu_sock_handshake(vk, UMESHU_ROLE_VULKAN_WSI));
     assert(receive<umeshu_surface_delivered_payload>(vk, UMESHU_MSG_SURFACE_DELIVERED).surface_generation ==
            gen);
-    // A popup may also have a Vulkan producer on the geometry owner's connection.
+    // A separate WSI connection presents the popup for the same PID.
     auto vkPopup = popup;
     vkPopup.width = vkPopup.height = 16;
     vkPopup.client_x = vkPopup.client_y = 0;
@@ -936,10 +966,10 @@ static void socketTest(UmeshuMacHost *host, CALayer *layer, IOSurfaceRef surface
     vkFrame.slot_index = 1;
     vkFrame.window_id = vkPopup.window_id;
     if (surface) {
-        sendPacket(fd, UMESHU_MSG_BUFFER_REGISTER,
+        sendPacket(vk, UMESHU_MSG_BUFFER_REGISTER,
                    umeshu_buffer_register_payload{11, 1, gen, 16, 16, IOSurfaceGetID(surface), 0x494F5346u});
         sendPacket(vk, UMESHU_MSG_BUFFER_REGISTER,
-                   umeshu_buffer_register_payload{7, 1, gen, 16, 16, IOSurfaceGetID(surface), 0x494F5346u});
+                   umeshu_buffer_register_payload{1, 1, gen, 16, 16, IOSurfaceGetID(surface), 0x494F5346u});
     } else {
         // Exercise the same handoff without an IOSurface service.
         char file2[] = "/tmp/umeshu-vk.XXXXXX";
@@ -947,18 +977,21 @@ static void socketTest(UmeshuMacHost *host, CALayer *layer, IOSurfaceRef surface
         assert(memory >= 0 && !unlink(file2));
         pixels[0] = 0xffefcdab;
         assert(write(memory, pixels, sizeof(pixels)) == sizeof(pixels));
-        registerFd(fd, memory, {11, 1, gen, 16, 16, 16, 1});
-        registerFd(vk, memory, {7, 1, gen, 16, 16, 16, 1});
+        registerFd(vk, memory, {11, 1, gen, 16, 16, 16, 1});
+        registerFd(vk, memory, {1, 1, gen, 16, 16, 16, 1});
         close(memory);
     }
-    sendPacket(fd, UMESHU_MSG_FRAME_PRESENT, vkFrame);
+    sendPacket(vk, UMESHU_MSG_PRODUCER_SWITCH,
+               umeshu_producer_switch_payload{11, gen, UMESHU_BACKEND_VULKAN_SWAPCHAIN, 0, 0});
+    sendPacket(vk, UMESHU_MSG_FRAME_PRESENT, vkFrame);
     waitFrame(host, ++n);
-    assert(pixel(layer, 0, 0) == 0xffabcdef);
+    assert(pixel(layer.sublayers.lastObject, 0, 0) == 0xffabcdef);
+    assert(snapshot(layer, 16, 16) == mainImage);
     expectInput(fd, 7, UMESHU_INPUT_KEY_DOWN, 0, 0);
     geometry(fd, {11, 0, 0, 0, 0, UMESHU_WINDOW_DESTROYED, UMESHU_WINDOW_FLAG_POPUP});
-    sendPacket(fd, UMESHU_MSG_FRAME_PRESENT, frame);
-    waitFrame(host, ++n);
-    vkFrame.window_id = mainWindow.window_id;
+    assert(!layer.sublayers.count && snapshot(layer, 16, 16) == mainImage);
+    expectDuplicate(fd, frame);
+    vkFrame.window_id = 1; // WSI primary alias, geometry and GDI still use HWND 7.
     auto expectVulkan = [&] {
         sendPacket(vk, UMESHU_MSG_FRAME_PRESENT, vkFrame);
         waitFrame(host, ++n);
@@ -970,21 +1003,22 @@ static void socketTest(UmeshuMacHost *host, CALayer *layer, IOSurfaceRef surface
         assert(stats(host).presented_frames == n && pixel(layer, 0, 0) == 0xffabcdef);
     };
     expectVulkan();
+    // A popup switch and teardown must leave the primary idle timer intact.
+    geometry(fd, vkPopup);
+    sendPacket(fd, UMESHU_MSG_PRODUCER_SWITCH,
+               umeshu_producer_switch_payload{11, gen, UMESHU_BACKEND_GDI_SURFACE, 0, 0});
+    geometry(fd, {11, 0, 0, 0, 0, UMESHU_WINDOW_DESTROYED,
+                  UMESHU_WINDOW_FLAG_POPUP | UMESHU_WINDOW_FLAG_SWAPCHAIN_INACTIVE});
     expectGdiSuppressed();
-    // A duplicate after the original Present has aged out restarts the idle timer.
-    usleep(220 * 1000);
+    // A duplicate restarts the timer. No further GDI packet is required.
     expectDuplicate(vk, vkFrame);
     expectGdiSuppressed();
-    // DirectShow can take over while the Vulkan socket and swapchain stay alive.
-    usleep(220 * 1000);
-    sendPacket(fd, UMESHU_MSG_FRAME_PRESENT, frame);
     waitFrame(host, ++n);
     assert(pixel(layer, 0, 0) == 0xff332211);
     expectVulkan();
     expectGdiSuppressed();
     mainWindow.reserved = UMESHU_WINDOW_FLAG_SWAPCHAIN_INACTIVE;
     geometry(fd, mainWindow);
-    sendPacket(fd, UMESHU_MSG_FRAME_PRESENT, frame);
     waitFrame(host, ++n);
     assert(pixel(layer, 0, 0) == 0xff332211);
     mainWindow.reserved = 0;
@@ -992,15 +1026,15 @@ static void socketTest(UmeshuMacHost *host, CALayer *layer, IOSurfaceRef surface
     sendPacket(fd, UMESHU_MSG_PRODUCER_SWITCH,
                umeshu_producer_switch_payload{7, gen, UMESHU_BACKEND_VULKAN_SWAPCHAIN, 0, 0});
     geometry(fd, mainWindow);
-    usleep(220 * 1000); // No Vulkan Present yet, so the reservation cannot expire.
+    // A switch alone must let GDI present immediately.
     sendPacket(fd, UMESHU_MSG_FRAME_PRESENT, frame);
     geometry(fd, mainWindow);
-    assert(stats(host).deduplicated_frames == skipped);
+    assert(stats(host).deduplicated_frames == skipped + 1);
     sendPacket(fd, UMESHU_MSG_PRODUCER_SWITCH,
                umeshu_producer_switch_payload{7, gen, UMESHU_BACKEND_GDI_SURFACE, 0, 0});
     sendPacket(fd, UMESHU_MSG_FRAME_PRESENT, frame);
     geometry(fd, mainWindow);
-    assert(stats(host).deduplicated_frames == skipped + 1);
+    assert(stats(host).deduplicated_frames == skipped + 2);
     geometry(pending, popup);
     expectInput(pending, 11, UMESHU_INPUT_KEY_UP, 0, 0);
     close(pending);
@@ -1019,8 +1053,40 @@ static void socketTest(UmeshuMacHost *host, CALayer *layer, IOSurfaceRef surface
     puts("live v2 socket passed");
 }
 
+static void framePolicyTest() {
+    using umeshu_host::DeferredGdi;
+    assert(!DeferredGdi::remaining(0, 50));
+    assert(DeferredGdi::remaining(1000, 1199) == 1);
+    assert(!DeferredGdi::remaining(1000, 1200));
+    assert(umeshu_host::window_id(0xffffffff80000001ULL) == 0x80000001u);
+
+    constexpr unsigned w = 73, h = 71;
+    auto host = umeshu_macos_host_new(w, h);
+    CALayer *layer = [CALayer layer];
+    assert(umeshu_macos_host_attach_layer(host, (__bridge void *)layer));
+    std::vector<uint32_t> data(w*h, 0xff111111);
+    umeshu_dirty_rect rects[UMESHU_MAX_DIRTY_RECTS]{};
+    auto present = [&](unsigned count) {
+        return umeshu_macos_host_present_rgba(host, reinterpret_cast<uint8_t *>(data.data()),
+                                               w, h, w, rects, count);
+    };
+    assert(present(0) == 1);
+    for (unsigned i = 0; i < 16; ++i) {
+        unsigned x = 18 * (i % 4), y = 18 * (i / 4);
+        rects[i] = {x, y, 1, 1};
+        data[y*w+x] = 0xff334455;
+    }
+    assert(present(16) == 1 && stats(host).last_dirty_tiles == 16);
+    for (auto r : rects) assert(pixel(layer, r.x, r.y) == 0xff554433);
+    data.back() = 0xff555555;
+    assert(present(17) == 1 && pixel(layer, w-1, h-1) == 0xff555555);
+    umeshu_macos_host_free(host);
+    puts("idle boundary, HWND normalization and 16-rectangle damage passed");
+}
+
 int main() {
     @autoreleasepool {
+        framePolicyTest();
         fillTest();
         configTest();
         fastForwardTest();
@@ -1051,7 +1117,6 @@ int main() {
         std::vector<uint32_t> data(22 * 13, 0xff102030);
         const auto bytes = reinterpret_cast<const uint8_t *>(data.data());
         assert(umeshu_macos_host_present_rgba(host, bytes, 19, 13, 18, nullptr, 0) < 0);
-        assert(umeshu_macos_host_present_rgba(host, bytes, 19, 13, 22, nullptr, 1) < 0);
         assert(umeshu_macos_host_present_iosurface(host, 0, 19, 13, nullptr, 0) < 0);
         auto present = [&] {
             return umeshu_macos_host_present_rgba(host, reinterpret_cast<uint8_t *>(data.data()), 19, 13, 22,
@@ -1068,6 +1133,13 @@ int main() {
         auto s = stats(host);
         assert(s.full_frames == 1 && s.incremental_frames == 1 && s.deduplicated_frames == 1);
         assert(s.last_dirty_tiles == 1 && s.last_total_tiles == 6);
+        data[0]++;
+        assert(!umeshu_macos_host_present_rgba(host, bytes, 19, 13, 22, &hint, 1));
+        umeshu_dirty_rect malformed{UINT32_MAX, 0, 2, 1};
+        assert(umeshu_macos_host_present_rgba(host, bytes, 19, 13, 22, &malformed, 1) == 1);
+        assert(pixel(layer, 0, 0) == 0xff312010);
+        data[0]--;
+        assert(umeshu_macos_host_present_rgba(host, bytes, 19, 13, 22, nullptr, 1) == 1);
         for (unsigned i = 0; i < 10; ++i) {
             data[i]++;
             assert(present() == 1);

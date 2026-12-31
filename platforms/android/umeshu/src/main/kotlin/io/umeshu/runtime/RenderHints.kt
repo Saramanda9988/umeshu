@@ -20,12 +20,17 @@ internal class RenderHints(
     private val pending = AtomicBoolean()
     private val closed = AtomicBoolean()
     @Volatile private var stopped = false
-    private val timing = LongArray(2)
+    // JNI snapshot: tid, peak completed CPU, sequence, monotonic start,
+    // current CPU, off-CPU for the peak sample, game-reported work.
+    private val timing = LongArray(7)
+    private var completed = 0L
+    private var activeStart = 0L
+    private var reportedCpu = 0L
     private var session: PerformanceHintManager.Session? = null
     private var targetNs = 0L
 
     // Called on the main thread. Coalesce slow Binder calls instead of queueing stale samples.
-    fun sample(refreshHz: Float) {
+    fun sample(refreshHz: Float, frameTimeNanos: Long) {
         if (stopped || !refreshHz.isFinite() || refreshHz <= 0 || !pending.compareAndSet(false, true)) return
         try {
             worker.execute {
@@ -42,7 +47,7 @@ internal class RenderHints(
                         session?.updateTargetWorkDuration(period)
                     }
                     targetNs = period
-                    if (timing[1] > 0) session?.reportActualWorkDuration(timing[1])
+                    if (!stopped) report(frameTimeNanos)
                 } catch (_: RuntimeException) {
                     // Some devices expose the service without implementing hints for this app.
                     stopped = true
@@ -53,6 +58,34 @@ internal class RenderHints(
             }
         } catch (_: RejectedExecutionException) {
             pending.set(false)
+        }
+    }
+
+    private fun report(frameTimeNanos: Long) {
+        val hint = session ?: return
+        if (timing[2] != completed) {
+            completed = timing[2]
+            // A final sample is the full CPU duration, even after interim hints.
+            if (timing[1] > 0) hint.reportActualWorkDuration(timing[1])
+        }
+        // Game reports have their own cadence and may arrive without a host frame.
+        if (timing[6] > 0) hint.reportActualWorkDuration(timing[6])
+
+        val start = timing[3]
+        if (start != activeStart) {
+            activeStart = start
+            reportedCpu = 0L
+        }
+        if (start == 0L || frameTimeNanos - start < targetNs) return
+        // A blocked thread makes no CPU progress. Never report fence waits
+        // as work or send the cumulative total again on each display tick.
+        val cpu = timing[4]
+        val delta = cpu - reportedCpu
+        // Use elapsed time for the deadline. A throttled render thread can
+        // miss it before accumulating a full period of scheduled CPU time.
+        if (delta > 0L) {
+            hint.reportActualWorkDuration(delta)
+            reportedCpu = cpu
         }
     }
 

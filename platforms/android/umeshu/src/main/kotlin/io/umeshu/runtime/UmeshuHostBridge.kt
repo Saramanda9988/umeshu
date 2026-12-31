@@ -52,6 +52,13 @@ object UmeshuHostBridge {
     external fun nativePrefixDelete(prefixRoot: String, prefixId: String): String?
     external fun nativePrefixReset(prefixRoot: String, prefixId: String): String?
     external fun nativePrefixDiscoverSaves(prefixRoot: String, prefixId: String): String
+    external fun nativePrefixDiscoverSavesWithGame(
+        prefixRoot: String,
+        prefixId: String,
+        gameDir: String,
+    ): String
+    external fun nativeMountDiscImage(prefix: String, source: String): String
+    external fun nativeUnmountPrefixDiscs(prefix: String): String?
     external fun nativePrefixCloneTemplate(templateDir: String, prefix: String, wineDir: String): String?
     external fun nativePrefixSyncRuntimeLinks(prefix: String, wineDir: String): String?
     external fun nativePrefixDisableAutoUpdate(prefix: String): String?

@@ -335,31 +335,36 @@ internal class GameSession(
                 try {
                     val code = process.waitFor()
                     if (!request.stopRequested) {
-                        val activePeers = if (waitHostHandle != 0L) {
-                            val stats = LongArray(8)
-                            if (UmeshuHostBridge.nativeGetHostSnapshot(waitHostHandle, stats)) stats[4] else 0L
-                        } else {
-                            0L
-                        }
-                        if (code == 0 || activePeers > 0L) {
-                            val waiter = synchronized(waiterLock) {
-                                if (code != 0 && activePeers > 0L) {
-                                    handedOffToSession = true
-                                }
-                                if (cleaningUp || request.stopRequested) {
-                                    null
-                                } else {
-                                    ProcessBuilder(listOf(waitEnv.getValue("WINESERVER"), "-w"))
-                                        .directory(waitPrefix)
-                                        .redirectInput(File("/dev/null"))
-                                        .redirectErrorStream(true)
-                                        .redirectOutput(File(waitLogDir, "wineserver-session-wait.log"))
-                                        .apply { environment().putAll(waitEnv) }
-                                        .start()
-                                        .also { sessionWaiter = it }
-                                }
+                        // A launcher may exit before its child attaches to the host.
+                        // Keep the server alive even when the first snapshot has no peers.
+                        fun observeHandoff() {
+                            if (code == 0 || waitHostHandle == 0L) return
+                            synchronized(waiterLock) {
+                                if (cleaningUp || handedOffToSession || request.stopRequested) return
+                                val stats = LongArray(8)
+                                handedOffToSession = UmeshuHostBridge.nativeGetHostSnapshot(waitHostHandle, stats) &&
+                                    stats[4] > 0L
                             }
-                            waiter?.waitFor()
+                        }
+                        observeHandoff()
+                        val waiter = synchronized(waiterLock) {
+                            if (cleaningUp || request.stopRequested) null else {
+                                ProcessBuilder(listOf(waitEnv.getValue("WINESERVER"), "-w"))
+                                    .directory(waitPrefix)
+                                    .redirectInput(File("/dev/null"))
+                                    .redirectErrorStream(true)
+                                    .redirectOutput(File(waitLogDir, "wineserver-session-wait.log"))
+                                    .apply { environment().putAll(waitEnv) }
+                                    .start()
+                                    .also { sessionWaiter = it }
+                            }
+                        }
+                        if (waiter != null) {
+                            while (code != 0 && !request.stopRequested && !waiter.waitFor(250, TimeUnit.MILLISECONDS)) {
+                                observeHandoff()
+                                if (synchronized(waiterLock) { handedOffToSession }) break
+                            }
+                            waiter.waitFor()
                         }
                     }
                 } catch (_: Exception) {
@@ -411,8 +416,11 @@ internal class GameSession(
                     exitCode = process.waitFor()
                 }
             }
-            if (env != null && prefix != null) {
-                cleanup { prefixes.killWineServer(prefix, env) }
+            if (prefix != null) {
+                cleanup {
+                    if (env != null) prefixes.killWineServer(prefix, env)
+                    prefixes.releaseDisc(prefix)
+                }
             }
             if (attached) {
                 cleanup {

@@ -373,6 +373,8 @@ data class AvailableComponents(
     val mesaZink: Boolean = false,
     val fexWow64: Boolean = false,
     val fexArm64ec: Boolean = false,
+    val dxvkX86NativeD3d8: Boolean? = null,
+    val dxvkX86NativeD3d9: Boolean? = null,
 ) {
     companion object {
         fun fromJson(obj: JSONObject): AvailableComponents = AvailableComponents(
@@ -389,6 +391,8 @@ data class AvailableComponents(
             mesaZink = obj.optBoolean("mesa_zink", false),
             fexWow64 = obj.optBoolean("fex_wow64", false),
             fexArm64ec = obj.optBoolean("fex_arm64ec", false),
+            dxvkX86NativeD3d8 = obj.optNullableBoolean("dxvk_x86_native_d3d8"),
+            dxvkX86NativeD3d9 = obj.optNullableBoolean("dxvk_x86_native_d3d9"),
         )
 
         fun fromJson(json: String): AvailableComponents = fromJson(JSONObject(json))
@@ -408,6 +412,8 @@ data class AvailableComponents(
         .put("mesa_zink", mesaZink)
         .put("fex_wow64", fexWow64)
         .put("fex_arm64ec", fexArm64ec)
+        .put("dxvk_x86_native_d3d8", dxvkX86NativeD3d8)
+        .put("dxvk_x86_native_d3d9", dxvkX86NativeD3d9)
 }
 
 data class VulkanCaps(
@@ -691,6 +697,7 @@ data class LaunchPlan(
     val warnings: List<String> = emptyList(),
     // Android report metadata. Rust LaunchPlan only carries the human-readable warning.
     val missingRuntimeDlls: List<String> = emptyList(),
+    val discImage: String? = null,
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("schema_version", schemaVersion)
@@ -699,6 +706,7 @@ data class LaunchPlan(
         put("graphics", graphics)
         put("executable", executable)
         put("working_dir", workingDir)
+        put("disc_image", discImage ?: JSONObject.NULL)
         put("args", listToJson(args))
         put("env", mapToJson(env))
         put("prefix_env_paths", mapToJson(prefixEnvPaths))
@@ -758,6 +766,7 @@ data class LaunchPlan(
                 graphics = obj.getString("graphics"),
                 executable = obj.getString("executable"),
                 workingDir = obj.getString("working_dir"),
+                discImage = obj.optNullableString("disc_image"),
                 args = obj.optStringList("args"),
                 env = obj.optStringMap("env"),
                 prefixEnvPaths = obj.optStringMap("prefix_env_paths"),

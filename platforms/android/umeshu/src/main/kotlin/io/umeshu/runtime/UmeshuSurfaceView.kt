@@ -55,7 +55,7 @@ class UmeshuSurfaceView(context: Context) : SurfaceView(context), SurfaceHolder.
             if (!canDispatchInput() || delivery != null) return
             Choreographer.getInstance().postFrameCallback(this)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                hints?.sample(display?.refreshRate ?: 60f)
+                hints?.sample(display?.refreshRate ?: 60f, frameTimeNanos)
             }
             if (frameTimeNanos - lastPollNs >= HOST_POLL_INTERVAL_MS * 1_000_000L) {
                 lastPollNs = frameTimeNanos

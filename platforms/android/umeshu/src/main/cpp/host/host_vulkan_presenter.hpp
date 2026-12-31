@@ -18,6 +18,9 @@ struct OutputRelease {
     static constexpr int pending = -2;
     std::atomic<int> fd{pending};
     ~OutputRelease();
+    // Nonblocking CPU reuse check. The callback publishes once and the
+    // release object keeps the descriptor alive throughout the poll.
+    bool ready() const;
 };
 
 struct PresenterDiagnostic {

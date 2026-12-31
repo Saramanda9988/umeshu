@@ -1,4 +1,6 @@
-#include "umeshu_macos.h"
+#include "umeshu_macos_popup.hpp"
+#include "frame_policy.hpp"
+#include "../../../../crates/umeshu-display/cpp/damage_regions.hpp"
 #include "umeshu_macos_cpu.hpp"
 #include "adaptive_passthrough.hpp"
 #import <IOSurface/IOSurface.h>
@@ -29,7 +31,9 @@ using namespace metal;
 kernel void tile_diff_8x8(texture2d<float, access::read> src [[texture(0)]],
                           texture2d<float, access::read> prev [[texture(1)]],
                           device atomic_uint *mask [[buffer(0)]],
-                          uint2 t [[thread_position_in_grid]]) {
+                          constant uint2 &origin [[buffer(1)]],
+                          uint2 localPos [[thread_position_in_grid]]) {
+    uint2 t = origin + localPos;
     uint2 size(src.get_width(), src.get_height());
     uint2 end = min(size, (t+1u)*8u);
     bool dirty = false;
@@ -423,6 +427,7 @@ kernel void overlay_tiles(texture2d<float, access::write> dst [[texture(1)]],
 )MSL";
 
 using Rect = umeshu_display_rect;
+using umeshu_display::DamageRegions;
 
 struct Regions {
     std::array<Rect, UMESHU_DISPLAY_MAX_DAMAGE_RECTS> rects{};
@@ -546,7 +551,7 @@ struct Metal {
         return cmd.status == MTLCommandBufferStatusCompleted;
     }
 
-    bool compare(id<MTLTexture> input, uint32_t cols, uint32_t rows) {
+    bool compare(id<MTLTexture> input, const DamageRegions &regions) {
         id<MTLCommandBuffer> cmd = [queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
         if (!enc) return false;
@@ -555,7 +560,12 @@ struct Metal {
         [enc setTexture:input atIndex:0];
         [enc setTexture:prev_input_texture atIndex:1];
         [enc setBuffer:mask offset:0 atIndex:0];
-        [enc dispatchThreads:MTLSizeMake(cols, rows, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        for (auto r : regions) {
+            uint32_t origin[] = {r.x / tile, r.y / tile};
+            [enc setBytes:origin length:sizeof(origin) atIndex:1];
+            [enc dispatchThreads:MTLSizeMake((r.width + tile - 1) / tile, (r.height + tile - 1) / tile, 1)
+                   threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+        }
         [enc endEncoding];
         return finish(cmd);
     }
@@ -669,6 +679,7 @@ struct Input {
     size_t pitch;
     IOSurfaceRef surface;
     bool rgba;
+    DamageRegions hints{};
 };
 } // namespace
 
@@ -691,9 +702,25 @@ struct Compositor {
     CpuUpscaler cpu;
     std::vector<uint32_t> previous;
     std::vector<uint32_t> cpuMask;
+    struct Popup {
+        uint32_t pid;
+        umeshu_window_geometry_payload geometry;
+        std::unique_ptr<Compositor> canvas;
+    };
+    std::vector<Popup> popups;
+    bool child = false;
+    auto popup(uint32_t pid, uint64_t window) {
+        return std::find_if(popups.begin(), popups.end(), [&](const Popup &p) {
+            return p.pid == pid && p.geometry.window_id == window;
+        });
+    }
 
-    Compositor(uint32_t w, uint32_t h) : session(umeshu_host_session_new(w, h)), viewW(w), viewH(h) {
-        stats.metal_active = gpu.init();
+    Compositor(uint32_t w, uint32_t h, bool popup = false)
+        : session(umeshu_host_session_new(w, h)), viewW(w), viewH(h), child(popup) {
+        // Small overlay canvases share the CPU presenter. Avoid a Metal library
+        // and a four-surface pool per dialog. The bitmap is immutable after commit.
+        bitmap = child;
+        stats.metal_active = !child && gpu.init();
         resize(w, h);
     }
 
@@ -757,6 +784,11 @@ struct Compositor {
         if (!layer) return;
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
+        if (child) {
+            if (image) layer.contents = image;
+            [CATransaction commit];
+            return;
+        }
         layer.contentsScale = scale;
         // The session always measures from the top. A standalone layer uses
         // the API's top-left coordinates until attached to a parent.
@@ -766,18 +798,35 @@ struct Compositor {
         layer.frame = CGRectMake(rect[0] / scale, y / scale, rect[2] / scale, rect[3] / scale);
         layer.magnificationFilter = scaling == 1 ? kCAFilterNearest : kCAFilterLinear;
         if (image) layer.contents = image;
+        const double sx = layer.bounds.size.width / stats.content_width;
+        const double sy = layer.bounds.size.height / stats.content_height;
+        for (auto &popup : popups) {
+            const auto &g = popup.geometry;
+            CALayer *overlay = popup.canvas->layer;
+            if (overlay.superlayer != layer) [layer addSublayer:overlay];
+            overlay.contentsScale = scale;
+            overlay.magnificationFilter = layer.magnificationFilter;
+            const double top = layer.geometryFlipped ? g.client_y :
+                double(stats.content_height) - g.client_y - g.height;
+            overlay.frame = CGRectMake(g.client_x * sx, top * sy, g.width * sx, g.height * sy);
+        }
         [CATransaction commit];
     }
 
     id<MTLTexture> importMetal(Input in, uint32_t w, uint32_t h) {
-        if (in.surface)
+        if (in.surface) {
+            // The next CPU upload cannot borrow pixels from an older source.
+            gpu.upload = nil;
             return gpu.texture(w, h, in.rgba ? MTLPixelFormatRGBA8Unorm : MTLPixelFormatBGRA8Unorm,
                                MTLTextureUsageShaderRead, in.surface);
+        }
+        if (!gpu.upload) in.hints = DamageRegions({0, 0, w, h});
         if (!gpu.upload) gpu.upload = gpu.texture(w, h, MTLPixelFormatRGBA8Unorm, MTLTextureUsageShaderRead);
-        [gpu.upload replaceRegion:MTLRegionMake2D(0, 0, w, h)
-                      mipmapLevel:0
-                        withBytes:in.bytes
-                      bytesPerRow:in.pitch];
+        for (auto r : in.hints)
+            [gpu.upload replaceRegion:MTLRegionMake2D(r.x, r.y, r.width, r.height)
+                          mipmapLevel:0
+                            withBytes:in.bytes + in.pitch * r.y + r.x * 4
+                          bytesPerRow:in.pitch];
         return gpu.upload;
     }
 
@@ -788,18 +837,20 @@ struct Compositor {
             if (IOSurfaceLock(in.surface, kIOSurfaceLockReadOnly, nullptr)) return false;
             in.bytes = static_cast<const uint8_t *>(IOSurfaceGetBaseAddress(in.surface));
         }
-        for (unsigned y = 0; y < h; ++y) {
-            for (unsigned x = 0; x < w; ++x) {
-                const auto p = in.bytes + in.pitch * y + x * 4;
-                uint32_t pixel;
-                memcpy(&pixel, p, 4);
-                if (in.rgba) pixel = (pixel & 0xff00ff00u) | (pixel & 255u) << 16 | ((pixel >> 16) & 255u);
-                auto &last = previous[y * w + x];
-                if (valid && pixel != last) {
-                    const uint32_t bit = (y / tile) * cols + x / tile;
-                    cpuMask[bit / 32] |= 1u << (bit % 32);
+        for (auto r : in.hints) {
+            for (unsigned y = r.y; y < r.y + r.height; ++y) {
+                for (unsigned x = r.x; x < r.x + r.width; ++x) {
+                    const auto p = in.bytes + in.pitch * y + x * 4;
+                    uint32_t pixel;
+                    memcpy(&pixel, p, 4);
+                    if (in.rgba) pixel = (pixel & 0xff00ff00u) | (pixel & 255u) << 16 | ((pixel >> 16) & 255u);
+                    auto &last = previous[y * w + x];
+                    if (valid && pixel != last) {
+                        const uint32_t bit = (y / tile) * cols + x / tile;
+                        cpuMask[bit / 32] |= 1u << (bit % 32);
+                    }
+                    last = pixel;
                 }
-                last = pixel;
             }
         }
         if (in.surface) IOSurfaceUnlock(in.surface, kIOSurfaceLockReadOnly, nullptr);
@@ -934,9 +985,11 @@ struct Compositor {
         const uint32_t cols = (w + 7) / 8, rows = (h + 7) / 8;
         using Mode = umeshu_display::AdaptivePassthrough::Mode;
         // Metal keeps a snapshot for paused redraws even with dedup disabled.
-        const bool eligible = stats.metal_active && !retained && !mode && !effects.active() && !hud;
+        const bool eligible = stats.metal_active && !retained && !mode && !effects.active() && !hud &&
+                              !in.hints.size();
         const bool bypass = passthrough.begin(eligible ? Mode::Adaptive : Mode::Disabled,
                                                [this] { discardInput(); });
+        if (!valid || bypass || !in.hints.size()) in.hints = DamageRegions({0, 0, w, h});
         id<MTLTexture> input = nil;
         if (stats.metal_active) {
             if (!gpu.prepare(w, h, ow, oh, mode, effects, cols * rows)) return fallback(in, w, h, retained);
@@ -961,7 +1014,7 @@ struct Compositor {
                     ++stats.full_frames;
                     return 1;
                 }
-                if (valid && !gpu.compare(input, cols, rows)) return fallback(in, w, h, false);
+                if (valid && !gpu.compare(input, in.hints)) return fallback(in, w, h, false);
             }
         } else if (!retained && !cpuDiff(in, w, h, cols)) {
             invalidate();
@@ -1181,15 +1234,35 @@ int32_t umeshu_macos_host_get_stats(const UmeshuMacHost *host, umeshu_macos_stat
 }
 
 static int submit(UmeshuMacHost *host, Input in, uint32_t w, uint32_t h, const umeshu_dirty_rect *rects,
-                  uint32_t count) {
-    if (!host || !validSize(w, h) || in.pitch < w * 4 || (count && !rects) || count > UMESHU_MAX_DIRTY_RECTS)
-        return -EINVAL;
-    std::lock_guard lock(host->display->mutex);
+                  uint32_t count, uint32_t pid = 0, uint64_t window = 0) {
+    if (!host || !validSize(w, h) || in.pitch < w * 4) return -EINVAL;
+    if (umeshu_host::valid_damage(rects, count, w, h)) {
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto &r = rects[i];
+            in.hints.include({r.x, r.y, r.width, r.height});
+        }
+        in.hints = in.hints.aligned(w, h, tile, tile);
+    }
+    auto &main = *host->display;
+    std::lock_guard lock(main.mutex);
+    Compositor *target = &main;
+    if (pid) {
+        auto it = main.popup(pid, window);
+        if (it == main.popups.end()) return -ENOENT;
+        target = it->canvas.get();
+    }
     @autoreleasepool {
         try {
-            return host->display->present(in, w, h);
+            const auto full = target->stats.full_frames;
+            const int result = target->present(in, w, h);
+            if (pid && result > 0) {
+                ++main.stats.presented_frames;
+                if (target->stats.full_frames != full) ++main.stats.full_frames;
+                else ++main.stats.incremental_frames;
+            } else if (pid && !result) ++main.stats.deduplicated_frames;
+            return result;
         } catch (const std::bad_alloc &) {
-            host->display->invalidate();
+            target->invalidate();
             return -ENOMEM;
         }
     }
@@ -1201,8 +1274,8 @@ int32_t umeshu_macos_host_present_rgba(UmeshuMacHost *host, const uint8_t *pixel
     return submit(host, {pixels, size_t(stride) * 4, nullptr, true}, w, h, rects, count);
 }
 
-int32_t umeshu_macos_host_present_iosurface(UmeshuMacHost *host, uint32_t sid, uint32_t w, uint32_t h,
-                                            const umeshu_dirty_rect *rects, uint32_t count) {
+static int submitSurface(uint32_t pid, uint64_t window, UmeshuMacHost *host, uint32_t sid,
+                         uint32_t w, uint32_t h, const umeshu_dirty_rect *rects, uint32_t count) {
     if (!host || !sid || !validSize(w, h)) return -EINVAL;
     IOSurfaceRef surface = IOSurfaceLookup(sid);
     if (!surface) return -ENOENT;
@@ -1212,9 +1285,54 @@ int32_t umeshu_macos_host_present_iosurface(UmeshuMacHost *host, uint32_t sid, u
     if ((fmt == 'BGRA' || fmt == 'RGBA') && IOSurfaceGetBytesPerElement(surface) == 4 &&
         IOSurfaceGetPlaneCount(surface) == 0 && IOSurfaceGetWidth(surface) == w &&
         IOSurfaceGetHeight(surface) == h && pitch <= IOSurfaceGetAllocSize(surface) / h)
-        result = submit(host, {nullptr, pitch, surface, fmt == 'RGBA'}, w, h, rects, count);
+        result = submit(host, {nullptr, pitch, surface, fmt == 'RGBA'}, w, h, rects, count, pid, window);
     CFRelease(surface);
     return result;
+}
+
+int32_t umeshu_macos_host_present_iosurface(UmeshuMacHost *host, uint32_t sid, uint32_t w, uint32_t h,
+                                             const umeshu_dirty_rect *rects, uint32_t count) {
+    return submitSurface(0, 0, host, sid, w, h, rects, count);
+}
+
+void updatePopup(UmeshuMacHost *host, uint32_t pid, const umeshu_window_geometry_payload &g) {
+    auto &c = *host->display;
+    std::lock_guard lock(c.mutex);
+    auto it = c.popup(pid, g.window_id);
+    if (it == c.popups.end()) {
+        auto canvas = std::make_unique<Compositor>(g.width, g.height, true);
+        canvas->layer = [CALayer layer];
+        c.popups.push_back({pid, g, std::move(canvas)});
+    } else {
+        it->geometry = g;
+        std::rotate(it, it + 1, c.popups.end());
+    }
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    CALayer *overlay = c.popups.back().canvas->layer;
+    [overlay removeFromSuperlayer];
+    c.commit();
+    [CATransaction commit];
+}
+
+void removePopup(UmeshuMacHost *host, uint32_t pid, uint64_t window) {
+    auto &c = *host->display;
+    std::lock_guard lock(c.mutex);
+    auto it = c.popup(pid, window);
+    if (it == c.popups.end()) return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    [it->canvas->layer removeFromSuperlayer];
+    [CATransaction commit];
+    c.popups.erase(it);
+}
+
+int presentPopup(UmeshuMacHost *host, uint32_t pid, uint64_t window, const uint8_t *rgba,
+                 uint32_t surface, uint32_t w, uint32_t h, uint32_t stride,
+                 const umeshu_dirty_rect *rects, uint32_t count) {
+    if (surface) return submitSurface(pid, window, host, surface, w, h, rects, count);
+    if (!rgba) return -EINVAL;
+    return submit(host, {rgba, size_t(stride) * 4, nullptr, true}, w, h, rects, count, pid, window);
 }
 
 @implementation UmeshuMetalView

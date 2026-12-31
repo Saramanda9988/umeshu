@@ -30,6 +30,7 @@
 
 #include "umeshu_hwvulkan.h"
 #include "umeshu_socket.h"
+#include "frame_policy.hpp"
 
 namespace {
 
@@ -279,7 +280,7 @@ struct UmeshuSurface {
 struct SwapchainSlot {
     UmeshuNativeWindowBuffer *anb = nullptr;
     VkImage image = VK_NULL_HANDLE;
-    int64_t last_present_ns = 0;
+    int64_t reuse_after_ns = 0;
     bool dequeued = false;
 };
 
@@ -1492,9 +1493,10 @@ VkResult acquire_next_image_impl(VkDevice device,
         return VK_ERROR_OUT_OF_DATE_KHR;
     }
 
-    if (sc->slots[matched].last_present_ns > 0) {
-        sleep_until_monotonic_ns(sc->slots[matched].last_present_ns + kMinSlotReuseNs);
-    }
+    // An actual consumer fence is passed to the ICD below. The timer is
+    // only the fallback for a presentation without explicit synchronization.
+    if (fence_fd < 0 && sc->slots[matched].reuse_after_ns)
+        sleep_until_monotonic_ns(sc->slots[matched].reuse_after_ns);
 
     // The ICD consumes its fd even on error. Keep the original consumer
     // fence for cancelBuffer if acquisition fails. Virtual windows return -1.
@@ -1568,10 +1570,12 @@ VKAPI_ATTR VkResult VKAPI_CALL shim_vkQueuePresentKHR(
             }
             if (release_fence >= 0) close(release_fence);
             if (r == VK_SUCCESS) {
+                // Publish before queueBuffer can make this slot available
+                // to another thread. A failed fence wait never reaches here.
+                sc->slots[idx].reuse_after_ns = release_fence >= 0 ? 0 : monotonic_now_ns() + kMinSlotReuseNs;
+                sc->slots[idx].dequeued = false;
                 int qrc = sc->window->queueBuffer(sc->window, sc->slots[idx].anb, -1);
                 const int64_t now = monotonic_now_ns();
-                sc->slots[idx].last_present_ns = now;
-                sc->slots[idx].dequeued = false;
                 if (qrc != 0) {
                     r = VK_ERROR_OUT_OF_DATE_KHR;
                 } else if (!is_socket_native_window(sc->window)) {
@@ -2008,7 +2012,7 @@ struct UmeshuSocketNativeWindow {
             return false;
         }
         struct umeshu_buffer_register_payload reg{};
-        reg.window_id = hwnd ? hwnd : 1u;
+        reg.window_id = hwnd;
         reg.slot_index = idx;
         reg.generation = surface_gen;
         reg.width = slots[idx].width;
@@ -2210,7 +2214,7 @@ int sock_win_queue(UmeshuNativeWindow *win, UmeshuNativeWindowBuffer *buf, int f
             w->drainControlLocked(0);
             if (w->surface_active && w->registerSlotLocked(idx)) {
                 struct umeshu_frame_present_payload fp{};
-                fp.window_id = w->hwnd ? w->hwnd : 1u;
+                fp.window_id = w->hwnd;
                 fp.slot_index = idx;
                 fp.generation = w->surface_gen;
                 fp.width = w->slots[idx].width;
@@ -2235,7 +2239,7 @@ int sock_win_queue(UmeshuNativeWindow *win, UmeshuNativeWindowBuffer *buf, int f
 
 UmeshuSocketNativeWindow *create_socket_native_window(uint64_t hwnd, uint32_t width, uint32_t height) {
     auto *w = new UmeshuSocketNativeWindow();
-    w->hwnd = hwnd;
+    w->hwnd = umeshu_host::window_id(hwnd);
     w->width = width ? width : 1280u;
     w->height = height ? height : 720u;
     w->pacer.init();

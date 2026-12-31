@@ -46,6 +46,7 @@ interface PrefixStore {
     fun deletePrefix(prefixId: String): Result<Unit>
     fun resetPrefix(prefixId: String): Result<Unit>
     fun discoverSaveDirs(prefixId: String): List<File>
+    fun discoverSaveDirs(prefixId: String, gameDir: File?): List<File> = discoverSaveDirs(prefixId)
     fun listLogDirs(): List<File>
     fun clearLogs(): Result<Int>
 }
@@ -120,6 +121,20 @@ class DefaultPrefixStore(private val config: UmeshuRuntimeConfig) : PrefixStore 
 
     override fun discoverSaveDirs(prefixId: String): List<File> {
         val obj = parseNativeEnvelope(UmeshuHostBridge.nativePrefixDiscoverSaves(config.prefixRoot.path, prefixId))
+        val arr = obj.optJSONArray("ok")
+            ?: throw IOException("Malformed save directory response from native store")
+        return List(arr.length()) { File(arr.getString(it)) }
+    }
+
+    override fun discoverSaveDirs(prefixId: String, gameDir: File?): List<File> {
+        if (gameDir == null) return discoverSaveDirs(prefixId)
+        val obj = parseNativeEnvelope(
+            UmeshuHostBridge.nativePrefixDiscoverSavesWithGame(
+                config.prefixRoot.path,
+                prefixId,
+                gameDir.path,
+            ),
+        )
         val arr = obj.optJSONArray("ok")
             ?: throw IOException("Malformed save directory response from native store")
         return List(arr.length()) { File(arr.getString(it)) }
