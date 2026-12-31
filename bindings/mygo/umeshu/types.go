@@ -48,8 +48,9 @@ var (
 
 // Error represents a structured error from the Umeshu backend or native plugin.
 type Error struct {
-	Code    string `json:"code"`
-	Message string `json:"message"`
+	Diagnostics json.RawMessage `json:"diagnostics,omitempty"`
+	Code        string          `json:"code"`
+	Message     string          `json:"message"`
 }
 
 func (e *Error) Error() string {
@@ -356,15 +357,16 @@ const (
 
 // SessionResult summarizes a finished game session.
 type SessionResult struct {
-	SessionID string `json:"session_id"`
-	Title     string `json:"title,omitempty"`
-	ExitCode  *int   `json:"exit_code,omitempty"`
-	Signal    *int   `json:"signal,omitempty"`
-	Stopped   bool   `json:"stopped,omitempty"`
-	Abnormal  bool   `json:"abnormal"`
-	LogDir    string `json:"log_dir,omitempty"`
-	Report    string `json:"report,omitempty"`
-	Summary   string `json:"summary,omitempty"`
+	Diagnostics json.RawMessage `json:"diagnostics,omitempty"`
+	SessionID   string          `json:"session_id"`
+	Title       string          `json:"title,omitempty"`
+	ExitCode    *int            `json:"exit_code,omitempty"`
+	Signal      *int            `json:"signal,omitempty"`
+	Stopped     bool            `json:"stopped,omitempty"`
+	Abnormal    bool            `json:"abnormal"`
+	LogDir      string          `json:"log_dir,omitempty"`
+	Report      string          `json:"report,omitempty"`
+	Summary     string          `json:"summary,omitempty"`
 }
 
 // SessionEvent is emitted while a game session runs.
@@ -376,6 +378,7 @@ type SessionResult struct {
 //   - "control_error" (Message)
 //   - "exit" (Result)
 type SessionEvent struct {
+	Diagnostics   json.RawMessage `json:"diagnostics,omitempty"`
 	Type          string          `json:"type"`
 	SessionID     string          `json:"session_id"`
 	State         SessionState    `json:"state,omitempty"`

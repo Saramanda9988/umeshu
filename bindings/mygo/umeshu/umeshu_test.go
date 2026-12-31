@@ -600,3 +600,13 @@ func TestRealDesktopBackendIfConfigured(t *testing.T) {
 		t.Fatalf("live SettingsSchema: (%s, %v)", string(schema), err)
 	}
 }
+
+func TestUnknownDiagnosticsRoundTrip(t *testing.T) {
+	var result umeshu.SessionResult
+	if err := json.Unmarshal([]byte(`{"diagnostics":{"primary_id":8,"future":true}}`), &result); err != nil {
+		t.Fatal(err)
+	}
+	if string(result.Diagnostics) != `{"primary_id":8,"future":true}` {
+		t.Fatalf("lost diagnostics: %s", result.Diagnostics)
+	}
+}

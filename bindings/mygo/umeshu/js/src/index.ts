@@ -140,6 +140,7 @@ export interface LiveSettingsPatch {
 }
 
 export interface SessionResult {
+  diagnostics?: Record<string, unknown>
   session_id: string
   title?: string
   exit_code?: number | null
@@ -152,6 +153,7 @@ export interface SessionResult {
 }
 
 export interface SessionEvent {
+  diagnostics?: Record<string, unknown>
   type: 'lifecycle' | 'frame' | 'fps_updated' | 'control_error' | 'exit'
   session_id: string
   state?: 'idle' | 'preparing' | 'running' | 'exited' | 'failed'

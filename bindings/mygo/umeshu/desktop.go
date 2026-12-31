@@ -694,17 +694,19 @@ func (d *desktopDriver) launch(ctx context.Context, req LaunchRequest, broadcast
 			}
 			rawCopy := append(json.RawMessage(nil), rawLine...)
 			var wire struct {
-				Event     string `json:"event"`
-				PrefixDir string `json:"prefix_dir"`
-				LogDir    string `json:"log_dir"`
-				PID       *int   `json:"pid"`
-				FPS       *int   `json:"fps"`
-				Message   string `json:"message"`
-				ExitCode  *int   `json:"exit_code"`
-				Signal    *int   `json:"signal"`
-				Stopped   bool   `json:"stopped"`
-				Abnormal  bool   `json:"abnormal"`
-				Report    string `json:"report"`
+				Event       string          `json:"event"`
+				PrefixDir   string          `json:"prefix_dir"`
+				LogDir      string          `json:"log_dir"`
+				PID         *int            `json:"pid"`
+				FPS         *int            `json:"fps"`
+				Message     string          `json:"message"`
+				ExitCode    *int            `json:"exit_code"`
+				Signal      *int            `json:"signal"`
+				Stopped     bool            `json:"stopped"`
+				Abnormal    bool            `json:"abnormal"`
+				Report      string          `json:"report"`
+				Summary     string          `json:"summary"`
+				Diagnostics json.RawMessage `json:"diagnostics"`
 			}
 			if err := json.Unmarshal(rawCopy, &wire); err != nil {
 				continue
@@ -745,15 +747,19 @@ func (d *desktopDriver) launch(ctx context.Context, req LaunchRequest, broadcast
 			case "exited":
 				gotExited = true
 				result = SessionResult{
-					SessionID: sessionID,
-					Title:     req.Title,
-					ExitCode:  wire.ExitCode,
-					Signal:    wire.Signal,
-					Stopped:   wire.Stopped,
-					Abnormal:  wire.Abnormal,
-					LogDir:    lastLogDir,
-					Report:    wire.Report,
-					Summary:   desktopExitSummary(wire.ExitCode, wire.Signal, wire.Stopped, wire.Abnormal),
+					SessionID:   sessionID,
+					Title:       req.Title,
+					ExitCode:    wire.ExitCode,
+					Signal:      wire.Signal,
+					Stopped:     wire.Stopped,
+					Abnormal:    wire.Abnormal,
+					LogDir:      lastLogDir,
+					Report:      wire.Report,
+					Summary:     wire.Summary,
+					Diagnostics: wire.Diagnostics,
+				}
+				if result.Summary == "" {
+					result.Summary = desktopExitSummary(wire.ExitCode, wire.Signal, wire.Stopped, wire.Abnormal)
 				}
 				resCopy := result
 				emitEvent(SessionEvent{
