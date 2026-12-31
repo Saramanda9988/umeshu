@@ -1,13 +1,13 @@
 # 图形、显示与增量超分规范
 
-> 最后更新：2026-12-31 14:15 +08:00
+> 最后更新：2026-12-31 16:20 +08:00
 > 覆盖范围：`crates/umeshu-display`、`crates/umeshu-gl`、`crates/umeshu-dxvk/`、`crates/umeshu-dxmt/`、`platforms/android/umeshu/src/main/cpp/vk_loader/`。
 > 本文件只约束架构边界、同步不变量与校验规则，文件落点见 [anchors.md](anchors.md)。
 
 ## 职责边界与共享核心
 
 - MUST 与平台无关的 8×8 分块变化跟踪、多槽位输出池调度（`OutputPoolDamageTracker`）、GLSL 计算着色器与 Vulkan 1.1 Compute 核心（`VkDisplayCore`）统一收敛在 `crates/umeshu-display/`。
-- MUST 平台 WSI 层保持轻量适配定位：Android 侧 `HostVulkanPresenter` 仅处理 `AHardwareBuffer` 导入、`SYNC_FD` 同步与 `ASurfaceControl` 提交；macOS 侧 `VK_LAYER_UMESHU_display` 仅拦截交换链呈现、读取 `UMESHU_DISPLAY_CONFIG_FILE` 与衔接 MoltenVK。不得在任一平台复制差分/超分规划逻辑。
+- MUST 平台 WSI 层保持轻量适配定位：Android 侧 `HostVulkanPresenter` 仅处理 `AHardwareBuffer` 导入、`SYNC_FD` 同步与 `ASurfaceControl` 提交；macOS 侧 `VK_LAYER_UMESHU_display` 在传统模式下拦截交换链呈现、读取 `UMESHU_DISPLAY_CONFIG_FILE` 与衔接 MoltenVK，在宿主模式（`UMESHU_MACOS_PRESENT=host` 且 `UMESHU_HOST_SOCKET` 非空）下通过虚拟离屏交换链向 `UmeshuMacHost` 提交 1× 原生 RGBA8888 画面。不得在任一平台复制差分/超分规划逻辑。
 - MUST 呈现层或超分初始化/导入失败时具备安全回退语义（保留原始画面提交或完整刷新），不得阻断游戏正常渲染。
 
 ## `crates/umeshu-display`（增量呈现与计算着色器）
@@ -16,8 +16,11 @@
 - MUST 首帧、输入尺寸变化、表面/交换链重建、视口变化或呈现失败导致缓存失效时，强制执行整帧刷新（`FullFrame`），不得复用过期参考帧或脏区。
 - MUST 增量超分与后处理遵循滤镜感受野膨胀、分块对齐、自适应 tile-diff 直通与多槽位多区域脏区债务（每槽最多 `UMESHU_DISPLAY_MAX_DAMAGE_RECTS = 8` 个不相交矩形，`damage_regions.hpp`）不变量：局部更新结果与整帧计算在受影响区域内必须一致，叠加调试层不得破坏用于后续槽位拷贝的干净输出缓存；多槽位输出池在复用槽位前必须等待前次合成器释放栅栏。
 - MUST 去抖动（`dedither.comp`）与复古显示风格（`display_style.comp`：`crt` / `lcd` / `warm_paper`）在 Vulkan 显示核心与 macOS Metal/CPU 合成器上保持语义与开关一致，切换任一效果时失效全部输出槽位。
-- MUST macOS `VK_LAYER_UMESHU_display` 通过 `UMESHU_DISPLAY_CONFIG_FILE` 读取 `upscaler`、`dedup`、`damage_overlay`、`dedither`、`style`（重读频率上限每秒一次，不在热路径做阻塞 IO），在运行时切换超分开关时通过 `VK_ERROR_OUT_OF_DATE_KHR` 通知调用方重建交换链。
-- MUST 修改 `crates/umeshu-display/include/umeshu_display.h` 或 C++ 核心后，确保 `crates/umeshu-display/cpp` 的 `host-test` 与 Rust `c_abi` 测试同步通过。
+- MUST macOS `VK_LAYER_UMESHU_display` 在传统模式（未设 `UMESHU_MACOS_PRESENT=host` 或 `UMESHU_HOST_SOCKET` 为空，或显式 `UMESHU_MACOS_PRESENT=wine`）下保持原 Cocoa `CAMetalLayer` + 可选 `VkDisplayCore` 行为不变，通过 `UMESHU_DISPLAY_CONFIG_FILE` 读取 `upscaler`、`dedup`、`damage_overlay`、`dedither`、`style`（重读上限每秒一次，不阻塞热路径）并在切换超分时返回 `VK_ERROR_OUT_OF_DATE_KHR`。
+- MUST **macOS 宿主呈现共享发送器（`cpp/macos_frame_sender.hpp`）与 Vulkan 离屏交换链（`cpp/macos_host_present.hpp`）**：
+  - `macos_frame_sender.hpp` 保持纯 C++17 头文件实现（无 Objective-C 依赖、不装信号处理器、无后台线程），供 `VK_LAYER_UMESHU_display`、`crates/umeshu-dxmt` 与 `upstream/dxmt` `winemetal` 复用；仅在 `UMESHU_MACOS_PRESENT=host` 且 `UMESHU_HOST_SOCKET` 非空时激活；通过 `UMESHU_ROLE_VULKAN_WSI | UMESHU_ROLE_FLAG_FRAME_RELEASE` 协商 `UMESHU_FEATURE_FRAME_RELEASE`，以 64 像素/256 字节行对齐、页对齐未链接共享内存槽位（`RGBA8888=1`）提交帧，并在 `munmap` 前触发 `buffer_cookie` 释放回调以确保 `MTLBuffer` / Vulkan 外部内存包装先释放；窗口映射经 `resolveMacosHostWindowId`（调用 `umeshu_macdrv_window_id`，含 macOS `_dyld_image_count` + `dlopen(RTLD_NOLOAD)` 查找 `winemac.so` 回退）。
+  - `umeshu_vk_layer.cpp` + `macos_host_present.hpp` 在宿主模式下经 `umeshu_macdrv_vulkan_host_active` 与 `umeshu_macdrv_vulkan_surface_hwnd` 绑定 `(VkSurfaceKHR -> hwnd, root_hwnd)`，在层内创建虚拟离屏交换链（设备本地 `VkImage` + 主机可见回读缓冲），不调用下游 MoltenVK `CreateSwapchainKHR` / `AcquireNextImageKHR` / `QueuePresentKHR`（避免未挂载 `CAMetalLayer` 的 `nextDrawable` 超时），向宿主提交 1× 原生分辨率 RGBA8888（由 `UmeshuMacHost` 统一执行去重/超分/滤镜，避免双倍超分）；当 `window_id == 0`（隐藏/最小化）时安全跳过提交且不丢失交换链；最终交换链销毁时发送 `UMESHU_MSG_PRODUCER_SWITCH(GDI)` 释放主画布占用。
+- MUST 修改 `crates/umeshu-display/include/umeshu_display.h` 或 C++ 核心后，确保 `crates/umeshu-display/cpp` 的 `host-test`、`host-test-rust` 与 Rust `c_abi` 测试同步通过。
 
 ## `crates/umeshu-gl`（Android OpenGL / Mesa Zink 桥接）
 
@@ -33,7 +36,7 @@ Rust 库仅提供 ABI 常量和校验测试。Makefile 负责构建覆盖 D3D8 /
 - MUST 严禁向 32 位 x86 侧暴露 64 位 C++ 原始指针；所有对象引用必须经过线程安全、带 generation 标记的句柄表（`unix/handle_table.hpp`）。
 - MUST 超过 4 GiB 地址空间的映射数据通过 x86 bounce-buffer 桥接，不得截断高 32 位指针；高频视频/纹理镜像上传应采用非阻塞镜像路径避免 1080p 视频 bounce-cache 抖动，D3D9 平面 4:2:0 锁定布局、`AddDirtyRect` 转发与 OM/RS 状态跟踪（`ReadPixels` 回读）保持与 Windows 语义一致。
 - MUST Wine builtin PE 桥接 DLL（`dxvk_native.dll` 等）必须带有 Wine builtin DOS stub 签名（`pe/stamp_wine_builtin.py`），不得跳过校验。
-- MUST 新增或修改 COM 接口/操作码时，同步维护 `backend_mock.cpp` 与 `tests/` 下的端到端宿主测试，确保 `make -C crates/umeshu-dxvk host-test`（`verify.py host` 自动执行）全通过。
+- MUST 新增或修改 COM 接口/操作码时，同步维护 `backend_mock.cpp` 与 `tests/` 下的端到端宿主测试，确保 `make -C crates/umeshu-dxvk host-test`（`verify.py host` 自动执行）全通过；`unix/unix_dispatch.cpp` 初始化或呈现失败时经 `umeshu_diagnostic_d3d.hpp` 上报结构化诊断。
 
 ## `crates/umeshu-dxmt` 的 macOS 原生 DXMT/Metal 绑定
 
@@ -41,9 +44,10 @@ Rust 库仅提供 ABI 常量和校验测试。Makefile 负责构建覆盖 D3D8 /
 
 - MUST `include/umeshu_dxmt_abi.h` 与 `include/umeshu_dxmt_d3d*_defs.h` 保持跨 32/64 位零隐式填充布局，严格对齐 `umeshu-dxvk` 操作码并在 D3D9/DXGI 完整支持 `GetDC`/`ReleaseDC`。
 - MUST 严格遵守游戏进程内铁律：不安装信号处理器、不引入带运行时的依赖；严禁向 32 位客体暴露 64 位原生指针（所有对象引用经带 generation 句柄表隔离，超 4 GiB 映射经 bounce-buffer 桥接）。
-- MUST `unix/unix_dispatch.cpp` 通过统一的 `NativeBackend::dispatch` 分派三后端（`DXMT_NATIVE` 对接 `upstream/dxmt` 原生 ARM64 动态库与 `dxmt_umeshu_wsi_set_callbacks`、`METAL_DIRECT` 提供 Apple Silicon 真实 Metal 硬件执行与校验、`MOCK` 提供跨平台像素一致的确定性软光栅基线）。
-- MUST 与 Wine 12 `winemac.drv` 对接时仅经版本化窄接口 `umeshu_macdrv_metal_v1`（`get_client_size` / `resize_surface` 均约定成功返回 `0`、失败返回非 `0`），严禁直接按私有偏移解引用 `macdrv_win_data`。
-- MUST 修改接口或后端后同步确保 `make -C crates/umeshu-dxmt host-test`、`make -C crates/umeshu-dxmt unix-dylib`（macOS）与 `python3 tools/eval_dxmt_parity.py`（`verify.py host` 自动执行）全部通过。
+- MUST `unix/unix_dispatch.cpp` 通过统一的 `NativeBackend::dispatch` 分派三后端（`DXMT_NATIVE` 对接 `upstream/dxmt` 原生 ARM64 动态库与 `dxmt_umeshu_wsi_set_callbacks`、`METAL_DIRECT` 提供 Apple Silicon 真实 Metal 硬件执行与校验、`MOCK` 提供跨平台像素一致的确定性软光栅基线），并在初始化/呈现失败时经 `umeshu_diagnostic_d3d.hpp` 上报结构化诊断。
+- MUST **macOS 宿主呈现与传统回退**：当 `UMESHU_MACOS_PRESENT=host` 且 `UMESHU_HOST_SOCKET` 非空时，`backend_metal.mm`、`backend_dxmt.cpp` 与 `upstream/dxmt/src/winemetal/unix/umeshu_host_present.{h,cpp}` 必须使用离屏宿主 Metal 层并通过 GPU 拷贝/通道重排写入共享 no-copy `MTLBuffer` 再经 `MacosFrameSender` 提交至 `UmeshuMacHost`（严禁创建真实 Cocoa `NSWindow`/`NSView`/`CAMetalLayer` 或在 `dispatch_get_main_queue` 上阻塞）；未启用宿主模式（或 `UMESHU_MACOS_PRESENT=wine`）时保持传统 `winemac.drv` 呈现。
+- MUST 与 Wine 12 `winemac.drv` 对接时仅经版本化窄接口 `umeshu_macdrv_metal_v1`（`get_client_size` / `resize_surface` 均约定成功返回 `0`、失败返回非 `0`，支持 macOS `_dyld_image_count` 查找 `winemac.so` 回退）与 `umeshu_macdrv_window_id`，严禁直接按私有偏移解引用 `macdrv_win_data`。
+- MUST 修改接口或后端后同步确保 `make -C crates/umeshu-dxmt host-test`（含 `test_host_present_e2e`）、`make -C crates/umeshu-dxmt unix-dylib`（macOS）与 `python3 tools/eval_dxmt_parity.py`（`verify.py host` 自动执行）全部通过。
 
 ## `vk_loader`（Android 进程内 Vulkan 加载器）
 

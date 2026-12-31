@@ -1,6 +1,6 @@
 # 规划、宿主与桌面后端规范
 
-> 最后更新：2026-12-30 23:20 +08:00
+> 最后更新：2026-12-31 16:20 +08:00
 > 覆盖范围：`crates/umeshu-profile`、`crates/umeshu-font`、`crates/umeshu-launch`、`crates/umeshu-host`、`crates/umeshu-cli`。
 > 本文件只约束模块边界与不变量，文件落点见 [anchors.md](anchors.md)。
 
@@ -31,17 +31,22 @@
 - MUST 新增或修改可配置项时，同步检查四处闭环：`GameSettings`（`umeshu-profile`）、`SettingsSchema`（`schema.rs`）、规划与合并逻辑（`lib.rs` / `overrides.rs`）、计划校验器（`validate.rs`）。
 - MUST 任何经宿主钩子（如 `beforeLaunch`）或声明式 `LaunchOverrides` 修改后的 `LaunchPlan`，在执行前都必须通过 `apply_overrides` 与 `validate_plan` 校验；不得绕过校验直接执行未验证的计划。
 
-## `umeshu-host`（宿主存储、注册表、几何与 C ABI）
+## `umeshu-host`（宿主存储、注册表、几何、诊断与 C ABI）
 
-- MUST `umeshu-host` 承接跨平台共享的宿主侧逻辑：`PrefixStore`（清点、文件锁、重置/删除、存档发现）、离线 Wine v2 注册表修补（`wine_registry.rs`）、prefix 模板克隆/目录补齐（含 `AppData/Local/Temp`）/文件暂存/实时控制文件（`prefix_ops.rs`）、共享模块符号链接（`prefix_links.rs`）、受管光盘镜像挂载与陈旧挂载清理（`disc_image.rs`）、`gm.dls` 准备（`gm_dls.rs`）与视口/触控几何（`geometry.rs`）；不得在 Android Kotlin 与 `umeshu-cli` 中各写一套重复逻辑。
+- MUST `umeshu-host` 承接跨平台共享的宿主侧逻辑：`PrefixStore`（清点、文件锁、重置/删除、存档发现）、离线 Wine v2 注册表修补（`wine_registry.rs`）、prefix 模板克隆/目录补齐（含 `AppData/Local/Temp`）/文件暂存/实时控制文件（`prefix_ops.rs`）、共享模块符号链接（`prefix_links.rs`）、受管光盘镜像挂载与陈旧挂载清理（`disc_image.rs`）、`gm.dls` 准备（`gm_dls.rs`）、视口/触控几何（`geometry.rs`）以及结构化诊断接收与归类（`diagnostic_wire.rs`、`diagnostics.rs`）；不得在 Android Kotlin 与 `umeshu-cli` 中各写一套重复逻辑。
+- MUST **结构化诊断归类与边界不变量**：
+  - `DiagnosticReceiver` 在短临时/缓存目录下创建 `0o700` 私有目录并绑定 `UnixDatagram`，独立于图形流与 `WINEDEBUG` 采集记录（有界 128 条，满载时保留高优先级致命根因，`finish()` 排空待收数据报，释放时清理套接字与目录）；
+  - `diagnostics::summarize` 产出统一 v1 结构（`schema_version: 1`、`coverage`、`primary_id`、`dropped_count`、`events`、`guest_failure`、`producer_seen`），IPC 快照受 64 KiB / 128 条上限保护（始终保留主因与未知扩展字段）；
+  - 客体观测仅作证据：已恢复回退（`recovered: true`）、已捕获异常、系统引导进程（`system_process: true`）及用户主动停止（`stopped: true`）绝不得单独把会话判为失败；`loader_init_failed` 仅关联同进程此前发生的 `dll_not_found` / `dll_load_failed`；Windows 原始 32 位退出码与 Unix 进程退出/信号状态必须分开记录；
+  - `diagnostics::failure` / `early_failure` 严禁泄漏环境变量值、命令行参数或绝对路径。
 - MUST 建立指向共享 `WINE_DLL_DIR` 的 prefix 符号链接时，前提是目标 `wineserver` 具备写时拷贝保护标记；缺失该标记时不得建立共享符号链接，避免写入污染共享运行时。
 - MUST 离线注册表修补仅在无活跃 `wineserver` 占用该 prefix 时执行，且保持写操作原子与编码正确。
-- MUST 导出给 Android JNI 与 macOS 宿主的 C ABI 与 `crates/umeshu-host/include/umeshu_host.h` 保持严格同步；任何结构体布局、枚举值或所有权/释放约定变更必须同步更新头文件与 ABI 测试。
+- MUST 导出给 Android JNI 与 macOS 宿主的 C ABI 与 `crates/umeshu-host/include/umeshu_host.h` 保持严格同步；任何结构体布局、枚举值或所有权/释放约定变更必须同步更新头文件与 ABI 测试。新增 `umeshu_host_diagnostics_open` / `umeshu_host_diagnostics_read` 以整数令牌句柄跨 FFI 传递（绝不解引用调用方传入地址），`finish=1` 即使在取消路径也须调用一次以释放资源，句柄 `0` 仅归类宿主事件；规划/覆盖失败响应保留 `error` 并附带结构化 `diagnostics`。
 - MUST 跨越 `extern "C"` 边界时妥善处理空指针、无效 UTF-8 与错误返回，禁止未捕获 panic 跨越 FFI 边界。
 
 ## `umeshu-cli`（`umeshu-backend` 桌面后端）
 
 - MUST `umeshu-cli` 仅做 macOS/桌面运行时探测、prefix 落地、进程监管与 JSON CLI / NDJSON `serve` 协议适配，复用 `umeshu-profile`、`umeshu-launch` 与 `umeshu-host`。
 - MUST 运行时探测严格遵守自包含原则：优先使用显式参数与 `UMESHU_RUNTIME_DIR` 指向的 Umeshu 随包运行时，不得静默回退到系统预装 Wine 或 Rosetta。
-- MUST NDJSON `serve` 协议输出保持每行合法单条 JSON，日志与诊断信息不得污染协议输出流。
+- MUST NDJSON `serve` 与 `launch` 协议输出保持每行合法单条 JSON，日志不得污染 stdout 协议流。`launch` 启动前清除继承的 `UMESHU_DIAGNOSTIC_SOCKET` 并绑定私有 `DiagnosticReceiver` 注入 Wine 与私有 `wineserver`；终态 `exited` 事件与 `session-report.json` 必须携带 `diagnostics`、`summary`、`private_server_stopped` 与 `report_saved`（落盘失败时追加 `host.report.write_failed` 并置 `abnormal=true`）；传入 `--diagnostic-events` 时增量输出实时 `diagnostic` 事件并在 `preparing` 中附带 `diagnostic_socket`；CLI stderr 与 `serve` JSON-RPC 错误保留既有 `error.code` / `error.message` 并附带 `error.diagnostics`。
 - MUST 准备既有 macOS prefix 时自动修补缺失的标准目录（如 `AppData/Local/Temp`），并在启动前与退出清理阶段卸载残留的受管光盘挂载，收敛私有 `wineserver` 与游戏子进程生命周期，避免残留僵尸会话。

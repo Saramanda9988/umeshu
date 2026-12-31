@@ -1,6 +1,6 @@
 # Umeshu Agent 地图
 
-> 最后更新：2026-12-31 14:15 +08:00
+> 最后更新：2026-12-31 16:20 +08:00
 > 这是一份**地图**，不是手册。先读这里，按任务所属领域按需跳转 [docs/dev/](docs/dev/) 下的专题约束文档。
 
 ## 项目概况
@@ -8,7 +8,7 @@
 Umeshu 是主要面向 ARM64 平台的 Proton-like Windows 兼容层（基于 Wine 与 FEX），针对视觉小说及同类游戏优化，作为嵌入式库或独立插件供游戏管理器（如 LunaBox）调用。
 
 - **Android**：面向 Android 13+、高通骁龙与 Adreno GPU 的 ARM64 设备，按系统与驱动能力选择后端（核心支持为骁龙 8 Gen 2 和 8 Gen 3），采用 Bionic Wine + FEX + 单一全量 AAR / 独立插件 APK。
-- **macOS**：面向 Apple Silicon ARM64 设备，采用 Umeshu 自打包的原生 ARM64 Wine + FEX + DXMT（Metal 原生 D3D8–D3D11/DXGI，通过 `umeshu-dxmt` 原生桥与 ARM64EC PE 运行，MoltenVK + `umeshu-display` 作为 Vulkan 回退通路，不依赖本机预装 Wine 或 Rosetta）。
+- **macOS**：面向 Apple Silicon ARM64 设备，采用 Umeshu 自打包的原生 ARM64 Wine + FEX + DXMT（Metal 原生 D3D8–D3D11/DXGI，通过 `umeshu-dxmt` 原生桥与 ARM64EC PE 运行，MoltenVK + `umeshu-display` 作为 Vulkan 回退通路，不依赖本机预装 Wine 或 Rosetta）；支持默认宿主呈现（`UMESHU_MACOS_PRESENT=host` + `UMESHU_HOST_SOCKET` 接入 `UmeshuMacHost` / `UmeshuMetalView`）与传统 Wine 窗口回退（`UMESHU_MACOS_PRESENT=wine`）。真实 ARM64 Wine 运行需正式签名与 Apple `com.apple.developer.cross-architecture-support` 授权。
 
 ## 仓库结构
 
@@ -17,12 +17,12 @@ Umeshu 是主要面向 ARM64 平台的 Proton-like Windows 兼容层（基于 Wi
 | `crates/` | 14 个 Rust workspace crate：规划与宿主（`umeshu-profile`、`umeshu-font`、`umeshu-launch`、`umeshu-host`、`umeshu-cli`）、协议与进程内组件（`umeshu-protocol`、`umeshu-sync`、`umeshu-audio`、`umeshu-midi`、`umeshu-media`）、图形与显示（`umeshu-display`、`umeshu-gl`、`umeshu-dxvk`、`umeshu-dxmt`） |
 | `platforms/android/` | Android 运行时 AAR（`platforms/android/umeshu/`：Kotlin 壳、AIDL、分进程 C++ `host/` / `vk_loader/` / `probe/`、内置运行时包） |
 | `platforms/macos/` | macOS 嵌入式 `UmeshuRuntime.framework`（C ABI + `UmeshuMetalView`）与独立播放器 `UmeshuPlayer.app` |
-| `apps/` | `apps/mobile/`（Android 验证应用）与 `apps/plugin-android/`（独立 AIDL 插件 APK） |
+| `apps/` | `apps/mobile/`（Android 验证应用，含仅 Debug 构建的 `AutomationActivity`）与 `apps/plugin-android/`（独立 AIDL 插件 APK） |
 | `bindings/` | 面向外部框架的绑定包（`flutter/`、`mygo/`、`react-native/`） |
 | `.github/workflows/` | 宿主与各框架绑定按变更文件分别执行检查，`release.yml` 负责发布打包 |
 | `upstream/` | `upstream/wine`（git submodule，fork 分支 `umeshu-12.0`）、`upstream/mesa`（git submodule，fork 分支 `umeshu-26.3.0`）、`upstream/dxmt`（git submodule，fork 分支 `umeshu-0.81`）、`upstream/versions.toml` 与其余上游补丁目录 `upstream/<名称>/patches/` |
-| `tools/` | 验证（`verify.py`）、构建打包（`build_android.py`、`build_macos.py`、`build_prefix_template.py`）、上游同步（`upstream.py`）、Wine 裁剪（`wine_prune.py`）与着色器生成（`compile_display_shaders.py`） |
-| `tests/` | Python 单测、x86/x64 PE/GDI/DXVK 探针、MIDI 与运行时包测试 |
+| `tools/` | 验证（`verify.py` 含 `host`/`wine`/`scenario`）、跨平台场景自动化框架（`tools/scenarios/`）、构建打包（`build_android.py`、`build_macos.py`、`build_prefix_template.py`）、上游同步（`upstream.py`）、Wine 裁剪（`wine_prune.py`）与着色器生成（`compile_display_shaders.py`） |
+| `tests/` | Python 单测、公开场景示例（`tests/scenarios/`）、x86/x64 PE/GDI/DXVK/诊断探针（`tests/diagnostic-probe/`）、macOS 跨进程宿主联测（`tests/macos-host/`）、MIDI 与运行时包测试 |
 | `docs/dev/` | 面向 Agent 与贡献者的开发规范（只写约束、规则与边界，不写实现教程） |
 | `docs/outter/` | 面向外部用户与游戏管理器接入方的说明文档（架构概览、接入指南） |
 | `docs/iterate/` | 文档架构元说明，用于定期审计与演进仓库文档体系 |
@@ -46,7 +46,7 @@ Umeshu 是主要面向 ARM64 平台的 Proton-like Windows 兼容层（基于 Wi
 4. **先搜再设计**：新增类型、函数、C ABI 符号或模块前，先通过 [docs/dev/anchors.md](docs/dev/anchors.md) 与源码确认现有实现，优先复用或扩展，确有必要时合理抽象。
 5. **上游源码管理（MUST）**：Wine（`https://github.com/Saramanda9988/wine`，分支 `umeshu-12.0`）、Mesa（`https://github.com/Saramanda9988/mesa`，分支 `umeshu-26.3.0`）与 DXMT（`https://github.com/Saramanda9988/dxmt`，分支 `umeshu-0.81`）在独立 fork 中维护并通过 git submodule 固定在 `upstream/wine`、`upstream/mesa` 与 `upstream/dxmt`（裁剪模块分别通过 `configure` / Meson 开关进行，不直接删除上游源码目录）；FEX、DXVK、cnc-ddraw、FreeType、FFmpeg 不修改上游源码本身，改动以补丁形式放在 `upstream/<名称>/patches/`，并在 `upstream/versions.toml` 中固定版本。
 6. **游戏进程内铁律（MUST）**：运行在游戏进程内的代码（`umeshu-sync`、`umeshu_vk_loader`、Wine 驱动等）不安装信号处理器、不引入带运行时的依赖；`umeshu-sync` 不分配内存。
-7. **跨进程协议唯一真源（MUST）**：跨进程消息只在 `umeshu-protocol` 中定义，Rust 与 C 头文件保持严格同步；不兼容的改动递增 `PROTOCOL_VERSION`。
+7. **跨进程协议与诊断唯一真源（MUST）**：跨进程图形/输入消息与独立结构化诊断数据报只在 `umeshu-protocol` 中定义，Rust、C 头文件与 `upstream/wine` 镜像保持严格同步；不兼容的改动递增对应协议版本。
 8. **不写回游戏目录（MUST）**：任何规划器、宿主或执行器都不得向用户的 `gameDir` 写回生成配置、补丁或临时文件。
 9. **提交信息格式（MUST）**：使用 `<操作>(<模块>): 具体信息` 模板（如 `feat` / `fix` / `perf` / `refactor` / `ci` / `docs` / `chore` / `test`；多模块用逗号分隔，例如 `fix(launch): ...`、`chore(wine): ...`、`docs(agents): ...`），不要省略操作类型直接写 `模块: ...`。
 10. **依赖与桌面可测性（SHOULD）**：新增依赖前说明理由；与 Android 无关的逻辑（如 `umeshu-profile`、`umeshu-launch`）保持可在桌面上直接测试。
@@ -83,6 +83,6 @@ Umeshu 是主要面向 ARM64 平台的 Proton-like Windows 兼容层（基于 Wi
 ## 开发验证与交付要求
 
 - **宿主全量验证**：修改 Rust 组件、协议头文件、着色器、裁剪规则或构建脚本后，运行 `python3 tools/verify.py host`（报告写入 `target/harness/`）。
-- **Wine 基线探针**：检查 Wine 执行环境时，另行运行 `python3 tools/verify.py wine`（同样在 `target/harness/` 生成独立报告）。
-- **行为差异验证**：修复行为差异时，先记录最小输入与预期的可观察结果，再用相同输入比较修改前后的构建；报告应注明通过的场景、测试环境、证据文件，以及仍待设备或人工确认的项目。
+- **Wine 基线探针与场景自动化**：检查 Wine 执行环境时运行 `python3 tools/verify.py wine`；运行自动化场景、诊断断言或回归矩阵时运行 `python3 tools/verify.py scenario`（或 `python3 -m tools.scenarios ...`，仅 `passed` 计为通过，区分 `failed` / `blocked` / `error`）。
+- **行为差异验证**：修复行为差异时，先记录最小输入与预期的可观察结果，再用相同输入比较修改前后的构建；报告应注明通过的场景、测试环境、证据文件，以及仍待设备、正式签名授权或人工确认的项目。
 - 详细验证矩阵与交付前清单见 [docs/dev/workflow.md](docs/dev/workflow.md)。
