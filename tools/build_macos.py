@@ -145,11 +145,15 @@ def midi(args):
 
 def dxmt_tools():
     metal = None
-    if shutil.which("xcrun"):
-        result = subprocess.run(["xcrun", "--sdk", "macosx", "--find", "metal"],
-                                text=True, capture_output=True)
-        if result.returncode == 0:
-            metal = result.stdout.strip()
+    xcrun = shutil.which("xcrun")
+    if xcrun:
+        try:
+            result = subprocess.run([xcrun, "--sdk", "macosx", "--find", "metal"],
+                                    text=True, capture_output=True)
+            if result.returncode == 0:
+                metal = result.stdout.strip()
+        except OSError:
+            metal = None
     llvm = dxmt_llvm_path()
     return {"meson": shutil.which("meson"), "ninja": shutil.which("ninja"), "xcrun metal": metal,
             "LLVM 15 (DXMT_LLVM_PATH)": str(llvm) if (llvm / "lib/libLLVMCore.a").is_file() else None}
@@ -237,7 +241,7 @@ def dxmt(args):
             dxmt_meson(build, arch, wine=wine, unix_only=arch not in arches)
             if arch == "arm64ec":
                 unix = dxmt_image(build, "winemetal.so")
-                subprocess.run(["lipo", "-verify_arch", "arm64", unix], check=True)
+                subprocess.run(["lipo", unix, "-verify_arch", "arm64"], check=True)
                 images.append((unix, out / unix.name))
             if arch not in arches:
                 continue
@@ -269,7 +273,7 @@ def dxmt_native(args):
         make = ["make", "-C", ROOT / "crates/umeshu-dxmt", f"OUT_DIR={build}"]
         subprocess.run([*make, "unix-dylib"], check=True)
         require_dxmt_files(build, (DXMT_BRIDGE, "dxmt_native.so"))
-        subprocess.run(["lipo", "-verify_arch", "arm64", build / DXMT_BRIDGE], check=True)
+        subprocess.run(["lipo", build / DXMT_BRIDGE, "-verify_arch", "arm64"], check=True)
         for name in (DXMT_BRIDGE, "dxmt_native.so"):
             stage_file(build / name, out / name)
         if args.unix_only:
@@ -296,7 +300,7 @@ def dxmt_native(args):
             dxmt_meson(native)
             libraries = [dxmt_image(native, f"{lib}.dylib") for lib in DXMT_NATIVE_LIBS]
             for library in libraries:
-                subprocess.run(["lipo", "-verify_arch", "arm64", library], check=True)
+                subprocess.run(["lipo", library, "-verify_arch", "arm64"], check=True)
                 subprocess.run(["codesign", "--force", "--sign", "-", library], check=True)
                 stage_file(library, out / library.name)
         if warnings and args.strict:
@@ -350,7 +354,7 @@ def ffmpeg(args):
         subprocess.run(["make", "install"], cwd=src, check=True)
     for lib in FFMPEG_LIBRARIES:
         dylib = prefix / "lib" / f"lib{lib}.dylib"
-        subprocess.run(["lipo", "-verify_arch", "arm64", dylib], check=True)
+        subprocess.run(["lipo", dylib, "-verify_arch", "arm64"], check=True)
         subprocess.run(["codesign", "--force", "--sign", os.environ.get("CODESIGN_IDENTITY", "-"),
                         dylib.resolve(strict=True)], check=True)
     print(prefix)

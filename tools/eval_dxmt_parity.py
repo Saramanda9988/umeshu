@@ -318,7 +318,7 @@ def check_macos_native_artifact():
     if not dylib.is_file():
         return {"ok": False, "error": "libwine_dxmt_native.dylib not built"}
 
-    rc_arch, _, err_arch = run_cmd(["lipo", "-verify_arch", "arm64", str(dylib)])
+    rc_arch, _, err_arch = run_cmd(["lipo", str(dylib), "-verify_arch", "arm64"])
     rc_id, out_id, _ = run_cmd(["otool", "-D", str(dylib)])
     install_name = out_id.strip().splitlines()[-1].strip() if out_id.strip() else ""
     rc_nm, out_nm, _ = run_cmd(["nm", "-gU", str(dylib)])
