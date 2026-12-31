@@ -3,21 +3,35 @@
 #undef NDEBUG
 #endif
 #define VK_NO_PROTOTYPES
+#ifdef __APPLE__
+#ifndef VK_USE_PLATFORM_METAL_EXT
+#define VK_USE_PLATFORM_METAL_EXT 1
+#endif
+#ifndef VK_USE_PLATFORM_MACOS_MVK
+#define VK_USE_PLATFORM_MACOS_MVK 1
+#endif
+#endif
 #include <vulkan/vulkan.h>
 #include <vulkan/vk_layer.h>
 #include "adaptive_passthrough.hpp"
 #include "all_display_shaders_spv.h"
+#include "macos_host_present.hpp"
 #include "umeshu_vk_display_core.hpp"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cassert>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <set>
 #include <string>
+#include <sys/stat.h>
+#include <thread>
 #include <vector>
 #include <unistd.h>
 
@@ -44,6 +58,7 @@ std::map<VkImage, VkImageCreateInfo> images;
 std::map<VkImage, VkImageLayout> layouts;
 std::map<VkImageView, VkImage> views;
 std::map<VkImage, int> pixels;
+std::map<VkImage, std::vector<uint32_t>> image_pixels;
 std::map<VkSwapchainKHR, std::array<VkImage, 3>> swaps;
 std::map<VkDeviceMemory, std::vector<uint32_t>> mapped;
 std::map<VkBuffer, VkDeviceMemory> bindings;
@@ -71,8 +86,12 @@ std::vector<uint32_t> dirty_indices;
 uint32_t style_mode = 0;
 VkImage raw_reference{}, filtered_input{}, overlay_target{};
 uint32_t acquired = 0, presented = 0, empty_submits = 0, callbacks = 0;
-uint32_t max_extent = 4096, fail_view = 0;
-bool storage = false, fail_swap = false;
+uint32_t real_swapchains_created = 0, real_swapchains_destroyed = 0, image_to_buffer_copies = 0;
+uint32_t max_extent = 4096, mock_min_extent = 0, fail_view = 0;
+bool storage = false, fail_swap = false, mock_strict_layer_caps = false;
+std::map<VkSurfaceKHR, const void *> surface_layers;
+std::map<const void *, VkExtent2D> mock_metal_layer_extents;
+VkExtent2D last_real_swapchain_layer_extent{};
 VkResult acquire_result = VK_SUCCESS;
 
 template<class T> T make(void *parent = nullptr) {
@@ -122,11 +141,53 @@ void GetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice, uint32_t *count, V
     *count = 2;
     if (p) p[1].queueFlags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
 }
-VkResult GetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice, VkSurfaceKHR, VkSurfaceCapabilitiesKHR *c) {
-    c->maxImageExtent = {max_extent, max_extent};
+VkResult GetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice, VkSurfaceKHR s, VkSurfaceCapabilitiesKHR *c) {
+    *c = {};
+    c->minImageCount = 2;
+    c->maxImageCount = 3;
     c->supportedUsageFlags = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     if (storage) c->supportedUsageFlags |= VK_IMAGE_USAGE_STORAGE_BIT;
+    if (auto sit = surface_layers.find(s); sit != surface_layers.end()) {
+        if (auto lit = mock_metal_layer_extents.find(sit->second); lit != mock_metal_layer_extents.end()) {
+            c->currentExtent = lit->second;
+            if (mock_strict_layer_caps) {
+                c->minImageExtent = lit->second;
+                c->maxImageExtent = lit->second;
+            } else {
+                c->minImageExtent = {1, 1};
+                c->maxImageExtent = {max_extent, max_extent};
+            }
+            return VK_SUCCESS;
+        }
+    }
+    c->currentExtent = {64, 48};
+    c->minImageExtent = {mock_min_extent, mock_min_extent ? 240u : 0u};
+    c->maxImageExtent = {max_extent, max_extent};
     return VK_SUCCESS;
+}
+#ifdef VK_KHR_get_surface_capabilities2
+VkResult GetPhysicalDeviceSurfaceCapabilities2KHR(VkPhysicalDevice g,
+        const VkPhysicalDeviceSurfaceInfo2KHR *si, VkSurfaceCapabilities2KHR *c) {
+    return GetPhysicalDeviceSurfaceCapabilitiesKHR(g, si->surface, &c->surfaceCapabilities);
+}
+#endif
+#ifdef VK_EXT_metal_surface
+VkResult CreateMetalSurfaceEXT(VkInstance, const VkMetalSurfaceCreateInfoEXT *ci, Alloc, VkSurfaceKHR *out) {
+    *out = make<VkSurfaceKHR>();
+    if (ci && ci->pLayer) surface_layers[*out] = ci->pLayer;
+    return VK_SUCCESS;
+}
+#endif
+#ifdef VK_MVK_macos_surface
+VkResult CreateMacOSSurfaceMVK(VkInstance, const VkMacOSSurfaceCreateInfoMVK *ci, Alloc, VkSurfaceKHR *out) {
+    *out = make<VkSurfaceKHR>();
+    if (ci && ci->pView) surface_layers[*out] = ci->pView;
+    return VK_SUCCESS;
+}
+#endif
+void DestroySurfaceKHR(VkInstance, VkSurfaceKHR s, Alloc) {
+    surface_layers.erase(s);
+    drop(s);
 }
 void GetDeviceQueue(VkDevice, uint32_t family, uint32_t index, VkQueue *out) {
     assert(family == 1 && !index);
@@ -169,6 +230,7 @@ void forget_image(VkImage image) {
     images.erase(image);
     layouts.erase(image);
     pixels.erase(image);
+    image_pixels.erase(image);
 }
 void DestroyImage(VkDevice, VkImage image, Alloc) {
     forget_image(image);
@@ -307,6 +369,22 @@ void CmdBlitImage(VkCommandBuffer, VkImage a, VkImageLayout al, VkImage b, VkIma
                   uint32_t n, const VkImageBlit *, VkFilter) {
     assert(n == 1 && layouts[a] == al && layouts[b] == bl);
     pixels[b] = pixels[a];
+    if (auto it = image_pixels.find(a); it != image_pixels.end())
+        image_pixels[b] = it->second;
+}
+void CmdCopyImageToBuffer(VkCommandBuffer, VkImage src_img, VkImageLayout src_layout, VkBuffer dst_buf,
+                          uint32_t n, const VkBufferImageCopy *r) {
+    assert(n == 1 && layouts[src_img] == src_layout && src_layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    const uint32_t w = r->imageExtent.width, h = r->imageExtent.height;
+    assert(w > 0 && h > 0 && r->bufferOffset == 0);
+    auto &words = mapped.at(bindings.at(dst_buf));
+    assert(words.size() >= size_t(w) * h);
+    if (auto it = image_pixels.find(src_img); it != image_pixels.end() && it->second.size() >= size_t(w) * h) {
+        std::copy_n(it->second.begin(), size_t(w) * h, words.begin());
+    } else {
+        std::fill_n(words.begin(), size_t(w) * h, uint32_t(pixels[src_img]));
+    }
+    ++image_to_buffer_copies;
 }
 void check_descriptors(VkCommandBuffer cmd) {
     if (expected_cmd) assert(cmd == expected_cmd);
@@ -422,6 +500,17 @@ VkResult CreateSwapchainKHR(VkDevice, const VkSwapchainCreateInfoKHR *ci, Alloc,
         fail_swap = false;
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+    last_real_swapchain_layer_extent = {};
+    if (auto sit = surface_layers.find(ci->surface); sit != surface_layers.end()) {
+        if (auto lit = mock_metal_layer_extents.find(sit->second); lit != mock_metal_layer_extents.end()) {
+            last_real_swapchain_layer_extent = lit->second;
+            if (mock_strict_layer_caps) {
+                assert(ci->imageExtent.width == lit->second.width &&
+                       ci->imageExtent.height == lit->second.height);
+            }
+        }
+    }
+    ++real_swapchains_created;
     last = *ci;
     *p = make<VkSwapchainKHR>();
     for (auto &im : swaps[*p]) {
@@ -431,10 +520,14 @@ VkResult CreateSwapchainKHR(VkDevice, const VkSwapchainCreateInfoKHR *ci, Alloc,
     return VK_SUCCESS;
 }
 void DestroySwapchainKHR(VkDevice, VkSwapchainKHR s, Alloc) {
+    ++real_swapchains_destroyed;
     for (auto image : swaps.at(s)) forget_image(image);
     assert(swaps.erase(s));
     drop(s);
 }
+#ifdef VK_KHR_shared_presentable_image
+VkResult GetSwapchainStatusKHR(VkDevice, VkSwapchainKHR) { return VK_SUCCESS; }
+#endif
 VkResult GetSwapchainImagesKHR(VkDevice, VkSwapchainKHR s, uint32_t *n, VkImage *out) {
     *n = out ? std::min(*n, 3u) : 3;
     if (out) std::copy_n(swaps.at(s).begin(), *n, out);
@@ -479,6 +572,9 @@ PFN_vkVoidFunction gdpa(VkDevice, const char *entry) {
 #ifdef VK_KHR_present_wait
     PROC(WaitForPresentKHR);
 #endif
+#ifdef VK_KHR_shared_presentable_image
+    PROC(GetSwapchainStatusKHR);
+#endif
     PROC(DestroyDevice); PROC(GetDeviceQueue); PROC(GetDeviceQueue2);
     PROC(CreateSwapchainKHR); PROC(DestroySwapchainKHR); PROC(GetSwapchainImagesKHR);
     PROC(AcquireNextImageKHR); PROC(AcquireNextImage2KHR); PROC(QueuePresentKHR);
@@ -493,14 +589,24 @@ PFN_vkVoidFunction gdpa(VkDevice, const char *entry) {
     PROC(UpdateDescriptorSets); PROC(CreateDescriptorSetLayout); PROC(DestroyDescriptorSetLayout);
     PROC(CreatePipelineLayout); PROC(DestroyPipelineLayout); PROC(CreateShaderModule); PROC(DestroyShaderModule);
     PROC(CreateComputePipelines); PROC(DestroyPipeline); PROC(CmdPipelineBarrier); PROC(CmdCopyImage);
-    PROC(CmdFillBuffer); PROC(CmdBlitImage); PROC(CmdBindPipeline); PROC(CmdBindDescriptorSets); PROC(CmdPushConstants);
-    PROC(CmdDispatch); PROC(CmdDispatchIndirect);
+    PROC(CmdCopyImageToBuffer); PROC(CmdFillBuffer); PROC(CmdBlitImage); PROC(CmdBindPipeline);
+    PROC(CmdBindDescriptorSets); PROC(CmdPushConstants); PROC(CmdDispatch); PROC(CmdDispatchIndirect);
     return nullptr;
 }
 PFN_vkVoidFunction gipa(VkInstance, const char *entry) {
     PROC(CreateInstance); PROC(DestroyInstance); PROC(CreateDevice);
     PROC(GetPhysicalDeviceProperties); PROC(GetPhysicalDeviceMemoryProperties);
     PROC(GetPhysicalDeviceQueueFamilyProperties); PROC(GetPhysicalDeviceSurfaceCapabilitiesKHR);
+#ifdef VK_KHR_get_surface_capabilities2
+    PROC(GetPhysicalDeviceSurfaceCapabilities2KHR);
+#endif
+#ifdef VK_EXT_metal_surface
+    PROC(CreateMetalSurfaceEXT);
+#endif
+#ifdef VK_MVK_macos_surface
+    PROC(CreateMacOSSurfaceMVK);
+#endif
+    PROC(DestroySurfaceKHR);
     return nullptr;
 }
 #undef PROC
@@ -530,6 +636,7 @@ void start() {
 
     VkLayerInstanceLink il{};
     il.pfnNextGetInstanceProcAddr = gipa;
+    il.pfnNextGetPhysicalDeviceProcAddr = gipa;
     auto li = info<VkLayerInstanceCreateInfo>(VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO);
     li.function = VK_LAYER_LINK_INFO;
     li.u.pLayerInfo = &il;
@@ -857,6 +964,1149 @@ void single_pass(uint32_t mode) {
     DestroyImage(device, input, nullptr);
     DestroyImage(device, output, nullptr);
 }
+
+struct MockHostServer {
+    struct MappedSlot {
+        umeshu_buffer_register_payload info{};
+        void *mapping = MAP_FAILED;
+        size_t length = 0;
+        ~MappedSlot() {
+            if (mapping != MAP_FAILED) munmap(mapping, length);
+        }
+    };
+
+    struct CapturedFrame {
+        umeshu_frame_present_payload info{};
+        uint32_t stride_pixels = 0;
+        uint32_t first_pixel = 0;
+        uint32_t last_pixel = 0;
+        uint32_t second_row_first = 0;
+    };
+
+    int listener = -1;
+    int wake[2] = {-1, -1};
+    bool use_socketpair = false;
+    bool grant_frame_release = true;
+    bool reject_handshake = false;
+    uint32_t generation = 7;
+    std::string dir;
+    std::string path;
+
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool stop = false;
+    bool auto_ack = true;
+    std::vector<int> injected_peers;
+    std::vector<int> active_peers;
+    uint32_t handshakes = 0;
+    uint32_t registrations = 0;
+    std::vector<CapturedFrame> frames;
+    std::vector<umeshu_producer_switch_payload> switches;
+    std::map<uint64_t, std::array<MappedSlot, UMESHU_MAX_SWAPCHAIN_SLOTS>> slots;
+    std::thread worker;
+
+    static MockHostServer *&current_instance() {
+        static MockHostServer *s = nullptr;
+        return s;
+    }
+
+    static bool send_wire(int fd, uint16_t kind, const void *payload, uint32_t len) {
+        umeshu_packet_header hdr{UMESHU_PROTOCOL_MAGIC, UMESHU_PROTOCOL_VERSION, kind, 0, len};
+        std::vector<unsigned char> bytes(sizeof(hdr) + len);
+        std::memcpy(bytes.data(), &hdr, sizeof(hdr));
+        std::memcpy(bytes.data() + sizeof(hdr), payload, len);
+        size_t sent = 0;
+        while (sent < bytes.size()) {
+            ssize_t n = send(fd, bytes.data() + sent, bytes.size() - sent, 0);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return false;
+            sent += size_t(n);
+        }
+        return true;
+    }
+
+    static bool recv_wire(int fd, umeshu_packet_header &hdr, std::vector<unsigned char> &body, int &out_fd) {
+        out_fd = -1;
+        auto recv_exact = [&](unsigned char *dst, size_t len) -> bool {
+            size_t got = 0;
+            while (got < len) {
+                iovec iov{dst + got, len - got};
+                union {
+                    cmsghdr align;
+#ifdef __APPLE__
+                    char bytes[16384];
+#else
+                    char bytes[CMSG_SPACE(sizeof(int) * 4)];
+#endif
+                } ctrl{};
+                msghdr msg{};
+                msg.msg_iov = &iov;
+                msg.msg_iovlen = 1;
+                msg.msg_control = ctrl.bytes;
+                msg.msg_controllen = sizeof(ctrl.bytes);
+                ssize_t n = recvmsg(fd, &msg, 0);
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) return false;
+                for (cmsghdr *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+                    if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
+                    const unsigned char *data = CMSG_DATA(c);
+                    const unsigned char *end = reinterpret_cast<unsigned char *>(msg.msg_control) + msg.msg_controllen;
+                    if (data <= end && c->cmsg_len >= CMSG_LEN(0)) {
+                        size_t sz = std::min<size_t>(c->cmsg_len - CMSG_LEN(0), size_t(end - data));
+                        for (size_t i = 0; i + sizeof(int) <= sz; i += sizeof(int)) {
+                            int rfd = -1;
+                            std::memcpy(&rfd, data + i, sizeof(int));
+                            if (out_fd < 0) out_fd = rfd;
+                            else if (rfd >= 0) close(rfd);
+                        }
+                    }
+                }
+                got += size_t(n);
+            }
+            return true;
+        };
+        if (!recv_exact(reinterpret_cast<unsigned char *>(&hdr), sizeof(hdr))) return false;
+        assert(hdr.magic == UMESHU_PROTOCOL_MAGIC && hdr.version == UMESHU_PROTOCOL_VERSION);
+        body.resize(hdr.payload_len);
+        if (hdr.payload_len && !recv_exact(body.data(), hdr.payload_len)) return false;
+        return true;
+    }
+
+    static int connect_via_pair(const char *) {
+        auto *self = current_instance();
+        assert(self);
+        int pair[2]{-1, -1};
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+        {
+            std::lock_guard<std::mutex> lock(self->mutex);
+            self->injected_peers.push_back(pair[1]);
+        }
+        char b = '!';
+        (void)write(self->wake[1], &b, 1);
+        return pair[0];
+    }
+
+    void start(bool grant = true, uint32_t gen = 7) {
+        grant_frame_release = grant;
+        generation = gen;
+        assert(pipe(wake) == 0);
+        fcntl(wake[0], F_SETFL, O_NONBLOCK);
+        fcntl(wake[1], F_SETFL, O_NONBLOCK);
+
+        char tmpl[] = "/tmp/umeshu-vk-host.XXXXXX";
+        assert(mkdtemp(tmpl));
+        dir = tmpl;
+        path = dir + "/host.sock";
+        listener = socket(AF_UNIX, SOCK_STREAM, 0);
+        assert(listener >= 0);
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        assert(path.size() < sizeof(addr.sun_path));
+        std::strcpy(addr.sun_path, path.c_str());
+        if (bind(listener, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0 && listen(listener, 8) == 0) {
+            // Some macOS sandboxes allow bind()/listen() on /tmp while denying connect() with EPERM.
+            int probe = socket(AF_UNIX, SOCK_STREAM, 0);
+            if (probe >= 0 && connect(probe, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0) {
+                int accepted = accept(listener, nullptr, nullptr);
+                if (accepted >= 0) close(accepted);
+                close(probe);
+                use_socketpair = false;
+            } else {
+                int err = errno;
+                if (probe >= 0) close(probe);
+                assert(err == EPERM || err == EACCES);
+                close(listener);
+                listener = -1;
+                unlink(path.c_str());
+                use_socketpair = true;
+            }
+        } else {
+            assert(errno == EPERM || errno == EACCES);
+            close(listener);
+            listener = -1;
+            use_socketpair = true;
+        }
+        current_instance() = this;
+        worker = std::thread([this] { run(); });
+    }
+
+    void stop_server() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stop = true;
+        }
+        char b = '!';
+        if (wake[1] >= 0) (void)write(wake[1], &b, 1);
+        if (worker.joinable()) worker.join();
+        for (int fd : active_peers) close(fd);
+        active_peers.clear();
+        for (int fd : injected_peers) close(fd);
+        injected_peers.clear();
+        if (listener >= 0) {
+            close(listener);
+            listener = -1;
+            unlink(path.c_str());
+        }
+        if (!dir.empty()) rmdir(dir.c_str());
+        for (int &fd : wake) {
+            if (fd >= 0) {
+                close(fd);
+                fd = -1;
+            }
+        }
+        if (current_instance() == this) current_instance() = nullptr;
+    }
+
+    ~MockHostServer() { stop_server(); }
+
+    void send_ack(int peer_fd, const umeshu_frame_present_payload &f, int32_t status = 0) {
+        umeshu_surface_ack_payload ack{};
+        ack.window_id = f.window_id;
+        ack.frame_number = f.frame_digest;
+        ack.surface_generation = f.generation;
+        ack.state = UMESHU_SURFACE_ACK_FRAME_PRESENTED;
+        ack.producer = UMESHU_BACKEND_VULKAN_SWAPCHAIN;
+        ack.renderer_pid = uint32_t(getpid());
+        ack.active_tile = -1;
+        ack.status_code = status;
+        assert(send_wire(peer_fd, UMESHU_MSG_SURFACE_ACK, &ack, sizeof(ack)));
+    }
+
+    void send_ack_for_frame(size_t frame_index, int32_t status = 0) {
+        std::lock_guard<std::mutex> lock(mutex);
+        assert(frame_index < frames.size() && !active_peers.empty());
+        send_ack(active_peers.back(), frames[frame_index].info, status);
+    }
+
+    uint32_t read_slot_first_pixel(uint64_t wid, uint32_t slot_index) {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto &s = slots.at(wid).at(slot_index);
+        assert(s.mapping != MAP_FAILED && s.length >= 4);
+        uint32_t px = 0;
+        std::memcpy(&px, s.mapping, 4);
+        return px;
+    }
+
+    void wait_frames(size_t expected) {
+        std::unique_lock<std::mutex> lock(mutex);
+        bool ok = cv.wait_for(lock, std::chrono::seconds(3), [&] { return frames.size() >= expected; });
+        assert(ok);
+    }
+
+    void wait_switches(size_t expected) {
+        std::unique_lock<std::mutex> lock(mutex);
+        bool ok = cv.wait_for(lock, std::chrono::seconds(3), [&] { return switches.size() >= expected; });
+        assert(ok);
+    }
+
+    void run() {
+        std::vector<int> peers;
+        std::map<int, bool> admitted;
+        for (;;) {
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                for (int fd : injected_peers) {
+                    peers.push_back(fd);
+                    active_peers.push_back(fd);
+                }
+                injected_peers.clear();
+                if (stop) break;
+            }
+            std::vector<pollfd> pfds;
+            pfds.push_back({wake[0], POLLIN, 0});
+            if (listener >= 0) pfds.push_back({listener, POLLIN, 0});
+            for (int p : peers) pfds.push_back({p, POLLIN, 0});
+
+            int rc = poll(pfds.data(), pfds.size(), 50);
+            if (rc < 0 && errno == EINTR) continue;
+            if (pfds[0].revents & POLLIN) {
+                char buf[32];
+                while (read(wake[0], buf, sizeof(buf)) > 0) {}
+            }
+            const size_t polled_peers = peers.size();
+            size_t peer_offset = 1;
+            if (listener >= 0) {
+                if (pfds[1].revents & POLLIN) {
+                    int cfd = accept(listener, nullptr, nullptr);
+                    if (cfd >= 0) {
+                        peers.push_back(cfd);
+                        std::lock_guard<std::mutex> lock(mutex);
+                        active_peers.push_back(cfd);
+                    }
+                }
+                peer_offset = 2;
+            }
+            for (size_t i = polled_peers; i-- > 0;) {
+                const auto revents = pfds[peer_offset + i].revents;
+                if (!revents) continue;
+                int pfd = peers[i];
+                bool drop_peer = false;
+                if (revents & POLLIN) {
+                    umeshu_packet_header hdr{};
+                    std::vector<unsigned char> body;
+                    int rfd = -1;
+                    if (!recv_wire(pfd, hdr, body, rfd)) {
+                        drop_peer = true;
+                    } else if (!admitted[pfd]) {
+                        assert(hdr.kind == UMESHU_MSG_HANDSHAKE && body.size() == sizeof(umeshu_handshake_payload));
+                        umeshu_handshake_payload hello{};
+                        std::memcpy(&hello, body.data(), sizeof(hello));
+                        assert(hello.pid == uint32_t(getpid()));
+                        assert((hello.client_role & ~UMESHU_ROLE_FLAG_FRAME_RELEASE) == UMESHU_ROLE_VULKAN_WSI);
+                        if (reject_handshake) {
+                            drop_peer = true;
+                        } else {
+                            umeshu_handshake_ack_payload ack{1280, 720, 60000,
+                                                             grant_frame_release ? UMESHU_FEATURE_FRAME_RELEASE : 0u};
+                            umeshu_surface_delivered_payload del{1, generation, 1280, 720,
+                                                                 UMESHU_BACKEND_VULKAN_SWAPCHAIN,
+                                                                 UMESHU_DELIVERY_SHARED_AHB_FALLBACK, 0};
+                            assert(send_wire(pfd, UMESHU_MSG_HANDSHAKE_ACK, &ack, sizeof(ack)));
+                            assert(send_wire(pfd, UMESHU_MSG_SURFACE_DELIVERED, &del, sizeof(del)));
+                            admitted[pfd] = true;
+                            std::lock_guard<std::mutex> lock(mutex);
+                            ++handshakes;
+                            cv.notify_all();
+                        }
+                    } else if (hdr.kind == UMESHU_MSG_BUFFER_REGISTER) {
+                        assert(hdr.attached_fds == 1 && rfd >= 0 && body.size() == sizeof(umeshu_buffer_register_payload));
+                        umeshu_buffer_register_payload reg{};
+                        std::memcpy(&reg, body.data(), sizeof(reg));
+                        assert(reg.ahb_format == 1 && reg.generation == generation &&
+                               reg.slot_index < UMESHU_MAX_SWAPCHAIN_SLOTS && reg.stride_pixels >= reg.width);
+                        struct stat st{};
+                        assert(fstat(rfd, &st) == 0);
+                        size_t bytes = size_t(reg.stride_pixels) * reg.height * 4;
+                        assert(uint64_t(st.st_size) >= bytes);
+                        void *mem = mmap(nullptr, bytes, PROT_READ, MAP_SHARED, rfd, 0);
+                        close(rfd);
+                        assert(mem != MAP_FAILED);
+                        std::lock_guard<std::mutex> lock(mutex);
+                        auto &slot = slots[reg.window_id][reg.slot_index];
+                        if (slot.mapping != MAP_FAILED) munmap(slot.mapping, slot.length);
+                        slot.info = reg;
+                        slot.mapping = mem;
+                        slot.length = bytes;
+                        ++registrations;
+                        cv.notify_all();
+                    } else if (hdr.kind == UMESHU_MSG_FRAME_PRESENT) {
+                        assert(hdr.attached_fds == 0 && rfd < 0 && body.size() == sizeof(umeshu_frame_present_payload));
+                        umeshu_frame_present_payload f{};
+                        std::memcpy(&f, body.data(), sizeof(f));
+                        assert(f.backend == UMESHU_BACKEND_VULKAN_SWAPCHAIN && f.generation == generation &&
+                               f.slot_index < UMESHU_MAX_SWAPCHAIN_SLOTS && f.dirty_count == 0);
+                        std::lock_guard<std::mutex> lock(mutex);
+                        auto &slot = slots.at(f.window_id).at(f.slot_index);
+                        assert(slot.mapping != MAP_FAILED && slot.info.width == f.width && slot.info.height == f.height);
+                        CapturedFrame cap{};
+                        cap.info = f;
+                        cap.stride_pixels = slot.info.stride_pixels;
+                        const auto *base = static_cast<const uint8_t *>(slot.mapping);
+                        std::memcpy(&cap.first_pixel, base, 4);
+                        std::memcpy(&cap.last_pixel,
+                                    base + (size_t(f.height - 1) * slot.info.stride_pixels + (f.width - 1)) * 4, 4);
+                        if (f.height > 1)
+                            std::memcpy(&cap.second_row_first, base + size_t(slot.info.stride_pixels) * 4, 4);
+                        frames.push_back(cap);
+                        if (auto_ack) send_ack(pfd, f, 0);
+                        cv.notify_all();
+                    } else if (hdr.kind == UMESHU_MSG_PRODUCER_SWITCH) {
+                        assert(body.size() == sizeof(umeshu_producer_switch_payload));
+                        umeshu_producer_switch_payload sw{};
+                        std::memcpy(&sw, body.data(), sizeof(sw));
+                        std::lock_guard<std::mutex> lock(mutex);
+                        switches.push_back(sw);
+                        cv.notify_all();
+                    }
+                    if (rfd >= 0 && hdr.kind != UMESHU_MSG_BUFFER_REGISTER) close(rfd);
+                } else {
+                    drop_peer = true;
+                }
+                if (drop_peer) {
+                    admitted.erase(pfd);
+                    peers.erase(peers.begin() + ptrdiff_t(i));
+                    std::lock_guard<std::mutex> lock(mutex);
+                    active_peers.erase(std::remove(active_peers.begin(), active_peers.end(), pfd),
+                                       active_peers.end());
+                    close(pfd);
+                }
+            }
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        for (int fd : peers) close(fd);
+        active_peers.clear();
+    }
+};
+
+struct HostSwapHelper {
+    VkSwapchainKHR h{};
+    std::vector<VkImage> guest;
+    uint32_t width = 0, height = 0;
+    uint64_t frame_id = 0;
+    VkSemaphore available = make<VkSemaphore>(), done = make<VkSemaphore>();
+    VkFence fence = make<VkFence>();
+
+    HostSwapHelper(VkSurfaceKHR surface, uint32_t w, uint32_t h_px, VkFormat fmt,
+                   VkSwapchainKHR old_swap = VK_NULL_HANDLE)
+        : width(w), height(h_px) {
+        auto ci = info<VkSwapchainCreateInfoKHR>(VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR);
+        ci.surface = surface;
+        ci.imageFormat = fmt;
+        ci.imageArrayLayers = 1;
+        ci.imageExtent = {w, h_px};
+        ci.minImageCount = 3;
+        ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        ci.oldSwapchain = old_swap;
+        OK(DEVICE(CreateSwapchainKHR)(device, &ci, nullptr, &h));
+        uint32_t n = 0;
+        OK(DEVICE(GetSwapchainImagesKHR)(device, h, &n, nullptr));
+        assert(n >= 2);
+        guest.resize(n);
+        OK(DEVICE(GetSwapchainImagesKHR)(device, h, &n, guest.data()));
+    }
+
+    ~HostSwapHelper() {
+        destroy();
+        drop(available);
+        drop(done);
+        drop(fence);
+    }
+
+    void destroy() {
+        if (h) {
+            DEVICE(DestroySwapchainKHR)(device, h, nullptr);
+            h = VK_NULL_HANDLE;
+            guest.clear();
+        }
+    }
+
+    VkResult present_pattern(uint32_t first_word, uint32_t second_row_word, uint32_t last_word,
+                             VkResult expected_acquire = VK_SUCCESS) {
+        uint32_t idx = 0;
+        VkResult acq = DEVICE(AcquireNextImageKHR)(device, h, UINT64_MAX, available, fence, &idx);
+        assert(acq == expected_acquire);
+        if (acq < 0) {
+            assert(!signals.count(available) && !signals.count(fence));
+            return acq;
+        }
+        assert(idx < guest.size());
+        consume(available);
+        consume(fence);
+        auto im = guest[idx];
+        std::vector<uint32_t> data(size_t(width) * height, 0xff203040u);
+        data[0] = first_word;
+        if (height > 1) data[width] = second_row_word;
+        data.back() = last_word;
+        image_pixels[im] = std::move(data);
+        layouts[im] = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        signal(done);
+
+        auto p = info<VkPresentInfoKHR>(VK_STRUCTURE_TYPE_PRESENT_INFO_KHR);
+        p.swapchainCount = p.waitSemaphoreCount = 1;
+        p.pSwapchains = &h;
+        p.pImageIndices = &idx;
+        p.pWaitSemaphores = &done;
+        VkResult result = VK_NOT_READY;
+        p.pResults = &result;
+        ++frame_id;
+#ifdef VK_KHR_present_id
+        auto id = info<VkPresentIdKHR>(VK_STRUCTURE_TYPE_PRESENT_ID_KHR);
+        id.swapchainCount = 1;
+        id.pPresentIds = &frame_id;
+        p.pNext = &id;
+#endif
+#ifdef VK_EXT_swapchain_maintenance1
+        auto fences = info<VkSwapchainPresentFenceInfoEXT>(VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT);
+        fences.swapchainCount = 1;
+        fences.pFences = &fence;
+        fences.pNext = const_cast<void *>(p.pNext);
+        p.pNext = &fences;
+#endif
+        auto r = DEVICE(QueuePresentKHR)(queue, &p);
+#ifdef VK_EXT_swapchain_maintenance1
+        consume(fence);
+#endif
+        assert(result == r && !signals.count(done) && layouts[im] == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+        return r;
+    }
+};
+
+void macos_host_present_tests() {
+    using namespace umeshu_display::macos_host;
+
+#if defined(VK_KHR_present_wait) && defined(VK_KHR_present_id)
+    // Bound mock-host waits so a lost receipt fails the test instead of hanging CI.
+    constexpr uint64_t host_wait_ns = 3000000000ull;
+#endif
+
+    // 1. Verify zero behavior change when host mode is disabled or incomplete.
+    {
+        MockHostServer server;
+        server.start(true, 11);
+        unsetenv("UMESHU_DISPLAY_CONFIG_FILE");
+        setenv("UMESHU_DISPLAY_UPSCALER", "off", 1);
+        setenv("UMESHU_DISPLAY_DEDUP", "0", 1);
+
+        setenv("UMESHU_HOST_SOCKET", server.path.c_str(), 1);
+        unsetenv("UMESHU_MACOS_PRESENT");
+        uint32_t before_real = real_swapchains_created;
+        {
+            HostSwapHelper s(VK_NULL_HANDLE, 32, 24, VK_FORMAT_R8G8B8A8_UNORM);
+            assert(real_swapchains_created == before_real + 1);
+        }
+        setenv("UMESHU_MACOS_PRESENT", "wine", 1);
+        {
+            HostSwapHelper s(VK_NULL_HANDLE, 32, 24, VK_FORMAT_R8G8B8A8_UNORM);
+            assert(real_swapchains_created == before_real + 2);
+        }
+        setenv("UMESHU_MACOS_PRESENT", "host", 1);
+        unsetenv("UMESHU_HOST_SOCKET");
+        {
+            HostSwapHelper s(VK_NULL_HANDLE, 32, 24, VK_FORMAT_R8G8B8A8_UNORM);
+            assert(real_swapchains_created == before_real + 3);
+        }
+        assert(server.handshakes == 0);
+        std::puts("PASS macOS host mode disabled preserves stock Vulkan swapchain path");
+    }
+
+    // 2. Standalone host presentation: RGBA, BGRA (UNORM & SRGB), exotic blit,
+    //    odd dimensions (stride alignment), zero downstream swapchain calls, PRODUCER_SWITCH(GDI).
+    {
+        MockHostServer server;
+        server.start(true, 12);
+        RuntimeHooks hooks{};
+        if (server.use_socketpair) {
+            hooks.test_connect = MockHostServer::connect_via_pair;
+            set_test_hooks(&hooks);
+        }
+        setenv("UMESHU_MACOS_PRESENT", "host", 1);
+        setenv("UMESHU_HOST_SOCKET", server.path.c_str(), 1);
+        setenv("UMESHU_DISPLAY_UPSCALER", "off", 1);
+        setenv("UMESHU_DISPLAY_DEDUP", "0", 1);
+
+        const uint32_t real_before = real_swapchains_created;
+        const uint32_t destroy_before = real_swapchains_destroyed;
+        const uint32_t present_before = presented;
+
+        struct FormatCase {
+            VkFormat fmt;
+            uint32_t in_first, in_row2, in_last;
+            uint32_t out_first, out_row2, out_last;
+        };
+        const FormatCase cases[] = {
+            // RGBA little-endian 0xAABBGGRR stays identical.
+            {VK_FORMAT_R8G8B8A8_UNORM, 0xff332211u, 0x80665544u, 0xffccbbAAu,
+             0xff332211u, 0x80665544u, 0xffccbbAAu},
+            {VK_FORMAT_R8G8B8A8_SRGB, 0xff010203u, 0x7f102030u, 0xffabcdefu,
+             0xff010203u, 0x7f102030u, 0xffabcdefu},
+            // BGRA little-endian 0xAARRGGBB swaps R and B -> 0xAABBGGRR without gamma change.
+            {VK_FORMAT_B8G8R8A8_UNORM, 0xff112233u, 0x80445566u, 0xffaabbccu,
+             0xff332211u, 0x80665544u, 0xffccbbaau},
+            {VK_FORMAT_B8G8R8A8_SRGB, 0xff778899u, 0x55123456u, 0xffdeadbeu,
+             0xff998877u, 0x55563412u, 0xffbeaddeu},
+            // Exotic format uses CmdBlitImage -> RGBA8 readback_rgba -> CmdCopyImageToBuffer.
+            {VK_FORMAT_R16G16B16A16_SFLOAT, 0xff224466u, 0xff113355u, 0xff8899aau,
+             0xff224466u, 0xff113355u, 0xff8899aau},
+        };
+
+        size_t expected_frames = 0;
+        size_t expected_switches = 0;
+        for (const auto &c : cases) {
+            HostSwapHelper s(VK_NULL_HANDLE, 83, 45, c.fmt);
+            assert(real_swapchains_created == real_before);
+#ifdef VK_KHR_shared_presentable_image
+            OK(DEVICE(GetSwapchainStatusKHR)(device, s.h));
+#endif
+            OK(s.present_pattern(c.in_first, c.in_row2, c.in_last));
+#if defined(VK_KHR_present_wait) && defined(VK_KHR_present_id)
+            OK(DEVICE(WaitForPresentKHR)(device, s.h, s.frame_id, host_wait_ns));
+#endif
+            server.wait_frames(++expected_frames);
+            {
+                std::lock_guard<std::mutex> lock(server.mutex);
+                const auto &f = server.frames.back();
+                assert(f.info.window_id == 1 && f.info.generation == 12);
+                assert(f.info.width == 83 && f.info.height == 45 && f.stride_pixels == 128);
+                assert(f.first_pixel == c.out_first && f.second_row_first == c.out_row2 &&
+                       f.last_pixel == c.out_last);
+            }
+            s.destroy();
+            server.wait_switches(++expected_switches);
+            {
+                std::lock_guard<std::mutex> lock(server.mutex);
+                assert(server.switches.back().window_id == 1 &&
+                       server.switches.back().target_producer == UMESHU_BACKEND_GDI_SURFACE);
+            }
+        }
+        assert(real_swapchains_created == real_before && real_swapchains_destroyed == destroy_before &&
+               presented == present_before);
+        set_test_hooks(nullptr);
+        std::puts("PASS macOS host mode RGBA/BGRA/sRGB/blit readback, stride alignment, zero MoltenVK present");
+    }
+
+    // 3. Frame release backpressure: never overwrite in-flight shared-memory slots before SurfaceAck.
+    {
+        MockHostServer server;
+        server.auto_ack = false;
+        server.start(true, 13);
+        RuntimeHooks hooks{};
+        if (server.use_socketpair) {
+            hooks.test_connect = MockHostServer::connect_via_pair;
+            set_test_hooks(&hooks);
+        }
+        setenv("UMESHU_MACOS_PRESENT", "host", 1);
+        setenv("UMESHU_HOST_SOCKET", server.path.c_str(), 1);
+
+        HostSwapHelper s(VK_NULL_HANDLE, 32, 16, VK_FORMAT_R8G8B8A8_UNORM);
+        OK(s.present_pattern(0xff110001u, 0xff110001u, 0xff110001u));
+        server.wait_frames(1);
+#if defined(VK_KHR_present_wait) && defined(VK_KHR_present_id)
+        // Must wait for real host SurfaceAck(FRAME_PRESENTED), never fake immediate completion.
+        assert(DEVICE(WaitForPresentKHR)(device, s.h, s.frame_id, 10000000ull) == VK_TIMEOUT);
+#endif
+        OK(s.present_pattern(0xff220002u, 0xff220002u, 0xff220002u));
+        OK(s.present_pattern(0xff330003u, 0xff330003u, 0xff330003u));
+        server.wait_frames(3);
+        uint32_t regs_before = 0;
+        {
+            std::lock_guard<std::mutex> lock(server.mutex);
+            assert(server.registrations == 3);
+            regs_before = server.registrations;
+            assert(server.frames[0].info.slot_index == 0 && server.frames[1].info.slot_index == 1 &&
+                   server.frames[2].info.slot_index == 2);
+            assert(server.frames[0].info.frame_digest < server.frames[1].info.frame_digest &&
+                   server.frames[1].info.frame_digest < server.frames[2].info.frame_digest);
+        }
+        assert(server.read_slot_first_pixel(1, 0) == 0xff110001u);
+        assert(server.read_slot_first_pixel(1, 1) == 0xff220002u);
+        assert(server.read_slot_first_pixel(1, 2) == 0xff330003u);
+
+        // 4th frame must wait for host release ack before reusing slot 0.
+        std::atomic<bool> fourth_done{false};
+        std::thread presenter([&] {
+            OK(s.present_pattern(0xff440004u, 0xff440004u, 0xff440004u));
+            fourth_done.store(true);
+        });
+        usleep(40000);
+        assert(!fourth_done.load());
+        assert(server.read_slot_first_pixel(1, 0) == 0xff110001u);
+
+        // Acknowledge frame 0 -> WaitForPresentKHR completes and slot 0 reuses without re-registering.
+        server.send_ack_for_frame(0, 0);
+        server.wait_frames(4);
+        presenter.join();
+        assert(fourth_done.load());
+#if defined(VK_KHR_present_wait) && defined(VK_KHR_present_id)
+        OK(DEVICE(WaitForPresentKHR)(device, s.h, 1, host_wait_ns));
+        assert(DEVICE(WaitForPresentKHR)(device, s.h, 4, 10000000ull) == VK_TIMEOUT);
+#endif
+        {
+            std::lock_guard<std::mutex> lock(server.mutex);
+            assert(server.registrations == regs_before);
+            assert(server.frames[3].info.slot_index == 0 &&
+                   server.frames[3].first_pixel == 0xff440004u);
+        }
+        // Release remaining frames before teardown.
+        server.send_ack_for_frame(1, 0);
+        server.send_ack_for_frame(2, 0);
+        server.send_ack_for_frame(3, 0);
+#if defined(VK_KHR_present_wait) && defined(VK_KHR_present_id)
+        OK(DEVICE(WaitForPresentKHR)(device, s.h, 4, host_wait_ns));
+
+        // Check actual release status, including failure, cancellation and
+        // a disconnect with a pending frame. Legacy fallback is covered below.
+        const struct { int32_t status; VkResult expected; } failures[] = {
+            {-ESTALE, VK_ERROR_OUT_OF_DATE_KHR}, {-ECANCELED, VK_ERROR_OUT_OF_DATE_KHR},
+            {-ENOMEM, VK_ERROR_OUT_OF_HOST_MEMORY}, {-ENODEV, VK_ERROR_DEVICE_LOST},
+            {-EIO, VK_ERROR_SURFACE_LOST_KHR},
+        };
+        size_t count = 4;
+        for (const auto &f : failures) {
+            OK(s.present_pattern(0xff551121u, 0xff551121u, 0xff551121u));
+            server.wait_frames(++count);
+            server.send_ack_for_frame(count - 1, f.status);
+            assert(DEVICE(WaitForPresentKHR)(device, s.h, s.frame_id, host_wait_ns) == f.expected);
+        }
+        OK(s.present_pattern(0xff551122u, 0xff551122u, 0xff551122u));
+        server.wait_frames(count + 1);
+        server.stop_server();
+        assert(DEVICE(WaitForPresentKHR)(device, s.h, s.frame_id, host_wait_ns) == VK_ERROR_SURFACE_LOST_KHR);
+        std::puts("PASS host release errors, cancellation and disconnect");
+#endif
+        s.destroy();
+        set_test_hooks(nullptr);
+        std::puts("PASS macOS host frame-release ack backpressure, WaitForPresentKHR receipt and slot reuse");
+    }
+
+    // 4. Wine winemac.drv surface bridge: real CAMetalLayer sync (initial 1x1 -> resize -> shrink ->
+    //    destroy), Capabilities & Capabilities2 consistency, child->root HWND, hide/show, popup,
+    //    suboptimal signaling with maintenance fence, DPI-virtualized extent, refcount zero-leak.
+    {
+        MockHostServer server;
+        server.start(true, 14);
+
+        struct MockDriverSurface {
+            const void *layer = nullptr;
+            void *hwnd = nullptr;
+            void *root_hwnd = nullptr;
+            std::atomic<uint32_t> client_w{0};
+            std::atomic<uint32_t> client_h{0};
+            std::atomic<bool> alive{true};
+            std::atomic<int> refs{0};
+        };
+        static int mock_host_active_val = 0;
+        static int layer_main_tag = 1, layer_popup_tag = 2;
+        static int child_hwnd_tag = 10, root_hwnd_tag = 11, popup_hwnd_tag = 12;
+        static std::atomic<uint64_t> child_wid{0}, root_wid{0}, popup_wid{0};
+        static MockDriverSurface drv_main{}, drv_popup{};
+        static std::atomic<uint32_t> sync_calls{0};
+
+        mock_host_active_val = 0;
+        child_wid.store(0);
+        root_wid.store(0);
+        popup_wid.store(0);
+        sync_calls.store(0);
+
+        drv_main.layer = &layer_main_tag;
+        drv_main.hwnd = &child_hwnd_tag;
+        drv_main.root_hwnd = &root_hwnd_tag;
+        drv_main.client_w.store(0);
+        drv_main.client_h.store(0);
+        drv_main.alive.store(true);
+        drv_main.refs.store(0);
+
+        drv_popup.layer = &layer_popup_tag;
+        drv_popup.hwnd = &popup_hwnd_tag;
+        drv_popup.root_hwnd = &popup_hwnd_tag;
+        drv_popup.client_w.store(40);
+        drv_popup.client_h.store(30);
+        drv_popup.alive.store(true);
+        drv_popup.refs.store(0);
+
+        // Simulate winemac.drv/vulkan.c initial 1x1 offscreen CAMetalLayer on empty 0x0 window.
+        mock_metal_layer_extents[&layer_main_tag] = {1, 1};
+        mock_metal_layer_extents[&layer_popup_tag] = {40, 30};
+        mock_strict_layer_caps = true;
+
+        RuntimeHooks hooks{};
+        hooks.host_active = []() -> int { return mock_host_active_val; };
+        hooks.surface_acquire = [](const void *layer, void **out_hwnd, void **out_root) -> void * {
+            MockDriverSurface *s = (layer == &layer_main_tag) ? &drv_main :
+                                   (layer == &layer_popup_tag) ? &drv_popup : nullptr;
+            if (!s) return nullptr;
+            s->refs.fetch_add(1);
+            if (out_hwnd) *out_hwnd = s->hwnd;
+            if (out_root) *out_root = s->root_hwnd;
+            return s;
+        };
+        hooks.surface_release = [](void *handle) {
+            if (auto *s = static_cast<MockDriverSurface *>(handle)) {
+                assert(s->refs.fetch_sub(1) > 0);
+            }
+        };
+        hooks.surface_sync_extent = [](void *handle, uint32_t *out_w, uint32_t *out_h) -> int {
+            auto *s = static_cast<MockDriverSurface *>(handle);
+            if (!s || !mock_host_active_val) return -EINVAL;
+            sync_calls.fetch_add(1);
+            if (!s->alive.load()) return -ENOENT;
+            const uint32_t w = s->client_w.load();
+            const uint32_t h = s->client_h.load();
+            if (w && h) mock_metal_layer_extents[s->layer] = {w, h};
+            if (out_w) *out_w = w;
+            if (out_h) *out_h = h;
+            return 0;
+        };
+        hooks.surface_get_extent = [](void *handle, uint32_t *out_w, uint32_t *out_h) -> int {
+            auto *s = static_cast<MockDriverSurface *>(handle);
+            if (!s || !mock_host_active_val) return -EINVAL;
+            if (!s->alive.load()) return -ENOENT;
+            if (out_w) *out_w = s->client_w.load();
+            if (out_h) *out_h = s->client_h.load();
+            return 0;
+        };
+        hooks.window_id = [](void *hwnd) -> uint64_t {
+            if (hwnd == &child_hwnd_tag) return child_wid.load();
+            if (hwnd == &root_hwnd_tag) return root_wid.load();
+            if (hwnd == &popup_hwnd_tag) return popup_wid.load();
+            return 0;
+        };
+        if (server.use_socketpair) hooks.test_connect = MockHostServer::connect_via_pair;
+        set_test_hooks(&hooks);
+
+        setenv("UMESHU_MACOS_PRESENT", "host", 1);
+        setenv("UMESHU_HOST_SOCKET", server.path.c_str(), 1);
+        setenv("UMESHU_DISPLAY_UPSCALER", "off", 1);
+        setenv("UMESHU_DISPLAY_DEDUP", "0", 1);
+
+        // When Wine host bridge is inactive (host_active == 0), stock path runs unchanged.
+        VkSurfaceKHR surf_main = VK_NULL_HANDLE, surf_popup = VK_NULL_HANDLE;
+#ifdef VK_EXT_metal_surface
+        {
+            auto create_metal = INSTANCE(CreateMetalSurfaceEXT);
+            assert(create_metal);
+            auto mci = info<VkMetalSurfaceCreateInfoEXT>(VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT);
+            mci.pLayer = &layer_main_tag;
+            OK(create_metal(instance, &mci, nullptr, &surf_main));
+        }
+        assert(drv_main.refs.load() == 0);
+        VkSurfaceCapabilitiesKHR caps{};
+        mock_metal_layer_extents[&layer_main_tag] = {64, 48};
+        OK(INSTANCE(GetPhysicalDeviceSurfaceCapabilitiesKHR)(gpu, surf_main, &caps));
+        assert(sync_calls.load() == 0);
+        assert(caps.currentExtent.width == 64 && caps.currentExtent.height == 48);
+        assert(caps.minImageExtent.width == 64 && caps.maxImageExtent.width == 64);
+        {
+            uint32_t before = real_swapchains_created;
+            HostSwapHelper stock_s(surf_main, 64, 48, VK_FORMAT_B8G8R8A8_UNORM);
+            assert(real_swapchains_created == before + 1);
+        }
+        INSTANCE(DestroySurfaceKHR)(instance, surf_main, nullptr);
+        surf_main = VK_NULL_HANDLE;
+        assert(server.handshakes == 0);
+
+        // Now activate Wine host bridge with initial empty 0x0 window -> 1x1 offscreen CAMetalLayer.
+        mock_metal_layer_extents[&layer_main_tag] = {1, 1};
+        mock_host_active_val = 1;
+        {
+            auto mci = info<VkMetalSurfaceCreateInfoEXT>(VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT);
+            mci.pLayer = &layer_main_tag;
+            OK(INSTANCE(CreateMetalSurfaceEXT)(instance, &mci, nullptr, &surf_main));
+        }
+#ifdef VK_MVK_macos_surface
+        {
+            auto mvci = info<VkMacOSSurfaceCreateInfoMVK>(VK_STRUCTURE_TYPE_MACOS_SURFACE_CREATE_INFO_MVK);
+            mvci.pView = &layer_popup_tag;
+            OK(INSTANCE(CreateMacOSSurfaceMVK)(instance, &mvci, nullptr, &surf_popup));
+        }
+#else
+        {
+            auto mci = info<VkMetalSurfaceCreateInfoEXT>(VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT);
+            mci.pLayer = &layer_popup_tag;
+            OK(INSTANCE(CreateMetalSurfaceEXT)(instance, &mci, nullptr, &surf_popup));
+        }
+#endif
+        assert(drv_main.refs.load() == 1 && drv_popup.refs.load() == 1);
+
+        // While window is still 0x0, caps must match the real 1x1 CAMetalLayer (never fabricate sizes).
+        OK(INSTANCE(GetPhysicalDeviceSurfaceCapabilitiesKHR)(gpu, surf_main, &caps));
+        assert(caps.currentExtent.width == 1 && caps.currentExtent.height == 1);
+        assert(caps.minImageExtent.width == 1 && caps.maxImageExtent.width == 1);
+        assert((caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) == 0);
+
+        // Window is now shown & resized to 128x72: GetCaps & GetCaps2 sync CAMetalLayer before MoltenVK.
+        drv_main.client_w.store(128);
+        drv_main.client_h.store(72);
+        auto phys_get_caps = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR>(
+            api.pfnGetPhysicalDeviceProcAddr(instance, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"));
+        assert(phys_get_caps != nullptr);
+        OK(phys_get_caps(gpu, surf_main, &caps));
+        assert(mock_metal_layer_extents[&layer_main_tag].width == 128 &&
+               mock_metal_layer_extents[&layer_main_tag].height == 72);
+        assert(caps.currentExtent.width == 128 && caps.currentExtent.height == 72);
+        assert(caps.minImageExtent.width == 128 && caps.maxImageExtent.width == 128);
+#ifdef VK_KHR_get_surface_capabilities2
+        drv_main.client_w.store(64);
+        drv_main.client_h.store(48);
+        auto phys_get_caps2 = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR>(
+            api.pfnGetPhysicalDeviceProcAddr(instance, "vkGetPhysicalDeviceSurfaceCapabilities2KHR"));
+        assert(phys_get_caps2 != nullptr);
+        auto si2 = info<VkPhysicalDeviceSurfaceInfo2KHR>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR);
+        si2.surface = surf_main;
+        auto caps2 = info<VkSurfaceCapabilities2KHR>(VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR);
+        OK(phys_get_caps2(gpu, &si2, &caps2));
+        assert(mock_metal_layer_extents[&layer_main_tag].width == 64 &&
+               mock_metal_layer_extents[&layer_main_tag].height == 48);
+        assert(caps2.surfaceCapabilities.currentExtent.width == 64 &&
+               caps2.surfaceCapabilities.currentExtent.height == 48);
+#else
+        drv_main.client_w.store(64);
+        drv_main.client_h.store(48);
+        OK(INSTANCE(GetPhysicalDeviceSurfaceCapabilitiesKHR)(gpu, surf_main, &caps));
+        assert(caps.currentExtent.width == 64 && caps.currentExtent.height == 48);
+#endif
+
+        const uint32_t real_before = real_swapchains_created;
+        HostSwapHelper main_swap(surf_main, 64, 48, VK_FORMAT_B8G8R8A8_UNORM);
+        assert(real_swapchains_created == real_before);
+
+        // Window not yet visible (umeshu_macdrv_window_id == 0): Present succeeds without host frame.
+        OK(main_swap.present_pattern(0xff112233u, 0xff112233u, 0xff112233u));
+        {
+            std::lock_guard<std::mutex> lock(server.mutex);
+            assert(server.frames.empty());
+        }
+
+        // Window becomes visible via root_hwnd -> window_id 1.
+        root_wid.store(1);
+        OK(main_swap.present_pattern(0xff112233u, 0xff445566u, 0xff778899u));
+        server.wait_frames(1);
+        {
+            std::lock_guard<std::mutex> lock(server.mutex);
+            assert(server.frames[0].info.window_id == 1 && server.frames[0].first_pixel == 0xff332211u);
+        }
+
+        // Popup swapchain shares the same host connection and presents to popup window_id.
+        popup_wid.store(0x1020);
+        HostSwapHelper popup_swap(surf_popup, 40, 30, VK_FORMAT_R8G8B8A8_UNORM);
+        OK(popup_swap.present_pattern(0xffaabbccu, 0xffaabbccu, 0xffddeeffu));
+        server.wait_frames(2);
+        {
+            std::lock_guard<std::mutex> lock(server.mutex);
+            assert(server.handshakes == 1);
+            assert(server.frames[1].info.window_id == 0x1020 &&
+                   server.frames[1].info.width == 40 && server.frames[1].info.height == 30 &&
+                   server.frames[1].first_pixel == 0xffaabbccu);
+        }
+
+        // Resize Win32 window (64x48 -> 100x60): status, acquire & present report VK_SUBOPTIMAL_KHR
+        // while still presenting cleanly and signaling the maintenance1 fence!
+        drv_main.client_w.store(100);
+        drv_main.client_h.store(60);
+#ifdef VK_KHR_shared_presentable_image
+        assert(DEVICE(GetSwapchainStatusKHR)(device, main_swap.h) == VK_SUBOPTIMAL_KHR);
+#endif
+        assert(main_swap.present_pattern(0xff223344u, 0xff223344u, 0xff223344u, VK_SUBOPTIMAL_KHR) ==
+               VK_SUBOPTIMAL_KHR);
+        server.wait_frames(3);
+        OK(INSTANCE(GetPhysicalDeviceSurfaceCapabilitiesKHR)(gpu, surf_main, &caps));
+        assert(caps.currentExtent.width == 100 && caps.currentExtent.height == 60);
+
+        // Acquire an image on main_swap before replacing via oldSwapchain, then verify presenting
+        // on retired oldSwapchain returns VK_ERROR_OUT_OF_DATE_KHR without overwriting new frames.
+        uint32_t stale_idx = 0;
+        assert(DEVICE(AcquireNextImageKHR)(device, main_swap.h, UINT64_MAX,
+                                           main_swap.available, main_swap.fence, &stale_idx) == VK_SUBOPTIMAL_KHR);
+        consume(main_swap.available);
+        consume(main_swap.fence);
+        HostSwapHelper resized_swap(surf_main, 100, 60, VK_FORMAT_B8G8R8A8_UNORM, main_swap.h);
+        {
+            signal(main_swap.done);
+            auto p = info<VkPresentInfoKHR>(VK_STRUCTURE_TYPE_PRESENT_INFO_KHR);
+            p.swapchainCount = p.waitSemaphoreCount = 1;
+            p.pSwapchains = &main_swap.h;
+            p.pImageIndices = &stale_idx;
+            p.pWaitSemaphores = &main_swap.done;
+            VkResult res = VK_SUCCESS;
+            p.pResults = &res;
+            assert(DEVICE(QueuePresentKHR)(queue, &p) == VK_ERROR_OUT_OF_DATE_KHR);
+            assert(res == VK_ERROR_OUT_OF_DATE_KHR && !signals.count(main_swap.done));
+        }
+        main_swap.destroy();
+        OK(resized_swap.present_pattern(0xff00ff00u, 0xff00ff00u, 0xff00ff00u));
+        server.wait_frames(4);
+        {
+            std::lock_guard<std::mutex> lock(server.mutex);
+            assert(server.switches.empty());
+            assert(server.frames[3].info.window_id == 1 &&
+                   server.frames[3].info.width == 100 && server.frames[3].info.height == 60);
+        }
+
+        // DPI-virtualized swapchain (extent != client rect at creation) must NOT loop VK_SUBOPTIMAL_KHR
+        // until the client rect actually changes again.
+        HostSwapHelper dpi_swap(surf_main, 50, 30, VK_FORMAT_B8G8R8A8_UNORM, resized_swap.h);
+        resized_swap.destroy();
+        OK(dpi_swap.present_pattern(0xff010203u, 0xff010203u, 0xff010203u));
+        server.wait_frames(5);
+        drv_main.client_w.store(120);
+        drv_main.client_h.store(80);
+        assert(dpi_swap.present_pattern(0xff040506u, 0xff040506u, 0xff040506u, VK_SUBOPTIMAL_KHR) ==
+               VK_SUBOPTIMAL_KHR);
+        server.wait_frames(6);
+
+        // Destroying the Win32 window surfaces VK_ERROR_SURFACE_LOST_KHR on caps/create and
+        // VK_ERROR_OUT_OF_DATE_KHR on status/acquire.
+        drv_main.alive.store(false);
+        assert(INSTANCE(GetPhysicalDeviceSurfaceCapabilitiesKHR)(gpu, surf_main, &caps) ==
+               VK_ERROR_SURFACE_LOST_KHR);
+#ifdef VK_KHR_shared_presentable_image
+        assert(DEVICE(GetSwapchainStatusKHR)(device, dpi_swap.h) == VK_ERROR_OUT_OF_DATE_KHR);
+#endif
+        assert(dpi_swap.present_pattern(0xff000000u, 0xff000000u, 0xff000000u, VK_ERROR_OUT_OF_DATE_KHR) ==
+               VK_ERROR_OUT_OF_DATE_KHR);
+
+        // Destroying main swapchain yields window 1 back to GDI while popup stays alive.
+        dpi_swap.destroy();
+        server.wait_switches(1);
+        {
+            std::lock_guard<std::mutex> lock(server.mutex);
+            assert(server.switches[0].window_id == 1 &&
+                   server.switches[0].target_producer == UMESHU_BACKEND_GDI_SURFACE);
+        }
+        OK(popup_swap.present_pattern(0xff123456u, 0xff123456u, 0xff123456u));
+        server.wait_frames(7);
+
+        popup_swap.destroy();
+        server.wait_switches(2);
+        {
+            std::lock_guard<std::mutex> lock(server.mutex);
+            assert(server.switches[1].window_id == 0x1020 &&
+                   server.switches[1].target_producer == UMESHU_BACKEND_GDI_SURFACE);
+        }
+
+        INSTANCE(DestroySurfaceKHR)(instance, surf_main, nullptr);
+        INSTANCE(DestroySurfaceKHR)(instance, surf_popup, nullptr);
+        assert(drv_main.refs.load() == 0 && drv_popup.refs.load() == 0);
+        assert(real_swapchains_created == real_before);
+#endif
+        mock_metal_layer_extents.clear();
+        mock_strict_layer_caps = false;
+        set_test_hooks(nullptr);
+        std::puts("PASS Wine winemac.drv surface sync (1x1->resize->shrink->lost), caps2, suboptimal, popup");
+    }
+
+    // 5. Legacy v2 host without UMESHU_FEATURE_FRAME_RELEASE (immutable shm fallback),
+    //    MoltenVK fallback consistency (rejected handshake & unreachable socket),
+    //    and legacy surface_hwnd-only hooks never fabricating capabilities.
+    {
+        // 5a. Legacy v2 host accepts handshake with feature_flags=0 and sends no frame acks.
+        {
+            MockHostServer legacy;
+            legacy.auto_ack = false;
+            legacy.start(false, 15);
+            RuntimeHooks hooks{};
+            if (legacy.use_socketpair) {
+                hooks.test_connect = MockHostServer::connect_via_pair;
+                set_test_hooks(&hooks);
+            }
+            setenv("UMESHU_MACOS_PRESENT", "host", 1);
+            setenv("UMESHU_HOST_SOCKET", legacy.path.c_str(), 1);
+            setenv("UMESHU_DISPLAY_UPSCALER", "off", 1);
+            setenv("UMESHU_DISPLAY_DEDUP", "0", 1);
+
+            const uint32_t real_before = real_swapchains_created;
+            HostSwapHelper legacy_s(VK_NULL_HANDLE, 32, 24, VK_FORMAT_R8G8B8A8_UNORM);
+            assert(real_swapchains_created == real_before);
+            assert(!HostFrameSender::shared().frame_release_negotiated());
+            for (uint32_t f = 0; f < 4; ++f) {
+                OK(legacy_s.present_pattern(0xff000010u + f, 0xff000010u + f, 0xff000010u + f));
+#if defined(VK_KHR_present_wait) && defined(VK_KHR_present_id)
+                OK(DEVICE(WaitForPresentKHR)(device, legacy_s.h, legacy_s.frame_id, 10000000ull));
+#endif
+            }
+            legacy.wait_frames(4);
+            {
+                std::lock_guard<std::mutex> lock(legacy.mutex);
+                assert(legacy.registrations == 4);
+                assert(legacy.frames.back().first_pixel == 0xff000013u);
+            }
+            legacy_s.destroy();
+            legacy.wait_switches(1);
+            set_test_hooks(nullptr);
+        }
+
+        // 5b. Handshake rejection & unreachable socket fall back to MoltenVK with synced CAMetalLayer.
+        MockHostServer rejecting;
+        rejecting.reject_handshake = true;
+        rejecting.start(false, 16);
+        static int fb_layer_tag = 99, fb_hwnd_tag = 100;
+        static uint32_t fb_w = 160, fb_h = 90;
+        static int fb_refs = 0;
+        fb_w = 160;
+        fb_h = 90;
+        fb_refs = 0;
+        mock_metal_layer_extents[&fb_layer_tag] = {1, 1};
+        mock_strict_layer_caps = true;
+
+        RuntimeHooks hooks{};
+        hooks.host_active = []() -> int { return 1; };
+        hooks.surface_acquire = [](const void *layer, void **out_hwnd, void **out_root) -> void * {
+            if (layer != &fb_layer_tag) return nullptr;
+            ++fb_refs;
+            if (out_hwnd) *out_hwnd = &fb_hwnd_tag;
+            if (out_root) *out_root = &fb_hwnd_tag;
+            return &fb_layer_tag;
+        };
+        hooks.surface_release = [](void *handle) {
+            if (handle == &fb_layer_tag) {
+                assert(fb_refs > 0);
+                --fb_refs;
+            }
+        };
+        hooks.surface_sync_extent = [](void *handle, uint32_t *out_w, uint32_t *out_h) -> int {
+            if (handle != &fb_layer_tag) return -EINVAL;
+            mock_metal_layer_extents[&fb_layer_tag] = {fb_w, fb_h};
+            if (out_w) *out_w = fb_w;
+            if (out_h) *out_h = fb_h;
+            return 0;
+        };
+        hooks.window_id = [](void *) -> uint64_t { return 1; };
+        hooks.test_connect = rejecting.use_socketpair ? MockHostServer::connect_via_pair : nullptr;
+        set_test_hooks(&hooks);
+
+        setenv("UMESHU_MACOS_PRESENT", "host", 1);
+        setenv("UMESHU_HOST_SOCKET", rejecting.path.c_str(), 1);
+        setenv("UMESHU_DISPLAY_UPSCALER", "off", 1);
+        setenv("UMESHU_DISPLAY_DEDUP", "0", 1);
+
+#ifdef VK_EXT_metal_surface
+        VkSurfaceKHR fb_surf = VK_NULL_HANDLE;
+        {
+            auto mci = info<VkMetalSurfaceCreateInfoEXT>(VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT);
+            mci.pLayer = &fb_layer_tag;
+            OK(INSTANCE(CreateMetalSurfaceEXT)(instance, &mci, nullptr, &fb_surf));
+        }
+        VkSurfaceCapabilitiesKHR caps{};
+        OK(INSTANCE(GetPhysicalDeviceSurfaceCapabilitiesKHR)(gpu, fb_surf, &caps));
+        assert(caps.currentExtent.width == 160 && caps.currentExtent.height == 90);
+        assert(caps.minImageExtent.width == 160 && caps.maxImageExtent.width == 160);
+
+        const uint32_t before = real_swapchains_created;
+        {
+            HostSwapHelper fallback_s(fb_surf, 160, 90, VK_FORMAT_R8G8B8A8_UNORM);
+            assert(real_swapchains_created == before + 1);
+            assert(last_real_swapchain_layer_extent.width == 160 &&
+                   last_real_swapchain_layer_extent.height == 90);
+        }
+
+        // Also test unreachable socket fallback after a resize (160x90 -> 200x120).
+        fb_w = 200;
+        fb_h = 120;
+        hooks.test_connect = [](const char *) -> int { return -ECONNREFUSED; };
+        set_test_hooks(&hooks);
+        setenv("UMESHU_HOST_SOCKET", "/tmp/umeshu-nonexistent-vk-test.sock", 1);
+        OK(INSTANCE(GetPhysicalDeviceSurfaceCapabilitiesKHR)(gpu, fb_surf, &caps));
+        assert(caps.currentExtent.width == 200 && caps.currentExtent.height == 120);
+        {
+            HostSwapHelper fallback_s2(fb_surf, 200, 120, VK_FORMAT_R8G8B8A8_UNORM);
+            assert(real_swapchains_created == before + 2);
+            assert(last_real_swapchain_layer_extent.width == 200 &&
+                   last_real_swapchain_layer_extent.height == 120);
+        }
+        INSTANCE(DestroySurfaceKHR)(instance, fb_surf, nullptr);
+        assert(fb_refs == 0);
+
+        // Legacy surface_hwnd-only hooks without sync_extent must stay truthful to MoltenVK (no fake caps).
+        mock_metal_layer_extents[&fb_layer_tag] = {1, 1};
+        RuntimeHooks legacy_hooks{};
+        legacy_hooks.host_active = []() -> int { return 1; };
+        legacy_hooks.surface_hwnd = [](const void *layer, void **out_root) -> void * {
+            if (out_root) *out_root = &fb_hwnd_tag;
+            return layer == &fb_layer_tag ? &fb_hwnd_tag : nullptr;
+        };
+        legacy_hooks.window_id = [](void *) -> uint64_t { return 1; };
+        set_test_hooks(&legacy_hooks);
+        {
+            auto mci = info<VkMetalSurfaceCreateInfoEXT>(VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT);
+            mci.pLayer = &fb_layer_tag;
+            OK(INSTANCE(CreateMetalSurfaceEXT)(instance, &mci, nullptr, &fb_surf));
+        }
+        OK(INSTANCE(GetPhysicalDeviceSurfaceCapabilitiesKHR)(gpu, fb_surf, &caps));
+        assert(caps.currentExtent.width == 1 && caps.currentExtent.height == 1);
+        assert(caps.minImageExtent.width == 1 && caps.maxImageExtent.width == 1);
+        INSTANCE(DestroySurfaceKHR)(instance, fb_surf, nullptr);
+#endif
+        mock_metal_layer_extents.clear();
+        mock_strict_layer_caps = false;
+        set_test_hooks(nullptr);
+        std::puts("PASS legacy v2 host immutable-shm, MoltenVK fallback sync & no fabricated caps");
+    }
+
+    unsetenv("UMESHU_MACOS_PRESENT");
+    unsetenv("UMESHU_HOST_SOCKET");
+    unsetenv("UMESHU_DISPLAY_UPSCALER");
+    unsetenv("UMESHU_DISPLAY_DEDUP");
+    HostFrameSender::shared().disconnect();
+}
 } // namespace
 
 int main() {
@@ -1183,6 +2433,7 @@ int main() {
         unsetenv("UMESHU_DISPLAY_CONFIG_FILE");
     }
     std::puts("PASS native-scale effects, style modes, disabled and invalid configuration");
+    macos_host_present_tests();
     DEVICE(DestroyDevice)(device, nullptr);
     INSTANCE(DestroyInstance)(instance, nullptr);
     assert(live.empty() && children.empty() && !api.pfnGetDeviceProcAddr(device, "vkCreateImage"));
@@ -1221,7 +2472,8 @@ using VkMemoryMapFlags = uint32_t;
 using VkMemoryPropertyFlags = uint32_t;
 using VkPipelineStageFlags = uint32_t;
 using VkShaderStageFlags = uint32_t;
-constexpr VkResult VK_ERROR_SURFACE_LOST_KHR = -6, VK_ERROR_OUT_OF_DATE_KHR = -5, VK_ERROR_LAYER_NOT_PRESENT = -4,
+constexpr VkResult VK_ERROR_LAYER_NOT_PRESENT = -7, VK_ERROR_SURFACE_LOST_KHR = -6,
+    VK_ERROR_OUT_OF_DATE_KHR = -5, VK_ERROR_DEVICE_LOST = -4,
     VK_ERROR_INITIALIZATION_FAILED = -3, VK_ERROR_OUT_OF_DEVICE_MEMORY = -2, VK_ERROR_OUT_OF_HOST_MEMORY = -1,
     VK_SUCCESS = 0, VK_NOT_READY = 1, VK_TIMEOUT = 2, VK_INCOMPLETE = 3, VK_SUBOPTIMAL_KHR = 4;
 enum : uint32_t {
@@ -1260,8 +2512,15 @@ enum : uint32_t {
     VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
     VK_STRUCTURE_TYPE_PRESENT_REGIONS_KHR, VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
     VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, VK_STRUCTURE_TYPE_SUBMIT_INFO, VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
-    VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
+    VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT,
+    VK_STRUCTURE_TYPE_MACOS_SURFACE_CREATE_INFO_MVK,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR, VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR
 };
+#define VK_EXT_metal_surface 1
+#define VK_MVK_macos_surface 1
+#define VK_KHR_shared_presentable_image 1
+#define VK_KHR_get_surface_capabilities2 1
+typedef void CAMetalLayer;
 #define HANDLE(T) using Vk##T = struct T##_T *
 HANDLE(Instance); HANDLE(PhysicalDevice); HANDLE(Device); HANDLE(Queue); HANDLE(Fence); HANDLE(Semaphore);
 HANDLE(SurfaceKHR); HANDLE(SwapchainKHR); HANDLE(Image); HANDLE(ImageView); HANDLE(Buffer); HANDLE(DeviceMemory);
@@ -1281,7 +2540,7 @@ struct VkQueueFamilyProperties { VkFlags queueFlags; };
 struct VkExtent2D { uint32_t width, height; };
 struct VkExtent3D { uint32_t width, height, depth; };
 struct VkOffset3D { int32_t x, y, z; };
-struct VkSurfaceCapabilitiesKHR { VkExtent2D maxImageExtent; VkFlags supportedUsageFlags; };
+struct VkSurfaceCapabilitiesKHR { uint32_t minImageCount, maxImageCount; VkExtent2D currentExtent, minImageExtent, maxImageExtent; VkFlags supportedUsageFlags; };
 struct VkMemoryRequirements { VkDeviceSize size, alignment; uint32_t memoryTypeBits; };
 struct VkDispatchIndirectCommand { uint32_t x, y, z; };
 struct VkPushConstantRange { uint32_t stageFlags, offset, size; };
@@ -1292,10 +2551,15 @@ struct VkDescriptorSetLayoutBinding { uint32_t binding, descriptorType, descript
 struct VkImageSubresourceLayers { uint32_t aspectMask, mipLevel, baseArrayLayer, layerCount; };
 struct VkImageSubresourceRange { uint32_t aspectMask, baseMipLevel, levelCount, baseArrayLayer, layerCount; };
 struct VkImageCopy { VkImageSubresourceLayers srcSubresource, dstSubresource; VkOffset3D srcOffset, dstOffset; VkExtent3D extent; };
+struct VkBufferImageCopy { VkDeviceSize bufferOffset; uint32_t bufferRowLength, bufferImageHeight; VkImageSubresourceLayers imageSubresource; VkOffset3D imageOffset; VkExtent3D imageExtent; };
 struct VkImageBlit { VkImageSubresourceLayers srcSubresource, dstSubresource; VkOffset3D srcOffsets[2], dstOffsets[2]; };
 struct VkBaseInStructure { uint32_t sType; const VkBaseInStructure *pNext; };
 #define MOCK(T, ...) struct Vk##T { uint32_t sType; const void *pNext; __VA_ARGS__ }
 MOCK(InstanceCreateInfo, VkFlags flags;);
+MOCK(MetalSurfaceCreateInfoEXT, VkFlags flags; const CAMetalLayer *pLayer;);
+MOCK(MacOSSurfaceCreateInfoMVK, VkFlags flags; const void *pView;);
+MOCK(PhysicalDeviceSurfaceInfo2KHR, VkSurfaceKHR surface;);
+MOCK(SurfaceCapabilities2KHR, VkSurfaceCapabilitiesKHR surfaceCapabilities;);
 MOCK(DeviceQueueCreateInfo, uint32_t flags, queueFamilyIndex, queueCount;);
 MOCK(DeviceQueueInfo2, uint32_t queueFamilyIndex, queueIndex;);
 MOCK(DeviceCreateInfo, uint32_t queueCreateInfoCount; const VkDeviceQueueCreateInfo *pQueueCreateInfos;);
@@ -1360,6 +2624,7 @@ FN(void, CmdBindDescriptorSets, VkCommandBuffer, VkPipelineBindPoint, VkPipeline
 FN(void, CmdBindPipeline, VkCommandBuffer, VkPipelineBindPoint, VkPipeline);
 FN(void, CmdBlitImage, VkCommandBuffer, VkImage, VkImageLayout, VkImage, VkImageLayout, uint32_t, const VkImageBlit*, VkFilter);
 FN(void, CmdCopyImage, VkCommandBuffer, VkImage, VkImageLayout, VkImage, VkImageLayout, uint32_t, const VkImageCopy*);
+FN(void, CmdCopyImageToBuffer, VkCommandBuffer, VkImage, VkImageLayout, VkBuffer, uint32_t, const VkBufferImageCopy*);
 FN(void, CmdDispatch, VkCommandBuffer, uint32_t, uint32_t, uint32_t);
 FN(void, CmdFillBuffer, VkCommandBuffer, VkBuffer, VkDeviceSize, VkDeviceSize, uint32_t);
 FN(void, CmdDispatchIndirect, VkCommandBuffer, VkBuffer, VkDeviceSize);
@@ -1375,6 +2640,10 @@ FN(VkResult, CreateFence, VkDevice, const VkFenceCreateInfo*, const VkAllocation
 FN(VkResult, CreateImage, VkDevice, const VkImageCreateInfo*, const VkAllocationCallbacks*, VkImage*);
 FN(VkResult, CreateImageView, VkDevice, const VkImageViewCreateInfo*, const VkAllocationCallbacks*, VkImageView*);
 FN(VkResult, CreateInstance, const VkInstanceCreateInfo*, const VkAllocationCallbacks*, VkInstance*);
+FN(VkResult, CreateMetalSurfaceEXT, VkInstance, const VkMetalSurfaceCreateInfoEXT*, const VkAllocationCallbacks*, VkSurfaceKHR*);
+FN(VkResult, CreateMacOSSurfaceMVK, VkInstance, const VkMacOSSurfaceCreateInfoMVK*, const VkAllocationCallbacks*, VkSurfaceKHR*);
+FN(void, DestroySurfaceKHR, VkInstance, VkSurfaceKHR, const VkAllocationCallbacks*);
+FN(VkResult, GetSwapchainStatusKHR, VkDevice, VkSwapchainKHR);
 FN(VkResult, CreatePipelineLayout, VkDevice, const VkPipelineLayoutCreateInfo*, const VkAllocationCallbacks*, VkPipelineLayout*);
 FN(VkResult, CreateSampler, VkDevice, const VkSamplerCreateInfo*, const VkAllocationCallbacks*, VkSampler*);
 FN(VkResult, CreateSemaphore, VkDevice, const VkSemaphoreCreateInfo*, const VkAllocationCallbacks*, VkSemaphore*);
@@ -1409,6 +2678,7 @@ FN(void, GetPhysicalDeviceMemoryProperties, VkPhysicalDevice, VkPhysicalDeviceMe
 FN(void, GetPhysicalDeviceProperties, VkPhysicalDevice, VkPhysicalDeviceProperties*);
 FN(void, GetPhysicalDeviceQueueFamilyProperties, VkPhysicalDevice, uint32_t*, VkQueueFamilyProperties*);
 FN(VkResult, GetPhysicalDeviceSurfaceCapabilitiesKHR, VkPhysicalDevice, VkSurfaceKHR, VkSurfaceCapabilitiesKHR*);
+FN(VkResult, GetPhysicalDeviceSurfaceCapabilities2KHR, VkPhysicalDevice, const VkPhysicalDeviceSurfaceInfo2KHR*, VkSurfaceCapabilities2KHR*);
 FN(VkResult, GetSwapchainImagesKHR, VkDevice, VkSwapchainKHR, uint32_t*, VkImage*);
 FN(VkResult, MapMemory, VkDevice, VkDeviceMemory, VkDeviceSize, VkDeviceSize, VkMemoryMapFlags, void**);
 FN(VkResult, QueueBindSparse, VkQueue, uint32_t, const VkBindSparseInfo*, VkFence);
