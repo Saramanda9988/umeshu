@@ -294,6 +294,90 @@ unsafe fn read_non_empty_utf8_cstr<'a>(ptr: *const c_char) -> Option<&'a str> {
     unsafe { read_utf8_cstr(ptr) }.filter(|s| !s.is_empty())
 }
 
+// Session tokens cross JNI as numbers. Never dereference a Java-provided address.
+fn receivers() -> &'static std::sync::Mutex<
+    std::collections::HashMap<u64, crate::diagnostic_wire::DiagnosticReceiver>,
+> {
+    static REGISTRY: std::sync::OnceLock<
+        std::sync::Mutex<
+            std::collections::HashMap<u64, crate::diagnostic_wire::DiagnosticReceiver>,
+        >,
+    > = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(Default::default)
+}
+
+/// Start the private diagnostic receiver. Returns JSON with handle and socket,
+/// or null on failure. Release strings with umeshu_host_free_string.
+///
+/// # Safety
+/// `directory` must be null or a readable, NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_host_diagnostics_open(directory: *const c_char) -> *mut c_char {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    // SAFETY: The caller guarantees a NUL-terminated string or null.
+    let Some(directory) = (unsafe { read_non_empty_utf8_cstr(directory) }) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(receiver) = crate::diagnostic_wire::DiagnosticReceiver::bind(Path::new(directory))
+    else {
+        return std::ptr::null_mut();
+    };
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let response = serde_json::json!({"handle":id,"socket":receiver.path()});
+    receivers()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(id, receiver);
+    into_c_string(&response.to_string()).into_raw()
+}
+
+/// Snapshot or finish a receiver. Handle zero classifies host-only events.
+/// A finishing call always releases a valid handle, including for bad JSON.
+///
+/// # Safety
+/// `context` must be null or a readable, NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_host_diagnostics_read(
+    handle: u64,
+    context: *const c_char,
+    finish: i32,
+) -> *mut c_char {
+    let wire = if handle == 0 {
+        serde_json::Value::Null
+    } else if finish != 0 {
+        let receiver = receivers()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&handle);
+        let Some(receiver) = receiver else {
+            return std::ptr::null_mut();
+        };
+        receiver.finish()
+    } else {
+        let handles = receivers().lock().unwrap_or_else(|p| p.into_inner());
+        let Some(receiver) = handles.get(&handle) else {
+            return std::ptr::null_mut();
+        };
+        receiver.snapshot()
+    };
+    // SAFETY: The caller guarantees a NUL-terminated string or null.
+    let Some(context) =
+        (unsafe { read_utf8_cstr(context) }).and_then(|s| serde_json::from_str(s).ok())
+    else {
+        return std::ptr::null_mut();
+    };
+    into_c_string(&crate::diagnostics::summarize(wire, &context).to_string()).into_raw()
+}
+
+/// # Safety
+/// The caller supplies writable output storage.
+unsafe fn write_launch_error(out_json: *mut *mut c_char, err: &umeshu_launch::LaunchError) {
+    let payload = serde_json::json!({"error":err.to_string(),
+        "diagnostics":crate::diagnostics::early_failure("plan","plan.invalid",err)});
+    // SAFETY: The caller checked the output pointer and transfers ownership to C.
+    unsafe { out_json.write(into_c_string(&payload.to_string()).into_raw()) };
+}
+
 #[derive(Serialize)]
 struct OkEnvelope<'a, T: ?Sized> {
     ok: &'a T,
@@ -556,7 +640,7 @@ pub unsafe extern "C" fn umeshu_launch_plan_with_overrides_json(
         },
         Err(err) => {
             // SAFETY: `out_json` 已判空，调用方保证其有效可写。
-            unsafe { write_plan_error(out_json, &err.to_string()) };
+            unsafe { write_launch_error(out_json, &err) };
             -3
         }
     }
@@ -666,7 +750,7 @@ pub unsafe extern "C" fn umeshu_launch_apply_overrides_json(
         }
         Err(err) => {
             // SAFETY: `out_json` 已判空，调用方保证其有效可写。
-            unsafe { write_plan_error(out_json, &err.to_string()) };
+            unsafe { write_launch_error(out_json, &err) };
             -3
         }
     }
@@ -2007,6 +2091,28 @@ mod tests {
             let text = CStr::from_ptr(ptr).to_str().unwrap().to_owned();
             umeshu_host_free_string(ptr);
             text
+        }
+    }
+
+    #[test]
+    fn diagnostic_token_owns_socket_and_classifies_host_only_failures() {
+        use serde_json::{Value, from_str};
+        let root = CString::new(std::env::temp_dir().to_str().unwrap()).unwrap();
+        // SAFETY: All inputs are null or live, NUL-terminated C strings.
+        unsafe {
+            assert!(umeshu_host_diagnostics_open(ptr::null()).is_null());
+            let info: Value = from_str(&take_c_string(umeshu_host_diagnostics_open(root.as_ptr()))).unwrap();
+            let token = info["handle"].as_u64().unwrap();
+            let socket = Path::new(info["socket"].as_str().unwrap());
+            assert!(socket.exists());
+            let snapshot: Value = from_str(&take_c_string(umeshu_host_diagnostics_read(token,c"{}".as_ptr(),0))).unwrap();
+            assert_eq!(snapshot["schema_version"],1);
+            let context = c"{\"exit_code\":7}";
+            let result: Value = from_str(&take_c_string(umeshu_host_diagnostics_read(token, context.as_ptr(),1))).unwrap();
+            assert_eq!(result["events"][0]["code"],"host.process.exit");
+            assert!(!socket.exists());
+            assert!(umeshu_host_diagnostics_read(token, context.as_ptr(),1).is_null());
+            assert!(umeshu_host_diagnostics_read(0, ptr::null(),1).is_null());
         }
     }
 

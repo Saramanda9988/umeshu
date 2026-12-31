@@ -9,6 +9,13 @@
 extern "C" {
 #endif
 
+/* Session diagnostics. Free returned JSON with umeshu_host_free_string.
+ * open returns {"handle": uint64, "socket": string}, or NULL on failure.
+ * read accepts a JSON object with supervisor context and returns a snapshot.
+ * Pass finish=1 once to close, even on cancellation. Handle 0 is host-only. */
+char *umeshu_host_diagnostics_open(const char *directory);
+char *umeshu_host_diagnostics_read(uint64_t handle, const char *context, int32_t finish);
+
 /* 不透明会话句柄。调用方负责同步访问，所有输出缓冲须独立且对齐。 */
 typedef struct UmeshuHostSession UmeshuHostSession;
 
