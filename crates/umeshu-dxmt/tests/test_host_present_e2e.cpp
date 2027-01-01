@@ -1079,6 +1079,86 @@ static void testD3D9PixelShader() {
     std::puts("test_host_present_e2e: DXMT D3D9 ps_2_0 host E2E OK (blue corner, red center)");
 }
 
+// Exercise non-power-of-two D3D9 vertex/index buffers (60B / 6B) and a 64x64
+// SYSTEMMEM offscreen readback surface (16 KiB) on real Metal hardware.
+static void testD3D9BuffersAndReadback() {
+    GpuHost session;
+    auto* d3d = Direct3DCreate9(UMESHU_D3D_SDK_VERSION);
+    assert(d3d);
+    UMESHU_D3DPRESENT_PARAMETERS pp{};
+    pp.BackBufferWidth = 64;
+    pp.BackBufferHeight = 64;
+    pp.BackBufferFormat = UMESHU_D3DFMT_A8R8G8B8;
+    pp.BackBufferCount = 1;
+    pp.SwapEffect = UMESHU_D3DSWAPEFFECT_DISCARD;
+    pp.hDeviceWindow = reinterpret_cast<HWND>(0x1010);
+    pp.Windowed = TRUE;
+    pp.PresentationInterval = UMESHU_D3DPRESENT_INTERVAL_IMMEDIATE;
+    UmeshuIDirect3DDevice9* dev = nullptr;
+    assert(d3d->lpVtbl->CreateDevice(d3d, 0, UMESHU_D3DDEVTYPE_HAL, pp.hDeviceWindow,
+              UMESHU_D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &dev) == S_OK);
+    const auto* api = dev->lpVtbl;
+    const DWORD fvf = UMESHU_D3DFVF_XYZRHW | UMESHU_D3DFVF_DIFFUSE;
+
+    UmeshuIDirect3DVertexBuffer9* vb = nullptr;
+    assert(api->CreateVertexBuffer(dev, sizeof(greenTriangle), UMESHU_D3DUSAGE_WRITEONLY,
+              fvf, UMESHU_D3DPOOL_MANAGED, &vb, nullptr) == S_OK && vb);
+    void* vb_data = nullptr;
+    assert(vb->lpVtbl->Lock(vb, 0, sizeof(greenTriangle), &vb_data, 0) == S_OK && vb_data);
+    std::memcpy(vb_data, greenTriangle, sizeof(greenTriangle));
+    assert(vb->lpVtbl->Unlock(vb) == S_OK);
+
+    const uint16_t indices[3] = {0, 1, 2};
+    UmeshuIDirect3DIndexBuffer9* ib = nullptr;
+    assert(api->CreateIndexBuffer(dev, sizeof(indices), UMESHU_D3DUSAGE_WRITEONLY,
+              UMESHU_D3DFMT_INDEX16, UMESHU_D3DPOOL_MANAGED, &ib, nullptr) == S_OK && ib);
+    void* ib_data = nullptr;
+    assert(ib->lpVtbl->Lock(ib, 0, sizeof(indices), &ib_data, 0) == S_OK && ib_data);
+    std::memcpy(ib_data, indices, sizeof(indices));
+    assert(ib->lpVtbl->Unlock(ib) == S_OK);
+
+    UmeshuIDirect3DSurface9* backbuffer = nullptr;
+    UmeshuIDirect3DSurface9* offscreen = nullptr;
+    assert(api->GetBackBuffer(dev, 0, 0, UMESHU_D3DBACKBUFFER_TYPE_MONO, &backbuffer) == S_OK && backbuffer);
+    assert(api->CreateOffscreenPlainSurface(dev, 64, 64, UMESHU_D3DFMT_A8R8G8B8,
+              UMESHU_D3DPOOL_SYSTEMMEM, &offscreen, nullptr) == S_OK && offscreen);
+
+    assert(api->SetRenderState(dev, UMESHU_D3DRS_LIGHTING, FALSE) == S_OK);
+    assert(api->SetRenderState(dev, UMESHU_D3DRS_CULLMODE, UMESHU_D3DCULL_NONE) == S_OK);
+    assert(api->SetRenderState(dev, UMESHU_D3DRS_ZENABLE, FALSE) == S_OK);
+    assert(api->BeginScene(dev) == S_OK);
+    assert(api->Clear(dev, 0, nullptr, UMESHU_D3DCLEAR_TARGET, 0xff1a334d, 1.0f, 0) == S_OK);
+    assert(api->SetFVF(dev, fvf) == S_OK);
+    assert(api->SetStreamSource(dev, 0, vb, 0, sizeof(LegacyVertex)) == S_OK);
+    assert(api->SetIndices(dev, ib) == S_OK);
+    assert(api->DrawIndexedPrimitive(dev, UMESHU_D3DPT_TRIANGLELIST, 0, 0, 3, 0, 1) == S_OK);
+    assert(api->SetIndices(dev, nullptr) == S_OK);
+    assert(api->EndScene(dev) == S_OK);
+
+    assert(api->GetRenderTargetData(dev, backbuffer, offscreen) == S_OK);
+    UMESHU_D3DLOCKED_RECT lr{};
+    assert(offscreen->lpVtbl->LockRect(offscreen, &lr, nullptr, UMESHU_D3DLOCK_READONLY) == S_OK && lr.pBits);
+    const auto* pixels = static_cast<const uint8_t*>(lr.pBits);
+    assert(pixels[2] == 26 && pixels[1] == 51 && pixels[0] == 77 && pixels[3] == 255);
+    const auto* mid = pixels + 32 * lr.Pitch + 32 * 4;
+    assert(mid[2] == 0 && mid[1] == 255 && mid[0] == 0 && mid[3] == 255);
+    assert(offscreen->lpVtbl->UnlockRect(offscreen) == S_OK);
+
+    assert(api->Present(dev, nullptr, nullptr, nullptr, nullptr) == S_OK);
+    const auto frame = session.firstFrame();
+    assert(frame.rgba[0] == 26 && frame.rgba[1] == 51 && frame.rgba[2] == 77 && frame.rgba[3] == 255);
+    const auto* center = frame.rgba.data() + 4 * (32 * 64 + 32);
+    assert(center[0] == 0 && center[1] == 255 && center[2] == 0 && center[3] == 255);
+
+    offscreen->lpVtbl->Release(offscreen);
+    backbuffer->lpVtbl->Release(backbuffer);
+    ib->lpVtbl->Release(ib);
+    vb->lpVtbl->Release(vb);
+    api->Release(dev);
+    d3d->lpVtbl->Release(d3d);
+    std::puts("test_host_present_e2e: DXMT D3D9 VB/IB + offscreen readback host E2E OK");
+}
+
 static void testDxmtHostModeE2E() {
     GpuHost session;
     auto& host = session.host;
@@ -1226,6 +1306,7 @@ int main(int argc, char **argv) {
     if (require_gpu) {
         testDxmtHostModeE2E();
         testD3D9PixelShader();
+        testD3D9BuffersAndReadback();
         testD3D8Present();
         testDxbcTriangle<true>();
         testDxbcTriangle<false>();
