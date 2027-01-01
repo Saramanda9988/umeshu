@@ -1,0 +1,338 @@
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+index 0415f70..cd1623e 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -65,7 +65,7 @@ public:
+
+ private:
+   // Dst may equal Src. Scratch must be disjoint from both.
+-  void EmitGuestAddress(ARMEmitter::Register Dst, ARMEmitter::Register Src, ARMEmitter::Register Scratch, unsigned Bytes);
++  void EmitGuestAddress(ARMEmitter::Register Dst, ARMEmitter::Register Src, ARMEmitter::Register Scratch, unsigned Bytes, bool Write = false);
+   const bool HostSupportsSVE128 {};
+   const bool HostSupportsSVE256 {};
+   const bool HostSupportsAVX256 {};
+diff --git a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+index 42a8e42..fa6a389 100644
+--- a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+@@ -18,13 +18,13 @@ $end_info$
+
+ namespace FEXCore::CPU {
+
+-void Arm64JITCore::EmitGuestAddress(ARMEmitter::Register Dst, ARMEmitter::Register Src, ARMEmitter::Register Scratch, unsigned Bytes) {
+-  EmitUmeshuAddress(*this, CTX->GuestLayout, Dst, Src, Scratch, Bytes);
++void Arm64JITCore::EmitGuestAddress(ARMEmitter::Register Dst, ARMEmitter::Register Src, ARMEmitter::Register Scratch, unsigned Bytes, bool Write) {
++  EmitUmeshuAddress(*this, CTX->GuestLayout, Dst, Src, Scratch, Bytes, CTX->GuestSubpages, Write);
+ }
+
+ DEF_OP(UmeshuAddress) {
+   const auto Op = IROp->C<IR::IROp_UmeshuAddress>();
+-  EmitGuestAddress(GetReg(Node), GetReg(Op->Addr), TMP1, Op->Bytes);
++  EmitGuestAddress(GetReg(Node), GetReg(Op->Addr), TMP1, Op->Bytes, Op->Write);
+ }
+
+ DEF_OP(LoadContext) {
+@@ -1050,7 +1050,7 @@ DEF_OP(VStoreVectorMasked) {
+       auto ElementAddress = TempMemReg;
+       if (CTX->TranslatesGuestAddresses()) {
+         ElementAddress = TMP3;
+-        EmitGuestAddress(ElementAddress, TempMemReg, WorkingReg, IR::OpSizeToSize(IROp->ElementSize));
++        EmitGuestAddress(ElementAddress, TempMemReg, WorkingReg, IR::OpSizeToSize(IROp->ElementSize), true);
+       }
+       // Do the gather load for this element into the destination
+       switch (IROp->ElementSize) {
+@@ -1512,7 +1512,7 @@ DEF_OP(Push) {
+     const auto Width = CTX->GuestLayout.base ? ARMEmitter::Size::i32Bit : ARMEmitter::Size::i64Bit;
+     const auto Bytes = ValueSize;
+     sub(Width, TMP1, AddrSrc, Bytes);
+-    EmitGuestAddress(TMP2, TMP1, TMP3, Bytes);
++    EmitGuestAddress(TMP2, TMP1, TMP3, Bytes, true);
+     switch (ValueSize) {
+     case 1: strb(Src.W(), TMP2, 0); break;
+     case 2: strh(Src.W(), TMP2, 0); break;
+@@ -1613,7 +1613,7 @@ DEF_OP(PushTwo) {
+     const auto Width = CTX->GuestLayout.base ? ARMEmitter::Size::i32Bit : ARMEmitter::Size::i64Bit;
+     const auto Bytes = 2 * ValueSize;
+     sub(Width, TMP1, Dst, Bytes);
+-    EmitGuestAddress(TMP2, TMP1, TMP3, Bytes);
++    EmitGuestAddress(TMP2, TMP1, TMP3, Bytes, true);
+     switch (ValueSize) {
+     case 4: stp<ARMEmitter::IndexType::OFFSET>(Src1.W(), Src2.W(), TMP2, 0); break;
+     case 8: stp<ARMEmitter::IndexType::OFFSET>(Src1.X(), Src2.X(), TMP2, 0); break;
+diff --git a/FEXCore/Source/Interface/Core/JIT/UmeshuAddress.h b/FEXCore/Source/Interface/Core/JIT/UmeshuAddress.h
+index 54b215d..5aaca1f 100644
+--- a/FEXCore/Source/Interface/Core/JIT/UmeshuAddress.h
++++ b/FEXCore/Source/Interface/Core/JIT/UmeshuAddress.h
+@@ -10,7 +10,8 @@ namespace FEXCore::CPU {
+ // differential test. Every instruction preserves NZCV. Dst may equal Src.
+ // The owner protects the guest zero page and the private guard in relocated mode.
+ inline void EmitUmeshuAddress(ARMEmitter::Emitter& E, const umeshu_guest_layout_v1& Layout, ARMEmitter::Register Dst,
+-                              ARMEmitter::Register Src, ARMEmitter::Register Scratch, unsigned Bytes) {
++                              ARMEmitter::Register Src, ARMEmitter::Register Scratch, unsigned Bytes,
++                              const uint8_t* Subpages = nullptr, bool Write = false) {
+   constexpr auto X = ARMEmitter::Size::i64Bit;
+   constexpr auto W = ARMEmitter::Size::i32Bit;
+   constexpr auto K = UMESHU_GUEST_SHARED_ADDRESS;
+@@ -28,12 +29,63 @@ inline void EmitUmeshuAddress(ARMEmitter::Emitter& E, const umeshu_guest_layout_
+   if (Layout.base) {
+     // Discard upper garbage *after* computing the guest effective address.
+     E.mov(W, Dst, Src);
+-    ARMEmitter::ForwardLabel Valid {};
++    ARMEmitter::ForwardLabel Valid {}, Fault {};
+     Load(Scratch, Layout.guest_end - Bytes + 1);
+     E.sub(X, Scratch, Dst, Scratch);
+     (void)E.tbnz(Scratch, 63, &Valid);
+-    E.mov(W, Dst, 0);
++    if (Subpages) {
++      // Reject wraparound before computing either page-table index.
++      // The fault-only window retains the original effective address.
++      (void)E.b(&Fault);
++    } else {
++      E.mov(W, Dst, 0);
++    }
+     (void)E.Bind(&Valid);
++    if (Subpages) {
++      // Wine publishes one byte per guest page in a stable directory. Check
++      // both ends before a store so a rejected transfer cannot modify its
++      // first page. No operand is larger than one guest page.
++      ARMEmitter::ForwardLabel Allowed {}, Finished {};
++      const auto Check = [&](ARMEmitter::ForwardLabel* Denied) {
++        Load(Scratch, reinterpret_cast<uintptr_t>(Subpages));
++        E.add(X, Scratch, Scratch, Dst, ARMEmitter::ShiftType::LSR, 12);
++        E.ldarb(Scratch, Scratch);
++        (void)E.tbz(Scratch, std::countr_zero(UMESHU_GUEST_V_COMMIT), Denied);
++        (void)E.tbnz(Scratch, std::countr_zero(UMESHU_GUEST_V_GUARD), Denied);
++        if (Write) {
++          ARMEmitter::ForwardLabel Writable {};
++          (void)E.tbnz(Scratch, std::countr_zero(UMESHU_GUEST_V_WRITE), &Writable);
++          (void)E.tbz(Scratch, std::countr_zero(UMESHU_GUEST_V_WRITECOPY), Denied);
++          (void)E.Bind(&Writable);
++        } else {
++          E.and_(W, Scratch, Scratch, 15);
++          (void)E.cbz(W, Scratch, Denied);
++        }
++      };
++      Check(&Fault);
++      if (Bytes > 1) {
++        ARMEmitter::ForwardLabel TailFault {};
++        E.add(X, Scratch, Dst, Bytes - 1);
++        E.eor(X, Scratch, Scratch, Dst);
++        (void)E.tbz(Scratch, 12, &Allowed);
++        E.add(X, Dst, Dst, Bytes - 1);
++        Check(&TailFault);
++        E.sub(X, Dst, Dst, Bytes - 1);
++        (void)E.b(&Allowed);
++        (void)E.Bind(&TailFault);
++        E.and_(X, Dst, Dst, ~uint64_t {4095});
++      } else {
++        (void)E.b(&Allowed);
++      }
++      (void)E.Bind(&Fault);
++      Load(Scratch, Layout.base + (Write ? 2 : 1) * UMESHU_GUEST_WINDOW_SIZE);
++      (void)E.b(&Finished);
++      (void)E.Bind(&Allowed);
++      Load(Scratch, Layout.base);
++      (void)E.Bind(&Finished);
++      E.add(X, Dst, Dst, Scratch);
++      return;
++    }
+     Load(Scratch, Layout.base);
+     E.add(X, Dst, Dst, Scratch);
+     return;
+diff --git a/FEXCore/Source/Interface/IR/IR.json b/FEXCore/Source/Interface/IR/IR.json
+index e208f42..20cecf9 100644
+--- a/FEXCore/Source/Interface/IR/IR.json
++++ b/FEXCore/Source/Interface/IR/IR.json
+@@ -391,7 +391,7 @@
+       }
+     },
+     "Memory": {
+-      "GPR = UmeshuAddress OpSize:#Size, GPR:$Addr, u8:$Bytes": {
++      "GPR = UmeshuAddress OpSize:#Size, GPR:$Addr, u8:$Bytes, u8:$Write": {
+         "Desc": ["Translate a complete guest effective address for one memory operand. Never changes guest flags."],
+         "DestSize": "Size"
+       },
+diff --git a/FEXCore/Source/Interface/IR/Passes/UmeshuGuestPass.h b/FEXCore/Source/Interface/IR/Passes/UmeshuGuestPass.h
+index f576927..ed28585 100644
+--- a/FEXCore/Source/Interface/IR/Passes/UmeshuGuestPass.h
++++ b/FEXCore/Source/Interface/IR/Passes/UmeshuGuestPass.h
+@@ -16,8 +16,18 @@ class UmeshuGuestPass final : public Pass {
+   void Lower(IREmitter* E, Ref Node, IROp_Header* H) const {
+     E->SetWriteCursorBefore(Node);
+
++    const bool Write = [&] {
++      switch (H->Op) {
++      case OP_LOADMEM: case OP_LOADMEMTSO: case OP_LOADMEMPAIR:
++      case OP_VLOADNONTEMPORAL: case OP_LOADMEMX87SVEOPTPREDICATE: case OP_VLOADVECTORELEMENT:
++      case OP_VBROADCASTFROMMEM: case OP_VALIDATECODE: case OP_CACHELINECLEAN: case OP_CACHELINECLEAR:
++        return false;
++      default: return true;
++      }
++    }();
++
+     auto Translate = [&](size_t Arg, Ref Address, unsigned Bytes) {
+-      Ref Host = E->_UmeshuAddress(OpSize::i64Bit, Address, Bytes);
++      Ref Host = E->_UmeshuAddress(OpSize::i64Bit, Address, Bytes, Write);
+       E->ReplaceNodeArgument(Node, Arg, Host);
+     };
+
+diff --git a/FEXCore/include/FEXCore/Core/Context.h b/FEXCore/include/FEXCore/Core/Context.h
+index 0a740a6..544b114 100644
+--- a/FEXCore/include/FEXCore/Core/Context.h
++++ b/FEXCore/include/FEXCore/Core/Context.h
+@@ -54,6 +54,7 @@ public:
+   // Immutable after InitCore. Zero-initialized for native Windows, offline
+   // compiler contexts and older Wine using fixed addresses.
+   umeshu_guest_layout_v1 GuestLayout {};
++  const uint8_t* GuestSubpages {};
+   bool TranslatesGuestAddresses() const {
+     return GuestLayout.base || (GuestLayout.guest_bits == 64 && GuestLayout.shared_data_mode == UMESHU_GUEST_RELOCATED);
+   }
+diff --git a/Source/Windows/Common/UmeshuGuest.h b/Source/Windows/Common/UmeshuGuest.h
+index f00b26f..bf89273 100644
+--- a/Source/Windows/Common/UmeshuGuest.h
++++ b/Source/Windows/Common/UmeshuGuest.h
+@@ -9,12 +9,17 @@ extern "C" UINT WINAPI __wine_umeshu_fex_guest_abi() {
+ }
+
+ namespace FEX::Windows {
+-inline bool QueryGuestLayout(umeshu_guest_layout_v1& Layout, UINT Bits) {
++inline bool QueryGuestLayout(umeshu_guest_layout_v1& Layout, UINT Bits, umeshu_guest_subpages_v1* Pages = nullptr) {
+   using QueryFn = NTSTATUS(WINAPI*)(umeshu_guest_layout_v1*, UINT, UINT);
+   const auto Query = reinterpret_cast<QueryFn>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "__wine_umeshu_guest_layout"));
+   if (!Query) {
+     return true;
+   }
+-  return !Query(&Layout, sizeof(Layout), UMESHU_GUEST_ABI_VERSION) && SupportsGuestLayout(Layout, Bits);
++  if (Query(&Layout, sizeof(Layout), UMESHU_GUEST_ABI_VERSION)) return false;
++  if (Layout.base && Layout.host_page_size != Layout.guest_page_size &&
++      (!Pages || Query(reinterpret_cast<umeshu_guest_layout_v1*>(Pages), sizeof(*Pages), UMESHU_GUEST_SUBPAGE_ABI))) {
++    return false;
++  }
++  return SupportsGuestLayout(Layout, Bits, Pages);
+ }
+ } // namespace FEX::Windows
+diff --git a/Source/Windows/Common/UmeshuLayout.h b/Source/Windows/Common/UmeshuLayout.h
+index 6be4935..17c05b3 100644
+--- a/Source/Windows/Common/UmeshuLayout.h
++++ b/Source/Windows/Common/UmeshuLayout.h
+@@ -3,16 +3,21 @@
+ #include <FEXCore/Core/umeshu_guest.h>
+
+ namespace FEX::Windows {
+-inline bool SupportsGuestLayout(const umeshu_guest_layout_v1& Layout, uint32_t Bits) {
++inline bool SupportsGuestLayout(const umeshu_guest_layout_v1& Layout, uint32_t Bits, const umeshu_guest_subpages_v1* Pages = nullptr) {
+   if (umeshu_guest_validate(&Layout) != UMESHU_GUEST_OK || Layout.guest_bits != Bits) {
+     return false;
+   }
+-  // Until all native and translated users can share the same subpage access
+-  // protocol, a window requires hardware protection at guest granularity.
+-  // Existing identity layouts remain unchanged. The address emitter performs
+-  // subtraction on nonnegative signed operands.
+-  return (!Layout.base || Layout.guest_page_size == Layout.host_page_size) &&
+-         !(Bits == 64 && Layout.shared_data_mode == UMESHU_GUEST_RELOCATED &&
++  if (Layout.base && Layout.guest_page_size != Layout.host_page_size) {
++    if (!Pages || Layout.host_page_size != 16384 || Layout.shared_data_mode != UMESHU_GUEST_RELOCATED ||
++        Pages->abi_version != UMESHU_GUEST_SUBPAGE_ABI || Pages->struct_size != sizeof(*Pages) ||
++        Pages->instance_id != Layout.instance_id || Pages->generation != Layout.generation ||
++        !Pages->protections || Pages->protections > UINT64_MAX - (UMESHU_GUEST_WINDOW_SIZE >> 12) ||
++        Layout.base > UINT64_MAX - 3 * UMESHU_GUEST_WINDOW_SIZE ||
++        Pages->fault_base != Layout.base + UMESHU_GUEST_WINDOW_SIZE) {
++      return false;
++    }
++  }
++  return !(Bits == 64 && Layout.shared_data_mode == UMESHU_GUEST_RELOCATED &&
+            Layout.host_page_size >= UMESHU_GUEST_FAULT_OFFSET) &&
+          Layout.guest_end <= INT64_MAX && Layout.shared_data <= INT64_MAX - umeshu_guest_shared_span(&Layout);
+ }
+@@ -21,6 +26,10 @@ inline bool SupportsGuestLayout(const umeshu_guest_layout_v1& Layout, uint32_t B
+ // address. K's protected writes fault at the start; a read crossing the tail
+ // faults at the first inaccessible guest byte.
+ inline uint64_t RestoreGuestFaultAddress(const umeshu_guest_layout_v1& Layout, uint64_t Address, bool Write) {
++  if (Layout.base && Layout.host_page_size == 16384 &&
++      Address - Layout.base - UMESHU_GUEST_WINDOW_SIZE < 2 * UMESHU_GUEST_WINDOW_SIZE) {
++    return static_cast<uint32_t>(Address);
++  }
+   if (Layout.base && Address - Layout.base < UMESHU_GUEST_WINDOW_SIZE) {
+     return Address - Layout.base;
+   }
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index 1d19b21..0971a8e 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -597,9 +597,14 @@ public:
+   }
+ };
+
++extern "C" UINT WINAPI __wine_umeshu_fex_subpage_abi() {
++  return UMESHU_GUEST_SUBPAGE_ABI;
++}
++
+ void BTCpuProcessInit() {
+   umeshu_guest_layout_v1 Layout {};
+-  if (!FEX::Windows::QueryGuestLayout(Layout, 32)) {
++  umeshu_guest_subpages_v1 Pages {};
++  if (!FEX::Windows::QueryGuestLayout(Layout, 32, &Pages)) {
+     NtTerminateProcess(NtCurrentProcess(), STATUS_NOT_SUPPORTED);
+     return;
+   }
+@@ -649,6 +654,7 @@ void BTCpuProcessInit() {
+   }
+
+   CTX->GuestLayout = Layout;
++  CTX->GuestSubpages = reinterpret_cast<const uint8_t*>(Pages.protections);
+   CTX->SetSignalDelegator(SignalDelegator.get());
+   CTX->SetSyscallHandler(SyscallHandler.get());
+   CTX->InitCore();
+@@ -859,7 +865,27 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
+   FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedSignalTime);
+
+   if (Exception->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
+-    const auto FaultAddress = static_cast<uint64_t>(Exception->ExceptionInformation[1]);
++    auto FaultAddress = static_cast<uint64_t>(Exception->ExceptionInformation[1]);
++    const bool SubpageFault = Thread && CTX->GuestSubpages && IsAddressInJit(Context->Pc) &&
++      FaultAddress - CTX->GuestLayout.base - UMESHU_GUEST_WINDOW_SIZE < 2 * UMESHU_GUEST_WINDOW_SIZE;
++    if (SubpageFault) {
++      const bool Write = FaultAddress - CTX->GuestLayout.base >= 2 * UMESHU_GUEST_WINDOW_SIZE;
++      Exception->ExceptionInformation[0] = Write ? EXCEPTION_WRITE_FAULT : EXCEPTION_READ_FAULT;
++      const auto Guest = static_cast<uint32_t>(FaultAddress);
++      FaultAddress = CTX->GuestLayout.base + Guest;
++      const auto Prot = __atomic_load_n(CTX->GuestSubpages + (Guest >> 12), __ATOMIC_ACQUIRE);
++      const auto Mask = Exception->ExceptionInformation[0] == EXCEPTION_WRITE_FAULT
++        ? UMESHU_GUEST_V_WRITE | UMESHU_GUEST_V_WRITECOPY : 15U;
++      // Stack growth or a concurrent guard consumer resolved the access.
++      // Recompute the translated operand instead of retrying the fault alias.
++      if (Guest < CTX->GuestLayout.guest_end &&
++          (Prot & (UMESHU_GUEST_V_COMMIT | UMESHU_GUEST_V_GUARD)) == UMESHU_GUEST_V_COMMIT && (Prot & Mask)) {
++        Context::ReconstructThreadState(Context);
++        Context->Pc = SignalDelegator->GetConfig().AbsoluteLoopTopAddressFillSRA;
++        Context->X1 = 1;
++        return true;
++      }
++    }
+
+     if (FEX::Windows::CallRetStack::HandleAccessViolation(Thread, FaultAddress, Context->X25)) {
+       return true;
+@@ -878,8 +904,8 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
+       std::scoped_lock Lock(ThreadCreationMutex);
+       FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
+       if (InvalidationTracker->HandleRWXAccessViolation(Thread, Context->Pc, FaultAddress)) {
+-        if (CTX->IsAddressInCodeBuffer(Thread, Context->Pc) && !CTX->IsCurrentBlockSingleInst(Thread) &&
+-            CTX->IsAddressInCurrentBlock(Thread, (FaultAddress - CTX->GuestLayout.base) & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE)) {
++        if (SubpageFault || (CTX->IsAddressInCodeBuffer(Thread, Context->Pc) && !CTX->IsCurrentBlockSingleInst(Thread) &&
++            CTX->IsAddressInCurrentBlock(Thread, (FaultAddress - CTX->GuestLayout.base) & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE))) {
+           Context::ReconstructThreadState(Context);
+           LogMan::Msg::DFmt("Handled inline self-modifying code: pc: {:X} rip: {:X} fault: {:X}", Context->Pc,
+                             Thread->CurrentFrame->State.rip, FaultAddress);
+diff --git a/Source/Windows/WOW64/libwow64fex.def b/Source/Windows/WOW64/libwow64fex.def
+index 38de964..3dc691a 100644
+--- a/Source/Windows/WOW64/libwow64fex.def
++++ b/Source/Windows/WOW64/libwow64fex.def
+@@ -2,6 +2,7 @@ LIBRARY libwow64fex.dll
+
+ EXPORTS
+   __wine_umeshu_fex_guest_abi
++  __wine_umeshu_fex_subpage_abi
+   BTCpuFlushInstructionCache2
+   BTCpuFlushInstructionCacheHeavy
+   BTCpuGetBopCode

@@ -1,0 +1,85 @@
+From 97c503b6f1fed43c98e427ff8cfe7bbeaa20f87a Mon Sep 17 00:00:00 2001
+From: Avery Felts <averyfelts@aol.com>
+Date: Fri, 6 Nov 2026 17:00:25 -0700
+Subject: [PATCH 29/30] Windows: Size the call-ret stack guards to the
+ allocation granularity
+
+The guards on both sides of the call-ret stack were one FEX page (4K). On a
+host with 16K pages Wine commits whole host pages, so the page past the stack
+stayed readable and the first access that faulted landed beyond the 4K guard,
+outside the range HandleAccessViolation recognises. The fault was never
+handled and retried forever: a native qsort calling back into x86_64 code,
+which pops an entry per callback and walks up to the guard, hung (fexprobe
+sort spun at 100% CPU in exception dispatch). 64K guards cover any host page
+size; the signed app's 4K pages were not affected.
+Source: https://github.com/metalsharp/MetalSharp-Wine/blob/7fab485ba39bce79260ac83e6035a3bc0d9ad0c9/patches/fex/0029-Windows-Size-the-call-ret-stack-guards-to-the-alloca.patch
+Original-patch-SHA256: fd3f12a7379990d9d79a35c510a8dc0a6ce93360d8d12be22af1b53b197464ed
+License: https://github.com/metalsharp/MetalSharp-Wine/blob/7fab485ba39bce79260ac83e6035a3bc0d9ad0c9/patches/fex/LICENSE-FEX-MIT
+
+MIT License
+
+Copyright (c) 2019 Ryan Houdek <Sonicadvance1@gmail.com>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+---
+ Source/Windows/Common/CallRetStack.h | 17 +++++++++++------
+ 1 file changed, 11 insertions(+), 6 deletions(-)
+
+diff --git a/Source/Windows/Common/CallRetStack.h b/Source/Windows/Common/CallRetStack.h
+index 215591b39..70ab93e7f 100644
+--- a/Source/Windows/Common/CallRetStack.h
++++ b/Source/Windows/Common/CallRetStack.h
+@@ -13,24 +13,29 @@ struct CallRetStackInfo {
+   uint64_t DefaultLocation;
+ };
+
++// The guards on both sides of the stack span the allocation granularity, not one page: on a host with 16K pages, Wine
++// commits whole host pages, so a 4K guard next to the committed stack stays readable and the first access that faults
++// lands past it, where HandleAccessViolation doesn't recognise it (a native qsort calling back into x86 code then
++// faulted on the same pop forever).
++constexpr uint64_t GuardSize = 0x10000;
++
+ CallRetStackInfo GetInfoThread(FEXCore::Core::InternalThreadState* Thread) {
+   uint64_t Base = reinterpret_cast<uint64_t>(Thread->CallRetStackBase);
+   // Leave some room from the base for the default location to allow for underflows without constant exceptions
+-  return {Base - FEXCore::Utils::FEX_PAGE_SIZE, Base + FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE + FEXCore::Utils::FEX_PAGE_SIZE,
++  return {Base - GuardSize, Base + FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE + GuardSize,
+           Base + FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE / 4};
+ }
+
+ void InitializeThread(FEXCore::Core::InternalThreadState* Thread) {
+   // Allocate the call-ret stack with guard pages on both sides
+-  const void* CallRetStackAlloc = ::VirtualAlloc(nullptr, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE + 2 * FEXCore::Utils::FEX_PAGE_SIZE,
++  const void* CallRetStackAlloc = ::VirtualAlloc(nullptr, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE + 2 * GuardSize,
+                                                  MEM_RESERVE | MEM_TOP_DOWN, PAGE_NOACCESS);
+
+-  FEXCore::Allocator::VirtualName("FEXMem_CallRetStacks", CallRetStackAlloc,
+-                                  FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE + 2 * FEXCore::Utils::FEX_PAGE_SIZE);
+-  FEXCore::Allocator::VirtualTHPControl(CallRetStackAlloc, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE + 2 * FEXCore::Utils::FEX_PAGE_SIZE,
++  FEXCore::Allocator::VirtualName("FEXMem_CallRetStacks", CallRetStackAlloc, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE + 2 * GuardSize);
++  FEXCore::Allocator::VirtualTHPControl(CallRetStackAlloc, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE + 2 * GuardSize,
+                                         FEXCore::Allocator::THPControl::Disable);
+
+-  Thread->CallRetStackBase = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(CallRetStackAlloc) + FEXCore::Utils::FEX_PAGE_SIZE);
++  Thread->CallRetStackBase = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(CallRetStackAlloc) + GuardSize);
+   ::VirtualAlloc(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE, MEM_COMMIT, PAGE_READWRITE);
+
+   Thread->CurrentFrame->State.callret_sp = GetInfoThread(Thread).DefaultLocation;
+--
+2.54.0 (Apple Git-157)
