@@ -27,7 +27,7 @@ class Run:
             "checks": [],
         }
 
-    def command(self, name, args, *, env=None, expected=None, timeout=300):
+    def command(self, name, args, *, env=None, expected=None, timeout=300, expected_code=0):
         print(name, flush=True)
         stdout = self.directory / (name + ".stdout")
         stderr = self.directory / (name + ".stderr")
@@ -36,7 +36,9 @@ class Run:
         with stdout.open("wb") as out, stderr.open("wb") as err:
             proc = subprocess.run(args, cwd=ROOT, env=env, stdout=out, stderr=err, timeout=timeout)
         entry["exit_code"] = proc.returncode
-        if proc.returncode:
+        if expected_code:
+            entry["expected_exit_code"] = expected_code
+        if proc.returncode != expected_code:
             for label, path in (("stdout", stdout), ("stderr", stderr)):
                 lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
                 if lines:
@@ -153,6 +155,86 @@ def check_pe(path, machine):
         image.seek(offset)
         if image.read(6) != b"PE\0\0" + struct.pack("<H", machine):
             raise RuntimeError(f"Expected PE machine {machine:#06x} in {path}")
+
+
+def runtime_wine(run, runtime, probes, wx_probe=None):
+    """Exercise the bundled ARM64 Wine and FEX pair using real Intel PE images."""
+    runtime = runtime.resolve()
+    if (runtime / "runtime" / "wine").is_dir():
+        runtime = runtime / "runtime"
+    probes = probes.resolve()
+    loader = runtime / "wine/bin/wine"
+    server = runtime / "wine/bin/wineserver"
+    emulators = {"libwow64fex.dll": "xtajit.dll", "libarm64ecfex.dll": "xtajit64.dll"}
+    cases = [
+        ("pe64", "x64/guest_probe_x64.exe", 0x8664, "arch=x64 ptr_size=8", "GUEST_BASIC_PASS"),
+        ("pe32", "x86/guest_probe_x86.exe", 0x014C, "arch=x86 ptr_size=4", "GUEST_BASIC_PASS"),
+        ("pe64-spawns-pe32", "mixed-x64-x86/guest_launcher_x64.exe", 0x8664,
+         "GUEST_LAUNCHER_X64_START", "GUEST_LAUNCHER_X64_BASIC_OK child_exit=42"),
+    ]
+    if wx_probe:
+        wx_probe = wx_probe.resolve()
+        if not wx_probe.is_file():
+            raise MissingTool(f"Missing ARM64 W^X probe: {wx_probe}")
+        check_pe(wx_probe, 0xAA64)
+        run.report.setdefault("pe_machines", {})["wx"] = hex(0xAA64)
+    sibling = probes / "mixed-x64-x86/guest_probe_x86.exe"
+    for path in (loader, server, *(runtime / "fex" / key for key in emulators), sibling,
+                 *(probes / case[1] for case in cases)):
+        if not path.is_file():
+            raise MissingTool(f"Missing bundled Wine runtime or guest probe file: {path}")
+    check_pe(sibling, 0x014C)
+    for label, relative, machine, _, _ in cases:
+        check_pe(probes / relative, machine)
+        run.report.setdefault("pe_machines", {})[label] = hex(machine)
+
+    run.report.update(runtime_dir=str(runtime), guest_probe_dir=str(probes))
+    with tempfile.TemporaryDirectory(prefix="umeshu-wine-") as scratch:
+        prefix = Path(scratch) / "prefix"
+        system = prefix / "drive_c/windows/system32"
+        system.mkdir(parents=True)
+
+        def stage_translators():
+            for source, alias in emulators.items():
+                dest = system / alias
+                dest.unlink(missing_ok=True)
+                shutil.copy2(runtime / "fex" / source, dest)
+
+        stage_translators()
+
+        env = dict(os.environ, WINEPREFIX=str(prefix), WINESERVER=str(server),
+                   WINEDLLOVERRIDES="mscoree,mshtml=", WINEDEBUG="-all,err+all")
+        for key in ("WINEARCH", "WINELOADER", "WINEDLLPATH", "UMESHU_HOST_SOCKET", "UMESHU_DIAGNOSTIC_SOCKET"):
+            env.pop(key, None)
+        env.setdefault("UMESHU_GUEST32_MODE", "window")
+        env.setdefault("UMESHU_SHARED_DATA_MODE", "relocated")
+        run.report["guest_modes"] = {k: env[k] for k in ("UMESHU_GUEST32_MODE", "UMESHU_SHARED_DATA_MODE")}
+        run.command("wine-version", [str(loader), "--version"], env=env)
+        try:
+            run.command("prefix", [str(loader), "wineboot", "-i"], env=env, timeout=120)
+            # wineboot may install Wine's xtajit64 stub. Match the host's
+            # launch-time staging before entering a translated PE image.
+            stage_translators()
+            # An incomplete 32-bit registration can still yield exit code zero.
+            for name in ("ntdll", "kernel32", "kernelbase"):
+                check_pe(system.parent / "syswow64" / (name + ".dll"), 0x014C)
+            for label, relative, _, begin, end in cases:
+                run.command(label, [str(loader), str(probes / relative)], env=env,
+                            expected_code=42, timeout=60)
+                lines = (run.directory / (label + ".stdout")).read_bytes().splitlines()
+                if not any(begin.encode() in line for line in lines) or end.encode() not in lines:
+                    raise RuntimeError(f"{label} did not emit its architecture and success markers")
+                if label == "pe64-spawns-pe32" and not (
+                    any(b"arch=x86 ptr_size=4" in line for line in lines) and b"GUEST_BASIC_PASS" in lines
+                ):
+                    raise RuntimeError("The x86 child did not report success")
+            if wx_probe:
+                run.command("wx", [str(loader), str(wx_probe)], env=env, timeout=60)
+                if b"PASS guest_wx" not in (run.directory / "wx.stdout").read_bytes().splitlines():
+                    raise RuntimeError("ARM64 W^X probe did not report success")
+        finally:
+            run.command("stop-private-server", [str(server), "-k"], env=env, timeout=30)
+            run.command("wait-private-server", [str(server), "-w"], env=env, timeout=30)
 
 
 def wine(run):
@@ -278,7 +360,11 @@ def main(argv=None):
     parser.add_argument("--matrix", type=Path, default=None, help="[scenario] Batch matrix JSON path.")
     parser.add_argument("--driver", choices=("mock", "macos", "android"), default="mock", help="[scenario] Driver backend.")
     parser.add_argument("--manifest", type=Path, default=None, help="[scenario] Private game manifest JSON.")
-    parser.add_argument("--runtime-dir", type=Path, default=None, help="[scenario] macOS runtime directory.")
+    parser.add_argument("--runtime-dir", type=Path, default=None, help="[scenario, wine] macOS runtime directory.")
+    parser.add_argument("--wx-probe", type=Path, default=None,
+                        help="[wine] Optional ARM64 tests/guest-wine/wx_probe.exe for --runtime-dir.")
+    parser.add_argument("--guest-probe-dir", type=Path, default=None,
+                        help="[wine] Built tests/guest-probe directory, requires --runtime-dir.")
     parser.add_argument("--player-bin", default="umeshu-player", help="[scenario] macOS umeshu-player executable.")
     parser.add_argument("--serial", default=None, help="[scenario] Android adb serial.")
     parser.add_argument("--adb-bin", default="adb", help="[scenario] Path to adb executable.")
@@ -299,6 +385,11 @@ def main(argv=None):
         run.command("working-tree", ["git", "status", "--short"])
         if suite == "scenario":
             status, code = scenario(run, args)
+        elif suite == "wine" and args.runtime_dir:
+            runtime_wine(run, args.runtime_dir, args.guest_probe_dir or ROOT / "target/harness/guest-pe", args.wx_probe)
+            status, code = "passed", 0
+        elif suite == "wine" and (args.guest_probe_dir or args.wx_probe):
+            raise MissingTool("--guest-probe-dir and --wx-probe require --runtime-dir")
         else:
             {"host": host, "wine": wine}[suite](run)
             status, code = "passed", 0

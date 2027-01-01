@@ -32,6 +32,20 @@ static int check_native64(void)
     CHECK( __wine_umeshu_guest_layout( &out, 8, UMESHU_GUEST_ABI_VERSION ) == STATUS_INFO_LENGTH_MISMATCH );
     CHECK( !__wine_umeshu_guest_layout( &out, sizeof(out), UMESHU_GUEST_ABI_VERSION ) );
     CHECK( !umeshu_guest_validate( &out ) && out.guest_bits == 64 );
+#if defined(UMESHU_GUEST_EXPERIMENTAL) && UMESHU_GUEST_EXPERIMENTAL
+    if (host_page_size == 16384)
+    {
+        umeshu_guest_subpages_v1 pages;
+        CHECK( !guest_page_fault_gate );
+        CHECK( __wine_umeshu_guest_layout( (void *)&pages, sizeof(pages) - 1, UMESHU_GUEST_SUBPAGE64_ABI )
+               == STATUS_INFO_LENGTH_MISMATCH && !guest_page_fault_gate );
+        CHECK( !__wine_umeshu_guest_layout( (void *)&pages, sizeof(pages), UMESHU_GUEST_SUBPAGE64_ABI ) );
+        CHECK( pages.instance_id == out.instance_id && pages.generation == out.generation );
+        CHECK( pages.protections == (UINT_PTR)pages_vprot );
+        CHECK( pages.fault_base == out.shared_data + host_page_size && guest_page_fault_gate == pages.fault_base );
+        CHECK( !get_host_page_vprot( (void *)pages.fault_base ) );
+    }
+#endif
     CHECK( out.shared_data == (UINT_PTR)__wine_umeshu_user_shared_data() );
     CHECK( in_private_shared_view( (char *)user_shared_data + host_page_size ) );
     CHECK( get_host_page_vprot( (char *)user_shared_data + host_page_size ) == 0 );
@@ -67,14 +81,24 @@ static int check_native64(void)
     call.guest_memory.addr = UMESHU_GUEST_SHARED_ADDRESS;
     call.guest_memory.generation++;
     CHECK( guest_memory_apc( &call, &result, FALSE ) == STATUS_PROCESS_IS_TERMINATING );
+    /* A failed TEB commit must neither consume its slot nor retain the lock.
+     * The shared data view cannot accept a private read/write commit. */
+    teb_block = user_shared_data;
+    teb_block_size = page_size;
+    teb_block_pos = 1;
+    for (int i = 0; i < 3; ++i)
+    {
+        struct thread_data extra = {0};
+        CHECK( virtual_alloc_teb( &extra ) != STATUS_SUCCESS );
+        CHECK( !extra.teb && teb_block_pos == 1 );
+    }
     CHECK( !munmap( rw, host_page_size ) );
     fclose( fp );
     printf( "PASS virtual.c native x64 contract, host pages %lu, PE not executed\n", (unsigned long)host_page_size );
     return 0;
 }
 
-/* Exercise only native address arithmetic and view management here. On a
- * 16 KiB host this does not permit execution of a 4 KiB-page Windows app. */
+/* Exercise only native address arithmetic and view management here. */
 static int check_window( BOOL laa )
 {
     struct file_view *alias = NULL, *module = NULL;
@@ -158,6 +182,69 @@ static int check_window( BOOL laa )
     CHECK( guest_wow_pointer( wow->Tib.Self ) == wow );
     CHECK( guest_wow_pointer( wow->Peb ) == wow_peb );
     CHECK( (char *)wow + wow->WowTebOffset == (char *)thread->teb );
+    if (host_page_size == 16384)
+    {
+        /* init_teb uses a temporary StackBase of ~0 until creation of the
+         * native stack. This allocation is a data view, not a thread stack. */
+        thread->teb->Tib.StackBase = NULL;
+        umeshu_guest_subpages_v1 subpages;
+        EXCEPTION_RECORD rec = {0};
+        BYTE buffer[16];
+        SIZE_T done;
+        ULONG page_index = guest_wow_address( ptr ) >> 12;
+        char *target = (char *)ptr + page_size;
+        char *alias_end = (char *)alias->base + page_size;
+
+        /* The backing view occupies a whole host page. Windows can only
+         * read the first 4 KiB, even through NtReadVirtualMemory. */
+        ((BYTE *)rw)[page_size - 1] = 0xab;
+        memset( buffer, 0xcd, sizeof(buffer) );
+        CHECK( NtReadVirtualMemory( NtCurrentProcess(), alias_end - 1, buffer, sizeof(buffer), &done )
+               == STATUS_PARTIAL_COPY );
+        CHECK( done == 1 && buffer[0] == 0xab && buffer[1] == 0xcd );
+        CHECK( NtReadVirtualMemory( NtCurrentProcess(), alias_end, buffer, sizeof(buffer), &done )
+               == STATUS_PARTIAL_COPY && !done );
+        CHECK( !__wine_umeshu_guest_layout( (void *)&subpages, sizeof(subpages), UMESHU_GUEST_SUBPAGE_ABI ) );
+        CHECK( subpages.instance_id == guest_layout.instance_id && subpages.generation == guest_layout.generation );
+        CHECK( subpages.protections == (UINT_PTR)guest_subpages && subpages.fault_base == guest_window_base + limit_4g );
+        CHECK( !get_host_page_vprot( (void *)(subpages.fault_base + guest_wow_address( ptr )) ) );
+        CHECK( __wine_umeshu_guest_layout( (void *)&subpages, sizeof(subpages) - 1, UMESHU_GUEST_SUBPAGE_ABI ) ==
+               STATUS_INFO_LENGTH_MISMATCH );
+        /* Retain the writable sibling. Two contiguous guards must each fire
+         * exactly once, even though they share a host page with that sibling. */
+        set_page_vprot( target, 2 * page_size, VPROT_COMMITTED | VPROT_READ | VPROT_WRITE | VPROT_GUARD );
+        set_page_vprot( target + 2 * page_size, page_size, VPROT_COMMITTED );
+        CHECK( !mprotect_range( ptr, host_page_size, 0, 0 ) );
+        CHECK( get_unix_prot( get_host_page_vprot( ptr ) ) & PROT_WRITE );
+        *(volatile BYTE *)ptr = 19;
+        CHECK( NtReadVirtualMemory( NtCurrentProcess(), target - 1, buffer, sizeof(buffer), &done )
+               == STATUS_PARTIAL_COPY && done == 1 );
+        CHECK( NtReadVirtualMemory( NtCurrentProcess(), target, buffer, sizeof(buffer), &done )
+               == STATUS_PARTIAL_COPY && !done );
+        CHECK( NtReadVirtualMemory( NtCurrentProcess(), target + 2 * page_size, buffer, sizeof(buffer), &done )
+               == STATUS_PARTIAL_COPY && !done );
+        CHECK( guest_subpages[page_index + 1] & VPROT_GUARD );
+        CHECK( guest_subpages[page_index + 2] & VPROT_GUARD );
+        CHECK( guest_subpages[page_index + 3] == VPROT_COMMITTED );
+        rec.NumberParameters = 2;
+        rec.ExceptionInformation[0] = EXCEPTION_READ_FAULT;
+        rec.ExceptionInformation[1] = (ULONG_PTR)target + limit_4g + 7;
+        CHECK( virtual_handle_fault( thread, &rec, &rec ) == STATUS_GUARD_PAGE_VIOLATION );
+        CHECK( rec.ExceptionCode == STATUS_GUARD_PAGE_VIOLATION );
+        CHECK( rec.ExceptionInformation[0] == EXCEPTION_READ_FAULT );
+        CHECK( !(guest_subpages[page_index + 1] & VPROT_GUARD) );
+        CHECK( guest_subpages[page_index + 2] & VPROT_GUARD );
+        CHECK( virtual_handle_fault( thread, &rec, &rec ) == STATUS_ACCESS_VIOLATION );
+        /* An atomic write can first raise a host read fault. Its window
+         * still identifies a write for the guest's exception record. */
+        rec.ExceptionInformation[1] += limit_4g + page_size;
+        CHECK( virtual_handle_fault( thread, &rec, &rec ) == STATUS_GUARD_PAGE_VIOLATION );
+        CHECK( rec.ExceptionInformation[0] == EXCEPTION_WRITE_FAULT );
+        CHECK( !(guest_subpages[page_index + 2] & VPROT_GUARD) );
+        CHECK( *(volatile BYTE *)ptr == 19 );
+        CHECK( !get_host_page_vprot( (void *)rec.ExceptionInformation[1] ) );
+        puts( "PASS 4 KiB metadata, independent one-shot guards and 16 KiB writable sibling" );
+    }
 
     call.type = APC_GUEST_READ;
     call.guest_memory.generation = guest_memory_generation();
@@ -200,6 +287,8 @@ int main( int argc, char **argv )
         virtual_init();
         configure_guest();
         CHECK( host_page_size > page_size );
+        /* Only the relocated, explicitly experimental layout can opt in. */
+        guest_relocated = FALSE;
         prepare_guest_window( IMAGE_FILE_MACHINE_I386 );
         return 2; /* should have terminated with guest_page_protection */
     }

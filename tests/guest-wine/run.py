@@ -14,10 +14,11 @@ WINE = HERE.parents[1] / "upstream" / "wine"
 
 
 def build_host(build, output, *, experimental):
-    # Compile virtual.c once, inside the test translation unit. All other
-    # symbols resolve to Wine's actual native objects from this build.
+    # virtual.c is included by the contract. Compile its ARM64 callers with
+    # the same feature flag, including for the non-experimental control.
     objects = build / "dlls" / "ntdll" / "unix"
-    inputs = sorted(obj for obj in objects.glob("*.o") if obj.name != "virtual.o")
+    callers = ("loader", "signal_arm64")
+    inputs = sorted(obj for obj in objects.glob("*.o") if obj.stem not in ("virtual", *callers))
     if not inputs or not (build / "include" / "config.h").is_file():
         raise SystemExit("Build Wine's dlls/ntdll/ntdll.so first")
     args = [
@@ -26,10 +27,14 @@ def build_host(build, output, *, experimental):
         "-I", str(WINE / "dlls" / "ntdll"), "-I", str(WINE / "dlls" / "ntdll" / "unix"),
         "-D__WINESRC__", "-DFAR=", "-DZ_SOLO", "-D_NTSYSTEM_", "-D_ACRTIMP=",
         "-DWINBASEAPI=", "-DWINE_UNIX_LIB",
+        # This probe has no Wine installation and never loads external DLLs.
+        '-DSYSTEMDLLPATH=""', '-DBINDIR=""', '-DLIBDIR=""', '-DDATADIR=""',
     ]
     if experimental:
         args.append("-DUMESHU_GUEST_EXPERIMENTAL=1")
-    args.extend([HERE / "virtual_contract.c", *inputs])
+    args.append(HERE / "virtual_contract.c")
+    args.extend(WINE / "dlls" / "ntdll" / "unix" / f"{stem}.c" for stem in callers)
+    args.extend(inputs)
     for framework in ("IOKit", "CoreFoundation", "CoreServices", "AppKit",
                       "CoreAudio", "Metal", "QuartzCore"):
         args.extend(["-framework", framework])
