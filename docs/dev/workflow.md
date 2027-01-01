@@ -1,6 +1,6 @@
 # 变更流程、验证与自检清单
 
-> 最后更新：2027-01-01 13:24 +08:00
+> 最后更新：2027-01-01 15:06 +08:00
 
 ## 变更原则
 
@@ -23,7 +23,7 @@
 | --- | --- | --- |
 | Rust crate、C ABI / 协议 / 诊断头文件、着色器、Wine 裁剪规则、构建脚本、`crates/umeshu-dxvk/`、`crates/umeshu-dxmt/`、`tools/scenarios/` | `python3 tools/verify.py host` | 在 `target/harness/` 生成报告，覆盖 Python 语法（含 `tools/scenarios/*.py`、`tests/test_scenarios*.py`）与全部 `tests/test_*.py` 单测（含 `wine_prune` / `ffmpeg_codecs` / `display_shaders` / `zink_android` / `runtime_builds` / `scenarios_*`）、Android & macOS Wine 裁剪校验、`umeshu-display` Vulkan 层与宿主呈现测试、macOS 合成器与自动化协议测试（macOS 上）、`make -C crates/umeshu-dxvk host-test` + `make -C crates/umeshu-dxmt host-test`（含 `test_host_present_e2e`）+ builtin 签名校验、`tools/eval_dxmt_parity.py` DXVK↔DXMT 对齐评测、DXVK 补丁试应用以及 `cargo check/clippy/test --workspace --locked`（含协议与 `upstream/wine` 头文件逐字节一致性校验） |
 | 场景自动化、诊断契约、视觉/性能/基线回归 | `python3 tools/verify.py scenario`（或 `python3 -m tools.scenarios run\|matrix\|perf\|compare ...`，详参 `tools/scenarios/README.md`） | 支持 `--driver mock\|macos\|android`、`--scenario`/`--matrix`/`--perf`/`--manifest`，在 `target/harness/` 输出 `result.json` 与 `report.html`；四态退出码为 `passed=0`、`failed=1`、`blocked=2`、`error=3`，**仅 `passed` 计入通过** |
-| Wine 执行环境或基线改动 | `python3 tools/verify.py wine`（实验运行时可加 `--runtime-dir <dir> --guest-probe-dir <dir>`） | 在 `target/harness/` 生成独立报告。默认模式需将包内 `wine/bin` 置于 `PATH` 首位，macOS 正式版默认固定地址与 `UMESHU_WINE_4K_PAGES=1`（4 KiB 选项）仍须正式签名及 `com.apple.developer.cross-architecture-support` 授权；传入 `--runtime-dir` 与 `--guest-probe-dir` 时默认以 `UMESHU_GUEST32_MODE=window`、`UMESHU_SHARED_DATA_MODE=relocated` 验证包内 Wine + FEX 与 `tests/guest-probe`（PE64/PE32/跨位数），配合 `build_macos.py wine-plan --guest-experimental` 普通签名实验构建（通过 `-Wl,-platform_version,macos,26.4,12.0` 保留 `x18`，可用 `tests/guest-wine/darwin_abi.py` 单独核对）可在无该授权下运行（仅限实验开发构建，当前已在 macOS 27.2.1 Apple M2 16 KiB 验证探针） |
+| Wine 执行环境或基线改动 | `python3 tools/verify.py wine`，随包验证传入 `--runtime-dir <dir> --guest-probe-dir <dir>` | 裸 Wine 命令从 `PATH` 选择加载器。随包验证使用重定位共享页和 WoW64 客体窗口，检查两种位数及混合启动。普通签名包还须通过 [默认配置场景](../../tests/guest-probe/README.md) 验证后端选择。固定共享页与 4 KiB 模式另需 Apple 专项授权，须分别记录结果。 |
 | Windows 结构化诊断端到端验证 | `sh tests/diagnostic-probe/build.sh`（需 `LLVM_MINGW`）+ `tests/scenarios/diagnostics_missing_dll_x{86,64}.json` | 在 `WINEDEBUG=-all` 与隔离 prefix 下校验 `dll_not_found` / `loader_init_failed` / `unhandled_exception` / `process_exited`（完整 32 位退出码）等诊断事件，详参 `tests/diagnostic-probe/README.md` |
 | `crates/umeshu-display/shaders/*.comp` 改动 | `python3 tools/compile_display_shaders.py --check`（修改后先重新生成再跑 `verify.py host`） | 确认生成的 `*_spv.h` 与 `src/shaders_spv.rs` 与 `.comp` 源码一致 |
 | Android 宿主 / JNI / AIDL / 插件 APK / Debug 自动化宿主 | `platforms/android/` 下 Gradle 构建（含 `:mobile:assembleDebug :mobile:assembleRelease :mobile:compileDebugUnitTestKotlin`）与真机探针，必要时 `python3 tools/build_android.py collect-device` | 核对设备报告 JSON 落盘于 `target/harness/`，确认 Release APK 不包含 `AutomationActivity` 且 `AutomationHostTest` 通过 |

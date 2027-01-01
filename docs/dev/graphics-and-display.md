@@ -1,6 +1,6 @@
 # 图形、显示与增量超分规范
 
-> 最后更新：2027-01-01 10:51 +08:00
+> 最后更新：2027-01-01 15:06 +08:00
 > 覆盖范围：`crates/umeshu-display`、`crates/umeshu-gl`、`crates/umeshu-dxvk/`、`crates/umeshu-dxmt/`、`platforms/android/umeshu/src/main/cpp/vk_loader/`。
 > 本文件只约束架构边界、同步不变量与校验规则，文件落点见 [anchors.md](anchors.md)。
 
@@ -30,6 +30,8 @@
 
 ## `crates/umeshu-dxvk` 的 32 位 COM 代理与 ARM64 原生 DXVK
 
+两端共用的 32 位 COM 代理约束适用于 DXVK 和 DXMT。新增窗口模式操作码前，须验证每个客体指针及其嵌套数据的完整范围。跨调用的资源映射须保存创建时的实例和代次，释放时只向对应实例传递修改。窗口句柄和 COM 对象编号保留原值。仅当两端都通过对应的映射和释放测试后，才可以声明支持该操作。
+
 Rust 库仅提供 ABI 常量和校验测试。Makefile 负责构建覆盖 D3D8 / D3D9 / D3D10 / D3D10.1 / D3D11 / DXGI 与 Direct2D 互操作的 PE 代理与 Unix 后端。
 
 - MUST `include/umeshu_dxvk_abi.h` 与 `include/umeshu_dxvk_d3d*_defs.h` 保持跨 32/64 位零隐式填充的固定宽度布局，并以 `_Static_assert` 与 `tests/test_abi_layout.c` 强制校验。
@@ -45,6 +47,8 @@ Rust 库仅提供 ABI 常量和校验测试。Makefile 负责构建覆盖 D3D8 /
 - MUST `include/umeshu_dxmt_abi.h` 与 `include/umeshu_dxmt_d3d*_defs.h` 保持跨 32/64 位零隐式填充布局，严格对齐 `umeshu-dxvk` 操作码并在 D3D9/DXGI 完整支持 `GetDC`/`ReleaseDC`。
 - MUST 严格遵守游戏进程内铁律：不安装信号处理器、不引入带运行时的依赖；严禁向 32 位客体暴露 64 位原生指针（所有对象引用经带 generation 句柄表隔离，超 4 GiB 映射经 bounce-buffer 桥接）。
 - MUST 正式桥接库仅使用原生 DXMT，初始化时检查 `winemetal`、`dxgi`、`d3d11`、`d3d10core`、`d3d9` 与 `d3d8` 六个动态库、关键函数和 `dxmt_umeshu_wsi_set_callbacks`。加载失败须上报结构化诊断。确定性 CPU 光栅器仅链接到宿主测试程序。
+- MUST 在 Android Vulkan 和 macOS DXMT 宿主呈现中复用 `frame_pacer.hpp`。仅在生产端支持热更新时声明 `supports_live_fps`。共享帧槽的等待应遵守超时，并在断开连接时唤醒。Metal 命令完成回调仅负责提交和释放资源。
+- MUST 让返回给游戏的 D3D11 映射地址遵守 Windows 页权限。ARM64EC 图形模块的回归检查须包含 `RtlIsEcCode` 与客体实际访问映射资源的证据。
 - MUST 检查主程序对应的 DXMT 架构和完整组件集合。x86 优先使用原生桥接组件，x64 优先使用 ARM64EC PE。Wine ARM64 在 `aarch64-windows` 中搜索 ARM64EC 与 x64 的 builtin 模块。
 - MUST **macOS 宿主呈现与传统回退**：当 `UMESHU_MACOS_PRESENT=host` 且 `UMESHU_HOST_SOCKET` 非空时，`backend_dxmt.cpp` 与 `upstream/dxmt/src/winemetal/unix/umeshu_host_present.{h,cpp}` 必须使用离屏宿主 Metal 层并通过 GPU 拷贝/通道重排写入共享 no-copy `MTLBuffer` 再经 `MacosFrameSender` 提交至 `UmeshuMacHost`（严禁创建真实 Cocoa `NSWindow`/`NSView`/`CAMetalLayer` 或在 `dispatch_get_main_queue` 上阻塞）；未启用宿主模式（或 `UMESHU_MACOS_PRESENT=wine`）时保持传统 `winemac.drv` 呈现。
 - MUST 与 Wine 12 `winemac.drv` 对接时仅经版本化窄接口 `umeshu_macdrv_metal_v1`（`get_client_size` / `resize_surface` 均约定成功返回 `0`、失败返回非 `0`，支持 macOS `_dyld_image_count` 查找 `winemac.so` 回退）与 `umeshu_macdrv_window_id`，严禁直接按私有偏移解引用 `macdrv_win_data`。

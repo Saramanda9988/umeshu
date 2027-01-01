@@ -1,6 +1,6 @@
 # 上游源码、Wine 裁剪与构建打包规范
 
-> 最后更新：2027-01-01 10:57 +08:00
+> 最后更新：2027-01-01 15:06 +08:00
 > 覆盖范围：`upstream/`、`tools/`、`.github/workflows/`。
 > 本文件只约束上游管理、裁剪规则、构建产物契约与脚本边界，文件落点见 [anchors.md](anchors.md)。
 
@@ -8,7 +8,7 @@
 
 - MUST Wine（`https://github.com/Saramanda9988/wine`，分支 `umeshu-12.0`）、Mesa（`https://github.com/Saramanda9988/mesa`，分支 `umeshu-26.3.0`）与 DXMT（`https://github.com/Saramanda9988/dxmt`，分支 `umeshu-0.81`）在独立 fork 中维护，并通过 git submodule 固定在 `upstream/wine`、`upstream/mesa` 与 `upstream/dxmt`；精确提交由主仓 gitlink 决定。
 - MUST Wine 与 Mesa 的模块裁剪只通过 `configure` / Meson 构建开关与 `tools/wine_prune.py` 白名单进行，MUST NOT 直接删除 `upstream/wine` 或 `upstream/mesa` 中的上游源码目录。
-- MUST FEX、DXVK（含 `dxvk-arm64ec`）、MoltenVK、`cnc-ddraw`、FreeType、FFmpeg、`zstd`、`timgm6mb` 不直接修改上游源码本身，不将完整上游源码提交入主仓；所有改动必须以有序补丁存放于 `upstream/<名称>/patches/`，且版本标签、精确提交号（或 SHA-256）与许可声明统一固定在 `upstream/versions.toml`。
+- MUST FEX、DXVK（各 PE 架构共用版本和补丁）、MoltenVK、`cnc-ddraw`、FreeType、FFmpeg、`zstd`、`timgm6mb` 不直接修改上游源码本身，不将完整上游源码提交入主仓；所有改动必须以有序补丁存放于 `upstream/<名称>/patches/`，且版本标签、精确提交号（或 SHA-256）与许可声明统一固定在 `upstream/versions.toml`。
 - MUST 升级任一上游组件时，同时更新 `upstream/versions.toml`、重验 `upstream/<名称>/patches/` 可干净应用，并核对对应第三方许可合规性。
 - MUST `tools/upstream.py fetch` 绝不重置开发者本地已有修改（并对拉取瞬时 HTTP 错误自动重试）；版本校验通过 `verify-pins` 进行。
 
@@ -24,6 +24,8 @@
 
 ## 构建、打包与产物契约
 
+- MUST 由同一 Wine 源码生成供两端使用的基础前缀模板，打包时分别配置驱动。模板须去除构建主机的信息与平台二进制文件。
+- MUST Android 发布包同时提供 ARM64EC 与 x64 DXVK。ARM64EC DLL 必须具备实际的 ARM64EC 代码范围。
 - MUST 保持 Android 单一全量产物契约：
   - Maven 唯一运行时产物 `io.umeshu:umeshu-runtime`，附带独立插件 APK 与验证示例 APK；
   - 内置运行时归档 `umeshu-runtime-bundle.zip.zst` 按固定文件顺序以 `ZIP_STORED` 打包后整帧 Zstandard 压缩，清单 `umeshu-runtime-bundle.json` 中的大小与 SHA-256 必须与同一次构建的压缩归档严格一致。

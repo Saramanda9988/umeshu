@@ -1,6 +1,6 @@
 # 平台宿主、应用与绑定层规范
 
-> 最后更新：2026-12-31 16:24 +08:00
+> 最后更新：2027-01-01 15:06 +08:00
 > 覆盖范围：`platforms/android/`、`platforms/macos/`、`apps/`、`bindings/`。
 > 本文件只约束平台边界、进程隔离、分发契约与绑定同步规则，文件落点见 [anchors.md](anchors.md)。
 
@@ -30,8 +30,8 @@
 
 ## macOS 平台（`platforms/macos/umeshu/`）
 
-- **自包含运行时与签名授权限制（MUST）**：面向 Apple Silicon ARM64（macOS 14+），只使用 Umeshu 自打包的原生 ARM64 Wine + FEX + DXMT / MoltenVK + `umeshu-display`；MUST NOT 依赖本机预装 Wine 或回退到 Rosetta。
-  - **无真实 Wine 授权限制**：Apple Silicon 上 Wine 12 ARM64 映射 Windows `KUSER_SHARED_DATA`（`0x7FFE0000`）需要 Apple 受限授权 `com.apple.developer.cross-architecture-support`（`upstream/wine/loader/wine_arm64_entitlements.plist`，仅在 `tools/build_macos.py` 使用正式 `CODESIGN_IDENTITY` + `PROVISIONING_PROFILE` 时与 JIT 授权合并签名）。无该正式授权的本地 ad-hoc（`CODESIGN_IDENTITY="-"`）构建无法启动真实 Wine 客体，进程会在初始化阶段发出 `UMESHU_DIAG_GUEST_ADDRESS_SPACE_UNAVAILABLE`（`guest_address_space_unavailable`，NTSTATUS `0xC0000017`）；同时 ad-hoc 构建严禁开启 Hardened Runtime（`--options runtime`），避免 dyld 因 Team ID 不一致拒绝加载 `ntdll.so`（由 `verify_wine_codesign` 检查）。无正式授权环境下不得宣称真实 Wine 端到端通过，可独立验证原生跨进程传输（`tests/macos-host/run.py`）、合成器、Vulkan 层、DXMT 宿主呈现与模拟器场景。
+- **自包含运行时与签名授权限制（MUST）**：面向 Apple Silicon ARM64，框架以 macOS 14 为起点，普通签名 Wine 使用 macOS 26.4 及以上系统，只使用 Umeshu 自打包的原生 ARM64 Wine + FEX + DXMT / MoltenVK + `umeshu-display`；MUST NOT 依赖本机预装 Wine 或回退到 Rosetta。
+  - **Wine 地址布局**：普通签名包使用 `.umeshu-guest-relocated` 标记，后端为共享页选择 `relocated`，为 WoW64 选择 `window`。须验证启动器的线程 ABI、x86 与 x64 客体以及混合位数子进程的实际运行。临时签名须关闭 Hardened Runtime，避免 dyld 拒绝加载异团队库。固定地址 `0x7FFE0000` 与 4 KiB 模式需要 `com.apple.developer.cross-architecture-support` 授权，仅在正式签名并提供对应授权文件时采用固定布局。
 - **宿主呈现模式与传统回退（MUST）**：
   - `UMESHU_MACOS_PRESENT=host` 且 `UMESHU_HOST_SOCKET` 非空时启用 macOS 宿主呈现：`upstream/wine/dlls/winemac.drv/umeshu_host.c` 复用与 `wineandroid.drv` 共享的 `umeshu_bridge.h` 处理 GDI/输入/窗口路由并导出 `umeshu_macdrv_window_id` 与 Vulkan 表面查询符号，DXMT/Metal 与 `VK_LAYER_UMESHU_display` 经离屏通路与 `UMESHU_FEATURE_FRAME_RELEASE` 逐帧释放确认向 `UmeshuMacHost` 提交画面；
   - 传入 `--presentation wine`（或设 `UMESHU_MACOS_PRESENT=wine` / 未设 `UMESHU_HOST_SOCKET`）时完整回退至传统 Wine 自管 macOS 窗口，不得遗留半开启的宿主钩子。

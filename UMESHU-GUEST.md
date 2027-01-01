@@ -1,18 +1,36 @@
 # Umeshu 客体地址空间设计与验收
 
-> 最后更新：2027-01-01 13:51 +08:00
+> 最后更新：2027-01-01 15:08 +08:00
 >
-> 当前为开发实验。原设计基于 Umeshu `a7defaa`、Wine `53cfc0c7`、FEX `4f9c1f1e`。本节保留首轮历史记录并补充新验证结果，后文保留设计目标与验收条件。
+> macOS 标准构建按签名配置选择地址布局。Android 保留独立实验构建。原设计基于 Umeshu `a7defaa`、Wine `53cfc0c7`、FEX `4f9c1f1e`。本节保留首轮历史记录并补充新验证结果，后文保留设计目标与验收条件。
 >
-> **macOS 实测**　Apple M2、macOS 27.2.1、16 KiB 宿主页。普通临时签名的实验版通过宿主窗口运行了 x86 D3D9 游戏。正式版仍采用原有地址布局。
+> **macOS 实测**　Apple M2、macOS 27.2.1、16 KiB 宿主页。普通临时签名的标准包通过宿主窗口运行了 x86 D3D9 游戏。
 
 ## 本轮验收
 
-**正式构建维持恒等映射与固定共享页。** macOS 的固定地址布局和 `UMESHU_WINE_4K_PAGES=1` 仍需 Apple 的 `com.apple.developer.cross-architecture-support` 授权。
+**Android 标准构建维持恒等映射与固定共享页。macOS 标准构建在缺少授权文件时选择重定位共享页和 WoW64 客体窗口。** macOS 的固定地址布局和 `UMESHU_WINE_4K_PAGES=1` 仍需 Apple 的 `com.apple.developer.cross-architecture-support` 授权。
 
 开发版使用 `python3 tools/build_android.py wine-fex-plan --guest-experimental` 或 `python3 tools/build_macos.py wine-plan --guest-experimental` 生成独立构建脚本。实验版 Wine 需要配套的原生组件与 FEX。启动设置中的 `env_overrides` 可分别指定 `UMESHU_GUEST32_MODE=identity|window` 与 `UMESHU_SHARED_DATA_MODE=fixed|relocated`。纯 x64 实例省略窗口状态，x86 重定位共享页须配合窗口模式。
 
-缺少授权文件时，macOS 实验版采用 [MetalSharp-Wine 的链接兼容设置](https://github.com/metalsharp/MetalSharp-Wine/blob/7fab485ba39bce79260ac83e6035a3bc0d9ad0c9/patches/wine/0001-configure-Support-native-aarch64-macOS-keep-4G-PAGEZ.patch)，将启动器的 `LC_BUILD_VERSION sdk` 设为 `12.0`。Wine 在实际运行时验证调度前后的线程状态。桌面后端识别带有 `.umeshu-guest-experimental` 标记的无授权文件运行包，默认启用 `window` 与 `relocated`，保留调用方的显式设置。首次初始化会静默执行 `wineboot` 并检查系统文件，随后复用 Android 的 `disable_wine_auto_update` 管理前缀。
+缺少授权文件时，macOS 采用 [MetalSharp-Wine 的链接兼容设置](https://github.com/metalsharp/MetalSharp-Wine/blob/7fab485ba39bce79260ac83e6035a3bc0d9ad0c9/patches/wine/0001-configure-Support-native-aarch64-macOS-keep-4G-PAGEZ.patch)，将启动器的 `LC_BUILD_VERSION sdk` 设为 `12.0`。Wine 在实际运行时验证调度前后的线程状态。桌面后端识别带有 `.umeshu-guest-relocated` 或 `.umeshu-guest-experimental` 标记的无授权文件运行包，默认启用 `window` 与 `relocated`，保留调用方的显式设置。两端共享基础前缀模板，使用 `disable_wine_auto_update` 禁用 Wine 自动更新。
+
+### 普通签名与原生图形验证
+
+普通签名标准包在默认设置下通过[全部 20 项场景](tests/guest-probe/README.md#macos-普通签名运行包验证)，覆盖两种位数的 Windows 程序与跨位数子进程、GDI 输入、存档读档、WGL、D3D8 至 D3D11 和 x64 D3D11 资源映射。x86 与 x64 在同一台 M2 上的三角形像素摘要一致。D3D8 和 D3D9 为 `0x6fbf6273`，D3D10 和 D3D11 为 `0x84fa78e7`。原生 DXGI 将设备名按宿主宽字符类型填入描述结构，两个架构的游戏均读到 `Apple M2`。
+
+标准包在 Apple M2 上通过 x86、x64、混合位数与可写页切换执行权限的测试。加载器兼容设置在 8 次线程调度后均保留了 `x18`。默认 SDK 的对照组为 0 次。构建清单中的 `minimum_macos` 来源于随包 Mach-O 的最低系统版本，本机运行验证使用 macOS 27.2.1。
+
+x64 游戏调用 DXMT 时，ARM64EC 代码可把指针返回给 FEX 执行的代码。D3D11 的动态缓冲区与暂存资源必须使用 Windows 可访问的分配，由 Metal 共用这段内存。原先 `Map` 返回成功后，客体向未登记的 Metal 地址写入顶点会产生 `0xC0000005`。修正后的独立探针验证了动态缓冲区、暂存缓冲区读写、二维及三维动态纹理。FEX 的客体页面权限检查保持启用。
+
+Android 真机与 macOS 的 x64 探针均检查已加载 Direct3D 映像中的 ARM64EC 代码页。Android 设备 `2211133C` 上，DXVK 两种架构的 D3D8、D3D9 读回摘要同为 `0x54064ac4`，D3D10、D3D11 同为 `0x84fa78e7`。这些摘要只用于同一设备的画面比较。
+
+两端使用相同的基础前缀生成工具。随包模板在本地验证时取自旧 Android 构建中的 Linux 注册表，经新版工具重新处理后分别配置平台驱动。新建 x86、x64 前缀均省去 `wineboot --init` 和 `regedit`。macOS 还验证了模板缺失时首次静默生成和后续复用。升级补充字体码表时，已有的三个注册表文件、私有 DLL 和存档保持原样。
+
+32 位 D3D8 与 D3D10 共用两端的客体地址转换。D3D8 的 PE 代理在原有着色器参数末尾提供声明和程序长度。D3D10 根据纹理格式、数组层和各级尺寸校验初始数据。映射记录随 COM 资源管理，资源换代后只释放原生映射。两端测试覆盖客体窗口、共享页重定位与失效映射。
+
+播放器与 Android 宿主共用显示规划和帧率调度。窗口以 AppKit 点计量，虚拟桌面按启动时的屏幕像素和刷新率规划。自动化默认采用 1920 × 1080 与 60 Hz。真实游戏的限帧对照采用同一标题画面，关闭重复帧过滤后，以三组五秒采样的中位数比较。30 FPS 设置下测得 30.06 FPS，取消限制后测得 58.91 FPS。
+
+### 早期实验记录
 
 | 验收对象 | 实测结果与限制 |
 | --- | --- |
@@ -22,11 +40,11 @@
 | B2 与 C1 的 macOS 部分 | 首轮固定布局在 K 处失败，单独重定位时报告 `guest_thread_abi`。[当前 Wine 验证](tests/guest-wine/README.md) 通过新前缀初始化、x64、x86、x64 启动 x86 和 ARM64 写入与执行切换。 |
 | C2 的图形部分 | M2 原生 DXMT 通过 D3D8 至 D3D11 像素测试。Android 真机验证 GDI 点击与键盘、D3D9 绘制及索引绘制、OpenGL VBO 和 WGL 前后缓冲，D3D9 四种配置均得到像素摘要 `0x54064ac4`。本轮在 macOS 27.2.1、Apple M2、16 KiB 宿主页上以普通签名实验构建（`window` + `relocated`）通过 4 项场景探针（`target/harness/guest-core/mac/proof/`）：`q8-d3d9-x86`（x86 D3D9 经 `dxmt_native.dll` / Apple M2 Metal 绘制与回读，`fnv1a_32=0x6fbf6273`）、`q8-gdi-x86` 与 `q8-gdi-x64`（宿主呈现点击、按键与正常退出），以及 `q8-story-x86`（两阶段分支、存档、重启续读与正常退出）。 |
 | C2 的音频部分 | Android 的四种布局分别验证静音和非零 PCM。独立测试 8 项通过，非零样本计数分别为 0、96,000。整包复测 47 项中，39 项客体与 ABI 检查均通过，音频 7 项通过，x86 恒等模式静音组在最后一条记录出现一次欠载。该组随后独立复测三轮静音和非零 PCM，六次通过。首轮仍记为 46 项通过、1 项失败。 |
-| C2 的游戏部分 | Android 上的 `sislove` 私有副本启用 x86 窗口、固定共享页和 DXVK。进入中文剧情后新建存档，停止并重启同一前缀，读取 001 槽后恢复同一场景和对白，按 Enter 可继续。两次均主动停止，退出码 143，私有 wineserver 均结束。测试副本仅包含程序与资源包，未导入原存档，测试结束后移除副本及新存档。本轮 macOS 实验构建的真实游戏测试仍由其他组进行，暂不记录结果。 |
+| C2 的游戏部分 | Android 上的 `sislove` 私有副本启用 x86 窗口、固定共享页和 DXVK。进入中文剧情后新建存档，停止并重启同一前缀，读取 001 槽后恢复同一场景和对白，按 Enter 可继续。两次均主动停止，退出码 143，私有 wineserver 均结束。测试副本仅包含程序与资源包，未导入原存档，测试结束后移除副本及新存档。macOS 实验包的游戏测试见本节后续记录。 |
 | C2 的 macOS 游戏部分 | `sislove` 私有副本使用 DXMT 和 Metal 宿主呈现。在修正 FEX 调用栈保护区的构建上，新建 001 号存档、从菜单退出、重启读档并按 Enter 继续。最终开发包另行验证了标题、新游戏、推进对白和正常退出。读档测试期间记录到音频欠载。 |
 | 16 KiB 混合权限 | [原生测试](tests/fex-guest/README.md) 与 [Windows 场景](tests/guest-probe/macos_matrix.py) 分别验证地址转换和程序实际行为。最初 x64 读取与保护页共处一个宿主页的只读页时发生异常。FEX 现在通过 Wine 的稀疏页表检查 x64 访问，并按宿主页大小处理临时代码缓冲区末尾的保护页。两个架构的高级测试均通过。 |
 
-**macOS 整包验收**　交付目录运行的 13 项场景全部通过，覆盖 x86 和 x64 的基础内存、高级异常与线程、GDI、剧情存读档、WGL 和 D3D9，另有 x64 启动 x86。省略地址设置时的 3 项默认配置测试也全部通过。本机报告为 `target/harness/guest-core/mac/proof/q16-matrix/matrix-result.json`、`q16-default/matrix-result.json` 和同级的 `mac-final.json`。测试仅涵盖这些场景及一台 Apple Silicon 设备。
+**早期 macOS 实验包验收**　交付目录运行的 13 项场景全部通过，覆盖 x86 和 x64 的基础内存、高级异常与线程、GDI、剧情存读档、WGL 和 D3D9，另有 x64 启动 x86。省略地址设置时的 3 项默认配置测试也全部通过。本机报告为 `target/harness/guest-core/mac/proof/q16-matrix/matrix-result.json`、`q16-default/matrix-result.json` 和同级的 `mac-final.json`。测试仅涵盖这些场景及一台 Apple Silicon 设备。
 
 [Android 图形场景生成器](tests/guest-probe/android_graphics.py) 复用公开的剧情与图形探针。Android 实机 23 项通过，包含四种配置下的存档、退出、重新启动及续读。WGL 原有前缓冲测试在四种配置下均失败，Android EGL 窗口映射修正后四组通过。同一输入的后缓冲和按键断言也通过。混合位数的窗口模式曾有一次等待超时，增加加载日志后两次通过，新包关闭日志后再次通过。首次超时的原因仍待确认。
 
