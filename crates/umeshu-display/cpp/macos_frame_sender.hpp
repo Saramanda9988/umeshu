@@ -29,6 +29,8 @@
 #error "umeshu_protocol.h must define UMESHU_ROLE_FLAG_FRAME_RELEASE and UMESHU_FEATURE_FRAME_RELEASE"
 #endif
 
+#include "frame_pacer.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -309,7 +311,16 @@ public:
         const uint32_t bytes_per_row = stride_pixels * 4u;
         const size_t image_bytes = static_cast<size_t>(bytes_per_row) * static_cast<size_t>(height);
 
-        const int64_t deadline = ack_timeout_ms < 0 ? -1 : nowMs() + ack_timeout_ms;
+        const int64_t start_ns = monotonicNowNs();
+        const int64_t deadline_ns =
+            ack_timeout_ms < 0
+                ? -1
+                : start_ns + static_cast<int64_t>(ack_timeout_ms) * 1000000LL;
+        const int64_t deadline_ms =
+            deadline_ns < 0
+                ? -1
+                : (ack_timeout_ms == 0 ? (start_ns / 1000000LL)
+                                       : ((deadline_ns + 999999LL) / 1000000LL));
 
         for (;;) {
             if (!connected_ || fd_ < 0) return -ENOTCONN;
@@ -324,14 +335,58 @@ public:
 
             WindowPool &pool = windows_[window_id];
             if (pool.forgetting) {
-                int wait_ms = -1;
-                if (deadline >= 0) {
-                    const int64_t rem = deadline - nowMs();
-                    if (rem <= 0) return -ETIMEDOUT;
-                    wait_ms = static_cast<int>(std::min<int64_t>(rem, INT_MAX));
+                if (deadline_ns >= 0) {
+                    const int64_t rem_ns = deadline_ns - monotonicNowNs();
+                    if (rem_ns <= 0) return -ETIMEDOUT;
+                    cv_.wait_for(lock, std::chrono::nanoseconds(rem_ns));
+                } else {
+                    cv_.wait(lock);
                 }
-                if (wait_ms < 0) cv_.wait(lock);
-                else cv_.wait_for(lock, std::chrono::milliseconds(wait_ms));
+                continue;
+            }
+            if (!pool.pacer_initialized) {
+                pool.pacer.initFromEnv(/*default_fps=*/0u, /*read_file_now=*/false);
+                pool.pacer_initialized = true;
+            }
+
+            const int64_t now_ns = monotonicNowNs();
+            if (pool.pacer.shouldPollFile(now_ns)) {
+                pool.pacer.markFilePolled(now_ns);
+                const std::string fps_path = pool.pacer.target_fps_file;
+                const uint64_t epoch = conn_epoch_;
+                lock.unlock();
+                uint32_t polled_fps = 0;
+                const bool parsed = readTargetFpsFile(fps_path.c_str(), polled_fps);
+                lock.lock();
+                if (conn_epoch_ != epoch || !connected_ || fd_ < 0) return -ECONNRESET;
+                auto it_after = windows_.find(window_id);
+                if (it_after == windows_.end() || it_after->second.forgetting) continue;
+                if (parsed) {
+                    it_after->second.pacer.applyTargetFps(polled_fps);
+                }
+                continue;
+            }
+
+            const int64_t pace_deadline_ns = pool.pacer.peekDeadlineNs(now_ns);
+            if (pace_deadline_ns > now_ns) {
+                if (deadline_ns >= 0 && now_ns >= deadline_ns) return -ETIMEDOUT;
+                const int64_t wake_ns =
+                    (deadline_ns >= 0 && deadline_ns < pace_deadline_ns)
+                        ? deadline_ns
+                        : pace_deadline_ns;
+                const int64_t wait_ns = wake_ns - now_ns;
+                const uint64_t epoch = conn_epoch_;
+                cv_.wait_for(lock, std::chrono::nanoseconds(wait_ns));
+                if (conn_epoch_ != epoch || !connected_ || fd_ < 0) return -ECONNRESET;
+                const int64_t after_ns = monotonicNowNs();
+                if (deadline_ns >= 0 && after_ns >= deadline_ns && after_ns < pace_deadline_ns) {
+                    if (surface_released_) return -EAGAIN;
+                    auto it_after = windows_.find(window_id);
+                    if (it_after != windows_.end() && !it_after->second.forgetting &&
+                        it_after->second.pacer.peekDeadlineNs(after_ns) > after_ns) {
+                        return -ETIMEDOUT;
+                    }
+                }
                 continue;
             }
             if (pool.slots.empty()) {
@@ -426,7 +481,7 @@ public:
                 Slot &s = it_pool->second.slots[chosen_idx];
 
                 if (!frame_release_negotiated_ || s.registered_generation != generation_) {
-                    const int reg_rc = registerSlotLocked(window_id, s, deadline);
+                    const int reg_rc = registerSlotLocked(window_id, s, deadline_ms);
                     if (reg_rc < 0) {
                         s.state = SlotState::Free;
                         cv_.notify_all();
@@ -435,6 +490,8 @@ public:
                     }
                     it_pool->second.force_full_frame = true;
                 }
+
+                it_pool->second.pacer.commitPresent(monotonicNowNs());
 
                 out_lease.window_id     = window_id;
                 out_lease.slot_index    = s.index;
@@ -461,10 +518,12 @@ public:
             }
 
             int wait_ms = -1;
-            if (deadline >= 0) {
-                const int64_t rem = deadline - nowMs();
-                if (rem <= 0) return -ETIMEDOUT;
-                wait_ms = static_cast<int>(std::min<int64_t>(rem, INT_MAX));
+            int64_t rem_ns = -1;
+            if (deadline_ns >= 0) {
+                rem_ns = deadline_ns - monotonicNowNs();
+                if (rem_ns <= 0) return -ETIMEDOUT;
+                const int64_t rem_ms = (rem_ns + 999999LL) / 1000000LL;
+                wait_ms = static_cast<int>(std::min<int64_t>(rem_ms, INT_MAX));
             }
 
             if (any_inflight) {
@@ -474,10 +533,10 @@ public:
                     return pump_rc;
                 }
             } else {
-                if (wait_ms < 0) {
+                if (deadline_ns < 0) {
                     cv_.wait(lock);
                 } else {
-                    cv_.wait_for(lock, std::chrono::milliseconds(wait_ms));
+                    cv_.wait_for(lock, std::chrono::nanoseconds(rem_ns));
                 }
             }
         }
@@ -681,6 +740,7 @@ public:
         auto it = windows_.find(window_id);
         if (it == windows_.end()) return;
         it->second.forgetting = true;
+        cv_.notify_all();
 
         const int64_t deadline = nowMs() + std::max(0, drain_timeout_ms);
         while (connected_ && fd_ >= 0) {
@@ -762,6 +822,8 @@ private:
         int32_t  last_acked_status = 0;
         std::array<std::pair<uint64_t, int32_t>, 16> ack_history{};
         uint32_t ack_history_pos = 0;
+        FramePacer pacer;
+        bool pacer_initialized = false;
     };
 
     struct PacketReader {
@@ -771,9 +833,7 @@ private:
     };
 
     static int64_t nowMs() noexcept {
-        struct timespec ts{};
-        ::clock_gettime(CLOCK_MONOTONIC, &ts);
-        return static_cast<int64_t>(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000;
+        return monotonicNowNs() / 1000000LL;
     }
 
     static uint32_t alignUpU32(uint32_t v, uint32_t align) noexcept {

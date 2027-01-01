@@ -4,7 +4,7 @@ endif
 OUT := ../../../target/display-cpp
 LIB := libumeshu_display_vk_layer.dylib
 SOURCES := umeshu_vk_layer.cpp umeshu_vk_display_core.cpp
-HEADERS := damage_regions.hpp macos_frame_sender.hpp macos_host_present.hpp umeshu_vk_display_core.hpp \
+HEADERS := damage_regions.hpp frame_pacer.hpp macos_frame_sender.hpp macos_host_present.hpp umeshu_vk_display_core.hpp \
            ../include/umeshu_display.h ../include/adaptive_passthrough.hpp \
            ../../umeshu-protocol/include/umeshu_protocol.h ../../umeshu-protocol/include/umeshu_diagnostic.h \
            ../../umeshu-protocol/include/umeshu_diagnostic_unix.h $(wildcard ../shaders/*_spv.h)
