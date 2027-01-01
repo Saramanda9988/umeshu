@@ -1,6 +1,6 @@
 # Guest Address-Space Probes (A2 / B2 / C1)
 
-> 最后更新：2027-01-01 15:06 +08:00
+> 最后更新：2027-01-01 18:44 +08:00
 
 用于验证 Umeshu 客体地址空间设计（`UMESHU-GUEST.md` 阶段 A2、B2、C1）的独立 Windows x86 / x64 可执行探针与场景套件。
 
@@ -124,6 +124,22 @@ python3 -m tools.scenarios matrix target/harness/guest-macos/matrix.json \
 ```
 
 命令行后端在带有 `runtime/wine/.umeshu-guest-relocated` 或实验标记 `.umeshu-guest-experimental` 的临时签名运行包中，为 x86 助手进程默认请求客体窗口，同时重定位共享页。纯 x64 场景只要求 x64 进程报告重定位后的活动布局。混合位数场景还要求 x86 子进程报告活动窗口。D3D8 至 D3D11 探针验证 DXMT 桥模块加载、顶点绘制、像素读回及设备重置或交换链尺寸调整。x64 场景还要求 Wine 在实际加载的图形 DLL 中识别到 ARM64EC 代码页。无人值守测试默认采用离屏窗口。
+
+### WineMetalGL 兼容模式
+
+在支持 Metal 的 Apple Silicon 上，使用包含 `runtime/winemetalgl/libwinemetalgl.dylib` 的运行包和新版 WGL 探针。默认 20 项中保留通用的 `wgl` 组，额外的 `wmgl` 组分别验证 32 位与 64 位游戏。构建和运行命令为
+
+```sh
+sh tests/wgl-probe/build.sh
+python3 tests/guest-probe/macos_matrix.py --defaults --groups wgl wmgl
+python3 -m tools.scenarios matrix target/harness/guest-macos/matrix.json \
+    --driver macos --player-bin "$BUNDLE/UmeshuPlayer.app/Contents/MacOS/umeshu-player" \
+    --runtime-dir "$BUNDLE/runtime" --manifest target/harness/guest-macos/manifest.json
+```
+
+`wmgl` 模拟只声明 OpenGL 3.1 版本的应用，要求 WineMetalGL 返回 4.6 兼容上下文。探针覆盖固定功能绘制、GLSL 1.40 多字符串着色器、客户端顶点、索引数组、非零缓冲区偏移及持久映射。绘制后同时核对程序读取的像素与宿主捕获的画面。每个场景还检查前后缓冲、空格键、退出和 Wine 进程清理。
+
+通过 `UMESHU_MACOS_OPENGL=winemetalgl` 或 `UMESHU_MACOS_OPENGL=apple` 指定后端。Apple OpenGL 仅运行通用 `wgl` 组。启动器将运行包中动态库的绝对位置传给 Wine 驱动的 `UMESHU_WMGL_LIBRARY`。验收依据为实际渲染器和 `WMGL_PASS` 输出，宿主合成器的 Metal 状态仅反映画面呈现。
 
 检验后端默认布局时，清除环境中的两个模式变量，使用以下命令生成默认配置场景，再执行前面的矩阵命令。
 

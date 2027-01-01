@@ -55,6 +55,18 @@ def dxmt(api, arch, games):
     }
 
 
+def wmgl(arch):
+    case = load(f"wgl_swap_{arch}")
+    case["description"] = "WineMetalGL compatibility, client arrays, mapped VBO and host presentation"
+    case["args"] = ["wmgl"]
+    case["steps"].insert(0, {
+        "wait_output": f"WMGL_PASS guest={32 if arch == 'x86' else 64} compat=3.1 immediate=1 glsl=140 "
+                       "client=1 vbo=1 ebo=1 persistent=1 readback=1",
+        "timeout_ms": 60000,
+    })
+    return case
+
+
 def generate(probes, groups, *, defaults=False):
     manifest = json.loads((probes / "manifest.json").read_text(encoding="utf-8"))
     games = manifest["games"]
@@ -65,7 +77,9 @@ def generate(probes, groups, *, defaults=False):
         for arch in ("x64", "x86"):
             if group in ("mixed", "d3d11_map") and arch == "x86":
                 continue
-            if group in DXMT_CALLS or group == "d3d11_map":
+            if group == "wmgl":
+                case = wmgl(arch)
+            elif group in DXMT_CALLS or group == "d3d11_map":
                 case = dxmt(group, arch, games)
             else:
                 source = {
@@ -73,14 +87,17 @@ def generate(probes, groups, *, defaults=False):
                     "gdi": "gdi_click_and_key_", "story": "story_save_load_", "wgl": "wgl_swap_",
                 }.get(group)
                 case = load("guest_basic_x64_launches_x86" if group == "mixed" else source + arch)
-            if group == "gdi":
-                # A clean prefix on a hosted runner gets the same startup
-                # allowance as a console probe. Keep all input deadlines.
+            # Allow for cold starts on hosted runners, including the second
+            # process used to test front-buffer flush. Keep input deadlines.
+            if group in ("gdi", "wgl", "wmgl"):
                 case["steps"][0].setdefault("timeout_ms", 60000)
+                for prev, step in zip(case["steps"], case["steps"][1:]):
+                    if "relaunch" in prev and "wait_output" in step:
+                        step.setdefault("timeout_ms", 60000)
             mode = "defaults" if defaults else "relocated"
             key = f"macos-{group}-{arch}-{mode}"
             case["id"] = key
-            case["timeout_ms"] = max(case.get("timeout_ms", 0), 120000)
+            case["timeout_ms"] = max(case.get("timeout_ms", 0), 180000 if group in ("wgl", "wmgl") else 120000)
             capabilities = case.setdefault("capabilities", [])
             if "diagnostics" not in capabilities:
                 capabilities.append("diagnostics")
@@ -111,7 +128,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--probes", type=Path, default=ROOT / "target/harness/guest-pe")
     parser.add_argument("--out-dir", type=Path, default=ROOT / "target/harness/guest-macos")
-    parser.add_argument("--groups", nargs="+", choices=GROUPS, default=GROUPS)
+    parser.add_argument("--groups", nargs="+", choices=(*GROUPS, "wmgl"), default=GROUPS)
     parser.add_argument("--defaults", action="store_true",
                         help="Omit guest layout overrides while keeping the same producer assertions")
     args = parser.parse_args()

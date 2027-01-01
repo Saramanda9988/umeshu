@@ -22,6 +22,34 @@ class MacGuestMatrixTests(unittest.TestCase):
         self.assertEqual(len(entries), 20)
         return {entry["inline"]["id"]: entry["inline"] for entry in entries}
 
+    def test_winemetalgl_exercises_both_guests_without_replacing_legacy_wgl(self):
+        with tempfile.TemporaryDirectory() as temp:
+            probes = Path(temp)
+            (probes / "manifest.json").write_text(json.dumps({"games": {}}), encoding="utf-8")
+            _, entries = matrix.generate(probes, ["wgl", "wmgl"], defaults=True)
+        cases = {entry["inline"]["id"]: entry["inline"] for entry in entries}
+        for arch, bits in (("x86", 32), ("x64", 64)):
+            standard = cases[f"macos-wgl-{arch}-defaults"]
+            compat = cases[f"macos-wmgl-{arch}-defaults"]
+            self.assertEqual(standard["fixture"], compat["fixture"])
+            self.assertNotIn("args", standard)
+            self.assertEqual(compat["args"], ["wmgl"])
+            marker = compat["steps"][0]["wait_output"]
+            for part in (f"guest={bits}", "compat=3.1", "immediate=1", "glsl=140",
+                         "client=1", "vbo=1", "ebo=1", "persistent=1", "readback=1"):
+                self.assertIn(part, marker)
+            for case in (compat, standard):
+                self.assertGreaterEqual(case["timeout_ms"], 150000)
+                self.assertEqual(case["steps"][0]["timeout_ms"], 60000)
+                reload_at = next(i for i, step in enumerate(case["steps"]) if "relaunch" in step)
+                self.assertEqual(case["steps"][reload_at + 1]["timeout_ms"], 60000)
+            self.assertEqual(len(compat["steps"]), len(standard["steps"]) + 1)
+            for actual, expected in zip(compat["steps"][1:], standard["steps"]):
+                if "wait_output" in expected:
+                    self.assertEqual(actual["wait_output"], expected["wait_output"])
+                else:
+                    self.assertEqual(actual, expected)
+
     def test_gdi_startup_budget_matches_basic_probes_without_relaxing_input(self):
         cases = self.generate(defaults=True)
         for arch in ("x86", "x64"):
