@@ -16,6 +16,19 @@ const ROOT: &str = env!("CARGO_MANIFEST_DIR");
 fn layout_and_wine_mirror() {
     assert_eq!(size_of::<GuestLayoutV1>(), 72);
     assert_eq!(ABI_VERSION, 1);
+    assert_eq!(SUBPAGE_ABI, 0x1_0001);
+    assert_eq!(SUBPAGE64_ABI, 0x1_0002);
+    assert_eq!((SUBPAGE64_WRITE, SUBPAGE64_TAIL), (256, 512));
+    assert_eq!(size_of::<GuestSubpagesV1>(), 40);
+    let subpages = [
+        offset_of!(GuestSubpagesV1, abi_version),
+        offset_of!(GuestSubpagesV1, struct_size),
+        offset_of!(GuestSubpagesV1, instance_id),
+        offset_of!(GuestSubpagesV1, generation),
+        offset_of!(GuestSubpagesV1, protections),
+        offset_of!(GuestSubpagesV1, fault_base),
+    ];
+    assert_eq!(subpages, [0, 4, 8, 16, 24, 32]);
     let fields = [
         offset_of!(GuestLayoutV1, abi_version),
         offset_of!(GuestLayoutV1, struct_size),

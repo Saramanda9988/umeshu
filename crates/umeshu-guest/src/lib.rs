@@ -25,6 +25,36 @@ pub const FIXED: u32 = 0;
 /// The native view is at a separate high address.
 pub const RELOCATED: u32 = 1;
 
+/// Optional WoW64 lookup for hosts with 16 KiB pages.
+pub const SUBPAGE_ABI: u32 = 0x1_0001;
+/// ARM64EC variant with a sparse directory and an in-process fault page.
+pub const SUBPAGE64_ABI: u32 = 0x1_0002;
+/// Offset bit identifying a write in the ARM64EC fault page.
+pub const SUBPAGE64_WRITE: u32 = 256;
+/// Offset bit identifying the second page of a split access.
+pub const SUBPAGE64_TAIL: u32 = 512;
+
+/// Live Wine protection-table descriptor, private to one native process.
+/// The address-space owner pins both ranges through the last JIT use.
+#[derive(Clone, Copy, Eq, PartialEq)]
+#[repr(C)]
+pub struct GuestSubpagesV1 {
+    /// [SUBPAGE_ABI] for WoW64 or [SUBPAGE64_ABI] for ARM64EC.
+    pub abi_version: u32,
+    /// Exact length of this descriptor.
+    pub struct_size: u32,
+    /// Must match [GuestLayoutV1::instance_id].
+    pub instance_id: u64,
+    /// Must match [GuestLayoutV1::generation].
+    pub generation: u64,
+    /// WoW64 protection bytes, or a directory of pointers to such tables
+    /// indexed by the upper 32 bits of an x64 guest address.
+    pub protections: u64,
+    /// WoW64 read-fault window followed by the write-fault window, or the
+    /// ARM64EC fault page with the operand register encoded in bits 3 to 7.
+    pub fault_base: u64,
+}
+
 /// Guest address before narrowing. Inputs can come from wider bridge fields.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GuestAddress(pub u64);
