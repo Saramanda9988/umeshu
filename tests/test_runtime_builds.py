@@ -6,7 +6,9 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tarfile
 import tempfile
+import textwrap
 import unittest
 from unittest import mock
 
@@ -117,7 +119,7 @@ class RuntimeBuildTest(unittest.TestCase):
             self.assertEqual(build_macos.check_env(argparse.Namespace(strict=True)), 0)
             report = json.loads((Path(tmp) / "harness/macos-env.json").read_text())
             checks = {row["name"]: row for row in report["checks"]}
-            self.assertTrue(checks["cmake"]["optional"])
+            self.assertFalse(checks["cmake"]["optional"])
             for name in ("meson", "ninja", "xcrun metal"):
                 self.assertFalse(checks[name]["optional"])
 
@@ -178,11 +180,76 @@ class RuntimeBuildTest(unittest.TestCase):
         self.assertRegex(release, r"WINE_BUILD_HASH: .*hashFiles\(.*'tools/ffmpeg_config.py'")
         self.assertIn('"wine_build_hash": os.environ["WINE_BUILD_HASH"]', release)
         self.assertIn("wine_build_hash: ${{ steps.meta.outputs.wine_build_hash }}", release)
-        for cache in ("wine-ccache", "wine-jnilibs", "wine-pe-archive"):
+        for cache in ("wine-ccache", "wine-runtime"):
             keys = re.findall(rf"^ +(?:key: )?({cache}-.*)$", release, re.MULTILINE)
-            self.assertEqual(len(keys), 3, cache)
+            self.assertTrue(keys, cache)
             for key in keys:
                 self.assertIn("needs.prepare.outputs.wine_build_hash", key)
+                self.assertIn("needs.prepare.outputs.wine_rev", key)
+                self.assertIn("env.ANDROID_NDK_VERSION", key)
+            # The durable save key and restore prefix must describe the same inputs.
+            self.assertTrue(any(a != b and a.startswith(b) for a in keys for b in keys))
+
+    def test_release_selects_complete_wine_on_publish_and_reuses_paired_cache(self):
+        release = (ROOT / ".github/workflows/release.yml").read_text()
+        job = release.split("\n  wine-android-arm64:", 1)[1].split("\n  wine-prefix-template:", 1)[0]
+        script = textwrap.dedent(job.split("id: wine-mode", 1)[1].split("run: |\n", 1)[1].split("\n\n", 1)[0])
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            runtime = work / "target/android-artifacts/wine"
+            libs = runtime / "jniLibs/arm64-v8a"
+            output = work / "output"
+
+            def mode(*, publish=True, force=False):
+                output.write_text("")
+                env = dict(os.environ, FORCE_BUILD=str(force).lower(), PUBLISH=str(publish).lower(),
+                           GITHUB_OUTPUT=str(output), RUNNER_TEMP=directory)
+                subprocess.run(["bash", "-eu", "-c", script], cwd=work, env=env, check=True, capture_output=True)
+                return output.read_text().strip()
+
+            def stage_libraries():
+                libs.mkdir(parents=True, exist_ok=True)
+                for name in ("wine_unix", "wine_ntdll", "wine_winevulkan", "wine_wineandroid",
+                             "wine_wineaaudio", "wine_dsound", "wine_winedmo", "wine_winegstreamer",
+                             "wineserver", "freetype", "avutil", "avcodec", "avformat"):
+                    (libs / f"lib{name}.so").write_bytes(b"ELF")
+
+            self.assertEqual(mode(publish=False), "mode=omit")
+            self.assertEqual(mode(), "mode=build")
+            stage_libraries()
+            self.assertEqual(mode(), "mode=build")  # Native libraries without the PE tree.
+            stage_libraries()
+            archive = runtime / "wine-android-arm64-v8a.tar.xz"
+            archive.write_bytes(b"truncated")
+            self.assertEqual(mode(), "mode=build")
+            stage_libraries()
+            with tarfile.open(archive, "w:xz") as tf:
+                for image in ("aarch64-windows/ntdll.dll", "i386-windows/kernel32.dll"):
+                    tf.add(libs / "libwine_ntdll.so", arcname="./lib/wine/" + image)
+            self.assertEqual(mode(), "mode=cache")
+            self.assertEqual(mode(publish=False), "mode=cache")
+            self.assertEqual(mode(force=True), "mode=build")
+
+    def test_release_fex_policy_for_tags_and_manual_builds(self):
+        release = (ROOT / ".github/workflows/release.yml").read_text()
+        script = textwrap.dedent(release.split("python3 - <<'PY'\n", 1)[1].split("\n          PY", 1)[0])
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "output"
+            for event, publish, android, macos, expected in (
+                ("push", "false", "false", "false", "true"),
+                ("workflow_dispatch", "true", "true", "false", "true"),
+                ("workflow_dispatch", "true", "false", "true", "true"),
+                ("workflow_dispatch", "false", "true", "true", "false"),
+            ):
+                output.write_text("")
+                env = dict(os.environ, EVENT_NAME=event, REF_NAME="v0.1.0-beta.1", INPUT_CHANNEL="beta",
+                           INPUT_VERSION="0.1.0-beta.1", INPUT_BUILD_ANDROID=android, INPUT_BUILD_MACOS=macos,
+                           INPUT_BUILD_FEX="false", INPUT_BUILD_WINE="false", INPUT_PUBLISH_RELEASE=publish,
+                           INPUT_LLVM_MINGW_TAG="", WINE_BUILD_HASH="test", GITHUB_OUTPUT=str(output))
+                subprocess.run([sys.executable, "-c", script], env=env, cwd=ROOT, check=True, capture_output=True)
+                values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+                self.assertEqual(values["build_fex"], expected)
+                self.assertEqual(values["publish_release"], "true" if event == "push" else publish)
 
     def test_pe_commands_and_complete_staging(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -206,6 +273,26 @@ class RuntimeBuildTest(unittest.TestCase):
             args = parser.parse_args(["cnc-ddraw"])
             self.assertIs(args.run, build_android.cnc_ddraw)
             self.assertEqual(args.out_dir, stage / "cnc-ddraw")
+
+    def test_android_dxvk_cache_requires_complete_arm64ec_code(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(subprocess, "check_output") as readobj:
+            parser = argparse.ArgumentParser()
+            build_android.add_pe_commands(parser.add_subparsers(), Path(tmp))
+            args = parser.parse_args(["dxvk", "--verify-only"])
+            for arch, machine in (("x32", 0x014C), ("x64", 0x8664), ("arm64ec", 0xAA64)):
+                folder = args.out_dir / arch
+                folder.mkdir(parents=True)
+                for name in build_android.DXVK_PE_DLLS:
+                    (folder / name).write_bytes(make_pe_fixture(machine, wine_builtin=False))
+            readobj.return_value = "CHPEMetadata [\n  0x2000 - 0x3000 ARM64EC\n]"
+            self.assertEqual(build_android.dxvk(args), 0)
+            self.assertEqual(readobj.call_count, len(build_android.DXVK_PE_DLLS))
+            readobj.return_value = "CHPEMetadata [\n  0x2000 - 0x3000 ARM64\n]"
+            with self.assertRaisesRegex(RuntimeError, "Missing ARM64EC code range"):
+                build_android.dxvk(args)
+            (args.out_dir / "arm64ec/dxgi.dll").write_bytes(make_pe_fixture(0x014C))
+            with self.assertRaisesRegex(RuntimeError, "Expected PE machine"):
+                build_android.dxvk(args)
 
     def test_macos_dxmt_pe_build_and_verification(self):
         with (
@@ -400,6 +487,7 @@ class RuntimeBuildTest(unittest.TestCase):
                             (build / "dlls" / module).mkdir(parents=True)
                 run.side_effect = command
                 self.assertEqual(build_macos.dxmt_wine_sdk(build, ["x64"]), f"-Dwine_build_path={build}")
+                self.assertIn("--without-freetype", run.call_args_list[0].args[0])
                 targets = run.call_args.args[0]
                 for cpu in ("aarch64", "x86_64"):
                     self.assertIn(f"libs/winecrt0/{cpu}-windows/libwinecrt0.a", targets)
@@ -456,6 +544,10 @@ class RuntimeBuildTest(unittest.TestCase):
             self.assertIn("always()", str(jobs["cleanup-handoff-caches"].get("if", "")))
             self.assertEqual(data["permissions"]["actions"], "write")
             self.assertTrue(jobs["dxvk-pe"]["strategy"]["fail-fast"])
+            archs = jobs["dxvk-pe"]["strategy"]["matrix"]["include"]
+            self.assertEqual({a["arch"] for a in archs}, {"x32", "x64", "arm64ec"})
+            self.assertIn("target/dxvk/arm64ec", str(jobs["android-packages"]))
+            self.assertIn("dxvk-arm64ec", str(jobs["android-packages"]))
             self.assertTrue(jobs["desktop-backend"]["strategy"]["fail-fast"])
             for build_job in (
                 "pe-probes", "dxvk-pe", "dxvk-native-arm64", "turnip-arm64",
@@ -519,7 +611,7 @@ otool() {
             ("Developer ID", "", False), ("Developer ID", "wine.provisionprofile", True),
         )
         for experimental, (identity, profile, provisioned) in ((e, c) for e in (False, True) for c in cases):
-            expect_x18 = experimental and not provisioned
+            expect_x18 = not provisioned
             expected = "0x0000000200000000" if provisioned else "0x0000000100000000"
             valid_cmds = build_ver("12.0") if expect_x18 else ""
             for size in ("0x0000000100000000", "0x0000000200000000", ""):
@@ -536,7 +628,7 @@ otool() {
             if expect_x18:
                 for extra_cmds, seen in bad_sdks:
                     with self.subTest(identity=identity, profile=profile, bad_sdk=seen, spoof=min_12 in extra_cmds):
-                        proc = run_check(True, identity, profile, expected, extra_cmds, "0")
+                        proc = run_check(experimental, identity, profile, expected, extra_cmds, "0")
                         self.assertEqual(proc.stdout.strip(), "1")
                         self.assertNotEqual(proc.returncode, 0)
                         self.assertRegex(proc.stderr, rf"Unexpected LC_BUILD_VERSION sdk .*: {re.escape(seen)}, expected 12\.0")
@@ -656,7 +748,7 @@ otool() {
             # Ad-hoc (unset / blank / "-") never passes --options runtime and keeps JIT entitlements.
             for extra in ({}, {"CODESIGN_IDENTITY": ""}, {"CODESIGN_IDENTITY": " - "}):
                 res, calls = run_sign(extra)
-                self.assertIn("cross-architecture-support", res.stderr)
+                self.assertIn("relocated guest memory", res.stderr)
                 self.assertTrue(calls)
                 self.assertFalse(any("--options runtime" in line for line in calls), calls)
                 loader_calls = [line for line in calls if line.endswith("/bin/wine") or line.endswith("/wine.app")]
@@ -706,8 +798,7 @@ otool() {
 
             # Reusing the installation with no profile must clear old authorization.
             res, calls = run_sign({"CODESIGN_IDENTITY": formal})
-            self.assertIn("Development build", res.stderr)
-            self.assertIn("cross-architecture-support", res.stderr)
+            self.assertIn("relocated guest memory", res.stderr)
             self.assertFalse(embedded.exists())
             self.assertFalse(any("wine-merged-entitlements.plist" in line for line in calls))
 
@@ -1158,6 +1249,12 @@ otool() {
         self.assertIn('runtime/fex/libarm64ecfex.dll', desktop)
         self.assertIn('runtime/wine/bin/wine" --version', desktop)
         self.assertIn('wine.app/Contents/MacOS/wine" --version', desktop)
+        self.assertIn('MACOSX_DEPLOYMENT_TARGET: "26.4"', desktop)
+        steps = ("python3 tools/build_macos.py bundle", "sh tests/guest-probe/build.sh",
+                 "make -C tests/gdi-probe", "macos_matrix.py --defaults --groups basic mixed gdi",
+                 "python3 -m tools.scenarios matrix", "tar -czf")
+        positions = [desktop.index(step) for step in steps]
+        self.assertEqual(positions, sorted(positions))
         # Ensure Android FEX job remains untouched and gated by build_android.
         fex_android = release.split("\n  fex-pe-arm64:", 1)[1].split("\n  wine-android-arm64:", 1)[0]
         self.assertIn("runs-on: ubuntu-24.04", fex_android)

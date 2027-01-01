@@ -15,6 +15,7 @@ import tarfile
 import tempfile
 from zipfile import ZipFile, ZipInfo
 
+import build_prefix_template
 import upstream
 from ffmpeg_config import FFMPEG_FLAGS
 from verify import check_pe
@@ -232,6 +233,16 @@ def check_pe_any(path, machines):
             raise RuntimeError(f"Expected PE machine in ({values}), got {machine:#06x} in {path}")
 
 
+def verify_arm64ec_image(path):
+    # Both ARM64X and plain ARM64 use an AA64 machine header. Require the
+    # hybrid metadata and at least one ARM64EC code range as well.
+    tool = (Path(os.environ["LLVM_MINGW"]) / "bin/llvm-readobj"
+            if os.environ.get("LLVM_MINGW") else "llvm-readobj")
+    info = subprocess.check_output([tool, "--coff-load-config", path], text=True)
+    if "CHPEMetadata [" not in info or not re.search(r"0x[\da-fA-F]+\s+-\s+0x[\da-fA-F]+\s+ARM64EC\b", info):
+        raise RuntimeError(f"Missing ARM64EC code range in CHPE metadata: {path}")
+
+
 def check_wine_builtin_stamp(path):
     """Verify the 32-byte Wine builtin DLL DOS stub signature at offset 0x40."""
     with path.open("rb") as image:
@@ -341,7 +352,11 @@ def build_d3d10_frontend(cc, arch, destination):
 
 def dxvk(args):
     arch_filter = getattr(args, "arch", "all")
-    component = "dxvk-arm64ec" if arch_filter == "arm64ec" else "dxvk"
+    if getattr(args, "verify_only", False):
+        for arch in (("x32", "x64", "arm64ec") if arch_filter == "all" else (arch_filter,)):
+            verify_dxvk_pe_set(args.out_dir / arch, verify_arch=True)
+        return 0
+    component = "dxvk"
     revision = upstream.load_versions()[component]["rev"]
     checkout = upstream.UPSTREAM / "src" / component
     if not (checkout / ".git").exists():
@@ -353,15 +368,12 @@ def dxvk(args):
     if not (shutil.which("glslangValidator") or shutil.which("glslang")):
         raise RuntimeError("Missing glslangValidator. Install glslang-tools")
     all_targets = (
-        ("x32", "i686", "x86", 0x014c),
-        ("x64", "x86_64", "x86_64", 0x8664),
-        ("arm64ec", "arm64ec", "aarch64", None),
+        ("x32", "i686", "x86"),
+        ("x64", "x86_64", "x86_64"),
+        ("arm64ec", "arm64ec", "aarch64"),
     )
-    targets = tuple(
-        t for t in all_targets
-        if (arch_filter == "all" and t[0] != "arm64ec") or t[0] == arch_filter
-    )
-    toolchains = {subdir: find_dxvk_toolchain(cpu) for subdir, cpu, _, _ in targets}
+    targets = tuple(t for t in all_targets if arch_filter in ("all", t[0]))
+    toolchains = {subdir: find_dxvk_toolchain(cpu) for subdir, cpu, _ in targets}
 
     def meson_quote(value):
         return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
@@ -373,7 +385,7 @@ def dxvk(args):
         sub_cmd = ["git", "-C", str(src), "submodule", "update", "--init", "--recursive", "--depth", "1"]
         if subprocess.run(sub_cmd).returncode != 0:
             subprocess.run(["git", "-C", str(src), "submodule", "update", "--init", "--recursive"], check=True)
-        for subdir, cpu, cpu_family, machine in targets:
+        for subdir, cpu, cpu_family in targets:
             tools = toolchains[subdir]
             cross_file = scratch_dir / f"cross-{subdir}.txt"
             cross_file.write_text(
@@ -407,11 +419,11 @@ def dxvk(args):
                     meson_opts.append("-Denable_d3d10=true")
             build_env = dict(os.environ)
             if subdir == "arm64ec":
-                # Proton's ARM64 build uses an ARM64X image so the DLL can be
-                # loaded by the ARM64EC Wine process alongside x64 guest code.
+                # ARM64X exposes native ARM64EC code to x64 games. Provide <new>
+                # for dxbc-spirv's std::launder on LLVM-MinGW's libc++.
                 build_env.update({
                     "CFLAGS": "-marm64x",
-                    "CXXFLAGS": "-marm64x",
+                    "CXXFLAGS": "-marm64x -include new",
                     "LDFLAGS": "-marm64x",
                 })
             subprocess.run(
@@ -448,10 +460,7 @@ def dxvk(args):
                     build_d3d10_frontend(tools["c"], subdir, dll)
                 if not dll:
                     raise RuntimeError(f"DXVK {subdir} build did not produce {name}")
-                if machine is None:
-                    check_pe_any(dll, (0xAA64, 0x8664, 0xA641))
-                else:
-                    check_pe(dll, machine)
+                verify_dxvk_image(dll, subdir)
                 images.append(dll)
             for dll in images:
                 stage_file(dll, args.out_dir / subdir / dll.name)
@@ -603,17 +612,20 @@ def build_dxvk_probes(args):
     source = ROOT / "tests/dxvk-probe"
     destination = args.out_dir or (TARGET / "dxvk-probe")
     env = os.environ.copy()
-    compiler = mingw("i686", "CC_X86")
-    if not compiler:
-        raise RuntimeError("Missing x86 PE compiler. Set CC_X86 or install i686-w64-mingw32-clang/gcc")
-    env["CC_X86"] = compiler
+    for arch, (cpu, _) in PROBES.items():
+        key = "CC_" + arch.upper()
+        compiler = mingw(cpu, key)
+        if not compiler:
+            raise RuntimeError(f"Missing {arch} PE compiler. Set {key} or install {cpu}-w64-mingw32-clang/gcc")
+        env[key] = compiler
     with tempfile.TemporaryDirectory(prefix="dxvk-probe-") as scratch:
-        subprocess.run(["make", "-C", source, f"OUT_DIR={scratch}", "x86"], env=env, check=True)
+        subprocess.run(["make", "-C", source, f"OUT_DIR={scratch}", "all"], env=env, check=True)
         images = []
-        for name in DXVK_PROBES:
-            image = Path(scratch) / name
-            check_pe(image, 0x014c)
-            images.append(image)
+        for arch, (_, machine) in PROBES.items():
+            for name in DXVK_PROBES:
+                image = Path(scratch) / (name if arch == "x86" else name.replace(".exe", "_x64.exe"))
+                check_pe(image, machine)
+                images.append(image)
         for image in images:
             stage_file(image, destination / image.name)
     return 0
@@ -1399,11 +1411,21 @@ def wine_fex_plan(args):
     return 0
 
 
-def verify_dxvk_pe_set(directory):
+def verify_dxvk_image(dll, arch):
+    if arch == "arm64ec":
+        check_pe_any(dll, (0xAA64, 0x8664, 0xA641))
+        verify_arm64ec_image(dll)
+    else:
+        check_pe(dll, {"x32": 0x014C, "x64": 0x8664}[arch])
+
+
+def verify_dxvk_pe_set(directory, *, verify_arch=False):
     for name in DXVK_PE_DLLS:
         dll = directory / name
         if not dll.is_file() or not dll.stat().st_size:
             raise RuntimeError(f"Incomplete DXVK PE component: missing or empty {dll}")
+        if verify_arch:
+            verify_dxvk_image(dll, directory.name)
 
 
 def runtime_bundle(args):
@@ -1447,25 +1469,10 @@ def runtime_bundle(args):
                 if "wine-pe" in stats:
                     components["wine-pe"] = versions["wine"]["version"]
 
-            if args.prefix_template and args.prefix_template.is_file():
-                with tarfile.open(args.prefix_template, "r:*") as tf:
-                    members = sorted(
-                        (m for m in tf.getmembers() if m.isfile()),
-                        key=lambda m: m.name,
-                    )
-                    for member in members:
-                        rel = member.name.removeprefix("./").lstrip("/")
-                        if not rel:
-                            continue
-                        if rel == WINE_GUEST_EXPERIMENTAL_MARKER:
-                            raise RuntimeError(
-                                f"Refusing to package experimental guest Wine archive into a release bundle: {args.wine_tar}"
-                            )
-                        extracted = tf.extractfile(member)
-                        if extracted is not None:
-                            add_bytes(zf, f"wine/prefix-template/{rel}", extracted.read(), "prefix-template")
-                if "prefix-template" in stats:
-                    components["prefix-template"] = versions["wine"]["version"]
+            if args.prefix_template:
+                for rel, data in build_prefix_template.package_files(args.prefix_template, "android").items():
+                    add_bytes(zf, f"wine/prefix-template/{rel}", data, "prefix-template")
+                components["prefix-template"] = versions["wine"]["version"]
 
             if args.fex_dir and args.fex_dir.is_dir():
                 for comp_id, dll_name in (
@@ -1497,8 +1504,7 @@ def runtime_bundle(args):
                         add_bytes(zf, f"runtime/dxvk/{subdir}/{dll.name}", dll.read_bytes(), comp_id)
                         staged_any = True
                     if staged_any:
-                        version_key = "dxvk-arm64ec" if subdir == "arm64ec" else "dxvk"
-                        components[comp_id] = versions[version_key]["version"]
+                        components[comp_id] = versions["dxvk"]["version"]
                 native_bridge = args.dxvk_dir / "i386-windows" / "dxvk_native.dll"
                 if native_bridge.is_file():
                     add_bytes(zf, "wine/lib/wine/i386-windows/dxvk_native.dll",
@@ -1602,9 +1608,10 @@ def add_pe_commands(commands, stage):
         "--arch",
         choices=("all", "x32", "x64", "arm64ec"),
         default="all",
-        help="architecture to build (default: x32 and x64; use arm64ec for Proton ARM64 DXVK)",
+        help="architecture to build (default: x32, x64 and arm64ec)",
     )
     dxvk_cmd.add_argument("--out-dir", type=Path, default=stage / "dxvk", help="staging directory")
+    dxvk_cmd.add_argument("--verify-only", action="store_true", help="verify staged PE architectures and ARM64EC code ranges")
     dxvk_cmd.set_defaults(run=dxvk)
 
 
@@ -1631,7 +1638,7 @@ def main():
     dxvk_native_cmd.set_defaults(run=dxvk_native)
     dxvk_probes_cmd = commands.add_parser(
         "dxvk-probes",
-        help="build x86 DXVK D3D11/D3D10/D3D9/D3D8 probe executables",
+        help="build x86/x64 DXVK D3D11/D3D10/D3D9/D3D8 probe executables",
     )
     dxvk_probes_cmd.add_argument("--out-dir", type=Path, help="destination (default: target/dxvk-probe)")
     dxvk_probes_cmd.set_defaults(run=build_dxvk_probes)

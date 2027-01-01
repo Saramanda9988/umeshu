@@ -19,7 +19,7 @@ url = "https://gitlab.freedesktop.org/freetype/freetype.git"
 version = "VER-2-13-3"
 rev = "42608f77f20749dd6ddc9e0536788eaad70ea4b5"
 license = "FTL OR GPL-2.0-or-later"
-role = "Android 端 Wine (win32u/dwrite) 的 TrueType/OpenType/TTC 字体光栅化引擎"
+role = "Android 与 macOS 的 Wine 字体光栅化引擎，供 win32u 与 dwrite 处理 TrueType、OpenType 与 TTC 字体"
 
 [ffmpeg]
 url = "https://github.com/FFmpeg/FFmpeg.git"
@@ -40,18 +40,7 @@ url = "https://github.com/doitsujin/dxvk.git"
 version = "v3.1.1"
 rev = "b1a1c99ab52b687cf950d62c88bc2fa316b41663"
 license = "Zlib"
-role = "Android ARM64 上将 D3D9 和 D3D11 调用转换为 Vulkan 调用的 x86 和 x64 DLL"
-
-# Proton 11.0's pinned DXVK commit includes the ARM64EC build used by its
-# ARM64 package. It is kept separate from the Android x32/x64 build so that
-# Android remains on the tested FEX-backed DLLs while macOS can use
-# native ARM64EC DXVK for x64 games.
-[dxvk-arm64ec]
-url = "https://github.com/doitsujin/dxvk.git"
-version = "proton-11.0-arm64ec"
-rev = "4ea31ab2500c3f4fb790c3c3b886112348ba32fe"
-license = "Zlib"
-role = "macOS Apple Silicon 上供 Wine 使用的 Proton ARM64EC 版 DXVK，支持 D3D9 和 D3D11"
+role = "Android ARM64 原生 DXVK、ARM64EC Windows 组件及 x86 和 x64 兼容 DLL，将 D3D8 至 D3D11 调用转换为 Vulkan 调用"
 
 [moltenvk]
 url = "https://github.com/KhronosGroup/MoltenVK.git"

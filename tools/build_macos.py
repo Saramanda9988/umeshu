@@ -16,11 +16,13 @@ import tempfile
 from build_android import (
     DXVK_PE_DLLS, FEX_COMMANDS, WINE_GUEST_EXPERIMENTAL_FLAG, WINE_GUEST_EXPERIMENTAL_MARKER,
     WINE_GUEST_HEADER_CHECK, add_pe_commands, build_d3d10_frontend, check_pe_any,
-    check_wine_builtin_stamp, mingw, stage_file, verify_dxvk_pe_set,
+    check_wine_builtin_stamp, mingw, stage_file, verify_arm64ec_image, verify_dxvk_pe_set,
     verify_wine_guest_header_mirror,
 )
 from ffmpeg_config import FFMPEG_FLAGS
+import build_prefix_template
 import upstream
+import wine_prune
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = ROOT / "target"
@@ -30,6 +32,7 @@ PLATFORM = TARGET / "macos-platform"
 FRAMEWORK = "UmeshuRuntime.framework"
 PLAYER_APP = "UmeshuPlayer.app"
 MACOS_TARGET = "arm64-apple-darwin"
+MACOS_WINE_MINIMUM = "26.4"
 BUNDLE = "umeshu-desktop-macos-arm64"
 CPP = ROOT / "crates/umeshu-display/cpp"
 DISPLAY_LIB = "libumeshu_display.dylib"
@@ -50,6 +53,7 @@ MACHO_MAGICS = (
     b"\xbf\xba\xfe\xca",
 )
 FEX_PE_DLLS = ("libwow64fex.dll", "libarm64ecfex.dll")
+WINE_RELOCATED_MARKER = ".umeshu-guest-relocated"
 FEX_PE_MACHINES = {
     "libwow64fex.dll": (0xAA64,),
     "libarm64ecfex.dll": (0x8664, 0xAA64, 0xA641),
@@ -134,7 +138,7 @@ def check_env(args):
     record("upstream/dxmt", initialized,
            dxmt_src if initialized else "git submodule update --init --recursive upstream/dxmt")
     cmake = shutil.which("cmake")
-    record("cmake", cmake, cmake or "optional for FEX builds", optional=True)
+    record("cmake", cmake, cmake or "required for FreeType and FEX")
     require_dxmt = os.environ.get("REQUIRE_DXMT") != "0"
     for name, available in dxmt_tools().items():
         record(name, available, available or "required for DXMT", optional=not require_dxmt)
@@ -232,16 +236,6 @@ def verify_dxmt_pe_set(directory):
     require_dxmt_files(directory, DXMT_PE_DLLS)
 
 
-def verify_arm64ec_image(path):
-    # Both ARM64X and plain ARM64 use an AA64 machine header. Require the
-    # hybrid metadata and at least one ARM64EC code range as well.
-    tool = (Path(os.environ["LLVM_MINGW"]) / "bin/llvm-readobj"
-            if os.environ.get("LLVM_MINGW") else "llvm-readobj")
-    info = subprocess.check_output([tool, "--coff-load-config", path], text=True)
-    if "CHPEMetadata [" not in info or not re.search(r"0x[\da-fA-F]+\s+-\s+0x[\da-fA-F]+\s+ARM64EC\b", info):
-        raise RuntimeError(f"Missing ARM64EC code range in CHPE metadata: {path}")
-
-
 def verify_dxmt_runtime(directory, *, complete=True):
     """Release bundles need native x86 and all three WineMetal PE implementations."""
     if not directory.is_dir() or directory.is_symlink():
@@ -289,8 +283,9 @@ def dxmt_wine_sdk(build, arches):
             raise RuntimeError(f"DXMT needs {unix / name}. Build the macOS Wine runtime first.")
     build.mkdir()
     env = os.environ.copy()
+    # Import libraries use no font tools. Only the full Wine build compiles FreeType.
     options = ["--build=arm64-apple-darwin", "--enable-archs=x86_64,arm64ec,aarch64,i386",
-               "--without-x", "--disable-tests", "--disable-win16", "--disable-po"]
+               "--without-x", "--without-freetype", "--disable-tests", "--disable-win16", "--disable-po"]
     if env.get("LLVM_MINGW"):
         tools = Path(env["LLVM_MINGW"]).resolve() / "bin"
         options.append(f"--with-mingw={tools / 'clang'}")
@@ -472,6 +467,29 @@ def display_layer(args):
         for name in (DISPLAY_LIB, LAYER_LIB, LAYER_JSON):
             shutil.copy2(stage / name, out / name)
             print(out / name)
+    return 0
+
+
+def freetype(args):
+    """Build the same pinned FreeType as Android, independent of brew at runtime."""
+    if not apple_silicon():
+        raise RuntimeError(f"Building FreeType requires a native {MACOS_TARGET} host")
+    pin = upstream.load_versions()["freetype"]
+    checkout = upstream.UPSTREAM / "src/freetype"
+    prefix = output_dir(args.out_dir)
+    with tempfile.TemporaryDirectory(prefix="freetype-") as scratch:
+        src, build = Path(scratch) / "src", Path(scratch) / "build"
+        upstream.prepare_tree(src, checkout if checkout.is_dir() else pin["url"],
+                              pin["rev"], upstream.patches("freetype"))
+        subprocess.run([
+            "cmake", "-S", src, "-B", build, "-DCMAKE_BUILD_TYPE=MinSizeRel",
+            "-DCMAKE_C_COMPILER=/usr/bin/clang", "-DCMAKE_OSX_ARCHITECTURES=arm64",
+            "-DBUILD_SHARED_LIBS=ON", "-DCMAKE_INSTALL_LIBDIR=lib", f"-DCMAKE_INSTALL_PREFIX={prefix}",
+            *(f"-DFT_DISABLE_{dep}=TRUE" for dep in ("ZLIB", "BZIP2", "PNG", "HARFBUZZ", "BROTLI")),
+        ], check=True)
+        subprocess.run(["cmake", "--build", build, "--parallel", os.environ.get("JOBS", "4")], check=True)
+        subprocess.run(["cmake", "--install", build], check=True)
+        shutil.copy2(src / "docs/FTL.TXT", prefix / "FTL.TXT")
     return 0
 
 
@@ -683,12 +701,18 @@ if [ "$CODESIGN_IDENTITY" = "-" ] && [ -n "${PROVISIONING_PROFILE:-}" ]; then
     echo "WARNING: Ignoring PROVISIONING_PROFILE with ad-hoc signing; set CODESIGN_IDENTITY for formal signing." >&2
     unset PROVISIONING_PROFILE
 fi
-if [ -n "${wine_experimental_marker:-}" ] && [ -z "${PROVISIONING_PROFILE:-}" ]; then
+if [ -z "${PROVISIONING_PROFILE:-}" ]; then
     export WINE_MACOS_LEGACY_X18=1
 else
     unset WINE_MACOS_LEGACY_X18
 fi
-'''
+# Wine's feature macro controls the Unix memory manager and the PE side.
+wine_extra_cflags=
+if [ -z "${PROVISIONING_PROFILE:-}" ] || [ -n "${wine_experimental_marker:-}" ]; then
+    wine_extra_cflags=@GUEST_FLAG@
+fi
+wine_extra_crosscflags="$wine_extra_cflags"
+'''.replace("@GUEST_FLAG@", shlex.quote(WINE_GUEST_EXPERIMENTAL_FLAG))
 
 WINE_SIGN_INSTALLED = r'''
 unix_dir="$prefix/lib/wine/aarch64-unix"
@@ -715,7 +739,7 @@ else
     if [ -n "${wine_experimental_marker:-}" ]; then
         echo "WARNING: Experimental development build without a Wine provisioning profile; using legacy macOS 12.0 SDK x18 loader ABI (isolated from release builds)." >&2
     else
-        echo "WARNING: Development build without a Wine provisioning profile. Windows guest launch requires Apple cross-architecture-support." >&2
+        echo "Wine without a provisioning profile uses relocated guest memory and the legacy macOS 12.0 SDK x18 loader ABI." >&2
     fi
 fi
 
@@ -754,14 +778,14 @@ WINE_CODESIGN_SETUP = WINE_CODESIGN_ENV + WINE_SIGN_INSTALLED
 
 # The ARM64 dyld shared region starts at 6 GiB. An 8 GiB __PAGEZERO is
 # appropriate only for Wine's provisioned cross-architecture layout.
-# Unprovisioned experimental development builds also link wine.app with
+# Unprovisioned builds also link wine.app with
 # LC_BUILD_VERSION sdk=12.0 to opt into Darwin's legacy x18 ABI.
 WINE_VERIFY_LOADER_LAYOUT = r'''
 expected_pagezero=100000000
 expected_sdk=""
 if [ "${CODESIGN_IDENTITY:--}" != "-" ] && [ -n "${PROVISIONING_PROFILE:-}" ]; then
     expected_pagezero=200000000
-elif [ -n "${wine_experimental_marker:-}" ]; then
+else
     expected_sdk=12.0
 fi
 loader_cmds=$(otool -l "$arm64_loader")
@@ -793,6 +817,7 @@ src="$root/upstream/wine"
 prefix="${WINE_INSTALL_PREFIX:-${wine_default_prefix:-$root/target/macos-runtime/wine}}"
 build_root="${MACOS_BUILD_DIR:-${wine_default_build_root:-$root/target/macos-build}}"
 export LC_ALL=C
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-@MACOS_WINE_MINIMUM@}"
 test "$(uname -s)-$(uname -m)" = Darwin-arm64 || { echo "Requires Apple Silicon macOS" >&2; exit 1; }
 test -f "$src/configure" || { echo "Run git submodule update --init upstream/wine" >&2; exit 1; }
 if [ "${WINE_ALLOW_UNPINNED:-0}" != "1" ] && [ "$(git -C "$src" rev-parse HEAD)" != "$revision" ]; then
@@ -849,6 +874,13 @@ python3 "$root/tools/wine_prune.py" --platform macos verify
 # Includes --disable-win16 --disable-po --without-x --without-wayland and --with-coreaudio.
 flags=$(python3 "$root/tools/wine_prune.py" --platform macos flags)
 ''' + WINE_FFMPEG_SETUP + r'''
+ft_prefix="$work/freetype"
+python3 "$root/tools/build_macos.py" freetype --out-dir "$ft_prefix"
+export FREETYPE_CFLAGS="-I$ft_prefix/include/freetype2"
+# sfnt2fon links FreeType in the build tree. Wine itself opens the installed
+# library beside lib/wine via the relocatable SONAME below.
+export FREETYPE_LIBS="-L$ft_prefix/lib -lfreetype -Wl,-rpath,@loader_path/../../freetype/lib"
+export ac_cv_lib_soname_freetype="@loader_path/../../libfreetype.6.dylib"
 # win32u.so opens Vulkan from wine/lib/wine/aarch64-unix. Prefer the Vulkan
 # loader for layer support and keep its name relative when the bundle moves.
 for lib in libvulkan.1.dylib libvulkan.dylib libMoltenVK.dylib; do
@@ -866,14 +898,19 @@ CC="/usr/bin/clang" CXX="/usr/bin/clang++" \
     CFLAGS="$wine_cflags" CROSSCFLAGS="$wine_crosscflags" \
     LDFLAGS="${LDFLAGS:-} $frameworks" \
     "$src/configure" --build="$target" --prefix="$prefix" --enable-archs=arm64ec,aarch64,i386 \
-    --disable-tests --with-vulkan ${mingw_flag:+"$mingw_flag"} $media_flags $flags \
+    --disable-tests --with-vulkan --with-freetype ${mingw_flag:+"$mingw_flag"} $media_flags $flags \
     || { tail -n 80 config.log >&2; exit 1; }
 if [ -n "$ff_prefix" ] && ! grep -q '^#define HAVE_FFMPEG 1$' include/config.h; then
     echo "ERROR: Wine configure did not enable FFmpeg. Check $work/config.log and FFMPEG_PREFIX=$ff_prefix." >&2
     exit 1
 fi
+grep -Fq '#define SONAME_LIBFREETYPE "@loader_path/../../libfreetype.6.dylib"' include/config.h
 make -j"${JOBS:-$(sysctl -n hw.ncpu)}" all
 make install-lib
+cp -L "$ft_prefix/lib/libfreetype.6.dylib" "$prefix/lib/libfreetype.6.dylib"
+mkdir -p "$prefix/share/licenses/freetype"
+cp "$ft_prefix/FTL.TXT" "$prefix/share/licenses/freetype/"
+printf '%s\n' 'Portions of this software are copyright © 1996-2024 The FreeType Project (www.freetype.org). All rights reserved.' > "$prefix/share/licenses/freetype/NOTICE"
 if [ -n "${wine_experimental_marker:-}" ]; then
     mkdir -p "$prefix"
     printf 'experimental_flags=%s\n' "${wine_extra_cflags:-}" > "$prefix/$wine_experimental_marker"
@@ -909,6 +946,11 @@ done
 "$prefix/bin/wine" --version
 "$arm64_loader" --version
 "$prefix/bin/wineserver" --version
+if [ -z "${PROVISIONING_PROFILE:-}" ] && [ -z "${wine_experimental_marker:-}" ]; then
+    printf 'relocated\n' > "$prefix/$wine_relocated_marker"
+else
+    rm -f "$prefix/$wine_relocated_marker"
+fi
 '''
 
 
@@ -946,8 +988,6 @@ def wine_plan(args):
     }))
     if guest_experimental:
         extra_vars = (
-            f"wine_extra_cflags={shlex.quote(WINE_GUEST_EXPERIMENTAL_FLAG)}\n"
-            f"wine_extra_crosscflags={shlex.quote(WINE_GUEST_EXPERIMENTAL_FLAG)}\n"
             'wine_default_prefix="$root/target/harness/guest-build/macos-runtime/wine"\n'
             'wine_default_build_root="$root/target/harness/guest-build/macos-build"\n'
             "wine_work_prefix='wine-experimental'\n"
@@ -959,8 +999,9 @@ def wine_plan(args):
     script.write_text(
         "#!/bin/sh\nset -eu\n"
         f"root={shlex.quote(str(ROOT))}\nrevision={revision}\ntarget={MACOS_TARGET}\n"
+        + f"wine_relocated_marker={shlex.quote(WINE_RELOCATED_MARKER)}\n"
         + extra_vars
-        + WINE_COMMANDS,
+        + WINE_COMMANDS.replace("@MACOS_WINE_MINIMUM@", MACOS_WINE_MINIMUM),
         encoding="utf-8",
     )
     script.chmod(0o755)
@@ -997,6 +1038,28 @@ def platform_product(args):
                 item.replace(out / item.name)
     print(destination)
     return 0
+
+
+def verify_wine_layout(wine):
+    """Validate cached releases too. A legacy unprovisioned loader cannot boot Windows."""
+    app = wine / "lib/wine/aarch64-unix/wine.app/Contents"
+    profile = app / "embedded.provisionprofile"
+    marker = wine / WINE_RELOCATED_MARKER
+    if marker.is_file() == profile.is_file():
+        raise RuntimeError(f"Expected exactly one of {marker} or {profile}. Rebuild Wine with wine-plan.")
+    loader = app / "MacOS/wine"
+    nls = wine / "share/wine/nls"
+    required = [loader, wine / "lib/libfreetype.6.dylib", marker if marker.is_file() else profile]
+    required.extend(nls / name for name in wine_prune.KEEP_NLS_FILES)
+    for path in required:
+        if not path.is_file() or not path.stat().st_size or not path.resolve().is_relative_to(wine.resolve()):
+            raise RuntimeError(f"Missing, empty or external release Wine component: {path}")
+    env = dict(os.environ, arm64_loader=str(loader), CODESIGN_IDENTITY=codesign_identity(),
+               PROVISIONING_PROFILE=str(profile) if profile.is_file() else "")
+    if profile.is_file() and not is_formal_codesign_identity():
+        raise RuntimeError("The provisioned Wine loader requires a formal CODESIGN_IDENTITY.")
+    subprocess.run(["sh", "-eu", "-c", WINE_VERIFY_LOADER_LAYOUT], env=env, check=True)
+    return "relocated" if marker.is_file() else "fixed"
 
 
 def verify_wine_media(wine):
@@ -1053,6 +1116,26 @@ def _is_macho_file(path):
     except OSError:
         return False
     return header in MACHO_MAGICS
+
+
+def verify_macos_minimum(stage):
+    """All ARM64 images must load on Wine's deployment target, including optional libraries."""
+    def version(value):
+        parts = [int(part) for part in value.split(".")]
+        return (parts + [0, 0])[:3]
+
+    minimum = os.environ.get("MACOSX_DEPLOYMENT_TARGET") or MACOS_WINE_MINIMUM
+    if version(minimum) < version(MACOS_WINE_MINIMUM):
+        raise RuntimeError(f"ARM64 Wine requires macOS {MACOS_WINE_MINIMUM} or later")
+    for image in sorted(stage.rglob("*")):
+        if not _is_macho_file(image):
+            continue
+        commands = subprocess.check_output(["otool", "-arch", "arm64", "-l", image], text=True)
+        match = re.search(r"^\s*minos\s+(\d+(?:\.\d+){0,2})\s*$", commands, re.MULTILINE)
+        if not match or version(match[1]) > version(minimum):
+            required = match[1] if match else "unknown"
+            raise RuntimeError(f"{image} has ARM64 minimum macOS {required}, expected {minimum} or earlier")
+    return minimum
 
 
 def _is_adhoc_signature(info):
@@ -1309,10 +1392,23 @@ def bundle(args):
                             verify_dxvk_pe_set(source / arch)
                 shutil.copytree(source, stage / "runtime" / name, symlinks=True)
                 components.append(name)
+        template = getattr(args, "prefix_template", None)
+        if template:
+            if "wine" not in components:
+                raise RuntimeError("The prefix template requires a staged Wine runtime")
+            directory = stage / "runtime/wine/prefix-template"
+            directory.mkdir()
+            for rel, data in build_prefix_template.package_files(template, "macos").items():
+                target = directory / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(data)
+            components.append("prefix-template")
         if require_ffmpeg:
             verify_wine_media(stage / "runtime/wine")
         manifest = dict(version=args.version, target=MACOS_TARGET, backend="bin/umeshu-backend",
                         runtime="runtime", components=components)
+        if "wine" in components and "fex" in components:
+            manifest["wine_guest_layout"] = verify_wine_layout(stage / "runtime/wine")
         for key, override, relative in (
             ("framework", args.framework, Path("frameworks") / FRAMEWORK),
             ("player_app", args.player_app, Path(PLAYER_APP)),
@@ -1327,6 +1423,8 @@ def bundle(args):
         formal_signing = is_formal_codesign_identity()
         if formal_signing:
             sign_bundle_components(stage)
+        if "wine_guest_layout" in manifest:
+            manifest["minimum_macos"] = verify_macos_minimum(stage)
         verify_bundle_codesign(stage, expected_formal=formal_signing)
         (stage / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         if destination.exists():
@@ -1357,6 +1455,9 @@ def main():
     synth.add_argument("--out-dir", type=Path, default=RUNTIME / "midi")
     synth.add_argument("--soundfont", type=Path, help=f"override upstream/src/timgm6mb/{SOUNDFONT}")
     synth.set_defaults(run=midi)
+    fonts = commands.add_parser("freetype", help="build the pinned ARM64 font library for wine-plan")
+    fonts.add_argument("--out-dir", type=Path, required=True)
+    fonts.set_defaults(run=freetype)
     media = commands.add_parser("ffmpeg", help="build pinned ARM64 shared codecs for wine-plan")
     media.add_argument("--out-dir", type=Path, default=RUNTIME / "ffmpeg")
     media.set_defaults(run=ffmpeg)
@@ -1387,7 +1488,7 @@ def main():
     plan.add_argument(
         "--guest-experimental",
         action="store_true",
-        help="enable -DUMESHU_GUEST_EXPERIMENTAL=1 (and WINE_MACOS_LEGACY_X18=1 without a provisioning profile; development only, isolated from release paths)",
+        help="force guest support in a separate development tree excluded from release bundles",
     )
     plan.set_defaults(run=wine_plan)
     package = commands.add_parser(
@@ -1401,6 +1502,7 @@ def main():
                          help="staging root with display, Wine, FEX, DXMT and optional DXVK, cnc-ddraw, MoltenVK and MIDI")
     package.add_argument("--display-dir", type=Path, help="override the staged display directory")
     package.add_argument("--fex-dir", type=Path, help="override the staged FEX directory")
+    package.add_argument("--prefix-template", type=Path, help="shared ARM64 prefix-template.tar.xz")
     package.add_argument("--framework", type=Path, help=f"include {FRAMEWORK} (auto-detect in target/macos-platform)")
     package.add_argument("--player-app", type=Path, help=f"include {PLAYER_APP} (auto-detect in target/macos-platform)")
     package.add_argument("--out-dir", type=Path, default=BUILD, help="parent directory of the desktop bundle")
@@ -1413,4 +1515,6 @@ def main():
 
 
 if __name__ == "__main__":
+    if apple_silicon():
+        os.environ.setdefault("MACOSX_DEPLOYMENT_TARGET", MACOS_WINE_MINIMUM)
     raise SystemExit(main())
