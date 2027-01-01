@@ -36,7 +36,7 @@ on:
         type: boolean
         default: true
       llvm_mingw_tag:
-        description: "Optional mstorsjo/llvm-mingw release tag (default: tested macOS version, latest Android version)"
+        description: "Optional mstorsjo/llvm-mingw release tag (default: 20261117 on both platforms)"
         type: string
         default: ""
   push:
@@ -193,7 +193,7 @@ jobs:
               "build_fex": build_fex,
               "build_wine": build_wine,
               "publish_release": publish_release,
-              "llvm_mingw_tag": llvm_mingw_tag,
+              "llvm_mingw_tag": llvm_mingw_tag or "20261117",
               "wine_rev": wine_rev,
               "dxvk_rev": versions["dxvk"]["rev"],
               "dxmt_rev": dxmt_rev,
@@ -863,7 +863,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: target/android-artifacts/fex
-          key: fex-pe-v2-${{ needs.prepare.outputs.fex_rev }}-${{ hashFiles('upstream/fex/patches/**', 'crates/umeshu-guest/include/**', 'tools/build_android.py') }}
+          key: fex-pe-v2-${{ needs.prepare.outputs.llvm_mingw_tag }}-${{ needs.prepare.outputs.fex_rev }}-${{ hashFiles('upstream/fex/patches/**', 'crates/umeshu-guest/include/**', 'tools/build_android.py') }}
 
       - name: Install build tools
         if: steps.fex-cache.outputs.cache-hit != 'true'
@@ -876,13 +876,9 @@ jobs:
         id: mingw
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.llvm_mingw_tag }}
         run: |
-          TAG="${{ needs.prepare.outputs.llvm_mingw_tag }}"
-          if [ -n "${TAG}" ]; then
-            API="https://api.github.com/repos/mstorsjo/llvm-mingw/releases/tags/${TAG}"
-          else
-            API="https://api.github.com/repos/mstorsjo/llvm-mingw/releases/latest"
-          fi
+          API="https://api.github.com/repos/mstorsjo/llvm-mingw/releases/tags/${TAG}"
           RELEASE_JSON="$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" "${API}")"
           RESOLVED_TAG="$(printf '%s' "${RELEASE_JSON}" | jq -r '.tag_name')"
           URL="$(printf '%s' "${RELEASE_JSON}" | jq -r '[.assets[] | select(.name | test("ucrt-ubuntu-.*-x86_64\\.tar\\.xz$"))][0].browser_download_url')"
@@ -955,9 +951,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: target/android-artifacts/wine
-          key: wine-runtime-v1-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.llvm_mingw_tag || 'latest' }}-${{ needs.prepare.outputs.wine_rev }}-${{ needs.prepare.outputs.wine_build_hash }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: wine-runtime-v1-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.llvm_mingw_tag }}-${{ needs.prepare.outputs.wine_rev }}-${{ needs.prepare.outputs.wine_build_hash }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            wine-runtime-v1-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.llvm_mingw_tag || 'latest' }}-${{ needs.prepare.outputs.wine_rev }}-${{ needs.prepare.outputs.wine_build_hash }}-
+            wine-runtime-v1-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.llvm_mingw_tag }}-${{ needs.prepare.outputs.wine_rev }}-${{ needs.prepare.outputs.wine_build_hash }}-
 
       - name: Select Android Wine runtime
         id: wine-mode
@@ -1015,13 +1011,9 @@ jobs:
         id: mingw
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.llvm_mingw_tag }}
         run: |
-          TAG="${{ needs.prepare.outputs.llvm_mingw_tag }}"
-          if [ -n "${TAG}" ]; then
-            API="https://api.github.com/repos/mstorsjo/llvm-mingw/releases/tags/${TAG}"
-          else
-            API="https://api.github.com/repos/mstorsjo/llvm-mingw/releases/latest"
-          fi
+          API="https://api.github.com/repos/mstorsjo/llvm-mingw/releases/tags/${TAG}"
           RELEASE_JSON="$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" "${API}")"
           RESOLVED_TAG="$(printf '%s' "${RELEASE_JSON}" | jq -r '.tag_name')"
           URL="$(printf '%s' "${RELEASE_JSON}" | jq -r '[.assets[] | select(.name | test("ucrt-ubuntu-.*-x86_64\\.tar\\.xz$"))][0].browser_download_url')"
@@ -1148,7 +1140,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: target/android-artifacts/wine
-          key: wine-runtime-v1-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.llvm_mingw_tag || 'latest' }}-${{ needs.prepare.outputs.wine_rev }}-${{ needs.prepare.outputs.wine_build_hash }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: wine-runtime-v1-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.llvm_mingw_tag }}-${{ needs.prepare.outputs.wine_rev }}-${{ needs.prepare.outputs.wine_build_hash }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Save Wine Android arm64-v8a outputs to run handoff cache
         if: steps.wine-mode.outputs.mode != 'omit'
@@ -1180,7 +1172,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: target/prefix-template/prefix-template.tar.xz
-          key: wine-prefix-template-v1-${{ needs.prepare.outputs.wine_rev }}-${{ hashFiles('tools/wine_prune.py', 'tools/build_prefix_template.py') }}
+          key: wine-prefix-template-v1-${{ needs.prepare.outputs.llvm_mingw_tag }}-${{ needs.prepare.outputs.wine_rev }}-${{ hashFiles('tools/wine_prune.py', 'tools/build_prefix_template.py') }}
 
       - name: Checkout pinned Wine submodule
         if: steps.tpl-cache.outputs.cache-hit != 'true'
@@ -1200,13 +1192,9 @@ jobs:
         id: mingw
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.llvm_mingw_tag }}
         run: |
-          TAG="${{ needs.prepare.outputs.llvm_mingw_tag }}"
-          if [ -n "${TAG}" ]; then
-            API="https://api.github.com/repos/mstorsjo/llvm-mingw/releases/tags/${TAG}"
-          else
-            API="https://api.github.com/repos/mstorsjo/llvm-mingw/releases/latest"
-          fi
+          API="https://api.github.com/repos/mstorsjo/llvm-mingw/releases/tags/${TAG}"
           RELEASE_JSON="$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" "${API}")"
           RESOLVED_TAG="$(printf '%s' "${RELEASE_JSON}" | jq -r '.tag_name')"
           URL="$(printf '%s' "${RELEASE_JSON}" | jq -r '[.assets[] | select(.name | test("ucrt-ubuntu-.*-x86_64\\.tar\\.xz$"))][0].browser_download_url')"
