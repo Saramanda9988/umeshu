@@ -18,6 +18,8 @@ x64: $(foreach p,$(PROBES),$(out)/$(p)_x64.exe)
 $(out):
 	mkdir -p "$@"
 
+$(foreach p,dxvk_probe_d3d10 dxvk_probe_d3d11,$(out)/$(p).exe $(out)/$(p)_x64.exe): triangle_dxbc.h
+
 $(out)/%.exe: %.c Makefile | $(out)
 	"$(CC_X86)" $(CPPFLAGS) $(CFLAGS) -mconsole $(LDFLAGS) "$<" -o "$@" -luser32 -lkernel32
 
