@@ -24,11 +24,11 @@ on:
         type: boolean
         default: true
       build_fex:
-        description: "Build / include FEX PE translators (libwow64fex.dll, libarm64ecfex.dll)"
+        description: "Include FEX translators (always included when publishing)"
         type: boolean
         default: true
       build_wine:
-        description: "Build Android Bionic Wine arm64-v8a runtime from scratch (long build; false reuses cache)"
+        description: "Force Android Wine rebuild. Otherwise reuse cache, building on a miss for published releases"
         type: boolean
         default: false
       publish_release:
@@ -129,6 +129,10 @@ jobs:
               publish_release = os.environ["INPUT_PUBLISH_RELEASE"].strip().lower()
               llvm_mingw_tag = os.environ["INPUT_LLVM_MINGW_TAG"].strip()
 
+          # Both platforms need the translators to run Intel Windows binaries.
+          if publish_release == "true":
+              build_fex = "true"
+
           if build_android != "true" and build_macos != "true":
               raise SystemExit("At least one platform (build_android or build_macos) must be enabled")
 
@@ -224,7 +228,7 @@ jobs:
       - name: Build and verify x86/x64 GDI probes
         run: python3 tools/build_android.py gdi-probes --out-dir target/gdi-probe
 
-      - name: Build and verify x86 DXVK D3D11/D3D10/D3D9/D3D8 probes
+      - name: Build and verify x86/x64 DXVK D3D11/D3D10/D3D9/D3D8 probes
         run: python3 tools/build_android.py dxvk-probes --out-dir target/dxvk-probe
 
       - name: Fetch pinned cnc-ddraw source and build x86 DirectDraw DLL
@@ -240,10 +244,7 @@ jobs:
             target/pe-probe/pe_probe_x64.exe \
             target/gdi-probe/gdi_probe_x86.exe \
             target/gdi-probe/gdi_probe_x64.exe \
-            target/dxvk-probe/dxvk_probe_d3d11.exe \
-            target/dxvk-probe/dxvk_probe_d3d10.exe \
-            target/dxvk-probe/dxvk_probe_d3d9.exe \
-            target/dxvk-probe/dxvk_probe_d3d8.exe \
+            target/dxvk-probe/dxvk_probe_d3d{8,9,10,11}{,_x64}.exe \
             target/cnc-ddraw/ddraw.dll; do
             test -s "${f}"
           done
@@ -256,10 +257,7 @@ jobs:
             target/pe-probe/pe_probe_x64.exe
             target/gdi-probe/gdi_probe_x86.exe
             target/gdi-probe/gdi_probe_x64.exe
-            target/dxvk-probe/dxvk_probe_d3d11.exe
-            target/dxvk-probe/dxvk_probe_d3d10.exe
-            target/dxvk-probe/dxvk_probe_d3d9.exe
-            target/dxvk-probe/dxvk_probe_d3d8.exe
+            target/dxvk-probe
             target/cnc-ddraw/ddraw.dll
           key: handoff-${{ github.run_id }}-pe-probes-${{ github.run_attempt }}
 
@@ -282,6 +280,8 @@ jobs:
             mingw_pkg: gcc-mingw-w64-i686-posix g++-mingw-w64-i686-posix
           - arch: x64
             mingw_pkg: gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix
+          - arch: arm64ec
+            mingw_pkg: ""
     steps:
       - uses: actions/checkout@v4
 
@@ -290,7 +290,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: target/dxvk/${{ matrix.arch }}
-          key: dxvk-pe-v2-${{ matrix.arch }}-${{ needs.prepare.outputs.dxvk_rev }}-${{ hashFiles('upstream/dxvk/patches/**') }}
+          key: dxvk-pe-v3-${{ matrix.arch }}-${{ needs.prepare.outputs.llvm_mingw_tag || '20261117' }}-${{ needs.prepare.outputs.dxvk_rev }}-${{ hashFiles('upstream/dxvk/patches/**', 'tools/build_android.py', 'crates/umeshu-dxvk/pe/**', 'crates/umeshu-dxvk/include/**') }}
 
       - name: Install Meson, glslang and MinGW-w64 POSIX compiler (${{ matrix.arch }})
         if: steps.dxvk-cache.outputs.cache-hit != 'true'
@@ -298,6 +298,39 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             meson ninja-build glslang-tools ${{ matrix.mingw_pkg }}
+
+      - name: Cache llvm-mingw for ARM64EC
+        if: matrix.arch == 'arm64ec'
+        id: dxvk-mingw
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/llvm-mingw
+          key: dxvk-llvm-mingw-${{ needs.prepare.outputs.llvm_mingw_tag || '20261117' }}-x86_64
+
+      - name: Install llvm-mingw for ARM64EC
+        if: matrix.arch == 'arm64ec' && steps.dxvk-mingw.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MINGW_TAG: ${{ needs.prepare.outputs.llvm_mingw_tag }}
+        run: |
+          tag="${MINGW_TAG:-20261117}"
+          if [ "$tag" = 20261117 ]; then
+            url="https://github.com/mstorsjo/llvm-mingw/releases/download/$tag/llvm-mingw-$tag-ucrt-ubuntu-22.04-x86_64.tar.xz"
+            sha=e7a15a49a2ea95e9f3d8a9d0cfabe5052a4b10fb4777cc54de5a8c27b64bb701
+          else
+            asset="$(gh api "repos/mstorsjo/llvm-mingw/releases/tags/$tag" --jq '[.assets[] | select(.name | contains("-ucrt-ubuntu-") and endswith("-x86_64.tar.xz"))][0]')"
+            url="$(jq -er .browser_download_url <<< "$asset")"
+            sha="$(jq -er '.digest | ltrimstr("sha256:")' <<< "$asset")"
+          fi
+          [[ "$sha" =~ ^[0-9a-f]{64}$ ]]
+          curl --retry 3 -fsSL "$url" -o "$RUNNER_TEMP/llvm-mingw.tar.xz"
+          echo "$sha  $RUNNER_TEMP/llvm-mingw.tar.xz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/llvm-mingw"
+          tar -xJf "$RUNNER_TEMP/llvm-mingw.tar.xz" --strip-components=1 -C "$RUNNER_TEMP/llvm-mingw"
+
+      - name: Select ARM64EC toolchain
+        if: matrix.arch == 'arm64ec'
+        run: echo "LLVM_MINGW=$RUNNER_TEMP/llvm-mingw" >> "$GITHUB_ENV"
 
       - name: Fetch pinned DXVK source and build ${{ matrix.arch }} DLLs
         if: steps.dxvk-cache.outputs.cache-hit != 'true'
@@ -308,10 +341,7 @@ jobs:
           ls -lh target/dxvk/${{ matrix.arch }}
 
       - name: Verify DXVK DLLs (${{ matrix.arch }})
-        run: |
-          for dll in d3d9.dll d3d11.dll dxgi.dll; do
-            test -s "target/dxvk/${{ matrix.arch }}/${dll}"
-          done
+        run: python3 tools/build_android.py dxvk --arch ${{ matrix.arch }} --out-dir target/dxvk --verify-only
 
       - name: Save DXVK DLLs (${{ matrix.arch }}) to run handoff cache
         uses: actions/cache/save@v4
@@ -584,9 +614,10 @@ jobs:
 
   desktop-backend:
     name: Build desktop backend (${{ matrix.target }})
-    needs: [prepare]
+    needs: [prepare, wine-prefix-template]
     if: ${{ needs.prepare.outputs.build_macos == 'true' }}
     env:
+      MACOSX_DEPLOYMENT_TARGET: "26.4"
       REQUIRE_FFMPEG: "1"
       REQUIRE_DXMT: "1"
       REQUIRE_FEX: ${{ needs.prepare.outputs.build_fex == 'true' && '1' || '0' }}
@@ -635,7 +666,7 @@ jobs:
           test -f "$(xcrun --show-sdk-path)/usr/include/os/arch/arm64.h"
           git submodule update --init --depth 1 upstream/wine
           git submodule update --init --recursive --depth 1 upstream/dxmt
-          brew install vulkan-headers vulkan-loader freetype pkg-config bison cmake ninja zstd
+          brew install vulkan-headers vulkan-loader pkg-config bison cmake ninja zstd
           python3 -m pip install meson==1.13.1
           if ! xcrun -sdk macosx metal --version; then
             xcodebuild -downloadComponent MetalToolchain
@@ -748,6 +779,16 @@ jobs:
           python3 tools/build_macos.py dxmt-native --strict
           python3 tools/build_macos.py dxmt --arch all
 
+      - name: Restore prebuilt Wine prefix template from run handoff cache
+        uses: actions/cache/restore@v4
+        with:
+          path: target/prefix-template/prefix-template.tar.xz
+          key: handoff-${{ github.run_id }}-prefix-template-${{ github.run_attempt }}
+          restore-keys: |
+            handoff-${{ github.run_id }}-prefix-template-
+          fail-on-cache-miss: true
+          enableCrossOsArchive: true
+
       - name: Build desktop runtime (${{ matrix.target }})
         env:
           LLVM_MINGW: ${{ runner.temp }}/llvm-mingw
@@ -757,6 +798,7 @@ jobs:
           python3 tools/build_macos.py framework
           python3 tools/build_macos.py player-app
           python3 tools/build_macos.py bundle --version "${{ needs.prepare.outputs.version }}" \
+            --prefix-template target/prefix-template/prefix-template.tar.xz \
             --framework target/macos-runtime/UmeshuRuntime.framework \
             --player-app target/macos-runtime/UmeshuPlayer.app
           BUNDLE="umeshu-desktop-${{ matrix.target }}"
@@ -765,12 +807,25 @@ jobs:
           test -s "target/macos-build/${BUNDLE}/frameworks/libumeshu_host.dylib"
           test -s "target/macos-build/${BUNDLE}/frameworks/libumeshu_display.dylib"
           test -x "target/macos-build/${BUNDLE}/UmeshuPlayer.app/Contents/MacOS/umeshu-player"
+          for file in template.json system.reg user.reg userdef.reg; do
+            test -s "target/macos-build/${BUNDLE}/runtime/wine/prefix-template/${file}"
+          done
           test -s "target/macos-build/${BUNDLE}/runtime/dxmt/libwine_dxmt_native.dylib"
           test -s "target/macos-build/${BUNDLE}/runtime/dxmt/x32-native/d3d11.dll"
           make -C crates/umeshu-dxmt native-test DXMT_DIR="$PWD/target/macos-build/${BUNDLE}/runtime/dxmt"
           if [ "${REQUIRE_FEX}" = "1" ]; then
             test -s "target/macos-build/${BUNDLE}/runtime/fex/libwow64fex.dll"
             test -s "target/macos-build/${BUNDLE}/runtime/fex/libarm64ecfex.dll"
+            # Exercise the packaged backend and its default layout in a private prefix.
+            unset UMESHU_GUEST32_MODE UMESHU_SHARED_DATA_MODE
+            sh tests/guest-probe/build.sh
+            make -C tests/gdi-probe OUT_DIR="$PWD/target/gdi-probe" CC_X86="$LLVM_MINGW/bin/i686-w64-mingw32-clang" \
+              CC_X64="$LLVM_MINGW/bin/x86_64-w64-mingw32-clang"
+            python3 tests/guest-probe/macos_matrix.py --defaults --groups basic mixed gdi
+            python3 -m tools.scenarios matrix target/harness/guest-macos/matrix.json \
+              --driver macos --player-bin "$PWD/target/macos-build/${BUNDLE}/UmeshuPlayer.app/Contents/MacOS/umeshu-player" \
+              --runtime-dir "$PWD/target/macos-build/${BUNDLE}/runtime" \
+              --manifest target/harness/guest-macos/manifest.json
           fi
           "target/macos-build/${BUNDLE}/runtime/wine/bin/wine" --version
           "target/macos-build/${BUNDLE}/runtime/wine/lib/wine/aarch64-unix/wine.app/Contents/MacOS/wine" --version
@@ -884,21 +939,63 @@ jobs:
         run: gh run cancel "${{ github.run_id }}" || true
 
   wine-android-arm64:
-    name: Build Android Bionic Wine (arm64-v8a)
+    name: Prepare Android Bionic Wine (arm64-v8a)
     needs: [prepare]
     runs-on: ubuntu-24.04
-    if: ${{ needs.prepare.outputs.build_android == 'true' && needs.prepare.outputs.build_wine == 'true' }}
+    if: ${{ needs.prepare.outputs.build_android == 'true' }}
+    outputs:
+      mode: ${{ steps.wine-mode.outputs.mode }}
     steps:
       - uses: actions/checkout@v4
+
+      # Keep the Unix and Windows sides from the same build. A restore-key
+      # match reports cache-hit=false, so check the actual files below.
+      - name: Restore Android Wine runtime
+        if: needs.prepare.outputs.build_wine != 'true'
+        uses: actions/cache/restore@v4
         with:
-          submodules: true
+          path: target/android-artifacts/wine
+          key: wine-runtime-v1-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.llvm_mingw_tag || 'latest' }}-${{ needs.prepare.outputs.wine_rev }}-${{ needs.prepare.outputs.wine_build_hash }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            wine-runtime-v1-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.llvm_mingw_tag || 'latest' }}-${{ needs.prepare.outputs.wine_rev }}-${{ needs.prepare.outputs.wine_build_hash }}-
+
+      - name: Select Android Wine runtime
+        id: wine-mode
+        env:
+          FORCE_BUILD: ${{ needs.prepare.outputs.build_wine }}
+          PUBLISH: ${{ needs.prepare.outputs.publish_release }}
+        run: |
+          runtime=target/android-artifacts/wine
+          complete_runtime() {
+            for lib in libwine_{unix,ntdll,winevulkan,wineandroid,wineaaudio,dsound,winedmo,winegstreamer} \
+                       libwineserver libfreetype libavutil libavcodec libavformat; do
+              test -s "$runtime/jniLibs/arm64-v8a/$lib.so" || return 1
+            done
+            local archive="$runtime/wine-android-arm64-v8a.tar.xz"
+            test -s "$archive" || return 1
+            tar -tJf "$archive" > "$RUNNER_TEMP/wine-files" || return 1
+            grep -Fxq './lib/wine/aarch64-windows/ntdll.dll' "$RUNNER_TEMP/wine-files" &&
+              grep -Fxq './lib/wine/i386-windows/kernel32.dll' "$RUNNER_TEMP/wine-files"
+          }
+          if [ "$FORCE_BUILD" != true ] && complete_runtime; then
+            mode=cache
+          elif [ "$FORCE_BUILD" = true ] || [ "$PUBLISH" = true ]; then
+            mode=build
+            rm -rf "$runtime"
+          else
+            mode=omit
+            echo "::notice::No matching Wine runtime for this unpublished validation build"
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
 
       - name: Free disk space on runner
+        if: steps.wine-mode.outputs.mode == 'build'
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift
           df -h
 
       - name: Install Wine host build dependencies
+        if: steps.wine-mode.outputs.mode == 'build'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -906,6 +1003,7 @@ jobs:
             cmake ninja-build libfreetype-dev
 
       - name: Install Android NDK ${{ env.ANDROID_NDK_VERSION }}
+        if: steps.wine-mode.outputs.mode == 'build'
         run: |
           SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
           (yes || true) | "${SDKMANAGER}" --licenses >/dev/null || true
@@ -913,6 +1011,7 @@ jobs:
           echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}" >> "${GITHUB_ENV}"
 
       - name: Resolve llvm-mingw release
+        if: steps.wine-mode.outputs.mode == 'build'
         id: mingw
         env:
           GH_TOKEN: ${{ github.token }}
@@ -931,6 +1030,7 @@ jobs:
           echo "url=${URL}" >> "${GITHUB_OUTPUT}"
 
       - name: Cache llvm-mingw
+        if: steps.wine-mode.outputs.mode == 'build'
         id: mingw-cache
         uses: actions/cache@v4
         with:
@@ -938,12 +1038,13 @@ jobs:
           key: llvm-mingw-${{ steps.mingw.outputs.tag }}-x86_64
 
       - name: Download llvm-mingw
-        if: steps.mingw-cache.outputs.cache-hit != 'true'
+        if: steps.wine-mode.outputs.mode == 'build' && steps.mingw-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p /tmp/llvm-mingw
           curl -fsSL "${{ steps.mingw.outputs.url }}" | tar -xJf - --strip-components=1 -C /tmp/llvm-mingw
 
       - name: Restore Wine ccache
+        if: steps.wine-mode.outputs.mode == 'build'
         uses: actions/cache/restore@v4
         with:
           path: /tmp/wine-ccache
@@ -952,6 +1053,7 @@ jobs:
             wine-ccache-${{ env.ANDROID_NDK_VERSION }}-${{ steps.mingw.outputs.tag }}-${{ needs.prepare.outputs.wine_rev }}-${{ needs.prepare.outputs.wine_build_hash }}-
 
       - name: Fetch pinned Wine source and build arm64-v8a Bionic binaries
+        if: steps.wine-mode.outputs.mode == 'build'
         env:
           LLVM_MINGW: /tmp/llvm-mingw
           CCACHE_DIR: /tmp/wine-ccache
@@ -1020,14 +1122,14 @@ jobs:
             alignment="$(od -An -t u4 -j $((lfanew + 60)) -N 4 "${pe}" | tr -d ' ')"
             test "${alignment}" = 512 || { echo "::error::${pe} FileAlignment is ${alignment} after strip, expected 512"; exit 1; }
           done
-          # Prune obsolete EBCDIC/classic-Mac/rare-DOS NLS codepage tables and sync wine.inf [NlsFiles].
+          # Prune unused NLS codepage tables and sync wine.inf [NlsFiles].
           python3 tools/wine_prune.py prune-nls "${WINE_WORK}/install"
           du -sh "${WINE_WORK}/install" "${WINE_WORK}/install/lib/wine/"* "${WINE_WORK}/install/share/wine/"*
           tar -C "${WINE_WORK}/install" -cf - . | xz -T0 -9 > target/android-artifacts/wine/wine-android-arm64-v8a.tar.xz
           ls -lh target/android-artifacts/wine/ target/android-artifacts/wine/jniLibs/arm64-v8a/
 
       - name: Report Wine ccache and disk usage
-        if: always()
+        if: always() && steps.wine-mode.outputs.mode == 'build'
         env:
           CCACHE_DIR: /tmp/wine-ccache
         run: |
@@ -1041,19 +1143,15 @@ jobs:
           path: /tmp/wine-ccache
           key: wine-ccache-${{ env.ANDROID_NDK_VERSION }}-${{ steps.mingw.outputs.tag }}-${{ needs.prepare.outputs.wine_rev }}-${{ needs.prepare.outputs.wine_build_hash }}-${{ github.run_id }}-${{ github.run_attempt }}
 
-      - name: Save Wine jniLibs cache for fast APK-only rebuilds
+      - name: Cache matching Android Wine libraries and PE archive
+        if: steps.wine-mode.outputs.mode == 'build'
         uses: actions/cache/save@v4
         with:
-          path: target/android-artifacts/wine/jniLibs/arm64-v8a
-          key: wine-jnilibs-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.wine_rev }}-${{ needs.prepare.outputs.wine_build_hash }}-${{ github.run_id }}-${{ github.run_attempt }}
-
-      - name: Save Wine PE archive cache for fast releases
-        uses: actions/cache/save@v4
-        with:
-          path: target/android-artifacts/wine/wine-android-arm64-v8a.tar.xz
-          key: wine-pe-archive-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.wine_rev }}-${{ needs.prepare.outputs.wine_build_hash }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/android-artifacts/wine
+          key: wine-runtime-v1-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.llvm_mingw_tag || 'latest' }}-${{ needs.prepare.outputs.wine_rev }}-${{ needs.prepare.outputs.wine_build_hash }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Save Wine Android arm64-v8a outputs to run handoff cache
+        if: steps.wine-mode.outputs.mode != 'omit'
         uses: actions/cache/save@v4
         with:
           path: |
@@ -1068,9 +1166,9 @@ jobs:
         run: gh run cancel "${{ github.run_id }}" || true
 
   wine-prefix-template:
-    name: Prebuild Android ARM64 Wine prefix template
+    name: Prebuild shared ARM64 Wine prefix template
     needs: [prepare]
-    if: ${{ needs.prepare.outputs.build_android == 'true' }}
+    if: ${{ needs.prepare.outputs.build_android == 'true' || needs.prepare.outputs.build_macos == 'true' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -1220,6 +1318,7 @@ jobs:
       - name: Save prebuilt prefix template to run handoff cache
         uses: actions/cache/save@v4
         with:
+          enableCrossOsArchive: true
           path: target/prefix-template/prefix-template.tar.xz
           key: handoff-${{ github.run_id }}-prefix-template-${{ github.run_attempt }}
 
@@ -1233,7 +1332,7 @@ jobs:
     name: Build Android AARs, Maven repo, plugin APK and mobile APK (arm64-v8a)
     runs-on: ubuntu-24.04
     needs: [prepare, pe-probes, dxvk-pe, dxvk-native-arm64, turnip-arm64, zink-arm64, rust-host-arm64, fex-pe-arm64, wine-android-arm64, wine-prefix-template]
-    if: ${{ !failure() && !cancelled() && needs.prepare.result == 'success' && needs.prepare.outputs.build_android == 'true' && needs.pe-probes.result == 'success' && needs.dxvk-pe.result == 'success' && needs.dxvk-native-arm64.result == 'success' && needs.turnip-arm64.result == 'success' && needs.zink-arm64.result == 'success' && needs.rust-host-arm64.result == 'success' && needs.wine-prefix-template.result == 'success' }}
+    if: ${{ !failure() && !cancelled() && needs.prepare.result == 'success' && needs.prepare.outputs.build_android == 'true' && needs.pe-probes.result == 'success' && needs.dxvk-pe.result == 'success' && needs.dxvk-native-arm64.result == 'success' && needs.turnip-arm64.result == 'success' && needs.zink-arm64.result == 'success' && needs.rust-host-arm64.result == 'success' && needs.wine-prefix-template.result == 'success' && needs.wine-android-arm64.result == 'success' && (needs.prepare.outputs.build_fex != 'true' || needs.fex-pe-arm64.result == 'success') }}
     steps:
       - uses: actions/checkout@v4
 
@@ -1265,10 +1364,7 @@ jobs:
             target/pe-probe/pe_probe_x64.exe
             target/gdi-probe/gdi_probe_x86.exe
             target/gdi-probe/gdi_probe_x64.exe
-            target/dxvk-probe/dxvk_probe_d3d11.exe
-            target/dxvk-probe/dxvk_probe_d3d10.exe
-            target/dxvk-probe/dxvk_probe_d3d9.exe
-            target/dxvk-probe/dxvk_probe_d3d8.exe
+            target/dxvk-probe
             target/cnc-ddraw/ddraw.dll
           key: handoff-${{ github.run_id }}-pe-probes-${{ github.run_attempt }}
           restore-keys: |
@@ -1291,6 +1387,15 @@ jobs:
           key: handoff-${{ github.run_id }}-dxvk-x64-${{ github.run_attempt }}
           restore-keys: |
             handoff-${{ github.run_id }}-dxvk-x64-
+          fail-on-cache-miss: true
+
+      - name: Restore DXVK DLLs (arm64ec) from run handoff cache
+        uses: actions/cache/restore@v4
+        with:
+          path: target/dxvk/arm64ec
+          key: handoff-${{ github.run_id }}-dxvk-arm64ec-${{ github.run_attempt }}
+          restore-keys: |
+            handoff-${{ github.run_id }}-dxvk-arm64ec-
           fail-on-cache-miss: true
 
       - name: Restore ARM64 native DXVK outputs from run handoff cache
@@ -1382,8 +1487,8 @@ jobs:
             handoff-${{ github.run_id }}-fex-pe-arm64-
           fail-on-cache-miss: true
 
-      - name: Restore Wine arm64-v8a binaries (when built)
-        if: ${{ needs.wine-android-arm64.result == 'success' }}
+      - name: Restore Android Wine runtime for packaging
+        if: needs.wine-android-arm64.outputs.mode != 'omit'
         uses: actions/cache/restore@v4
         with:
           path: |
@@ -1402,35 +1507,14 @@ jobs:
           restore-keys: |
             handoff-${{ github.run_id }}-prefix-template-
           fail-on-cache-miss: true
-
-      - name: Restore cached Wine jniLibs (when build_wine is false)
-        if: ${{ needs.wine-android-arm64.result != 'success' }}
-        id: wine-jnilibs-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: target/android-artifacts/wine/jniLibs/arm64-v8a
-          key: wine-jnilibs-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.wine_rev }}-${{ needs.prepare.outputs.wine_build_hash }}-
-          restore-keys: |
-            wine-jnilibs-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.wine_rev }}-${{ needs.prepare.outputs.wine_build_hash }}-
-
-      - name: Restore cached Wine PE archive (when build_wine is false)
-        if: ${{ needs.wine-android-arm64.result != 'success' }}
-        uses: actions/cache/restore@v4
-        with:
-          path: target/android-artifacts/wine/wine-android-arm64-v8a.tar.xz
-          key: wine-pe-archive-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.wine_rev }}-${{ needs.prepare.outputs.wine_build_hash }}-
-          restore-keys: |
-            wine-pe-archive-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.wine_rev }}-${{ needs.prepare.outputs.wine_build_hash }}-
+          enableCrossOsArchive: true
 
       - name: Stage Wine Unix libraries into the single runtime AAR
+        if: needs.wine-android-arm64.outputs.mode != 'omit'
         run: |
-          if [ -d target/android-artifacts/wine/jniLibs/arm64-v8a ]; then
-            src=target/android-artifacts/wine/jniLibs/arm64-v8a
-          else
-            echo "::warning::Wine native binaries were neither built nor cached"
-            exit 0
-          fi
+          src=target/android-artifacts/wine/jniLibs/arm64-v8a
           test -s "$src/libwine_ntdll.so"
+          test -s target/android-artifacts/wine/wine-android-arm64-v8a.tar.xz
           dest=platforms/android/umeshu/src/main/jniLibs/arm64-v8a
           mkdir -p "$dest"
           cp "$src"/libwine_*.so "$src/libwineserver.so" "$src/libfreetype.so" "$src"/libav*.so "$dest/"
@@ -1445,20 +1529,14 @@ jobs:
           echo "$PWD/upstream/src/zstd/programs" >> "$GITHUB_PATH"
 
       - name: Assemble embedded all-in-one runtime bundle
+        env:
+          WINE_MODE: ${{ needs.wine-android-arm64.outputs.mode }}
         run: |
-          WINE_TAR=""
-          if [ -f target/android-artifacts/wine/wine-android-arm64-v8a.tar.xz ]; then
-            WINE_TAR="target/android-artifacts/wine/wine-android-arm64-v8a.tar.xz"
-          fi
           ARGS=(tools/build_android.py runtime-bundle --version "${{ needs.prepare.outputs.version }}")
-          if [ -n "${WINE_TAR}" ]; then
-            ARGS+=(--wine-tar "${WINE_TAR}")
-          else
-            echo "::warning::Wine PE archive was neither built nor cached; bundle will omit wine-pe"
+          if [ "$WINE_MODE" != omit ]; then
+            ARGS+=(--wine-tar target/android-artifacts/wine/wine-android-arm64-v8a.tar.xz)
           fi
-          if [ -f target/prefix-template/prefix-template.tar.xz ]; then
-            ARGS+=(--prefix-template target/prefix-template/prefix-template.tar.xz)
-          fi
+          ARGS+=(--prefix-template target/prefix-template/prefix-template.tar.xz)
           python3 "${ARGS[@]}"
 
       - name: Test the streaming decoder with valid and damaged runtime bundles
@@ -1495,6 +1573,7 @@ jobs:
       - name: Verify APK contents, all-in-one AAR and Maven repository
         env:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          PUBLISH: ${{ needs.prepare.outputs.publish_release }}
         run: |
           python3 - <<'PY'
           import hashlib
@@ -1520,7 +1599,7 @@ jobs:
               native.add("libGLESv2_mesa.so")
           forbidden_system_libs = {"libEGL.so", "libGLESv2.so", "libGLESv1_CM.so", "libvulkan.so"}
           wine = {file.name for file in jni_dir.glob("*.so") if file.name not in native}
-          if wine:
+          if wine or os.environ["PUBLISH"] == "true":
               wine.update({
                   "libwine_unix.so", "libwineserver.so", "libwine_ntdll.so", "libfreetype.so",
                   "libwine_winevulkan.so",
@@ -1540,12 +1619,19 @@ jobs:
 
           bundle_manifest = json.loads(Path("target/runtime-bundle/umeshu-runtime-bundle.json").read_text(encoding="utf-8"))
           bundle_comps = bundle_manifest["components"]
+          if os.environ["PUBLISH"] == "true":
+              missing = {"wine-pe", "fex-wow64", "fex-arm64ec"}.difference(bundle_comps)
+              if missing:
+                  raise SystemExit(f"Published Android runtime requires {sorted(missing)}")
           if bundle_manifest["schema_version"] != 2 or bundle_manifest["size_bytes"] != bundle.stat().st_size:
               raise SystemExit("Unexpected runtime bundle manifest")
           with tempfile.TemporaryFile() as decoded:
               subprocess.run(["zstd", "-qdc", bundle], check=True, stdout=decoded)
               with ZipFile(decoded) as bz:
                   b_entries = set(bz.namelist())
+                  for dll in Path("target/dxvk/arm64ec").glob("*.dll"):
+                      if bz.read(f"runtime/dxvk/arm64ec/{dll.name}") != dll.read_bytes():
+                          raise SystemExit(f"ARM64EC DXVK changed during packaging: {dll}")
 
           def verify_bundle(archive):
               if json.loads(archive.read("assets/runtime/umeshu-runtime-bundle.json")) != bundle_manifest:
@@ -1565,26 +1651,23 @@ jobs:
               "runtime/midi/COPYING.txt",
           }
           expected_bundle.update(
-              f"runtime/dxvk/{arch}/{dll}.dll" for arch in ("x32", "x64") for dll in ("d3d9", "d3d11", "dxgi")
+              f"runtime/dxvk/{arch}/{dll}.dll"
+              for arch in ("x32", "x32-native", "x64", "arm64ec")
+              for dll in ("d3d8", "d3d9", "d3d10", "d3d10_1", "d3d10core", "d3d11", "dxgi")
           )
-          expected_bundle.update({
-              "runtime/dxvk/x32-native/dxgi.dll",
-              "runtime/dxvk/x32-native/d3d11.dll",
-              "runtime/dxvk/x32-native/d3d10core.dll",
-              "runtime/dxvk/x32-native/d3d10.dll",
-              "runtime/dxvk/x32-native/d3d10_1.dll",
-              "runtime/dxvk/x32-native/d3d9.dll",
-              "runtime/dxvk/x32-native/d3d8.dll",
-              "wine/lib/wine/i386-windows/dxvk_native.dll",
-          })
+          expected_bundle.add("wine/lib/wine/i386-windows/dxvk_native.dll")
+          if "dxvk-arm64ec" not in bundle_comps:
+              raise SystemExit("Missing ARM64EC DXVK runtime component")
           if "wine-pe" in bundle_comps:
               expected_bundle.update({"wine/lib/wine/aarch64-windows/ntdll.dll", "wine/lib/wine/i386-windows/kernel32.dll"})
-          if "prefix-template" in bundle_comps:
-              expected_bundle.update({
-                  "wine/prefix-template/system.reg",
-                  "wine/prefix-template/user.reg",
-                  "wine/prefix-template/userdef.reg",
-              })
+          if "prefix-template" not in bundle_comps:
+              raise SystemExit("Missing shared Wine prefix template")
+          expected_bundle.update({
+              "wine/prefix-template/template.json",
+              "wine/prefix-template/system.reg",
+              "wine/prefix-template/user.reg",
+              "wine/prefix-template/userdef.reg",
+          })
           if "fex-wow64" in bundle_comps:
               expected_bundle.add("fex/libwow64fex.dll")
           if "fex-arm64ec" in bundle_comps:
@@ -1595,12 +1678,10 @@ jobs:
 
           mobile_probes = {f"assets/probes/{probe}_{arch}.exe"
                            for probe in ("pe_probe", "gdi_probe") for arch in ("x86", "x64")}
-          mobile_probes.update({
-              "assets/probes/dxvk_probe_d3d11.exe",
-              "assets/probes/dxvk_probe_d3d10.exe",
-              "assets/probes/dxvk_probe_d3d9.exe",
-              "assets/probes/dxvk_probe_d3d8.exe",
-          })
+          mobile_probes.update(
+              f"assets/probes/dxvk_probe_d3d{api}{suffix}.exe"
+              for api in (8, 9, 10, 11) for suffix in ("", "_x64")
+          )
           mobile_probes.add("lib/arm64-v8a/libumeshu_exec_probe.so")
 
           for app, report, extra in [("mobile", "apk-contents.txt", mobile_probes),
@@ -1837,11 +1918,6 @@ jobs:
               if asset.is_file() and asset.name != "SHA256SUMS.txt":
                   size_mib = asset.stat().st_size / (1024 * 1024)
                   notes_lines.append(f"- `{asset.name}` ({size_mib:.2f} MiB)")
-          if build_android and "wine-pe" not in bundle_comps:
-              notes_lines.extend([
-                  "",
-                  "- **Note**: Built with `build_wine=false` and no cached Wine PE archive; embedded `wine-pe` was omitted.",
-              ])
           notes_lines.append("")
           Path("target/release-notes.md").write_text("\n".join(notes_lines), encoding="utf-8")
           print("Assembled assets:")
