@@ -10,8 +10,10 @@ use serde::Serialize;
 use std::ffi::{CStr, CString, c_char};
 use std::io;
 use std::path::Path;
-use umeshu_launch::{DeviceCaps, LaunchOverrides, LaunchPlan, RegistryEntry, StageMode};
-use umeshu_profile::{ExecutableArch, GameFacts, GameSettings, ProfileError};
+use umeshu_launch::{
+    DeviceCaps, DisplayCaps, LaunchOverrides, LaunchPlan, RegistryEntry, StageMode,
+};
+use umeshu_profile::{ExecutableArch, GameFacts, GameSettings, ProfileError, Resolution};
 use umeshu_protocol::{
     SURFACE_FLAG_USE_TURNIP, SurfaceAckPayload, SurfaceBackend, SurfaceDeliveredPayload,
     SurfaceDeliveryMode, SurfaceReleasePayload, SurfaceReleaseReason,
@@ -780,6 +782,58 @@ pub unsafe extern "C" fn umeshu_launch_settings_schema_json(out_json: *mut *mut 
     }
 }
 
+/// 按 [`umeshu_launch::resolve_display_plan`] 规则解析虚拟桌面像素尺寸与最大刷新率。
+///
+/// - `screen_width_px`、`screen_height_px`、`screen_refresh_mhz` 为 `0` 时按无显示器默认值处理；
+/// - `virtual_width` 与 `virtual_height` 均为 `0` 表示自动推导，均大于 `0` 表示显式虚拟桌面；
+/// - 仅一侧为 `0` 或任一输出指针为空时返回 `-1`；成功写出三个输出并返回 `0`。
+///
+/// # Safety
+/// 三个非空输出指针须分别指向独立、对齐且可写的 `u32` 空间。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_launch_resolve_display_plan(
+    screen_width_px: u32,
+    screen_height_px: u32,
+    screen_refresh_mhz: u32,
+    virtual_width: u32,
+    virtual_height: u32,
+    out_virtual_width: *mut u32,
+    out_virtual_height: *mut u32,
+    out_max_refresh_mhz: *mut u32,
+) -> i32 {
+    if out_virtual_width.is_null()
+        || out_virtual_height.is_null()
+        || out_max_refresh_mhz.is_null()
+        || (virtual_width == 0) != (virtual_height == 0)
+    {
+        return -1;
+    }
+    let settings = GameSettings {
+        virtual_desktop: (virtual_width > 0).then_some(Resolution {
+            width: virtual_width,
+            height: virtual_height,
+        }),
+        ..GameSettings::default()
+    };
+    let caps = DeviceCaps {
+        display: DisplayCaps {
+            width_px: screen_width_px,
+            height_px: screen_height_px,
+            refresh_mhz: screen_refresh_mhz,
+            density_dpi: 0,
+        },
+        ..DeviceCaps::default()
+    };
+    let resolved = umeshu_launch::resolve_display_plan(&settings, &caps);
+    // SAFETY: 已检查三个输出指针均非空，调用方保证其独立、对齐且可写。
+    unsafe {
+        out_virtual_width.write(resolved.virtual_width);
+        out_virtual_height.write(resolved.virtual_height);
+        out_max_refresh_mhz.write(resolved.max_refresh_mhz);
+    }
+    0
+}
+
 /// 把 prefix 中与 `wine_dll_dir` 下 `*-windows` 模块逐字节相同的副本替换为指向共享模块的
 /// 符号链接，并删除指向已不存在模块的旧链接。仅当 `wineserver` 带有写时复制保护时执行。
 ///
@@ -1335,6 +1389,85 @@ pub unsafe extern "C" fn umeshu_host_unmount_prefix_discs(
     }
 }
 
+/// Validate Wine hive headers. Supply "android" or "macos" for a bundled
+/// template to also verify the target platform and schema. Returns 1 or 0.
+///
+/// # Safety
+/// Non-null inputs must be readable NUL-terminated UTF-8 strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_host_prefix_valid_template(
+    directory: *const c_char,
+    platform: *const c_char,
+) -> i32 {
+    // SAFETY: The caller guarantees both non-null strings remain readable.
+    let (dir, target) = unsafe {
+        (
+            read_non_empty_utf8_cstr(directory),
+            read_non_empty_utf8_cstr(platform),
+        )
+    };
+    let Some(dir) = dir else { return 0 };
+    if !platform.is_null() && !matches!(target, Some("android" | "macos")) {
+        return 0;
+    }
+    i32::from(
+        std::panic::catch_unwind(|| prefix_ops::valid_template(Path::new(dir), target))
+            .unwrap_or(false),
+    )
+}
+
+/// Populate a Wine prefix. Null template means update runtime files only.
+/// Module links require wineserver's COW marker and WINE_DLL_DIR at launch.
+/// Returns 0 on success, -1 for invalid strings, -3 for filesystem errors.
+///
+/// # Safety
+/// Non-null input pointers must refer to readable NUL-terminated UTF-8 strings.
+/// A non-null output must be writable and independent of the input buffers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_host_prefix_install_runtime(
+    template_dir: *const c_char,
+    prefix: *const c_char,
+    wine_dir: *const c_char,
+    wineserver: *const c_char,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    // SAFETY: The caller guarantees valid strings and an independent writable output.
+    let (template, prefix, wine, server) = unsafe {
+        init_optional_out(out_error);
+        (
+            read_non_empty_utf8_cstr(template_dir),
+            read_non_empty_utf8_cstr(prefix),
+            read_non_empty_utf8_cstr(wine_dir),
+            read_non_empty_utf8_cstr(wineserver),
+        )
+    };
+    let (Some(dst), Some(root), Some(server), true) = (
+        prefix,
+        wine,
+        server,
+        template_dir.is_null() || template.is_some(),
+    ) else {
+        // SAFETY: Output is writable if non-null.
+        unsafe { write_optional_error(out_error, "invalid prefix installation paths") };
+        return -1;
+    };
+    let result = std::panic::catch_unwind(|| {
+        prefix_ops::install_prefix_runtime(
+            template.map(Path::new),
+            Path::new(dst),
+            Path::new(root),
+            Some(Path::new(server)),
+        )
+    })
+    .unwrap_or_else(|_| Err(io::Error::other("prefix installation failed")));
+    if let Err(error) = result {
+        // SAFETY: Output is writable if non-null.
+        unsafe { write_optional_error(out_error, &error.to_string()) };
+        return -3;
+    }
+    0
+}
+
 /// 从模板目录克隆 Wine prefix，补齐标准目录与 `dosdevices` 链接、同步 Wine 运行时链接、
 /// 复制基础注册表并禁用 Wine 自动更新。
 ///
@@ -1716,6 +1849,19 @@ pub unsafe extern "C" fn umeshu_host_free_string(ptr: *mut c_char) {
     }
 }
 
+/// 返回包含 ARM64EC 代码的 DLL 标志，文件无效或不可访问时返回零。
+///
+/// # Safety
+/// 非空指针须指向以 NUL 结尾的可读字符串。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umeshu_profile_is_arm64ec_dll(path: *const c_char) -> i32 {
+    // SAFETY: 调用者保证字符串以 NUL 结尾且可读。
+    let Some(path) = (unsafe { read_non_empty_utf8_cstr(path) }) else {
+        return 0;
+    };
+    i32::from(umeshu_profile::is_arm64ec_dll(Path::new(path)))
+}
+
 /// 返回 PE 架构位数；未知或无效的头部返回 0。
 ///
 /// # Safety
@@ -1824,6 +1970,8 @@ mod tests {
                 );
             }
             assert_eq!(umeshu_profile_parse_pe_arch(ptr::null(), 42), 0);
+            assert_eq!(umeshu_profile_is_arm64ec_dll(ptr::null()), 0);
+            assert_eq!(umeshu_profile_is_arm64ec_dll(c"".as_ptr()), 0);
         }
     }
 
@@ -2440,6 +2588,49 @@ mod tests {
             let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
             let expected = serde_json::to_value(umeshu_launch::settings_schema()).unwrap();
             assert_eq!(parsed, expected);
+        }
+    }
+
+    #[test]
+    fn c_launch_resolve_display_plan_matches_launch_planner_and_rejects_invalid_args() {
+        let (mut w, mut h, mut mhz) = (0u32, 0u32, 0u32);
+        // SAFETY: 各输出指针均为独立、对齐且可写的栈变量；空指针分支仅验证参数校验。
+        unsafe {
+            assert_eq!(
+                umeshu_launch_resolve_display_plan(0, 0, 0, 0, 0, ptr::null_mut(), &mut h, &mut mhz),
+                -1
+            );
+            assert_eq!(
+                umeshu_launch_resolve_display_plan(0, 0, 0, 0, 0, &mut w, ptr::null_mut(), &mut mhz),
+                -1
+            );
+            assert_eq!(
+                umeshu_launch_resolve_display_plan(0, 0, 0, 0, 0, &mut w, &mut h, ptr::null_mut()),
+                -1
+            );
+            assert_eq!(
+                umeshu_launch_resolve_display_plan(3024, 1964, 120_000, 1280, 0, &mut w, &mut h, &mut mhz),
+                -1
+            );
+            assert_eq!(
+                umeshu_launch_resolve_display_plan(3024, 1964, 120_000, 0, 720, &mut w, &mut h, &mut mhz),
+                -1
+            );
+
+            for (sw, sh, smhz, vw, vh, ew, eh, emhz) in [
+                (0, 0, 0, 0, 0, 1920, 1080, 60_000),
+                (3024, 1964, 120_000, 0, 0, 3024, 1964, 120_000),
+                (1440, 2560, 144_000, 0, 0, 2560, 1440, 144_000),
+                (1440, 900, 60_000, 0, 0, 1920, 1080, 60_000),
+                (3024, 1964, 120_000, 1280, 720, 1280, 720, 120_000),
+                (0, 0, 0, 2560, 1440, 2560, 1440, 60_000),
+            ] {
+                assert_eq!(
+                    umeshu_launch_resolve_display_plan(sw, sh, smhz, vw, vh, &mut w, &mut h, &mut mhz),
+                    0
+                );
+                assert_eq!((w, h, mhz), (ew, eh, emhz));
+            }
         }
     }
 
@@ -3154,6 +3345,39 @@ mod tests {
                 assert!(!tpl_sys32.join("old.dll").exists());
                 assert!(tpl_sys32.join("keep.ini").is_file());
 
+                assert_eq!(
+                    umeshu_host_prefix_valid_template(ptr::null(), ptr::null()),
+                    0
+                );
+                assert_eq!(
+                    umeshu_host_prefix_valid_template(template_c.as_ptr(), ptr::null()),
+                    0
+                );
+                for name in ["system.reg", "user.reg", "userdef.reg"] {
+                    std::fs::write(
+                        template.join(name),
+                        b"WINE REGISTRY Version 2\n\n#arch=win64\n",
+                    )
+                    .unwrap();
+                }
+                assert_eq!(
+                    umeshu_host_prefix_valid_template(template_c.as_ptr(), ptr::null()),
+                    1
+                );
+                std::fs::write(
+                    template.join("template.json"),
+                    br#"{"schema_version":1,"arch":"arm64","wow64":true,"platform":"android"}"#,
+                )
+                .unwrap();
+                assert_eq!(
+                    umeshu_host_prefix_valid_template(template_c.as_ptr(), c"android".as_ptr()),
+                    1
+                );
+                assert_eq!(
+                    umeshu_host_prefix_valid_template(template_c.as_ptr(), c"macos".as_ptr()),
+                    0
+                );
+
                 // clone_template
                 assert_eq!(
                     umeshu_host_prefix_clone_template(
@@ -3176,11 +3400,55 @@ mod tests {
                 );
                 assert!(err.is_null());
                 assert!(prefix.join("drive_c/windows/system32/keep.ini").is_file());
-                assert!(prefix.join("drive_c/windows/system32/kernel32.dll").exists());
+                assert!(
+                    prefix
+                        .join("drive_c/windows/system32/kernel32.dll")
+                        .exists()
+                );
                 assert_eq!(
                     std::fs::read_to_string(prefix.join(".update-timestamp")).unwrap(),
                     "disable\n"
                 );
+
+                let server = wine.join("server");
+                let server_c = CString::new(server.to_str().unwrap()).unwrap();
+                let kernel = prefix.join("drive_c/windows/system32/kernel32.dll");
+                assert!(!kernel.is_symlink());
+                std::fs::remove_file(&kernel).unwrap();
+                assert_eq!(
+                    umeshu_host_prefix_install_runtime(
+                        template_c.as_ptr(),
+                        prefix_c.as_ptr(),
+                        wine_c.as_ptr(),
+                        ptr::null(),
+                        ptr::null_mut()
+                    ),
+                    -1
+                );
+                std::fs::write(&server, crate::prefix_links::MODULE_LINKS_FEATURE).unwrap();
+                assert_eq!(
+                    umeshu_host_prefix_install_runtime(
+                        template_c.as_ptr(),
+                        prefix_c.as_ptr(),
+                        wine_c.as_ptr(),
+                        server_c.as_ptr(),
+                        &mut err
+                    ),
+                    0
+                );
+                assert!(kernel.is_symlink());
+                std::fs::write(&server, b"unprotected").unwrap();
+                assert_eq!(
+                    umeshu_host_prefix_install_runtime(
+                        ptr::null(),
+                        prefix_c.as_ptr(),
+                        wine_c.as_ptr(),
+                        server_c.as_ptr(),
+                        &mut err
+                    ),
+                    0
+                );
+                assert!(!kernel.is_symlink());
 
                 // sync_runtime_links & disable_auto_update
                 std::fs::write(aarch64.join("user32.dll"), b"u64").unwrap();

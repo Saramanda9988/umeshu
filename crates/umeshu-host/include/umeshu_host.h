@@ -88,6 +88,15 @@ int32_t umeshu_launch_apply_overrides_json(const char *plan_json, const char *ov
 /* 序列化设置表单模式清单（SettingsSchema）为 UTF-8 JSON，由 umeshu_host_free_string 释放。
  * 成功返回 0，out_json 为空时返回 -1。 */
 int32_t umeshu_launch_settings_schema_json(char **out_json);
+/* 按 umeshu-launch 的 resolve_display_plan 规则解析虚拟桌面像素尺寸与最大刷新率。
+ * screen_width_px / screen_height_px / screen_refresh_mhz 为 0 时采用无显示器默认值；
+ * virtual_width 与 virtual_height 均为 0 表示按屏幕自动推导，均大于 0 表示显式虚拟桌面；
+ * 仅一侧为 0 或任一输出指针为空时返回 -1，成功返回 0。 */
+int32_t umeshu_launch_resolve_display_plan(uint32_t screen_width_px, uint32_t screen_height_px,
+                                           uint32_t screen_refresh_mhz, uint32_t virtual_width,
+                                           uint32_t virtual_height, uint32_t *out_virtual_width,
+                                           uint32_t *out_virtual_height,
+                                           uint32_t *out_max_refresh_mhz);
 /* 把 prefix 的 drive_c/windows 中与 wine_dll_dir 下 *-windows 模块逐字节相同的副本替换为
  * 指向共享模块的符号链接，并删除指向已不存在模块的旧链接。仅当 wineserver 可执行文件
  * 带有写时复制保护标记时执行；调用期间不得有使用该 prefix 的 Wine 进程。
@@ -150,13 +159,24 @@ int32_t umeshu_host_prefix_discover_saves_with_game_json(const char *prefix_root
  * Unmount is idempotent and writes NULL or plain text to optional out_error. */
 int32_t umeshu_host_mount_disc_image_json(const char *prefix, const char *source, char **out_json);
 int32_t umeshu_host_unmount_prefix_discs(const char *prefix, char **out_error);
+/* Return 1 for valid Wine hives, 0 otherwise. Set platform to "android" or
+ * "macos" to additionally require a matching packaged template manifest. */
+int32_t umeshu_host_prefix_valid_template(const char *directory, const char *platform);
+/* Clone the template or refresh runtime files only when template_dir is NULL.
+ * The caller must set WINE_DLL_DIR to wine_dir/lib/wine for wineserver.
+ * Only a server with module COW support permits sharing. Other servers and
+ * the legacy entry points below install private files. Free optional out_error
+ * with umeshu_host_free_string. Returns 0, -1 (invalid paths) or -3 (I/O). */
+int32_t umeshu_host_prefix_install_runtime(const char *template_dir, const char *prefix,
+                                           const char *wine_dir, const char *wineserver,
+                                           char **out_error);
 /* 从已剥离二进制的模板目录克隆 prefix，创建标准目录与 dosdevices 链接，
- * 同步 Wine 运行时模块链接，原子复制基础注册表并禁用 Wine 自动更新。
+ * 同步 Wine 运行时模块副本，原子复制基础注册表并禁用 Wine 自动更新。
  * 成功返回 0 并将非空 out_error 置为 NULL；
  * 失败返回负值（-1 表示参数无效，-3 表示 I/O 失败）并向非空 out_error 写出错误信息。 */
 int32_t umeshu_host_prefix_clone_template(const char *template_dir, const char *prefix,
                                           const char *wine_dir, char **out_error);
-/* 将 wine_dir 中的 PE 模块、驱动、explorer.exe、NLS 与 WinMD 链接到 prefix。
+/* 将 wine_dir 中的 PE 模块、驱动、explorer.exe、NLS 与 WinMD 复制到 prefix。
  * 成功返回 0 并将非空 out_error 置为 NULL；
  * 失败返回负值（-1 表示参数无效，-3 表示 I/O 失败）并向非空 out_error 写出错误信息。 */
 int32_t umeshu_host_prefix_sync_runtime_links(const char *prefix, const char *wine_dir,
@@ -195,6 +215,8 @@ int32_t umeshu_host_prefix_update_live_fps_json(const char *prefix, const char *
 int32_t umeshu_host_font_families_json(const char *font_path, char **out_json);
 /* 原样交还上述函数返回的堆分配字符串，每个字符串仅释放一次。允许传入 NULL。 */
 void umeshu_host_free_string(char *ptr);
+/* 返回 1 表示指定 DLL 具有 ARM64EC 可执行代码范围，否则返回 0。 */
+int32_t umeshu_profile_is_arm64ec_dll(const char *path);
 /* 返回 PE 架构位数 32 或 64。空指针、无效或未知的头部返回 0。 */
 int32_t umeshu_profile_parse_pe_arch(const uint8_t *header, size_t len);
 
