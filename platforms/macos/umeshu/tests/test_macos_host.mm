@@ -866,11 +866,16 @@ static void socketTest(UmeshuMacHost *host, CALayer *layer, IOSurfaceRef surface
     assert(receive<umeshu_surface_delivered_payload>(pending, UMESHU_MSG_SURFACE_DELIVERED).surface_generation ==
            gen);
     geometry(pending, umeshu_window_geometry_payload{9, 0, 0, 16, 16, UMESHU_WINDOW_VISIBLE_PRIMARY, 0});
-    assert(!umeshu_macos_host_send_input(host, UMESHU_INPUT_KEY_DOWN, 0, 0, 0x20, 0));
+    uint32_t pairedPid = 0;
+    assert(!umeshu_macos_host_send_input_for_process(host, UMESHU_INPUT_KEY_DOWN, 0, 0, 0x20, 0, &pairedPid));
+    assert(pairedPid == uint32_t(getpid()) + 1);
     auto game_input = receive<umeshu_input_event_payload>(pending, UMESHU_MSG_INPUT_EVENT);
     assert(game_input.window_id == 9 && game_input.code == 0x20);
     // Destroying the secondary window must hand focus back even if the peer stays connected.
     geometry(pending, umeshu_window_geometry_payload{9, 0, 0, 0, 0, UMESHU_WINDOW_DESTROYED, 0});
+    assert(umeshu_macos_host_send_input_for_process(host, UMESHU_INPUT_KEY_UP, 0, 0, 0x20, 0, &pairedPid)
+           == -ENOTCONN);
+    assert(pairedPid == uint32_t(getpid()) + 1);
     assert(!umeshu_macos_host_send_input(host, UMESHU_INPUT_KEY_UP, 0, 0, 0x20, 0));
     auto handback_input = receive<umeshu_input_event_payload>(fd, UMESHU_MSG_INPUT_EVENT);
     assert(handback_input.window_id == 7 && handback_input.code == 0x20);

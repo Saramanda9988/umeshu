@@ -781,7 +781,7 @@ void UmeshuMacHost::key(uint16_t source, uint8_t vk, bool down, bool repeat, boo
 }
 
 static int32_t sendInput(UmeshuMacHost *host, uint8_t kind, int32_t x, int32_t y, uint32_t code,
-                         int32_t value, bool checked) {
+                         int32_t value, bool checked, uint32_t *recipient = nullptr) {
     if (!host || kind < UMESHU_INPUT_POINTER_MOVE || kind > UMESHU_INPUT_UNICODE_CHAR) return -EINVAL;
     std::lock_guard control(host->socket_mutex);
     if (!host->server) return -ENOTCONN;
@@ -797,8 +797,11 @@ static int32_t sendInput(UmeshuMacHost *host, uint8_t kind, int32_t x, int32_t y
     }
     Peer *target = s.inputTarget(kind, x, y, window);
     if (!target) return checked ? -ENOTCONN : 0;
-    return target->send(UMESHU_MSG_INPUT_EVENT,
-                        umeshu_input_event_payload{window, x, y, code, value, kind, {}});
+    if (recipient && *recipient && *recipient != target->pid) return -ENOTCONN;
+    int rc = target->send(UMESHU_MSG_INPUT_EVENT,
+                          umeshu_input_event_payload{window, x, y, code, value, kind, {}});
+    if (!rc && recipient) *recipient = target->pid;
+    return rc;
 }
 
 int32_t umeshu_macos_host_send_input(UmeshuMacHost *host, uint8_t kind, int32_t x, int32_t y, uint32_t code,
@@ -809,6 +812,12 @@ int32_t umeshu_macos_host_send_input(UmeshuMacHost *host, uint8_t kind, int32_t 
 int32_t umeshu_macos_host_send_input_checked(UmeshuMacHost *host, uint8_t kind, int32_t x, int32_t y,
                                              uint32_t code, int32_t value) {
     return sendInput(host, kind, x, y, code, value, true);
+}
+
+int32_t umeshu_macos_host_send_input_for_process(UmeshuMacHost *host, uint8_t kind, int32_t x, int32_t y,
+                                                 uint32_t code, int32_t value, uint32_t *recipient) {
+    if (!recipient) return -EINVAL;
+    return sendInput(host, kind, x, y, code, value, true, recipient);
 }
 
 int32_t umeshu_macos_host_send_lifecycle(UmeshuMacHost *host, uint32_t cmd, uint32_t epoch) {

@@ -96,6 +96,11 @@ UMESHU_MAC_API int32_t umeshu_macos_host_send_input(UmeshuMacHost *host, uint8_t
  * shutdown, or another negative errno. Confirm the outcome separately. */
 UMESHU_MAC_API int32_t umeshu_macos_host_send_input_checked(UmeshuMacHost *host, uint8_t kind,
     int32_t x, int32_t y, uint32_t code, int32_t value);
+/* For paired automation events, set *recipient_pid to zero for the press.
+ * Successful delivery records its process. Reuse this value for release to
+ * reject delivery to another process after a window handoff. */
+UMESHU_MAC_API int32_t umeshu_macos_host_send_input_for_process(UmeshuMacHost *host, uint8_t kind,
+    int32_t x, int32_t y, uint32_t code, int32_t value, uint32_t *recipient_pid);
 UMESHU_MAC_API int32_t umeshu_macos_host_send_lifecycle(UmeshuMacHost *host, uint32_t command, uint32_t epoch);
 UMESHU_MAC_API int32_t umeshu_macos_host_get_stats(const UmeshuMacHost *host, struct umeshu_macos_stats *out_stats);
 UMESHU_MAC_API uint32_t umeshu_macos_host_get_generation(const UmeshuMacHost *host);

@@ -437,6 +437,9 @@ static NSDictionary *formatInputRecord(int64_t atMs, uint8_t kind, int32_t x, in
 static bool shouldRunHeadless(NSDictionary *opts) {
     if ([opts[@"headless"] boolValue]) return true;
     if (!opts[@"automation"]) return false;
+    // Unattended control uses the same compositor on an offscreen layer.
+    // A live view is only needed to record a user's manual inputs.
+    if (!opts[@"record-inputs"]) return true;
     CFDictionaryRef session = CGSessionCopyCurrentDictionary();
     if (!session) return true;
     CFRelease(session);
@@ -530,6 +533,12 @@ struct PlayerSession {
     int64_t recordStartMs = 0;
 
     std::mutex stateMutex;
+    // Matched by host PID and wineserver process sequence. A destroyed
+    // window alone does not prove that its process has exited.
+    uint32_t gamePid = 0;
+    uint64_t gameSequence = 0;
+    bool gameExitedNormally = false;
+    std::condition_variable gameExitCv;
     NSNumber *audioSamples = nil;
     NSNumber *audioUnderruns = nil;
     std::atomic<bool> wineFallback{false};
@@ -728,6 +737,26 @@ struct PlayerSession {
                 if ([obj[@"event"] isEqual:@"preparing"] && host && [obj[@"presentation"] isEqual:@"wine"]) {
                     wineFallback = true;
                     if (hideHostWindow) dispatch_async(dispatch_get_main_queue(), hideHostWindow);
+                } else if ([obj[@"event"] isEqual:@"diagnostic"] &&
+                           [obj[@"diagnostic"] isKindOfClass:NSDictionary.class]) {
+                    NSDictionary *diag = obj[@"diagnostic"];
+                    int64_t pid, sequence, status;
+                    if ([diag[@"source"] isEqual:@"wineserver"] && [diag[@"evidence"] isEqual:@"producer"] &&
+                        [diag[@"process_role"] isEqual:@"game"] &&
+                        extractInt(diag, @"pid", 1, INT_MAX, pid) &&
+                        extractInt(diag, @"process_sequence", 1, INT64_MAX, sequence)) {
+                        std::lock_guard lock(stateMutex);
+                        if ([diag[@"code"] isEqual:@"process_started"]) {
+                            gamePid = uint32_t(pid);
+                            gameSequence = uint64_t(sequence);
+                            gameExitedNormally = false;
+                        } else if ([diag[@"code"] isEqual:@"process_exited"] &&
+                                   gamePid == uint32_t(pid) && gameSequence == uint64_t(sequence) &&
+                                   extractInt(diag, @"exit_code", 0, 0, status)) {
+                            gameExitedNormally = true;
+                            gameExitCv.notify_all();
+                        }
+                    }
                 } else if ([obj[@"event"] isEqual:@"audio_metrics"]) {
                     int64_t count;
                     if (extractInt(obj, @"audio_samples", 0, 9007199254740991LL, count)) {
@@ -818,18 +847,40 @@ struct PlayerSession {
             };
         }
 
-        auto sendInput = [&](uint8_t kind, int32_t x, int32_t y, uint32_t code, int32_t value) -> NSString * {
-            int32_t rc = umeshu_macos_host_send_input_checked(host, kind, x, y, code, value);
+        auto inputError = [&](int32_t rc) -> NSString * {
             if (rc == -ENOTCONN) return @"no eligible game window for input";
             if (rc == -EAGAIN) return @"game session is not in the foreground";
             if (rc < 0) return [NSString stringWithFormat:@"send_input failed: %s", strerror(-rc)];
             return nil;
         };
 
-        auto sleepHold = [&](int64_t ms) {
-            if (ms <= 0) return;
-            std::unique_lock lock(autoMutex);
-            autoCv.wait_for(lock, std::chrono::milliseconds(ms), [&] { return autoStop; });
+        auto sendInput = [&](uint8_t kind, int32_t x, int32_t y, uint32_t code, int32_t value) -> NSString * {
+            return inputError(umeshu_macos_host_send_input_checked(host, kind, x, y, code, value));
+        };
+
+        auto press = [&](uint8_t down, uint8_t up, int32_t x, int32_t y, uint32_t code,
+                         int64_t holdMs) -> NSDictionary * {
+            uint32_t pid = 0;
+            std::unique_lock lock(stateMutex);
+            int32_t rc = umeshu_macos_host_send_input_for_process(host, down, x, y, code, 0, &pid);
+            if (rc < 0) return fail(inputError(rc));
+            uint64_t sequence = gamePid == pid && !gameExitedNormally ? gameSequence : 0;
+            lock.unlock();
+            if (holdMs > 0) {
+                std::unique_lock hold(autoMutex);
+                autoCv.wait_for(hold, std::chrono::milliseconds(holdMs), [&] { return autoStop; });
+            }
+            rc = umeshu_macos_host_send_input_for_process(host, up, x, y, code, 0, &pid);
+            if (rc == 0) return @{@"id" : reqId, @"ok" : @YES};
+            // For example, a game can exit on WM_KEYDOWN before the caller
+            // releases Escape. Allow the diagnostic stream to catch up.
+            if (sequence && (rc == -ENOTCONN || rc == -EPIPE || rc == -ECONNRESET)) {
+                lock.lock();
+                if (gameExitCv.wait_for(lock, std::chrono::milliseconds(250), [&] {
+                        return gamePid == pid && gameSequence == sequence && gameExitedNormally;
+                    })) return @{@"id" : reqId, @"ok" : @YES, @"release_after_exit" : @YES};
+            }
+            return fail(inputError(rc));
         };
 
         if ([cmd isEqual:@"move"] || [cmd isEqual:@"mouse_down"] || [cmd isEqual:@"mouse_up"] ||
@@ -871,12 +922,7 @@ struct PlayerSession {
                 return fail(@"invalid hold_ms");
             if (NSString *err = sendInput(UMESHU_INPUT_POINTER_MOVE, int32_t(x), int32_t(y), 0, 0))
                 return fail(err);
-            if (NSString *err = sendInput(UMESHU_INPUT_MOUSE_DOWN, int32_t(x), int32_t(y), btn, 0))
-                return fail(err);
-            sleepHold(holdMs);
-            if (NSString *err = sendInput(UMESHU_INPUT_MOUSE_UP, int32_t(x), int32_t(y), btn, 0))
-                return fail(err);
-            return @{@"id" : reqId, @"ok" : @YES};
+            return press(UMESHU_INPUT_MOUSE_DOWN, UMESHU_INPUT_MOUSE_UP, int32_t(x), int32_t(y), btn, holdMs);
         }
 
         if ([cmd isEqual:@"key_down"] || [cmd isEqual:@"key_up"] || [cmd isEqual:@"key"]) {
@@ -896,12 +942,7 @@ struct PlayerSession {
             if (req[@"hold_ms"] && req[@"hold_ms"] != [NSNull null] &&
                 !extractInt(req, @"hold_ms", 0, 5000, holdMs))
                 return fail(@"invalid hold_ms");
-            if (NSString *err = sendInput(UMESHU_INPUT_KEY_DOWN, 0, 0, uint32_t(code), 0))
-                return fail(err);
-            sleepHold(holdMs);
-            if (NSString *err = sendInput(UMESHU_INPUT_KEY_UP, 0, 0, uint32_t(code), 0))
-                return fail(err);
-            return @{@"id" : reqId, @"ok" : @YES};
+            return press(UMESHU_INPUT_KEY_DOWN, UMESHU_INPUT_KEY_UP, 0, 0, uint32_t(code), holdMs);
         }
 
         if ([cmd isEqual:@"text"]) {
@@ -1210,7 +1251,8 @@ static int selfTest() {
     umeshu_macos_capture_info capInfo{};
     bool noFrameYet = umeshu_macos_host_capture_png(host, framePng.fileSystemRepresentation, &capInfo) == -ENOENT &&
                       ![NSFileManager.defaultManager fileExistsAtPath:framePng];
-    bool ok = parseOk && diagOk && noFrameYet && dir && host &&
+    bool ok = parseOk && diagOk && shouldRunHeadless(@{@"automation" : @"/tmp/auto"}) &&
+              !shouldRunHeadless(@{}) && noFrameYet && dir && host &&
               umeshu_macos_host_attach_layer(host, (__bridge void *)layer) &&
               umeshu_macos_host_set_view_size(host, 128, 128, 2, rect) && rect[1] == 32 &&
               umeshu_macos_host_map_pointer(host, 64, 64, &x, &y) && x == 16 && y == 8 && present() == 1 &&
@@ -1288,7 +1330,7 @@ static int selfTest() {
     NSMenu *_upscalers, *_scaling, *_styles;
     NSMenuItem *_damageItem, *_dedupItem, *_deditherItem, *_fastItem;
     FastButton *_fastButton;
-    BOOL _running, _quitting;
+    BOOL _running, _quitting, _presenting;
 }
 
 - (NSMenuItem *)item:(NSString *)title menu:(NSMenu *)menu action:(SEL)action key:(NSString *)key {
@@ -1466,7 +1508,7 @@ static int selfTest() {
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
-    [NSApp activate];
+    if (!_options[@"game-dir"] && !_options[@"exe"]) [NSApp activate]; // Show the chooser.
     int setupStatus = 0;
     if (!_session.setup(_options, false, setupStatus)) {
         _status = setupStatus;
@@ -1491,8 +1533,24 @@ static int selfTest() {
         _window.contentView = _gameView;
         [self controls];
         [_window center];
-        [_window makeKeyAndOrderFront:self];
-        [_window makeFirstResponder:_window.contentView];
+        // Keep an attached layer so the first frame can be produced while
+        // Wine prepares its private prefix. Never reveal an empty game view.
+        __weak Player *weakSelf = self;
+        [NSTimer scheduledTimerWithTimeInterval:0.05 repeats:YES block:^(NSTimer *timer) {
+            Player *player = weakSelf;
+            if (!player || !player->_running || player->_quitting || player->_session.wineFallback) {
+                [timer invalidate];
+                return;
+            }
+            umeshu_macos_stats stats{};
+            if (umeshu_macos_host_get_stats(player->_session.host, &stats) < 0 || !stats.presented_frames)
+                return;
+            [timer invalidate];
+            player->_presenting = YES;
+            [NSApp activate];
+            [player->_window makeKeyAndOrderFront:player];
+            [player->_window makeFirstResponder:player->_window.contentView];
+        }];
         __weak NSWindow *hostWindow = _window;
         _session.hideHostWindow = ^{ [hostWindow orderOut:nil]; };
     } else {
@@ -1517,7 +1575,7 @@ static int selfTest() {
     }
 }
 - (void)applicationWillResignActive:(NSNotification *)note {
-    if (_session.host) {
+    if (_session.host && _presenting) {
         umeshu_macos_host_release_held_inputs(_session.host);
         if (!_quitting) {
             std::lock_guard lock(_session.stopMutex);
