@@ -29,6 +29,7 @@ import io.umeshu.runtime.GameSettings
 import io.umeshu.runtime.GameState
 import io.umeshu.runtime.LaunchOverrides
 import io.umeshu.runtime.LaunchPlan
+import io.umeshu.runtime.LiveControlsPlan
 import io.umeshu.runtime.LiveSettingsPatch
 import io.umeshu.runtime.ScalingMode
 import io.umeshu.runtime.SurfaceSnapshot
@@ -384,20 +385,21 @@ class UmeshuGameActivity : Activity() {
                     ?.onFailure { Toast.makeText(this, it.message, Toast.LENGTH_SHORT).show() }
             },
         )
-        val caps = listOf(0, 30, 60, 120)
-        var cap = plan.liveControls.initialTargetFps ?: 0
-        fun fpsLabel() = "FPS: ${if (cap == 0) "∞" else cap.toString()}"
-        addDrawerItem(
-            chip(fpsLabel()) { view ->
-                val next = caps[(caps.indexOf(cap) + 1) % caps.size]
-                owner.handle?.updateLiveSettings(LiveSettingsPatch(frameRateCap = next))
-                    ?.onSuccess {
-                        cap = next
-                        view.text = fpsLabel()
-                    }
-                    ?.onFailure { Toast.makeText(this, it.message, Toast.LENGTH_SHORT).show() }
-            },
-        )
+        if (plan.liveControls.supportsLiveFps) {
+            var cap = plan.liveControls.initialTargetFps ?: 0
+            fun fpsLabel() = "FPS: ${if (cap == 0) "∞" else cap.toString()}"
+            addDrawerItem(
+                chip(fpsLabel()) { view ->
+                    val next = LiveControlsPlan.nextFpsPreset(cap)
+                    owner.handle?.updateLiveSettings(LiveSettingsPatch(frameRateCap = next))
+                        ?.onSuccess {
+                            cap = next
+                            view.text = fpsLabel()
+                        }
+                        ?.onFailure { Toast.makeText(this, it.message, Toast.LENGTH_SHORT).show() }
+                },
+            )
+        }
         addDrawerItem(chip("Exit", bgColor = 0xCC991B1B.toInt()) { confirmStop() })
 
         container.addView(quickBar)

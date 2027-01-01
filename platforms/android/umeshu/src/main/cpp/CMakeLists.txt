@@ -53,6 +53,6 @@ target_link_libraries(umeshu_exec_probe PRIVATE dl log)
 add_dependencies(umeshu_android_jni umeshu_exec_probe)
 
 add_library(umeshu_vk_loader SHARED vk_loader/umeshu_vk_loader.cpp)
-target_include_directories(umeshu_vk_loader PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/host")
+target_include_directories(umeshu_vk_loader PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/host" "${crates}/umeshu-display/cpp")
 target_link_libraries(umeshu_vk_loader PRIVATE android dl log)
 add_dependencies(umeshu_android_jni umeshu_vk_loader)

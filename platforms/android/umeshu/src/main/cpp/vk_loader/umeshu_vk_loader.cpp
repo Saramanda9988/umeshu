@@ -31,6 +31,7 @@
 #include "umeshu_hwvulkan.h"
 #include "umeshu_socket.h"
 #include "frame_policy.hpp"
+#include "frame_pacer.hpp"
 
 namespace {
 
@@ -176,44 +177,15 @@ constexpr int kFenceTimeoutMs = 1000;
 constexpr int64_t kMinSlotReuseNs = 34000000LL; // ~2 display refresh intervals at 60Hz
 
 int64_t monotonic_now_ns() {
-    struct timespec ts{};
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+    return umeshu_display::monotonicNowNs();
 }
 
 void sleep_until_monotonic_ns(int64_t target_ns) {
-    const int64_t now = monotonic_now_ns();
-    if (target_ns <= now) return;
-#if defined(__ANDROID__) || defined(__linux__)
-    struct timespec ts{
-        static_cast<time_t>(target_ns / 1000000000LL),
-        static_cast<long>(target_ns % 1000000000LL),
-    };
-    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr) == EINTR) {}
-#else
-    const int64_t rem = target_ns - now;
-    struct timespec ts{
-        static_cast<time_t>(rem / 1000000000LL),
-        static_cast<long>(rem % 1000000000LL),
-    };
-    while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {}
-#endif
+    umeshu_display::sleepUntilMonotonicNs(target_ns);
 }
 
-bool parse_target_fps_str(const char *str, uint32_t &out_fps) {
-    if (!str || !str[0]) return false;
-    char *end = nullptr;
-    long parsed = std::strtol(str, &end, 10);
-    if (end == str || parsed < 0) return false;
-    out_fps = (parsed == 0) ? 0u : static_cast<uint32_t>(std::clamp<long>(parsed, 15, 120));
-    return true;
-}
-
-uint32_t resolve_target_fps() {
-    uint32_t fps = 60;
-    const char *env = std::getenv("UMESHU_TARGET_FPS");
-    if (parse_target_fps_str(env, fps)) return fps;
-    return 60;
+void log_live_target_fps(uint32_t fps) noexcept {
+    __android_log_print(ANDROID_LOG_INFO, kLogTag, "updated live target_fps=%u", fps);
 }
 
 // Return zero only for a clean signal. Interruptions share one timeout budget.
@@ -284,72 +256,6 @@ struct SwapchainSlot {
     bool dequeued = false;
 };
 
-struct FramePacer {
-    uint32_t target_fps = 60;
-    int64_t frame_interval_ns = 0;
-    int64_t next_present_ns = 0;
-    std::string target_fps_file;
-    int64_t last_fps_check_ns = 0;
-
-    void init() {
-        target_fps = resolve_target_fps();
-        frame_interval_ns = target_fps > 0 ? (1000000000LL / target_fps) : 0;
-        next_present_ns = 0;
-        last_fps_check_ns = 0;
-        if (const char *fps_file = std::getenv("UMESHU_TARGET_FPS_FILE"); fps_file && fps_file[0]) {
-            target_fps_file = fps_file;
-            refresh_from_file(monotonic_now_ns());
-        } else {
-            target_fps_file.clear();
-        }
-    }
-
-    void refresh_from_file(int64_t now_ns) {
-        if (target_fps_file.empty()) return;
-        // The host atomically replaces this tiny file. A seconds-only mtime
-        // cache loses rapid updates, including transitions to unlimited FPS.
-        constexpr int64_t kPollIntervalNs = 250000000LL;
-        if (last_fps_check_ns != 0 && (now_ns - last_fps_check_ns) < kPollIntervalNs) return;
-        last_fps_check_ns = now_ns;
-        int fd = open(target_fps_file.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-        if (fd < 0) return;
-        char buf[32]{};
-        ssize_t n = read(fd, buf, sizeof(buf) - 1);
-        close(fd);
-        if (n <= 0) return;
-        uint32_t fps = target_fps;
-        if (parse_target_fps_str(buf, fps) && fps != target_fps) {
-            target_fps = fps;
-            frame_interval_ns = fps > 0 ? (1000000000LL / fps) : 0;
-            next_present_ns = 0;
-            __android_log_print(ANDROID_LOG_INFO, kLogTag, "updated live target_fps=%u", fps);
-        }
-    }
-
-    // Computes the monotonic deadline to sleep until (or 0 if no sleep is needed)
-    // and advances next_present_ns. Call under any state lock, then sleep after unlocking.
-    int64_t next_deadline_ns(int64_t now_ns) {
-        refresh_from_file(now_ns);
-        if (frame_interval_ns <= 0) return 0;
-        // Pace frames natively in the kernel (0% busy-wait) instead of DXVK's
-        // x86 spin-wait FpsLimiter.
-        if (next_present_ns == 0 || now_ns > next_present_ns + frame_interval_ns) {
-            next_present_ns = now_ns + frame_interval_ns;
-            return 0;
-        }
-        const int64_t deadline = (now_ns < next_present_ns) ? next_present_ns : 0;
-        next_present_ns += frame_interval_ns;
-        return deadline;
-    }
-
-    void pace(int64_t now_ns) {
-        const int64_t deadline = next_deadline_ns(now_ns);
-        if (deadline > 0) {
-            sleep_until_monotonic_ns(deadline);
-        }
-    }
-};
-
 struct UmeshuSwapchain {
     DeviceState *dev = nullptr;
     UmeshuNativeWindow *window = nullptr;
@@ -359,7 +265,7 @@ struct UmeshuSwapchain {
     std::atomic<bool> sync_failed{false};
     uint32_t width = 0;
     uint32_t height = 0;
-    FramePacer pacer;
+    umeshu_display::FramePacer pacer;
     std::vector<SwapchainSlot> slots;
 };
 
@@ -1278,7 +1184,8 @@ VKAPI_ATTR VkResult VKAPI_CALL shim_vkCreateSwapchainKHR(
     sc->window = window;
     sc->width = width;
     sc->height = height;
-    sc->pacer.init();
+    sc->pacer.on_fps_changed = log_live_target_fps;
+    sc->pacer.initFromEnv(60u);
     if (window->common.incRef) {
         window->common.incRef(&window->common);
         sc->owns_window_ref = true;
@@ -1836,7 +1743,7 @@ struct UmeshuSocketNativeWindow {
     struct umeshu_sock_reader reader{};
     bool surface_active = false;
     uint32_t surface_gen = 0;
-    FramePacer pacer;
+    umeshu_display::FramePacer pacer;
     std::vector<UmeshuSocketWindowSlot> slots;
 
     void releaseSlotsLocked() {
@@ -2228,7 +2135,7 @@ int sock_win_queue(UmeshuNativeWindow *win, UmeshuNativeWindowBuffer *buf, int f
         }
         if (fence_fd >= 0) close(fence_fd);
         if (idx < w->slots.size()) {
-            sleep_target_ns = w->pacer.next_deadline_ns(monotonic_now_ns());
+            sleep_target_ns = w->pacer.nextDeadlineNs(monotonic_now_ns());
         }
     }
     if (sleep_target_ns > 0) {
@@ -2242,7 +2149,8 @@ UmeshuSocketNativeWindow *create_socket_native_window(uint64_t hwnd, uint32_t wi
     w->hwnd = umeshu_host::window_id(hwnd);
     w->width = width ? width : 1280u;
     w->height = height ? height : 720u;
-    w->pacer.init();
+    w->pacer.on_fps_changed = log_live_target_fps;
+    w->pacer.initFromEnv(60u);
     w->base.common.magic = 0x5f77696e; // '_win'
     w->base.common.version = sizeof(UmeshuNativeWindow);
     w->base.common.incRef = sock_win_inc_ref;
