@@ -5,11 +5,43 @@ from __future__ import annotations
 import html
 import json
 import platform
+import re
 import time
 from pathlib import Path
 from typing import Any
 
 from . import SCHEMA_VERSION, VERDICT_PASSED
+
+_SAFE_STAGE_RE = re.compile(r"^[a-z0-9_]+$")
+_HEX_ADDR_RE = re.compile(r"^0x[0-9a-fA-F]{1,16}$")
+_SAFE_HIGH_ADDR_STAGES = frozenset({"guest_page_protection", "guest_thread_abi", "guest_bridge_unsupported"})
+_GUEST_32_LIMIT = 0x1_0000_0000
+_KUSER_SHARED_DATA_ADDR = 0x7FFE_0000
+
+
+def _is_safe_stage(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and bool(_SAFE_STAGE_RE.fullmatch(value))
+        and any(ch.islower() for ch in value)
+        and "0x" not in value
+    )
+
+
+def _is_safe_guest_address(value: Any, stage: Any, details: dict[str, Any]) -> bool:
+    if not isinstance(value, str) or not _HEX_ADDR_RE.fullmatch(value):
+        return False
+    addr = int(value, 16)
+    if stage == "guest_address_range":
+        return False
+    if addr < _GUEST_32_LIMIT:
+        return True
+    if details.get("guest_arch") == "x86" or details.get("guest32_mode") == "window":
+        return False
+    low32 = addr & (_GUEST_32_LIMIT - 1)
+    if low32 == 0 or low32 == _KUSER_SHARED_DATA_ADDR:
+        return False
+    return stage in _SAFE_HIGH_ADDR_STAGES
 
 
 def _fields(data: Any, names: str) -> dict[str, Any]:
@@ -25,9 +57,29 @@ def export_event(event: Any) -> dict[str, Any]:
         return result
     if isinstance(event.get("native_code"), dict):
         result["native_code"] = _fields(event["native_code"], "domain value")
-    details = _fields(event.get("details"), "field version generation presentation")
+    raw_details = event.get("details")
+    details = _fields(raw_details, "field version generation presentation")
+    if isinstance(raw_details, dict):
+        if raw_details.get("state") in ("requested", "active", "unknown"):
+            details["state"] = raw_details["state"]
+        if raw_details.get("guest_arch") in ("x86", "x64", "unknown"):
+            details["guest_arch"] = raw_details["guest_arch"]
+        if raw_details.get("guest32_mode") in ("identity", "window"):
+            details["guest32_mode"] = raw_details["guest32_mode"]
+        if raw_details.get("shared_data_mode") in ("fixed", "relocated"):
+            details["shared_data_mode"] = raw_details["shared_data_mode"]
+        page_size = raw_details.get("host_page_size")
+        if type(page_size) is int and page_size > 0:
+            details["host_page_size"] = page_size
+        stage = raw_details.get("stage")
+        if _is_safe_stage(stage):
+            details["stage"] = stage
+        if _is_safe_guest_address(raw_details.get("guest_address"), details.get("stage"), details):
+            details["guest_address"] = raw_details["guest_address"]
+        if type(raw_details.get("address_redacted")) is bool:
+            details["address_redacted"] = raw_details["address_redacted"]
     for key in ("module", "importer"):
-        value = _fields(event.get("details"), key).get(key) or event.get(key)
+        value = _fields(raw_details, key).get(key) or event.get(key)
         if isinstance(value, str):
             details[key] = value.replace("\\", "/").rsplit("/", 1)[-1]
     if "module" in details:
@@ -55,8 +107,17 @@ def export_session(data: dict[str, Any]) -> dict[str, Any]:
     plan = data.get("plan")
     if isinstance(plan, dict):
         result["plan"] = _fields(plan, "schema_version arch graphics surface_backend use_turnip")
-        if _fields(plan.get("env"), "WINEDEBUG").get("WINEDEBUG") == "-all":
-            result["plan"]["env"] = {"WINEDEBUG": "-all"}
+        plan_env: dict[str, str] = {}
+        raw_env = plan.get("env")
+        if isinstance(raw_env, dict):
+            if raw_env.get("WINEDEBUG") == "-all":
+                plan_env["WINEDEBUG"] = "-all"
+            if raw_env.get("UMESHU_GUEST32_MODE") in ("identity", "window"):
+                plan_env["UMESHU_GUEST32_MODE"] = raw_env["UMESHU_GUEST32_MODE"]
+            if raw_env.get("UMESHU_SHARED_DATA_MODE") in ("fixed", "relocated"):
+                plan_env["UMESHU_SHARED_DATA_MODE"] = raw_env["UMESHU_SHARED_DATA_MODE"]
+        if plan_env:
+            result["plan"]["env"] = plan_env
     return result
 
 
@@ -122,9 +183,18 @@ def export_scenario(payload: dict[str, Any], *, public_probe: bool) -> dict[str,
         result["command_log"] = [_fields(cmd, "id cmd ok latency_ms at_ms") for cmd in payload["command_log"]]
         result["held_inputs_released"] = [_fields(cmd, "cmd ok") for cmd in payload["held_inputs_released"]]
         if verdict.get("reason"):
-            code = (outcome["primary_event"] or {}).get("code")
+            primary = outcome["primary_event"] or {}
+            code = primary.get("code")
+            stage = (
+                (primary.get("details") or {}).get("stage")
+                if code == "guest_address_space_unavailable"
+                else None
+            )
+            if code and stage:
+                code = f"{code}:{stage}"
             known = next((text for text in ("device_locked", "No measured audio_samples", "host presentation is disabled",
-                          "Audio measurement unavailable", "Stale frame", "Original game_dir was modified")
+                          "Audio measurement unavailable", "host.diagnostics.unavailable",
+                          "Stale frame", "Original game_dir was modified")
                           if text in verdict["reason"]), None)
             result["verdict"]["reason"] = code or known or _fields(failure, "kind").get("kind") or payload["status"]
         result["target"] = _fields(payload.get("target"), "critical seed_digest version patch_sha256")

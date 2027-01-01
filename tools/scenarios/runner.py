@@ -20,7 +20,14 @@ from . import (
     ScenarioBlockedError,
     ScenarioSchemaError,
 )
-from .diagnostics import assert_exit_and_diagnostics, summarize_host_outcome
+from .diagnostics import (
+    assert_exit_and_diagnostics,
+    classify_guest_address_space_outcome,
+    has_unavailable_diagnostics,
+    requests_experimental_guest_mode,
+    summarize_host_outcome,
+    verify_requested_guest_modes,
+)
 from .drivers import AutomationDriver, DriverLaunchConfig, FrameRecord
 from .isolation import IsolatedWorkspace
 from .report import build_environment_fingerprint, export_scenario, write_scenario_report
@@ -55,21 +62,55 @@ class UnexpectedExit(StepFailed):
     def __init__(self, terminal: dict[str, Any], expected: Any) -> None:
         outcome = summarize_host_outcome(terminal)
         primary = outcome.get("primary_event") or {}
-        code = primary.get("code")
-        self.blocked = code == "guest_address_space_unavailable"
+        guest_ev, guest_verdict = classify_guest_address_space_outcome(terminal)
+        self.blocked = guest_verdict == "blocked"
+        cause = guest_ev or primary
+        code = cause.get("code")
         parts = [str(outcome.get("summary") or outcome.get("error") or "Session ended")]
         if code:
             parts.append(str(code))
-        native = primary.get("native_code")
+        details = cause.get("details")
+        if isinstance(details, dict) and details.get("stage"):
+            parts.append(f"stage={details['stage']}")
+        native = cause.get("native_code")
         if isinstance(native, dict):
             parts.append(f"{native.get('domain')}={native.get('value')}")
-        if primary.get("evidence"):
-            parts.append(f"evidence={primary['evidence']}")
+        if cause.get("evidence"):
+            parts.append(f"evidence={cause['evidence']}")
         super().__init__(
             f"Session ended before {expected!r}: " + ", ".join(parts),
             expected=expected,
             actual=outcome,
         )
+
+
+def _expectation_targets_code(exp: dict[str, Any], code: str) -> bool:
+    diag = exp.get("diagnostics")
+    if not isinstance(diag, dict):
+        return False
+    if diag.get("primary_code") == code:
+        return True
+    return any(
+        isinstance(ev, dict) and ev.get("code") == code
+        for ev in diag.get("has_events", [])
+    )
+
+
+def _expectation_expects_failure(exp: dict[str, Any]) -> bool:
+    if exp.get("abnormal") is True:
+        return True
+    diag = exp.get("diagnostics")
+    if not isinstance(diag, dict):
+        return False
+    if diag.get("primary_code") is not None:
+        return True
+    if diag.get("primary_severity") in ("error", "fatal"):
+        return True
+    return any(
+        isinstance(ev, dict)
+        and (ev.get("code") == "guest_address_space_unavailable" or ev.get("severity") in ("error", "fatal"))
+        for ev in diag.get("has_events", [])
+    )
 
 
 def _extract_xy(val: Any) -> tuple[int, int]:
@@ -179,8 +220,18 @@ class ScenarioRunner:
             # Only repository-built probes and built-in simulators have public console output.
             self.public_probe = (
                 scenario.get("fixture") is not None and target.fixture_or_key not in (self.manifest or {}).get("games", {})
-            ) or any(target.game_dir.resolve().is_relative_to(self.repo_root / "target" / folder)
-                     for folder in ("diagnostic-probe", "dxvk-probe", "story-probe", "gdi-probe"))
+            ) or any(
+                target.game_dir.resolve().is_relative_to((self.repo_root / "target" / folder).resolve())
+                for folder in (
+                    "diagnostic-probe",
+                    "dxvk-probe",
+                    "story-probe",
+                    "gdi-probe",
+                    "wgl-probe",
+                    "guest-probe",
+                    Path("harness") / "guest-pe",
+                )
+            )
             output = (self.output_dir or HARNESS_DIR).resolve()
             for source in (target.game_dir, self.seed_dir or target.seed_dir):
                 if source and output.is_relative_to(source.resolve()):
@@ -270,8 +321,10 @@ class ScenarioRunner:
             safe_tag = re.sub(r"[^A-Za-z0-9._-]+", "_", tag).strip("_") or "frame"
             return frames_dir / f"{capture_counter:03d}-{safe_tag}.png"
 
+        active_env_overrides: dict[str, str] = {}
+
         def launch_phase(extra_args: list[str] | None = None, extra_settings: dict[str, Any] | None = None) -> None:
-            nonlocal phase_idx
+            nonlocal phase_idx, active_env_overrides
             phase_idx += 1
             control_dir = workspace.control_dir if phase_idx == 1 else workspace.new_control_dir(phase_idx)
             merged_settings = dict(target.settings)
@@ -281,6 +334,12 @@ class ScenarioRunner:
                 env = dict(merged_settings.get("env_overrides", {}))
                 env["UMESHU_AUDIO_METRICS"] = "1"
                 merged_settings["env_overrides"] = env
+            raw_env = merged_settings.get("env_overrides")
+            active_env_overrides = (
+                {str(k): str(v) for k, v in raw_env.items()}
+                if isinstance(raw_env, dict)
+                else {}
+            )
             launch_cfg = DriverLaunchConfig(
                 game_dir=workspace.game_dir,
                 exe=target.exe,
@@ -917,6 +976,19 @@ class ScenarioRunner:
                         raise DriverProtocolError("Missing or invalid terminal result before relaunch")
                     if term.get("abnormal") and not saw_assert_exit:
                         raise UnexpectedExit(term, "normal exit before relaunch")
+                    if not saw_assert_exit:
+                        guest_failures = verify_requested_guest_modes(active_env_overrides, term)
+                        if guest_failures:
+                            if has_unavailable_diagnostics(term):
+                                raise ScenarioBlockedError(
+                                    "Host diagnostic receiver unavailable (host.diagnostics.unavailable); "
+                                    "cannot verify requested guest layout mode before relaunch"
+                                )
+                            raise StepFailed(
+                                "; ".join(guest_failures),
+                                expected={"env_overrides": active_env_overrides},
+                                actual={"host_result": term, "failures": guest_failures},
+                            )
                     self.driver.poll_observations()
                     previous = run_dir / f"phase-{phase_idx}"
                     artifacts = self.driver.collect_artifacts(previous)
@@ -933,6 +1005,7 @@ class ScenarioRunner:
                 elif kind == "assert_exit":
                     saw_assert_exit = True
                     exp = val if isinstance(val, dict) else {}
+                    expect_failure_exit = _expectation_expects_failure(exp)
                     dl = step_deadline(step, 15.0)
                     term = self.driver.wait_for_exit(timeout_s=max(0.5, dl - time.monotonic()))
                     if term is None:
@@ -944,8 +1017,32 @@ class ScenarioRunner:
                     log_dir = getattr(self.driver, "_log_dir", None)
                     raw_events = [e.data for e in self.driver.events]
                     ev_check = assert_exit_and_diagnostics(term, raw_events, log_dir, exp)
+                    if ev_check["passed"] and not expect_failure_exit:
+                        guest_failures = verify_requested_guest_modes(active_env_overrides, term)
+                        if guest_failures:
+                            ev_check = {
+                                **ev_check,
+                                "passed": False,
+                                "failures": [*ev_check["failures"], *guest_failures],
+                            }
                     st_entry["actual"] = ev_check
                     if not ev_check["passed"]:
+                        if not _expectation_targets_code(exp, "guest_address_space_unavailable"):
+                            _, guest_verdict = classify_guest_address_space_outcome(term)
+                            if guest_verdict == "blocked":
+                                raise UnexpectedExit(term, label)
+                        if (
+                            (
+                                isinstance(exp.get("diagnostics"), dict)
+                                or requests_experimental_guest_mode(active_env_overrides)
+                            )
+                            and not _expectation_targets_code(exp, "host.diagnostics.unavailable")
+                            and has_unavailable_diagnostics(term)
+                        ):
+                            raise ScenarioBlockedError(
+                                "Host diagnostic receiver unavailable (host.diagnostics.unavailable); "
+                                "cannot verify required diagnostic assertions"
+                            )
                         raise StepFailed(
                             "; ".join(ev_check["failures"]),
                             expected=exp,
@@ -1066,6 +1163,18 @@ class ScenarioRunner:
             end = UnexpectedExit(self.driver.terminal_result or {}, "normal session completion")
             status = VERDICT_BLOCKED if end.blocked else VERDICT_FAILED
             reason = end.reason
+        if status == VERDICT_PASSED and not saw_assert_exit:
+            guest_failures = verify_requested_guest_modes(active_env_overrides, self.driver.terminal_result)
+            if guest_failures:
+                if has_unavailable_diagnostics(self.driver.terminal_result):
+                    status = VERDICT_BLOCKED
+                    reason = (
+                        "Host diagnostic receiver unavailable (host.diagnostics.unavailable); "
+                        "cannot verify requested guest layout mode"
+                    )
+                else:
+                    status = VERDICT_FAILED
+                    reason = "; ".join(guest_failures)
 
         # Cleanup workspace unless requested to keep
         if self.keep_workspace or self.driver.recording_pending:

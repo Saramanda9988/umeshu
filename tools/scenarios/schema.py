@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from . import SCHEMA_VERSION, ScenarioBlockedError, ScenarioSchemaError
+from .diagnostics import VALID_COVERAGES
 from .vk import parse_vk
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -189,6 +190,62 @@ def _check_exclude_rects(val: Any, context: str) -> list[tuple[int, int, int, in
     return [_check_rect(r, f"{context}.exclude_rects[{i}]") for i, r in enumerate(val)]
 
 
+_DETAIL_PREDICATE_OPS = frozenset({"eq", "ne", "gt", "gte", "lt", "lte", "in", "not_in"})
+
+
+def _validate_event_matcher(matcher: Any, ctx: str) -> None:
+    if not isinstance(matcher, dict) or not matcher:
+        raise ScenarioSchemaError(f"{ctx}: event matcher must be a non-empty object")
+    if "details" in matcher:
+        details = matcher["details"]
+        if not isinstance(details, dict):
+            raise ScenarioSchemaError(f"{ctx}.details: expected object")
+        for key, val in details.items():
+            if not isinstance(key, str) or not key:
+                raise ScenarioSchemaError(f"{ctx}.details: detail keys must be non-empty strings")
+            if isinstance(val, dict) and val and set(val.keys()).issubset(_DETAIL_PREDICATE_OPS):
+                for op in ("gt", "gte", "lt", "lte"):
+                    if op in val and (isinstance(val[op], bool) or not isinstance(val[op], (int, float))):
+                        raise ScenarioSchemaError(f"{ctx}.details.{key}.{op}: expected number")
+                for op in ("in", "not_in"):
+                    if op in val and not isinstance(val[op], list):
+                        raise ScenarioSchemaError(f"{ctx}.details.{key}.{op}: expected list")
+    if "absent_details" in matcher:
+        absent = matcher["absent_details"]
+        if not isinstance(absent, list) or not all(isinstance(k, str) and k for k in absent):
+            raise ScenarioSchemaError(f"{ctx}.absent_details: expected list of non-empty strings")
+    if "native_code" in matcher and not isinstance(matcher["native_code"], dict):
+        raise ScenarioSchemaError(f"{ctx}.native_code: expected object")
+
+
+def _validate_assert_exit_diagnostics(diag: Any, ctx: str) -> None:
+    if not isinstance(diag, dict):
+        raise ScenarioSchemaError(f"{ctx}.diagnostics: expected object")
+    if "min_coverage" in diag and diag["min_coverage"] not in VALID_COVERAGES:
+        raise ScenarioSchemaError(f"{ctx}.diagnostics.min_coverage: invalid value {diag['min_coverage']!r}")
+    if "max_dropped_count" in diag:
+        dropped = diag["max_dropped_count"]
+        if isinstance(dropped, bool) or not isinstance(dropped, int) or dropped < 0:
+            raise ScenarioSchemaError(f"{ctx}.diagnostics.max_dropped_count: expected non-negative int")
+    if "primary_details" in diag and not isinstance(diag["primary_details"], dict):
+        raise ScenarioSchemaError(f"{ctx}.diagnostics.primary_details: expected object")
+    if "primary_absent_details" in diag:
+        absent = diag["primary_absent_details"]
+        if not isinstance(absent, list) or not all(isinstance(k, str) and k for k in absent):
+            raise ScenarioSchemaError(f"{ctx}.diagnostics.primary_absent_details: expected list of non-empty strings")
+    for list_key in ("has_events", "forbid_events"):
+        if list_key in diag:
+            items = diag[list_key]
+            if not isinstance(items, list):
+                raise ScenarioSchemaError(f"{ctx}.diagnostics.{list_key}: expected list of event matchers")
+            for idx, item in enumerate(items):
+                _validate_event_matcher(item, f"{ctx}.diagnostics.{list_key}[{idx}]")
+    if "forbid_codes" in diag:
+        codes = diag["forbid_codes"]
+        if not isinstance(codes, list) or not all(isinstance(c, str) and c for c in codes):
+            raise ScenarioSchemaError(f"{ctx}.diagnostics.forbid_codes: expected list of non-empty strings")
+
+
 def extract_step_kind(step: dict[str, Any], idx: int) -> tuple[str, Any]:
     if not isinstance(step, dict):
         raise ScenarioSchemaError(f"Step #{idx} must be a JSON object")
@@ -336,6 +393,8 @@ def validate_step(step: dict[str, Any], idx: int) -> None:
             raise ScenarioSchemaError(f"{ctx}: expected checkpoint name string, bool, or object")
         if kind in ("stats", "stop", "relaunch", "assert_exit") and not isinstance(val, (dict, bool)):
             raise ScenarioSchemaError(f"{ctx}: expected object or bool")
+        if kind == "assert_exit" and isinstance(val, dict) and "diagnostics" in val and val["diagnostics"] is not None:
+            _validate_assert_exit_diagnostics(val["diagnostics"], ctx)
 
 
 def validate_scenario(data: dict[str, Any], source: str = "<inline>") -> dict[str, Any]:

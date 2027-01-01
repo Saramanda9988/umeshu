@@ -527,6 +527,15 @@ class MacOSDriver(AutomationDriver):
         cmd.extend(self.extra_cli_args)
 
         env = dict(os.environ)
+        for key in (
+            "UMESHU_RECORD_INPUTS",
+            "UMESHU_PERF_MODE",
+            "UMESHU_AUDIO_METRICS",
+            "UMESHU_AUDIO_METRICS_MUTE",
+            "UMESHU_GUEST32_MODE",
+            "UMESHU_SHARED_DATA_MODE",
+        ):
+            env.pop(key, None)
         env.update(self.env_overrides)
         env["UMESHU_AUTOMATION_SESSION_ID"] = self._session_id
         if config.mock_mode and "UMESHU_MOCK_MODE" not in self.env_overrides:
@@ -874,7 +883,14 @@ class AndroidDriver(AutomationDriver):
         combined = f"{stdout_txt}\n{stderr_txt}".lower()
         if res.returncode != 0 and any(
             marker in combined
-            for marker in ("not debuggable", "unknown package", "device unauthorized", "no devices", "device offline")
+            for marker in (
+                "not debuggable",
+                "unknown package",
+                "package not found",
+                "device unauthorized",
+                "no devices",
+                "device offline",
+            )
         ):
             raise ScenarioBlockedError(f"Android run-as unavailable for {self.package}: {combined.strip()}")
         return res
@@ -1006,12 +1022,43 @@ class AndroidDriver(AutomationDriver):
             timeout_s=20.0,
         )
         out_txt = (launch.stdout + launch.stderr).decode("utf-8", errors="replace")
-        if launch.returncode != 0 or "Error:" in out_txt or "does not exist" in out_txt:
+        if (
+            launch.returncode != 0
+            or "Error:" in out_txt
+            or "does not exist" in out_txt
+            or "Permission Denial" in out_txt
+            or "SecurityException" in out_txt
+        ):
             raise ScenarioBlockedError(f"Failed to launch Android AutomationActivity: {out_txt.strip()}")
         self._active = True
 
     def is_running(self) -> bool:
         return self._active and self.terminal_result is None
+
+    def _accept_remote_log_dir(self, raw_log_dir: Any) -> None:
+        if not isinstance(raw_log_dir, str) or not raw_log_dir:
+            return
+        # Android contract: log_dir MUST be relative to app dataDir, forbidding `..`!
+        remote_log = validate_android_rel_path(raw_log_dir)
+        if remote_log != f"{self._remote_dir}/logs" and not remote_log.startswith(f"{self._remote_dir}/logs/"):
+            raise DriverProtocolError("Preparing log directory is outside this Android run")
+        self._remote_log_dir = remote_log
+
+    def _drain_remote_logs(self) -> None:
+        if self._remote_log_dir is None:
+            return
+        for stream, fname, attr in (
+            ("stdout", "stdout.log", "_stdout_line_count"),
+            ("stderr", "stderr.log", "_stderr_line_count"),
+        ):
+            raw = self._read_remote_bytes(f"{self._remote_log_dir}/{fname}")
+            if raw is not None:
+                lines = raw.decode("utf-8", errors="replace").splitlines()
+                prev = getattr(self, attr)
+                if len(lines) > prev:
+                    for ln in lines[prev:]:
+                        self._record_output_line(stream, ln)
+                    setattr(self, attr, len(lines))
 
     def poll_observations(self) -> None:
         if not self._remote_dir:
@@ -1031,26 +1078,16 @@ class AndroidDriver(AutomationDriver):
                         raise DriverProtocolError(f"Non-object event in Android events.ndjson: {ev!r}")
                     self._record_event(ev)
                     if ev.get("event") == "preparing" and isinstance(ev.get("log_dir"), str):
-                        # Android contract: preparing.log_dir MUST be relative to app dataDir, forbidding `..`!
-                        remote_log = validate_android_rel_path(ev["log_dir"])
-                        if remote_log != f"{self._remote_dir}/logs" and not remote_log.startswith(f"{self._remote_dir}/logs/"):
-                            raise DriverProtocolError("Preparing log directory is outside this Android run")
-                        self._remote_log_dir = remote_log
+                        self._accept_remote_log_dir(ev["log_dir"])
+                    elif (
+                        self._remote_log_dir is None
+                        and ev.get("event") == "exited"
+                        and isinstance(ev.get("log_dir"), str)
+                    ):
+                        self._accept_remote_log_dir(ev["log_dir"])
                 self._events_line_count = len(lines)
 
-        if self._remote_log_dir is not None:
-            for stream, fname, attr in (
-                ("stdout", "stdout.log", "_stdout_line_count"),
-                ("stderr", "stderr.log", "_stderr_line_count"),
-            ):
-                raw = self._read_remote_bytes(f"{self._remote_log_dir}/{fname}")
-                if raw is not None:
-                    lines = raw.decode("utf-8", errors="replace").splitlines()
-                    prev = getattr(self, attr)
-                    if len(lines) > prev:
-                        for ln in lines[prev:]:
-                            self._record_output_line(stream, ln)
-                        setattr(self, attr, len(lines))
+        self._drain_remote_logs()
 
         if self.terminal_result is None:
             raw_res = self._read_remote_bytes(f"{self._remote_dir}/result.json")
@@ -1061,6 +1098,9 @@ class AndroidDriver(AutomationDriver):
                     raise DriverProtocolError(f"Corrupt Android result.json: {exc}") from exc
                 if not isinstance(data, dict):
                     raise DriverProtocolError(f"Android result.json must be JSON object: {data!r}")
+                if self._remote_log_dir is None and isinstance(data.get("log_dir"), str):
+                    self._accept_remote_log_dir(data["log_dir"])
+                    self._drain_remote_logs()
                 # Older Android adapters put session metadata into the nested
                 # diagnostics object. Runtime values supersede inferred flags.
                 diag = data.get("diagnostics")
