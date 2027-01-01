@@ -1,0 +1,10 @@
+[package]
+name = "umeshu-guest"
+description = "Checked Windows guest address arithmetic and in-process layout ABI"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

@@ -57,7 +57,7 @@ def require(*names):
 
 
 def host(run):
-    require("cargo", "rustc", "cc", "c++", "make", "mktemp")
+    require("cargo", "rustc", "cc", "c++", "clang", "make", "mktemp")
     py_sources = [
         "tools/build_android.py", "tools/build_macos.py", "tools/compile_display_shaders.py",
         "tools/diff_compare.py", "tools/eval_dxmt_parity.py", "tools/upstream.py",

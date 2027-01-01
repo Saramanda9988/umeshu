@@ -222,6 +222,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "umeshu-guest"
+version = "0.1.0"
+
+[[package]]
 name = "umeshu-host"
 version = "0.1.0"
 dependencies = [
