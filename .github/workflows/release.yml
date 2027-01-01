@@ -36,7 +36,7 @@ on:
         type: boolean
         default: true
       llvm_mingw_tag:
-        description: "Optional mstorsjo/llvm-mingw release tag (leave empty for latest)"
+        description: "Optional mstorsjo/llvm-mingw release tag (default: tested macOS version, latest Android version)"
         type: string
         default: ""
   push:
@@ -588,6 +588,7 @@ jobs:
     if: ${{ needs.prepare.outputs.build_macos == 'true' }}
     env:
       REQUIRE_FFMPEG: "1"
+      REQUIRE_DXMT: "1"
       REQUIRE_FEX: ${{ needs.prepare.outputs.build_fex == 'true' && '1' || '0' }}
     strategy:
       fail-fast: true
@@ -634,7 +635,36 @@ jobs:
           test -f "$(xcrun --show-sdk-path)/usr/include/os/arch/arm64.h"
           git submodule update --init --depth 1 upstream/wine
           git submodule update --init --recursive --depth 1 upstream/dxmt
-          brew install vulkan-headers vulkan-loader freetype pkg-config bison cmake ninja
+          brew install vulkan-headers vulkan-loader freetype pkg-config bison cmake ninja zstd
+          python3 -m pip install meson==1.13.1
+          if ! xcrun -sdk macosx metal --version; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          xcrun -sdk macosx metal --version
+          xcrun -sdk macosx --find metallib
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          echo "DXMT_ZSTD_STATIC=$(brew --prefix zstd)/lib/libzstd.a" >> "$GITHUB_ENV"
+          echo "DXMT_LLVM_PATH=$RUNNER_TEMP/dxmt-llvm15" >> "$GITHUB_ENV"
+
+      # DXMT's AIR converter uses LLVM 15 static archives. This pinned ARM64
+      # Sonoma bottle works on newer Apple Silicon runners without replacing clang.
+      - name: Cache LLVM 15 for DXMT shaders
+        id: dxmt-llvm-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/dxmt-llvm15
+          key: macos-dxmt-llvm15-arm64-sonoma-b767f1c1ae0719c1
+
+      - name: Fetch LLVM 15 headers and static libraries
+        if: steps.dxmt-llvm-cache.outputs.cache-hit != 'true'
+        run: |
+          sha=b767f1c1ae0719c1a8d1b5f7e7c7d9cead4eca26cab4b204c72800e824c06845
+          token=$(curl --retry 3 -fsSL 'https://ghcr.io/token?service=ghcr.io&scope=repository:homebrew/core/llvm/15:pull' | jq -er .token)
+          curl --retry 3 -fsSL -H "Authorization: Bearer $token" \
+            "https://ghcr.io/v2/homebrew/core/llvm/15/blobs/sha256:$sha" -o "$RUNNER_TEMP/llvm15.tar.gz"
+          echo "$sha  $RUNNER_TEMP/llvm15.tar.gz" | shasum -a 256 -c -
+          mkdir -p "$DXMT_LLVM_PATH"
+          tar -xzf "$RUNNER_TEMP/llvm15.tar.gz" --strip-components 2 -C "$DXMT_LLVM_PATH" 'llvm@15/*/include' 'llvm@15/*/lib/*.a'
 
       - name: Resolve llvm-mingw release (macOS)
         id: mingw
@@ -642,33 +672,44 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           MINGW_TAG: ${{ needs.prepare.outputs.llvm_mingw_tag }}
         run: |
-          release="latest"
-          if [ -n "$MINGW_TAG" ]; then release="tags/$MINGW_TAG"; fi
-          tag="$(gh api "repos/mstorsjo/llvm-mingw/releases/$release" --jq '.tag_name')"
-          url="$(gh api "repos/mstorsjo/llvm-mingw/releases/$release" --jq '[.assets[] | select(.name | endswith("-ucrt-macos-universal.tar.xz"))][0].browser_download_url')"
-          test -n "$tag" && test -n "$url" && test "$url" != "null"
+          tag="${MINGW_TAG:-20261117}"
+          if [ "$tag" = 20261117 ]; then
+            url="https://github.com/mstorsjo/llvm-mingw/releases/download/$tag/llvm-mingw-$tag-ucrt-macos-universal.tar.xz"
+            sha=98d340bbb8d46b09ad6886ffba88bd9d5415e131c316de48e6bd7647377446aa
+          else
+            asset="$(gh api "repos/mstorsjo/llvm-mingw/releases/tags/$tag" --jq '.assets[] | select(.name | endswith("-ucrt-macos-universal.tar.xz"))')"
+            url="$(jq -er .browser_download_url <<< "$asset")"
+            sha="$(jq -er '.digest | ltrimstr("sha256:")' <<< "$asset")"
+          fi
+          [[ "$sha" =~ ^[0-9a-f]{64}$ ]]
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "url=$url" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
       - name: Cache llvm-mingw (macOS)
         id: mingw-cache
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/llvm-mingw
-          key: llvm-mingw-${{ steps.mingw.outputs.tag }}-macos-universal
+          key: llvm-mingw-${{ steps.mingw.outputs.sha }}-macos-universal
 
       - name: Download llvm-mingw (macOS)
         if: steps.mingw-cache.outputs.cache-hit != 'true'
+        env:
+          URL: ${{ steps.mingw.outputs.url }}
+          SHA: ${{ steps.mingw.outputs.sha }}
         run: |
-          mkdir -p "${{ runner.temp }}/llvm-mingw"
-          curl -fsSL "${{ steps.mingw.outputs.url }}" | tar -xJf - --strip-components=1 -C "${{ runner.temp }}/llvm-mingw"
+          mkdir -p "$RUNNER_TEMP/llvm-mingw"
+          curl --retry 3 -fsSL "$URL" -o "$RUNNER_TEMP/llvm-mingw.tar.xz"
+          echo "$SHA  $RUNNER_TEMP/llvm-mingw.tar.xz" | shasum -a 256 -c -
+          tar -xJf "$RUNNER_TEMP/llvm-mingw.tar.xz" --strip-components=1 -C "$RUNNER_TEMP/llvm-mingw"
 
       - name: Cache macOS Wine runtime
         id: macos-wine-cache
         uses: actions/cache@v4
         with:
           path: target/macos-runtime/wine
-          key: macos-wine-v2-${{ needs.prepare.outputs.wine_rev }}-${{ needs.prepare.outputs.wine_build_hash }}-${{ hashFiles('tools/build_macos.py') }}
+          key: macos-wine-v2-${{ needs.prepare.outputs.wine_rev }}-${{ needs.prepare.outputs.wine_build_hash }}-${{ hashFiles('tools/build_macos.py') }}-${{ steps.mingw.outputs.sha }}
 
       - name: Build pinned FFmpeg and macOS Wine
         if: steps.macos-wine-cache.outputs.cache-hit != 'true'
@@ -687,7 +728,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: target/macos-runtime/fex
-          key: macos-fex-pe-v1-${{ needs.prepare.outputs.fex_rev }}-${{ hashFiles('upstream/fex/patches/**', 'tools/build_android.py', 'tools/build_macos.py') }}
+          key: macos-fex-pe-v1-${{ needs.prepare.outputs.fex_rev }}-${{ hashFiles('upstream/fex/patches/**', 'tools/build_android.py', 'tools/build_macos.py') }}-${{ steps.mingw.outputs.sha }}
 
       - name: Fetch pinned FEX source and build macOS PE DLLs
         if: ${{ needs.prepare.outputs.build_fex == 'true' && steps.macos-fex-cache.outputs.cache-hit != 'true' }}
@@ -699,15 +740,16 @@ jobs:
           python3 tools/build_macos.py fex
           ls -lh target/macos-runtime/fex/
 
-      - name: Build macOS DXMT bridge and x86 proxies
+      - name: Build native DXMT, x86 proxies, x32, ARM64EC and x64 DXMT with WineMetal
         env:
           LLVM_MINGW: ${{ runner.temp }}/llvm-mingw
         run: |
-          # The embedded Metal backend and PE proxies also build without Xcode Metal tools.
-          python3 tools/build_macos.py dxmt-native
-          test -s target/macos-runtime/dxmt/x32-native/dxmt_native.dll
+          python3 tools/build_macos.py dxmt-native --strict
+          python3 tools/build_macos.py dxmt --arch all
 
       - name: Build desktop runtime (${{ matrix.target }})
+        env:
+          LLVM_MINGW: ${{ runner.temp }}/llvm-mingw
         run: |
           cargo build --release --locked -p umeshu-cli --bin umeshu-backend
           python3 tools/build_macos.py display-layer
@@ -724,6 +766,7 @@ jobs:
           test -x "target/macos-build/${BUNDLE}/UmeshuPlayer.app/Contents/MacOS/umeshu-player"
           test -s "target/macos-build/${BUNDLE}/runtime/dxmt/libwine_dxmt_native.dylib"
           test -s "target/macos-build/${BUNDLE}/runtime/dxmt/x32-native/d3d11.dll"
+          make -C crates/umeshu-dxmt native-test DXMT_DIR="$PWD/target/macos-build/${BUNDLE}/runtime/dxmt"
           if [ "${REQUIRE_FEX}" = "1" ]; then
             test -s "target/macos-build/${BUNDLE}/runtime/fex/libwow64fex.dll"
             test -s "target/macos-build/${BUNDLE}/runtime/fex/libarm64ecfex.dll"
