@@ -2,6 +2,7 @@
 
 use serde::Serialize;
 use std::{
+    collections::BTreeMap,
     env, fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
@@ -93,6 +94,39 @@ impl Runtime {
             wine,
             wineserver,
             runtime_dir,
+        }
+    }
+
+    /// The experiment marker is shared with Android. Require the Apple loader
+    /// belonging to the selected Wine installation before choosing macOS defaults.
+    pub(crate) fn apply_experimental_guest_env(&self, env: &mut BTreeMap<String, String>) {
+        const CONTENTS: &str = "lib/wine/aarch64-unix/wine.app/Contents";
+        let root = match self.wine.as_deref() {
+            Some(binary) => {
+                let loader = Path::new(CONTENTS).join("MacOS/wine");
+                let Some(relative) = [Path::new("bin/wine"), Path::new("bin/wine64"), &loader]
+                    .into_iter()
+                    .find(|candidate| binary.ends_with(candidate))
+                else {
+                    return;
+                };
+                binary
+                    .ancestors()
+                    .nth(relative.components().count())
+                    .map(Path::to_owned)
+            }
+            None => self.runtime_dir.as_ref().map(|dir| dir.join("wine")),
+        };
+        let Some(root) = root else { return };
+        let app = root.join(CONTENTS);
+        if root.join(".umeshu-guest-experimental").is_file()
+            && executable(&app.join("MacOS/wine"))
+            && !app.join("embedded.provisionprofile").exists()
+        {
+            env.entry("UMESHU_SHARED_DATA_MODE".into())
+                .or_insert_with(|| "relocated".into());
+            env.entry("UMESHU_GUEST32_MODE".into())
+                .or_insert_with(|| "window".into());
         }
     }
 

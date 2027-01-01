@@ -530,16 +530,12 @@ fn run_setup(
     timeout: u64,
 ) -> Result<()> {
     let output = log_file(log, name)?;
+    let mut cmd = command(binary, args.iter().copied(), &report.prefix_dir, &report.env);
+    if args == ["wineboot", "--init"] {
+        cmd.env("UMESHU_WINEBOOT_QUIET", "1");
+    }
     let mut child = Process(
-        command(
-            binary,
-            args.iter().copied(),
-            &report.prefix_dir,
-            &report.env,
-        )
-        .stdout(output.try_clone()?)
-        .stderr(output)
-        .spawn()?,
+        cmd.stdout(output.try_clone()?).stderr(output).spawn()?,
     );
     let deadline = Instant::now() + Duration::from_secs(timeout);
     loop {
@@ -611,7 +607,19 @@ fn prepare_locked(plan: &LaunchPlan, report: &DryRunReport, log: &Path) -> Resul
     let sysreg = prefix.join("system.reg");
     reject_link(&sysreg)?;
     let kernel = resolve_target_in_prefix(prefix, "drive_c/windows/syswow64/kernel32.dll")?;
-    let init = !stamp.is_file() || !sysreg.is_file() || !kernel.is_file();
+    // A 64-bit launcher may spawn a 32-bit game. Builds without WoW64
+    // can still prepare a native 64-bit prefix.
+    let needs_wow64 = plan.arch == umeshu_profile::ExecutableArch::X86
+        || plan
+            .stage_files
+            .iter()
+            .any(|file| file.asset_id == "fex/libwow64fex.dll");
+    let init = !stamp.is_file() || !sysreg.is_file() || (needs_wow64 && !kernel.is_file());
+    // Migrate an older managed prefix before regedit or any pre-command
+    // can trigger a Wine update and overwrite the staged translators.
+    if !init {
+        prefix_ops::disable_wine_auto_update(prefix)?;
+    }
     let expected = format!("{}\n", plan.font_stamp_key);
     let needs_registry = !plan.registry.is_empty()
         && (init || fs::read_to_string(&fonts).ok().as_deref() != Some(&expected));
@@ -688,6 +696,10 @@ fn prepare_locked(plan: &LaunchPlan, report: &DryRunReport, log: &Path) -> Resul
         if !sysreg.is_file() {
             return Err("wineboot did not create system.reg".into());
         }
+        if needs_wow64 && !kernel.is_file() {
+            return Err("wineboot did not create drive_c/windows/syswow64/kernel32.dll".into());
+        }
+        prefix_ops::disable_wine_auto_update(prefix)?;
         write_atomic(&stamp, b"2\n")?;
     }
     if needs_registry {
@@ -988,6 +1000,9 @@ pub fn launch_with_diagnostics(
     };
     let mut run = (|| -> Result<GameExit> {
         if skip_prepare {
+            if report.prefix_dir.join("system.reg").is_file() {
+                prefix_ops::disable_wine_auto_update(&report.prefix_dir)?;
+            }
             if plan.prefix_env_paths.contains_key("DXMT_SHADER_CACHE_PATH") {
                 prefix_ops::prepare_prefix_env_dirs(&report.prefix_dir, plan)?;
             } else {

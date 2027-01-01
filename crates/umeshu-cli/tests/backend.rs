@@ -97,6 +97,13 @@ case "$1" in
 --version) echo wine-test; exit;;
 esac
 echo "$1" >> "$WINEPREFIX/calls"
+echo "$1:${UMESHU_SHARED_DATA_MODE:-}:${UMESHU_GUEST32_MODE:-}" >> "$WINEPREFIX/guest-modes"
+if test "$1" = wineboot; then
+    test "${UMESHU_WINEBOOT_QUIET:-}" = 1
+    test ! -e "$WINEPREFIX/.update-timestamp"
+else
+    test -z "${UMESHU_WINEBOOT_QUIET:-}"
+fi
 case "$1" in
 wineboot)
     test "$2" = --init
@@ -125,9 +132,31 @@ esac
             r#"#!/bin/sh
 set -eu
 echo "$1" >> "$WINEPREFIX/server-calls"
+echo "$1:${UMESHU_SHARED_DATA_MODE:-}:${UMESHU_GUEST32_MODE:-}" >> "$WINEPREFIX/guest-modes"
+test -z "${UMESHU_WINEBOOT_QUIET:-}"
 if test "$1" = -w && test -f "$WINEPREFIX/booted"; then touch "$WINEPREFIX/system.reg"; fi
 "#,
         );
+    }
+    fn install_bundled_tools(&self) -> PathBuf {
+        self.install_tools();
+        let runtime = self.root.join("runtime");
+        fs::create_dir_all(runtime.join("wine/bin")).unwrap();
+        fs::create_dir(runtime.join("wine/lib")).unwrap();
+        for tool in ["wine", "wineserver"] {
+            fs::rename(self.root.join(tool), runtime.join("wine/bin").join(tool)).unwrap();
+        }
+        runtime
+    }
+    fn install_macos_loader(&self) -> PathBuf {
+        let runtime = self.install_bundled_tools();
+        let contents = runtime.join("wine/lib/wine/aarch64-unix/wine.app/Contents");
+        fs::create_dir_all(contents.join("MacOS")).unwrap();
+        fs::copy(runtime.join("wine/bin/wine"), contents.join("MacOS/wine")).unwrap();
+        contents
+    }
+    fn bundled_args<'a>(&self, verb: &'a str) -> Vec<&'a str> {
+        vec![verb, "--game-dir", "game", "--prefix-root", "prefixes", "--runtime-dir", "runtime"]
     }
     fn run_args<'a>(&self, verb: &'a str) -> Vec<&'a str> {
         vec![
@@ -303,13 +332,7 @@ fn bundled_discovery_ignores_path_and_honors_tool_and_directory_overrides() {
 #[test]
 fn bundled_prepare_wires_vulkan_and_stages_fex_before_wineboot() {
     let g = Game::new(0x8664);
-    g.install_tools();
-    let runtime = g.root.join("runtime");
-    fs::create_dir_all(runtime.join("wine/bin")).unwrap();
-    fs::create_dir(runtime.join("wine/lib")).unwrap();
-    for tool in ["wine", "wineserver"] {
-        fs::rename(g.root.join(tool), runtime.join("wine/bin").join(tool)).unwrap();
-    }
+    let runtime = g.install_bundled_tools();
     for file in [
         "moltenvk/MoltenVK_icd.json",
         "moltenvk/libMoltenVK.dylib",
@@ -1699,4 +1722,177 @@ fn prepares_detected_disc_and_launches_explicit_batch_with_raised_soft_limit() {
         .unwrap()
         .delete_prefix("default")
         .unwrap();
+}
+
+const GUEST_MARKER: &str = "runtime/wine/.umeshu-guest-experimental";
+
+fn assert_modes(report: &Value, shared: Option<&str>, guest: Option<&str>) {
+    assert_eq!(report["env"]["UMESHU_SHARED_DATA_MODE"].as_str(), shared);
+    assert_eq!(report["env"]["UMESHU_GUEST32_MODE"].as_str(), guest);
+}
+
+#[test]
+fn experimental_macos_guest_modes_follow_the_selected_loader() {
+    let g = Game::new(0x14c);
+    let app = g.install_macos_loader();
+    let loader = app.join("MacOS/wine");
+    let profile = app.join("embedded.provisionprofile");
+    let plan = |extra: &[&str]| {
+        let mut args = vec!["plan", "--game-dir", "game", "--caps-file", "caps.json", "--runtime-dir", "runtime"];
+        args.extend(extra);
+        g.json(&args)
+    };
+    let explicit = r#"{"env_overrides":{"UMESHU_SHARED_DATA_MODE":"relocated","UMESHU_GUEST32_MODE":"window"}}"#;
+    for (marked, signed) in [(false, false), (false, true), (true, true), (true, false)] {
+        if marked {
+            fs::write(g.root.join(GUEST_MARKER), "experimental").unwrap();
+        }
+        if signed {
+            fs::write(&profile, "profile").unwrap();
+        } else if profile.exists() {
+            fs::remove_file(&profile).unwrap();
+        }
+        let expected = marked && !signed;
+        let check = |v: &Value| assert_modes(v, expected.then_some("relocated"), expected.then_some("window"));
+        check(&plan(&[]));
+        assert_modes(&plan(&["--settings-json", explicit]), Some("relocated"), Some("window"));
+        g.save_plan(&g.plan());
+        for verb in ["prepare", "launch"] {
+            let mut args = g.bundled_args(verb);
+            args.extend(["--plan-file", "plan.json", "--dry-run"]);
+            check(&g.json(&args));
+        }
+        for wine in ["runtime/wine/bin/wine", loader.to_str().unwrap()] {
+            let args = ["launch", "--game-dir", "game", "--prefix-root", "prefixes", "--dry-run",
+                "--plan-file", "plan.json", "--wine", wine, "--wineserver", "runtime/wine/bin/wineserver"];
+            check(&g.json(&args));
+        }
+    }
+    let partial = r#"{"env_overrides":{"UMESHU_GUEST32_MODE":"identity"}}"#;
+    assert_modes(&plan(&["--settings-json", partial]), Some("relocated"), Some("identity"));
+
+    // An Android plan without Turnip must stay unchanged even during a desktop dry run.
+    fs::write(g.root.join("caps.json"), r#"{"platform":"android","host_arch":"aarch64"}"#).unwrap();
+    assert_modes(&plan(&[]), None, None);
+    let mut args = g.bundled_args("launch");
+    args.extend(["--dry-run", "--caps-file", "caps.json"]);
+    assert_modes(&g.json(&args), None, None);
+
+    // The experiment marker alone also exists on Android.
+    fs::write(g.root.join("caps.json"), "{}").unwrap();
+    fs::remove_file(loader).unwrap();
+    assert_modes(&plan(&[]), None, None);
+}
+
+#[test]
+fn experimental_guest_modes_match_across_wineboot_and_game() {
+    for arch in [0x14c, 0x8664] {
+        let g = Game::new(arch);
+        g.install_macos_loader();
+        fs::write(g.root.join(GUEST_MARKER), "experimental").unwrap();
+        let saved = g.plan();
+        assert_modes(&saved, None, None);
+        g.save_plan(&saved);
+        let overrides = r#"{"prefix_id":"custom","env_overrides":{"UMESHU_SHARED_DATA_MODE":"fixed","UMESHU_GUEST32_MODE":"identity"}}"#;
+        fs::write(g.root.join("custom.json"), overrides).unwrap();
+        let from_file = ["--plan-file", "plan.json"];
+        let fresh = ["--caps-file", "caps.json", "--settings-json", r#"{"prefix_id":"fresh"}"#];
+        let custom = ["--plan-file", "plan.json", "--overrides-file", "custom.json"];
+        for (prefix, shared, guest, extra) in [
+            ("default", "relocated", "window", &from_file[..]),
+            ("fresh", "relocated", "window", &fresh),
+            ("custom", "fixed", "identity", &custom),
+        ] {
+            let prepare = prefix == "default";
+            let mut args = g.bundled_args(if prepare { "prepare" } else { "launch" });
+            args.extend(extra);
+            let report = if prepare {
+                g.json(&args)
+            } else {
+                args.extend(["--log-dir", prefix]);
+                let out = g.output(&args);
+                assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+                let session: Value = read_json(&g.root.join(prefix).join("session-report.json")).unwrap();
+                session["plan"].clone()
+            };
+            assert_modes(&report, Some(shared), Some(guest));
+            let log = fs::read_to_string(g.root.join("prefixes").join(prefix).join("guest-modes")).unwrap();
+            for op in ["-p60", "wineboot"] {
+                assert!(log.contains(&format!("{op}:{shared}:{guest}\n")), "{log}");
+            }
+            if !prepare {
+                let exe = g.game.join("novel.exe");
+                assert!(log.contains(&format!("{}:{shared}:{guest}\n", exe.display())), "{log}");
+            }
+        }
+    }
+}
+
+#[test]
+fn incomplete_wow64_prefix_is_retried_before_launch() {
+    for machine in [0x14c, 0x8664] {
+        let g = Game::new(machine);
+        g.install_tools();
+        g.script("wine", r#"#!/bin/sh
+echo "$1" >> "$WINEPREFIX/calls"
+if test "$1" = wineboot; then touch "$WINEPREFIX/booted"; fi
+"#);
+        let mut plan = g.plan();
+        if machine == 0x8664 {
+            plan["stage_files"] = json!([{"asset_id":"fex/libwow64fex.dll",
+                "target_in_prefix":"drive_c/windows/system32/xtajit.dll", "mode":"copy", "optional":true}]);
+        }
+        g.save_plan(&plan);
+        let kernel = g.prefix().join("drive_c/windows/syswow64/kernel32.dll");
+        let stamp = g.prefix().join(".umeshu-prefix-v2");
+        let calls = || fs::read_to_string(g.prefix().join("calls")).unwrap();
+        for verb in ["prepare", "launch"] {
+            let out = g.output(&g.run_args(verb));
+            assert_eq!(out.status.code(), Some(1));
+            let err: Value = serde_json::from_slice(&out.stderr).unwrap();
+            assert!(err["error"]["message"].as_str().unwrap().contains("syswow64/kernel32.dll"), "{err}");
+            assert!(g.prefix().join("system.reg").is_file());
+            assert!(!kernel.exists() && !stamp.exists());
+            assert!(!g.prefix().join(".umeshu-fonts-v3").exists());
+            assert!(!g.prefix().join(".update-timestamp").exists());
+            let server = fs::read_to_string(g.prefix().join("server-calls")).unwrap();
+            assert!(server.ends_with("-k\n-w\n"));
+            assert!(!calls().contains("novel.exe"));
+        }
+        g.install_tools();
+        g.json(&g.run_args("prepare"));
+        assert!(kernel.is_file() && stamp.is_file());
+        let before = calls();
+        g.json(&g.run_args("prepare"));
+        assert_eq!(calls(), before);
+    }
+}
+
+#[test]
+fn wine_updates_are_disabled_for_migrated_and_reused_prefixes() {
+    let g = Game::new(0x14c);
+    g.install_tools();
+    g.save_plan(&g.plan());
+    let update = g.prefix().join(".update-timestamp");
+    let boot_count = || fs::read_to_string(g.prefix().join("calls")).unwrap()
+        .lines().filter(|call| *call == "wineboot").count();
+    let check = || assert_eq!(fs::read_to_string(&update).unwrap(), "disable\n");
+    g.json(&g.run_args("prepare"));
+    check();
+    for skip in [false, true] {
+        fs::write(&update, "123456\n").unwrap();
+        let mut args = g.run_args("launch");
+        if skip {
+            args.push("--skip-prepare");
+        }
+        assert!(g.output(&args).status.success());
+        check();
+        assert!(g.output(&args).status.success());
+        assert_eq!(boot_count(), 1);
+    }
+    // Resetting a managed prefix must still allow an explicit wineboot.
+    fs::remove_file(g.prefix().join(".umeshu-prefix-v2")).unwrap();
+    g.json(&g.run_args("prepare"));
+    check();
+    assert_eq!(boot_count(), 2);
 }

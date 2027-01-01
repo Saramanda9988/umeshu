@@ -12,7 +12,7 @@ use std::{
     io::{BufRead, Write},
     path::{Path, PathBuf},
 };
-use umeshu_launch::{LaunchPlan, validate_plan};
+use umeshu_launch::{LaunchPlan, Platform, validate_plan};
 use umeshu_profile::{GameSettings, detect_facts};
 
 /// Read one typed JSON input file.
@@ -69,11 +69,14 @@ impl PlanParams {
             {
                 return Err("settings, facts and caps apply only when generating a plan".into());
             }
-            let plan = read_json(&path)?;
+            let mut plan = read_json(&path)?;
             if let Some(overrides) = overrides {
-                return Ok(apply_overrides(plan, &overrides)?);
+                plan = apply_overrides(plan, &overrides)?;
+            } else {
+                validate_plan(&plan)?;
             }
-            validate_plan(&plan)?;
+            // Saved plans carry no platform field. Use the selected Wine bundle.
+            runtime.apply_experimental_guest_env(&mut plan.env);
             return Ok(plan);
         }
         let facts = match input(self.facts, self.facts_file)? {
@@ -86,12 +89,12 @@ impl PlanParams {
         };
         let settings = input(self.settings, self.settings_file)?.unwrap_or_default();
         let caps = input(self.caps, self.caps_file)?.unwrap_or_else(|| runtime.caps());
-        Ok(umeshu_launch::plan_with_overrides(
-            &facts,
-            &settings,
-            overrides.as_ref(),
-            &caps,
-        )?)
+        let mut plan =
+            umeshu_launch::plan_with_overrides(&facts, &settings, overrides.as_ref(), &caps)?;
+        if caps.platform == Platform::Macos {
+            runtime.apply_experimental_guest_env(&mut plan.env);
+        }
+        Ok(plan)
     }
 }
 
