@@ -1,4 +1,4 @@
-"""Generate, sanitize, and verify Umeshu's prebuilt Android ARM64 Wine prefix template.
+"""Generate, sanitize, and verify Umeshu's shared ARM64 Wine prefix template.
 
 Umeshu builds a pruned headless Linux x86_64+i386 Wine from the same pinned
 `upstream/wine` revision in CI, runs `wineboot --init` + `wineserver -w` once to
@@ -8,14 +8,13 @@ and uses this script to:
 1. `flags`: emit headless Linux x86_64+i386 `configure` flags derived from
    `tools/wine_prune.py` (disabling Android-only drivers and desktop host libs
    while keeping every PE DLL that `wine.inf` registers).
-2. `sanitize`: adapt the generated prefix for Android ARM64+WoW64+ARM64EC
+2. `sanitize`: adapt the generated prefix for ARM64+WoW64+ARM64EC
    (`xtajit.dll`, `xtajit64.dll`, `wowarmhw.dll`, `ProgramFilesDir (Arm)`,
-   `VCRuntime\\arm64`, `PROCESSOR_ARCHITECTURE=ARM64`), configure Umeshu's
-   Android display/audio drivers, disable unneeded desktop background services
+   `VCRuntime\\arm64`, `PROCESSOR_ARCHITECTURE=ARM64`), disable unneeded desktop background services
    (synchronized with `crates/umeshu-host/src/wine_registry.rs`), strip CI host user artifacts
    and duplicate PE/NLS/WinMD binaries, and pack a deterministic `.tar.xz`.
-3. `verify`: validate the resulting template archive before bundling it into
-   `umeshu-runtime-bundle.zip.zst`.
+3. `verify`: validate the resulting template archive before Android and macOS
+   packaging. Each package supplies its own drivers and PE modules.
 """
 
 from __future__ import annotations
@@ -23,6 +22,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass, field
 import io
+import json
 import lzma
 from pathlib import Path
 import re
@@ -62,10 +62,7 @@ DISABLED_DESKTOP_SERVICES: tuple[str, ...] = (
 RUN_KEY_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 WINEMENUBUILDER_VALUE = "winemenubuilder"
 
-# Extensions of runtime-owned binaries/tables stripped from the template's
-# system32 / syswow64 / globalization / winmetadata trees because
-# `PrefixManager.cloneFromTemplate()` symlinks them directly from the shared
-# Wine runtime directory on device.
+# The host restores PE modules, WinSxS, NLS and WinMD from target Wine.
 STRIPPED_SYSTEM_EXTS: frozenset[str] = frozenset({
     ".dll",
     ".exe",
@@ -81,16 +78,7 @@ STRIPPED_SYSTEM_EXTS: frozenset[str] = frozenset({
     ".tlb",
     ".nls",
     ".winmd",
-})
-
-# Top-level windows/*.exe wrappers that Wine copies into drive_c/windows/
-# and PrefixManager symlinks from aarch64-windows/.
-STRIPPED_WINDOWS_ROOT_FILES: frozenset[str] = frozenset({
-    "explorer.exe",
-    "hh.exe",
-    "notepad.exe",
-    "regedit.exe",
-    "winhlp32.exe",
+    ".vxd",
 })
 
 # Additional configure flags for the headless Linux x86_64+i386 Wine build used
@@ -107,6 +95,11 @@ HEADLESS_EXTRA_FLAGS: tuple[str, ...] = (
 
 # Deterministic archive timestamp (2026-01-01T00:00:00Z).
 FIXED_MTIME = 1767225600
+
+TEMPLATE_MANIFEST = "template.json"
+SHARED_METADATA = {"schema_version": 1, "arch": "arm64", "wow64": True}
+DRIVER_KEY = r"Software\Wine\Drivers"
+USER_TOKEN = "__UMESHU_WINE_USER__"
 
 SECTION_HEADER_RE = re.compile(r"^\[(.+)\](?:\s+(-?\d+)(?:\s+.*)?|\s*)$")
 
@@ -388,7 +381,7 @@ class WineRegFile:
 
 
 def patch_system_reg_for_arm64(reg: WineRegFile) -> dict[str, int]:
-    """Adapt an x86_64+i386 system.reg for Android ARM64+WoW64+ARM64EC and prune desktop services."""
+    """Adapt an x86_64+i386 system.reg for ARM64+WoW64+ARM64EC and prune desktop services."""
     # [CurrentVersionWow64.ntarm64] in upstream/wine/loader/wine.inf.in
     reg.set_str(r"Software\Microsoft\Wow64\x86", "@", "xtajit.dll")
     reg.set_str(r"Software\Microsoft\Wow64\amd64", "@", "xtajit64.dll")
@@ -410,12 +403,19 @@ def patch_system_reg_for_arm64(reg: WineRegFile) -> dict[str, int]:
     reg.set_dword(vc_arm64, "Rbld", 0x00000000)
     reg.set_str(vc_arm64, "Version", "14.51.36247.00")
 
-    # System environment processor architecture
-    reg.set_str(
-        r"System\CurrentControlSet\Control\Session Manager\Environment",
-        "PROCESSOR_ARCHITECTURE",
-        "ARM64",
-    )
+    # Actual Wine hives use ControlSet001. CurrentControlSet is an alias.
+    for control in ("CurrentControlSet", "ControlSet001"):
+        base = rf"System\{control}"
+        env = base + r"\Control\Session Manager\Environment"
+        if reg.has_section(env) or control == "CurrentControlSet":
+            reg.set_str(env, "PROCESSOR_ARCHITECTURE", "ARM64")
+            for name in ("PROCESSOR_IDENTIFIER", "PROCESSOR_LEVEL", "PROCESSOR_REVISION", "NUMBER_OF_PROCESSORS"):
+                reg.delete_value(env, name)
+        reg.delete_value(base + r"\Control\ComputerName\ComputerName", "ComputerName")
+        for name in ("Hostname", "Domain"):
+            reg.delete_value(base + r"\Services\Tcpip\Parameters", name)
+    reg.delete_value(r"Software\Microsoft\Cryptography", "MachineGuid")
+    reg.delete_section(r"System\MountedDevices")
 
     # Prune desktop background services that exist in the hive
     disabled_count = 0
@@ -426,16 +426,17 @@ def patch_system_reg_for_arm64(reg: WineRegFile) -> dict[str, int]:
                 reg.set_dword(key, "Start", 4)
                 disabled_count += 1
 
-    removed_run = int(reg.delete_value(RUN_KEY_PATH, WINEMENUBUILDER_VALUE))
+    removed_run = sum(reg.delete_value(key, WINEMENUBUILDER_VALUE) for key in (RUN_KEY_PATH, RUN_KEY_PATH + "Services"))
     return {"disabled_services": disabled_count, "removed_run_entries": removed_run}
 
 
-def patch_user_reg_for_android(reg: WineRegFile) -> None:
-    """Configure Android drivers and strip CI-host-specific user paths."""
-    reg.set_str(r"Software\Wine\Drivers", "Graphics", "android")
-    reg.set_str(r"Software\Wine\Drivers", "Audio", "aaudio")
-    reg.delete_section("Volatile Environment")
-    reg.delete_section(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders")
+def _portable_hive(reg: WineRegFile) -> bytes:
+    """Drop host font locations and defer Windows profile names to the clone."""
+    for sec in reg.sections:
+        sec.lines = [line for line in sec.lines if r'z:\\' not in line.lower()]
+    text = re.sub(r'(?i)(C:\\\\users\\\\)(?!Public\b|Default\b)[^"\\]+',
+                  lambda m: m.group(1) + USER_TOKEN, reg.dumps())
+    return text.encode("utf-8", errors="surrogateescape")
 
 
 def _should_skip_drive_c_rel(rel_parts: tuple[str, ...]) -> bool:
@@ -448,15 +449,10 @@ def _should_skip_drive_c_rel(rel_parts: tuple[str, ...]) -> bool:
     if lower[0] == "users" and len(lower) >= 2 and lower[1] != "public":
         return True
 
-    # Strip Windows root wrapper executables (symlinked on device from aarch64-windows).
-    if len(lower) == 2 and lower[0] == "windows" and lower[1] in STRIPPED_WINDOWS_ROOT_FILES:
+    # All binaries, including WinSxS, must come from the target Wine build.
+    # The host reconstructs side-by-side assemblies from the saved manifests.
+    if Path(lower[-1]).suffix in STRIPPED_SYSTEM_EXTS:
         return True
-
-    # Strip runtime-owned PE DLL/EXE/SYS/NLS/WinMD files in system32 / syswow64 / globalization.
-    if len(lower) >= 3 and lower[0] == "windows" and lower[1] in ("system32", "syswow64", "globalization"):
-        suffix = Path(lower[-1]).suffix
-        if suffix in STRIPPED_SYSTEM_EXTS:
-            return True
 
     return False
 
@@ -485,13 +481,16 @@ def sanitize_prefix(raw_prefix: Path, out_tar: Path) -> dict[str, int]:
     userdef_reg = WineRegFile.load(raw_prefix / "userdef.reg")
 
     sys_stats = patch_system_reg_for_arm64(system_reg)
-    patch_user_reg_for_android(user_reg)
+    user_reg.delete_section(DRIVER_KEY)
+    user_reg.delete_section("Volatile Environment")
+    user_reg.delete_section(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders")
     userdef_reg.delete_section("Volatile Environment")
 
     entries: list[tuple[str, bytes]] = [
-        ("system.reg", system_reg.dumps().encode("utf-8", errors="surrogateescape")),
-        ("user.reg", user_reg.dumps().encode("utf-8", errors="surrogateescape")),
-        ("userdef.reg", userdef_reg.dumps().encode("utf-8", errors="surrogateescape")),
+        (TEMPLATE_MANIFEST, json.dumps(SHARED_METADATA, sort_keys=True).encode() + b"\n"),
+        ("system.reg", _portable_hive(system_reg)),
+        ("user.reg", _portable_hive(user_reg)),
+        ("userdef.reg", _portable_hive(userdef_reg)),
     ]
 
     drive_c = raw_prefix / "drive_c"
@@ -503,7 +502,11 @@ def sanitize_prefix(raw_prefix: Path, out_tar: Path) -> dict[str, int]:
             if _should_skip_drive_c_rel(rel.parts):
                 continue
             arcname = "drive_c/" + rel.as_posix()
-            entries.append((arcname, path.read_bytes()))
+            data = path.read_bytes()
+            if arcname.startswith("drive_c/windows/winsxs/manifests/amd64_"):
+                arcname = arcname.replace("/amd64_", "/arm64_")
+                data = data.replace(b'processorArchitecture="amd64"', b'processorArchitecture="arm64"')
+            entries.append((arcname, data))
 
     entries.sort(key=lambda item: item[0])
     out_tar = out_tar.resolve()
@@ -532,21 +535,30 @@ def sanitize_prefix(raw_prefix: Path, out_tar: Path) -> dict[str, int]:
     }
 
 
-def verify_template(tar_path: Path) -> dict[str, int]:
-    """Validate that a sanitized prefix template archive is complete and ARM64-ready."""
+def _read_template(tar_path: Path) -> dict[str, bytes]:
     if not tar_path.is_file():
         raise RuntimeError(f"Template archive not found: {tar_path}")
-
     files: dict[str, bytes] = {}
+    seen: set[str] = set()
     with tarfile.open(tar_path, "r:*") as tf:
-        for member in tf.getmembers():
-            if not member.isfile():
-                continue
-            rel = member.name.removeprefix("./").lstrip("/")
+        for member in tf:
+            rel = member.name
+            if (not member.isfile() or "\\" in rel or ":" in rel
+                    or any(part in ("", ".", "..") for part in rel.split("/"))
+                    or rel.casefold() in seen
+                    or (rel not in (TEMPLATE_MANIFEST, "user.reg", "userdef.reg", "system.reg")
+                        and not rel.startswith("drive_c/"))):
+                raise RuntimeError(f"Unexpected prefix template entry: {rel}")
+            seen.add(rel.casefold())
             fh = tf.extractfile(member)
             if fh is not None:
                 files[rel] = fh.read()
+    return files
 
+
+def _verify_files(files: dict[str, bytes]) -> dict[str, int]:
+    if json.loads(files.get(TEMPLATE_MANIFEST, b"{}")) != SHARED_METADATA:
+        raise RuntimeError("Expected shared ARM64 prefix template schema 1")
     for required in ("system.reg", "user.reg", "userdef.reg"):
         if required not in files or not files[required]:
             raise RuntimeError(f"Template missing required file: {required}")
@@ -559,18 +571,17 @@ def verify_template(tar_path: Path) -> dict[str, int]:
             raise RuntimeError(f"Template must not include runtime-specific path: {rel}")
         if len(parts) >= 3 and parts[0] == "drive_c" and parts[1] == "users" and parts[2] != "public":
             raise RuntimeError(f"Template leaked CI user profile file: {rel}")
-        if len(parts) >= 4 and parts[0] == "drive_c" and parts[1] == "windows" and parts[2] in ("system32", "syswow64"):
-            if Path(parts[-1]).suffix in STRIPPED_SYSTEM_EXTS:
-                raise RuntimeError(f"Template still contains runtime binary: {rel}")
-        if len(parts) == 3 and parts[0] == "drive_c" and parts[1] == "windows" and parts[2] in STRIPPED_WINDOWS_ROOT_FILES:
-            raise RuntimeError(f"Template still contains Windows root wrapper binary: {rel}")
+        if Path(rel).suffix.lower() in STRIPPED_SYSTEM_EXTS or files[rel].startswith(b"MZ"):
+            raise RuntimeError(f"Template still contains runtime binary: {rel}")
+        if rel.endswith(".manifest") and ("amd64_" in rel or b'processorArchitecture="amd64"' in files[rel]):
+            raise RuntimeError(f"Template still contains a build-host assembly: {rel}")
+        if rel.endswith(".reg"):
+            if not files[rel].startswith(b"WINE REGISTRY Version 2") or b"#arch=win64" not in files[rel][:512]:
+                raise RuntimeError(f"Invalid Wine registry hive: {rel}")
+            if rb'z:\\' in files[rel].lower():
+                raise RuntimeError(f"Absolute host path found in {rel}")
 
     sys_text = files["system.reg"].decode("utf-8", errors="surrogateescape")
-    if not sys_text.startswith("WINE REGISTRY Version 2"):
-        raise RuntimeError("system.reg does not start with 'WINE REGISTRY Version 2'")
-    if "#arch=win64" not in sys_text[:512]:
-        raise RuntimeError("system.reg missing '#arch=win64' header")
-
     sys_reg = WineRegFile.parse(sys_text)
     expected_sys = (
         (r"Software\Microsoft\Wow64\x86", "@", '"xtajit.dll"'),
@@ -590,7 +601,7 @@ def verify_template(tar_path: Path) -> dict[str, int]:
         if got != expected:
             raise RuntimeError(f"system.reg [{key}] {name}: expected {expected!r}, got {got!r}")
 
-    if sys_reg.get_raw_value(RUN_KEY_PATH, WINEMENUBUILDER_VALUE) is not None:
+    if any(sys_reg.get_raw_value(key, WINEMENUBUILDER_VALUE) is not None for key in (RUN_KEY_PATH, RUN_KEY_PATH + "Services")):
         raise RuntimeError("system.reg still contains winemenubuilder in Run key")
 
     disabled_verified = 0
@@ -614,10 +625,8 @@ def verify_template(tar_path: Path) -> dict[str, int]:
         raise RuntimeError("system.reg has no 32-bit Wow6432Node CLSID registrations (Wow64Install failed?)")
 
     user_reg = WineRegFile.parse(files["user.reg"].decode("utf-8", errors="surrogateescape"))
-    if user_reg.get_raw_value(r"Software\Wine\Drivers", "Graphics") != '"android"':
-        raise RuntimeError("user.reg missing Graphics=android driver setting")
-    if user_reg.get_raw_value(r"Software\Wine\Drivers", "Audio") != '"aaudio"':
-        raise RuntimeError("user.reg missing Audio=aaudio driver setting")
+    if user_reg.has_section(DRIVER_KEY):
+        raise RuntimeError("Shared user.reg must not select a platform driver")
     if user_reg.has_section("Volatile Environment"):
         raise RuntimeError("user.reg still contains Volatile Environment")
     if user_reg.has_section(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders"):
@@ -629,6 +638,26 @@ def verify_template(tar_path: Path) -> dict[str, int]:
         "clsid_64": clsid_64,
         "clsid_32": clsid_32,
     }
+
+
+def verify_template(tar_path: Path) -> dict[str, int]:
+    """Check the neutral archive before passing it to either packaging job."""
+    return _verify_files(_read_template(tar_path))
+
+
+def package_files(tar_path: Path, platform: str) -> dict[str, bytes]:
+    """Materialize the same template with platform-local driver defaults."""
+    if platform not in ("android", "macos"):
+        raise ValueError(f"Unknown prefix platform: {platform}")
+    files = _read_template(tar_path)
+    _verify_files(files)
+    if platform == "android":
+        user = WineRegFile.parse(files["user.reg"].decode("utf-8", errors="surrogateescape"))
+        user.set_str(DRIVER_KEY, "Graphics", "android")
+        user.set_str(DRIVER_KEY, "Audio", "aaudio")
+        files["user.reg"] = user.dumps().encode("utf-8", errors="surrogateescape")
+    files[TEMPLATE_MANIFEST] = json.dumps({**SHARED_METADATA, "platform": platform}, sort_keys=True).encode() + b"\n"
+    return files
 
 
 def headless_configure_flags() -> list[str]:
@@ -654,7 +683,7 @@ def main() -> int:
 
     sub.add_parser("flags", help="print headless Linux x86_64+i386 Wine configure flags one per line")
 
-    p_san = sub.add_parser("sanitize", help="sanitize a raw Wine prefix into an Android ARM64 template .tar.xz")
+    p_san = sub.add_parser("sanitize", help="sanitize a raw Wine prefix into a shared ARM64 template .tar.xz")
     p_san.add_argument("raw_prefix", type=Path, help="path to initialized WINEPREFIX directory")
     p_san.add_argument("--out", type=Path, required=True, help="output .tar.xz path")
 

@@ -31,7 +31,22 @@ class WinePrunePolicyTest(unittest.TestCase):
             with self.subTest(platform=platform):
                 self.assertEqual(required.difference(_all_seed_modules(platform)), set())
                 self.assertEqual(required.intersection(wine_prune.I386_ONLY_MODULES), set())
-        self.assertIn("c_10000.nls", wine_prune.KEEP_NLS_FILES)
+
+    def test_font_name_tables_survive_wine_install_and_inf_pruning(self) -> None:
+        pages = (932, 936, 950, 1361, *range(10000, 10009), 10010, 10017, 10021,
+                 10029, 10079, 10081, 10082, 20127, 20949)
+        required = [f"c_{code}.nls" for code in pages]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            nls = root / "share/wine/nls"
+            nls.mkdir(parents=True)
+            for name in required + ["c_037.nls"]:
+                (nls / name).touch()
+            inf = nls.parent / "wine.inf"
+            inf.write_text("[NlsFiles]\nc_037.nls\n" + "\n".join(required) + "\n", encoding="utf-8")
+            self.assertEqual(wine_prune.prune_installed_nls(root), (1, 1))
+            self.assertEqual({f.name for f in nls.iterdir()}, set(required))
+            self.assertEqual(inf.read_text(encoding="utf-8").splitlines(), ["[NlsFiles]", *required])
 
     def test_platform_drivers_and_configure_flags(self) -> None:
         android = set(_all_seed_modules())

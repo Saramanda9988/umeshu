@@ -379,7 +379,9 @@ I386_ONLY_MODULES: tuple[str, ...] = (
 
 # Essential Wine NLS files (locale/collation/normalization + Windows ANSI,
 # CJK Shift-JIS/GBK/Korean/Big5/EUC-JP, common OEM and ISO-8859 codepages).
-# Drops ~45 obsolete EBCDIC, classic Mac, and rare DOS codepage tables.
+# win32u/opentype.c decodes names in Windows Wansung and Johab, while
+# win32u/freetype.c selects 10000 + encoding_id for Macintosh font records.
+# Fonts on either host can contain these records regardless of the UI locale.
 KEEP_NLS_FILES: tuple[str, ...] = (
     "locale.nls",
     "sortdefault.nls",
@@ -407,10 +409,27 @@ KEEP_NLS_FILES: tuple[str, ...] = (
     "c_1256.nls",
     "c_1257.nls",
     "c_1258.nls",
+    "c_1361.nls",
     "c_10000.nls",
+    "c_10001.nls",
+    "c_10002.nls",
+    "c_10003.nls",
+    "c_10004.nls",
+    "c_10005.nls",
+    "c_10006.nls",
+    "c_10007.nls",
+    "c_10008.nls",
+    "c_10010.nls",
+    "c_10017.nls",
+    "c_10021.nls",
+    "c_10029.nls",
+    "c_10079.nls",
+    "c_10081.nls",
+    "c_10082.nls",
     "c_20127.nls",
     "c_20866.nls",
     "c_20932.nls",
+    "c_20949.nls",
     "c_28591.nls",
     "c_28605.nls",
 )
