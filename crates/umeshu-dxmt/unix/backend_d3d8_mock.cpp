@@ -3,6 +3,7 @@
 #include "umeshu_dxmt_d3d8_abi.h"
 #include "umeshu_dxmt_d3d8_defs.h"
 #include "d3d_raster.hpp"
+#include "../../umeshu-guest/include/umeshu_guest_d3d8.hpp"
 
 #include "d3d_fixed_function.hpp"
 
@@ -321,121 +322,23 @@ uint64_t tssKey(uint32_t stage, uint32_t type) {
     return (static_cast<uint64_t>(stage) << 32) | type;
 }
 
-struct MockRectLock {
-    uint8_t* base_ptr = nullptr;
-    uint64_t bounce_ptr = 0;
-    uint32_t pitch = 0;
-    uint32_t row_bytes = 0;
-    uint32_t rows = 0;
-    uint32_t flags = 0;
-    bool     used_bounce = false;
-};
-
-struct MockBufLock {
-    uint8_t* base_ptr = nullptr;
-    uint64_t bounce_ptr = 0;
-    uint64_t byte_size = 0;
-    uint32_t flags = 0;
-    bool     used_bounce = false;
-};
-
-struct MockD3D8LockState {
-    std::mutex mutex;
-    std::unordered_map<uint64_t, MockRectLock> rect_locks;
-    std::unordered_map<uint64_t, MockBufLock>  buf_locks;
-};
-
-MockD3D8LockState& mockLockState() {
-    static MockD3D8LockState st;
-    return st;
-}
-
-uint64_t mockRectKey(umeshu_dxmt_handle_t h, uint32_t level) {
-    return (h * 0x9E3779B97F4A7C15ULL) ^ (static_cast<uint64_t>(level) << 17);
-}
-
-void copyRectStrided(uint8_t* dst, const uint8_t* src, uint32_t pitch, uint32_t row_bytes, uint32_t rows) {
-    const uint32_t w = std::min(row_bytes, pitch);
-    for (uint32_t y = 0; y < rows; y++) {
-        std::memcpy(dst + static_cast<size_t>(y) * pitch,
-                    src + static_cast<size_t>(y) * pitch, w);
-    }
-}
-
-HRESULT mockLockSurface(
-    umeshu_d3d8_lock_rect_params_t* p,
-    const std::shared_ptr<MockD3D8Surface>& surf,
-    BackendCounters& counters)
-{
-    if (!surf) return E_INVALIDARG;
-    const uint32_t bpp = d3d8Bpp(surf->desc.format);
-    int32_t left = 0, top = 0;
-    uint32_t region_w = surf->desc.width;
-    uint32_t region_h = surf->desc.height;
-    if (p->has_rect) {
-        left = std::max<int32_t>(0, std::min<int32_t>(p->rect.left, static_cast<int32_t>(surf->desc.width)));
-        top  = std::max<int32_t>(0, std::min<int32_t>(p->rect.top, static_cast<int32_t>(surf->desc.height)));
-        int32_t right = std::max<int32_t>(left, std::min<int32_t>(p->rect.right, static_cast<int32_t>(surf->desc.width)));
-        int32_t bottom = std::max<int32_t>(top, std::min<int32_t>(p->rect.bottom, static_cast<int32_t>(surf->desc.height)));
-        region_w = static_cast<uint32_t>(right - left);
-        region_h = static_cast<uint32_t>(bottom - top);
-    }
-
-    const uint32_t pitch = surf->pitch;
-    const uint32_t row_bytes = region_w * bpp;
-    const uint64_t required = static_cast<uint64_t>(pitch) * region_h;
-    uint8_t* base = surf->pixels.data() + static_cast<size_t>(top) * pitch + static_cast<size_t>(left) * bpp;
-
-    p->pitch = static_cast<int32_t>(pitch);
-    p->required_bytes = required;
-
-    const uintptr_t va = reinterpret_cast<uintptr_t>(base);
-    const bool fits_32bit = fitsGuestAddress(va, p->required_bytes) && !p->force_bounce;
-    if (fits_32bit) {
-        p->direct_ptr = static_cast<uint64_t>(va);
-        p->used_bounce = 0;
-        {
-            std::lock_guard<std::mutex> lock(mockLockState().mutex);
-            mockLockState().rect_locks[mockRectKey(p->object, p->level)] =
-                MockRectLock{base, 0, pitch, row_bytes, region_h, p->flags, false};
-        }
-        counters.map_direct.fetch_add(1, std::memory_order_relaxed);
-        return S_OK;
-    }
-
-    if (p->bounce_ptr == 0 || p->bounce_capacity < required) {
-        p->direct_ptr = 0;
-        p->used_bounce = 1;
-        return E_OUTOFMEMORY;
-    }
-
-    auto* guest_dst = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(p->bounce_ptr));
-    if ((p->flags & UMESHU_D3D8_LOCK_DISCARD) == 0 && region_h > 0 && row_bytes > 0) {
-        copyRectStrided(guest_dst, base, pitch, row_bytes, region_h);
-    }
-    p->direct_ptr = 0;
-    p->used_bounce = 1;
-    {
-        std::lock_guard<std::mutex> lock(mockLockState().mutex);
-        mockLockState().rect_locks[mockRectKey(p->object, p->level)] =
-            MockRectLock{base, p->bounce_ptr, pitch, row_bytes, region_h, p->flags, true};
-    }
-    counters.map_bounce.fetch_add(1, std::memory_order_relaxed);
-    return S_OK;
-}
-
-void mockUnlockSurface(umeshu_dxmt_handle_t obj, uint32_t level) {
-    std::lock_guard<std::mutex> lock(mockLockState().mutex);
-    auto it = mockLockState().rect_locks.find(mockRectKey(obj, level));
-    if (it != mockLockState().rect_locks.end()) {
-        const MockRectLock al = it->second;
-        if (al.used_bounce && (al.flags & UMESHU_D3D8_LOCK_READONLY) == 0 &&
-            al.bounce_ptr != 0 && al.base_ptr && al.rows > 0 && al.row_bytes > 0) {
-            const auto* guest_src = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(al.bounce_ptr));
-            copyRectStrided(al.base_ptr, guest_src, al.pitch, al.row_bytes, al.rows);
-        }
-        mockLockState().rect_locks.erase(it);
-    }
+HRESULT mockLockSurface(umeshu_d3d8_lock_rect_params_t* p,
+                        const std::shared_ptr<MockD3D8Surface>& surf,
+                        BackendCounters& counters, const guest::BridgeContext& ctx,
+                        const std::shared_ptr<BackendObject>& owner) {
+    namespace d8 = umeshu::guest::d3d8;
+    if (!surf || !owner) return E_INVALIDARG;
+    uint32_t x, y;
+    d8::Rows rows{};
+    if (!d8::rectRows(*p, surf->desc.width, surf->desc.height, surf->desc.format, rows, x, y))
+        return UMESHU_D3DERR_INVALIDCALL;
+    rows.pitch = surf->pitch;
+    const uint64_t offset = uint64_t(y) * rows.pitch + x;
+    if (rows.pitch > INT32_MAX || offset >= surf->pixels.size() ||
+        rows.span() > surf->pixels.size() - offset) return UMESHU_D3DERR_INVALIDCALL;
+    p->pitch = rows.pitch;
+    return d8::locks(*owner).begin(ctx, p->level, *p, rows, counters,
+        [&](void*& bits, d8::Rows&) { bits = surf->pixels.data() + offset; return S_OK; });
 }
 
 struct FfVertex {
@@ -617,7 +520,7 @@ int32_t dispatchD3D8State(
     BackendCounters& counters,
     const umeshu::guest::BridgeContext& bridge_ctx)
 {
-    (void)bridge_ctx;
+    namespace d8 = umeshu::guest::d3d8;
     switch (opcode) {
         /* ---------- Direct3DCreate8 & IDirect3D8 ---------- */
         case UMESHU_DXMT_OP_D3D8_CREATE: {
@@ -878,6 +781,9 @@ int32_t dispatchD3D8State(
             auto* p = static_cast<umeshu_d3d8_clear_params_t*>(raw_params);
             auto dev = lookupShared<MockD3D8Device>(handles, p->device, UMESHU_DXMT_KIND_D3D8_DEVICE);
             if (!dev) return E_INVALIDARG;
+            const umeshu_d3d8_rect_t* rects = nullptr;
+            if (p->count && !guest::decodeGuestArrayConst(bridge_ctx, p->rects_ptr, p->count, &rects))
+                return UMESHU_D3DERR_INVALIDCALL;
             if ((p->flags & UMESHU_D3D8_CLEAR_TARGET) && dev->current_rt && d3d8Bpp(dev->current_rt->desc.format) == 4u) {
                 auto* rt = dev->current_rt.get();
                 const uint8_t b = static_cast<uint8_t>((p->color >> 0) & 0xFFu);
@@ -903,8 +809,7 @@ int32_t dispatchD3D8State(
                     }
                 };
 
-                if (p->count > 0 && p->rects_ptr != 0) {
-                    const auto* rects = reinterpret_cast<const umeshu_d3d8_rect_t*>(static_cast<uintptr_t>(p->rects_ptr));
+                if (rects) {
                     for (uint32_t i = 0; i < p->count; i++) {
                         fillRect(rects[i].left, rects[i].top, rects[i].right, rects[i].bottom);
                     }
@@ -1244,15 +1149,14 @@ int32_t dispatchD3D8State(
                 }
             };
 
-            if (p->rect_count == 0 || p->src_rects_ptr == 0) {
+            const umeshu_d3d8_rect_t* rects;
+            const umeshu_d3d8_point_t* pts;
+            if (!d8::copyArrays(bridge_ctx, *p, rects, pts)) return UMESHU_D3DERR_INVALIDCALL;
+            if (p->rect_count == 0) {
                 const int32_t w = static_cast<int32_t>(std::min(src->desc.width, dst->desc.width));
                 const int32_t h = static_cast<int32_t>(std::min(src->desc.height, dst->desc.height));
                 blitRect(0, 0, w, h, 0, 0);
             } else {
-                const auto* rects = reinterpret_cast<const umeshu_d3d8_rect_t*>(static_cast<uintptr_t>(p->src_rects_ptr));
-                const auto* pts = p->dst_points_ptr
-                    ? reinterpret_cast<const umeshu_d3d8_point_t*>(static_cast<uintptr_t>(p->dst_points_ptr))
-                    : nullptr;
                 for (uint32_t i = 0; i < p->rect_count; i++) {
                     const int32_t sx = rects[i].left;
                     const int32_t sy = rects[i].top;
@@ -1370,6 +1274,8 @@ int32_t dispatchD3D8State(
             auto* p = static_cast<umeshu_d3d8_create_shader_params_t*>(raw_params);
             auto dev = lookupShared<MockD3D8Device>(handles, p->device, UMESHU_DXMT_KIND_D3D8_DEVICE);
             if (!dev) return E_INVALIDARG;
+            const DWORD *decl, *func;
+            if (!d8::shader(bridge_ctx, *p, true, decl, func)) return UMESHU_D3DERR_INVALIDCALL;
             const uint32_t handle = ((dev->next_vs_id++) << 1) | UMESHU_D3D8_FVF_RESERVED0;
             dev->valid_vs[handle] = true;
             p->out_shader_handle = handle;
@@ -1409,6 +1315,8 @@ int32_t dispatchD3D8State(
         case UMESHU_DXMT_OP_D3D8_DEV_SET_VS_CONST: {
             auto* p = static_cast<umeshu_d3d8_shader_const_params_t*>(raw_params);
             if (!lookupShared<MockD3D8Device>(handles, p->device, UMESHU_DXMT_KIND_D3D8_DEVICE)) return E_INVALIDARG;
+            const void* data;
+            if (!d8::constants(bridge_ctx, *p, data)) return UMESHU_D3DERR_INVALIDCALL;
             return S_OK;
         }
 
@@ -1416,6 +1324,8 @@ int32_t dispatchD3D8State(
             auto* p = static_cast<umeshu_d3d8_create_shader_params_t*>(raw_params);
             auto dev = lookupShared<MockD3D8Device>(handles, p->device, UMESHU_DXMT_KIND_D3D8_DEVICE);
             if (!dev) return E_INVALIDARG;
+            const DWORD *decl, *func;
+            if (!d8::shader(bridge_ctx, *p, false, decl, func)) return UMESHU_D3DERR_INVALIDCALL;
             const uint32_t handle = dev->next_ps_id++;
             dev->valid_ps[handle] = true;
             p->out_shader_handle = handle;
@@ -1455,6 +1365,8 @@ int32_t dispatchD3D8State(
         case UMESHU_DXMT_OP_D3D8_DEV_SET_PS_CONST: {
             auto* p = static_cast<umeshu_d3d8_shader_const_params_t*>(raw_params);
             if (!lookupShared<MockD3D8Device>(handles, p->device, UMESHU_DXMT_KIND_D3D8_DEVICE)) return E_INVALIDARG;
+            const void* data;
+            if (!d8::constants(bridge_ctx, *p, data)) return UMESHU_D3DERR_INVALIDCALL;
             return S_OK;
         }
 
@@ -1511,13 +1423,11 @@ int32_t dispatchD3D8State(
         case UMESHU_DXMT_OP_D3D8_DEV_DRAW_PRIMITIVE_UP: {
             auto* p = static_cast<umeshu_d3d8_draw_params_t*>(raw_params);
             auto dev = lookupShared<MockD3D8Device>(handles, p->device, UMESHU_DXMT_KIND_D3D8_DEVICE);
-            if (!dev || !p->vertex_data_ptr || p->vertex_stride == 0) return UMESHU_D3DERR_INVALIDCALL;
-            const uint32_t max_verts = (p->primitive_type == UMESHU_D3D8_PT_TRIANGLELIST)
-                ? (p->primitive_count * 3u) : (p->primitive_count + 2u);
-            const auto* vdata = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(p->vertex_data_ptr));
+            d8::Draw draw;
+            if (!dev || !draw.decode(bridge_ctx, *p, false)) return UMESHU_D3DERR_INVALIDCALL;
             rasterizePrimitives(
                 *dev, p->primitive_type, p->primitive_count,
-                vdata, static_cast<size_t>(max_verts) * p->vertex_stride,
+                draw.vertices, draw.vertex_bytes,
                 p->vertex_stride, 0, nullptr, 0, 0, 0, 0);
             dev->streams[0].vb.reset();
             dev->streams[0].stride = 0;
@@ -1528,17 +1438,13 @@ int32_t dispatchD3D8State(
         case UMESHU_DXMT_OP_D3D8_DEV_DRAW_INDEXED_PRIM_UP: {
             auto* p = static_cast<umeshu_d3d8_draw_params_t*>(raw_params);
             auto dev = lookupShared<MockD3D8Device>(handles, p->device, UMESHU_DXMT_KIND_D3D8_DEVICE);
-            if (!dev || !p->vertex_data_ptr || !p->index_data_ptr || p->vertex_stride == 0) return UMESHU_D3DERR_INVALIDCALL;
-            const uint32_t idx_count = (p->primitive_type == UMESHU_D3D8_PT_TRIANGLELIST)
-                ? (p->primitive_count * 3u) : (p->primitive_count + 2u);
-            const uint32_t idx_bytes = (p->index_format == UMESHU_D3D8_FMT_INDEX32) ? 4u : 2u;
-            const auto* vdata = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(p->vertex_data_ptr));
-            const auto* idata = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(p->index_data_ptr));
+            d8::Draw draw;
+            if (!dev || !draw.decode(bridge_ctx, *p, true)) return UMESHU_D3DERR_INVALIDCALL;
             rasterizePrimitives(
                 *dev, p->primitive_type, p->primitive_count,
-                vdata, static_cast<size_t>(p->min_vertex_index + p->num_vertices) * p->vertex_stride,
+                draw.vertices, draw.vertex_bytes,
                 p->vertex_stride, 0,
-                idata, static_cast<size_t>(idx_count) * idx_bytes, p->index_format, 0, 0);
+                draw.indices, draw.index_bytes, p->index_format, 0, 0);
             dev->streams[0].vb.reset();
             dev->streams[0].stride = 0;
             dev->bound_ib.reset();
@@ -1579,14 +1485,14 @@ int32_t dispatchD3D8State(
             auto surf = lookupShared<MockD3D8Surface>(handles, p->object, UMESHU_DXMT_KIND_D3D8_SURFACE);
             if (!surf) return E_INVALIDARG;
             p->level = 0;
-            return mockLockSurface(p, surf, counters);
+            return mockLockSurface(p, surf, counters, bridge_ctx, handles.lookup(p->object));
         }
 
         case UMESHU_DXMT_OP_D3D8_SURF_UNLOCK_RECT: {
             auto* p = static_cast<umeshu_d3d8_unlock_rect_params_t*>(raw_params);
-            if (!lookupShared<MockD3D8Surface>(handles, p->object, UMESHU_DXMT_KIND_D3D8_SURFACE)) return E_INVALIDARG;
-            mockUnlockSurface(p->object, 0);
-            return S_OK;
+            auto obj = handles.lookup(p->object, UMESHU_DXMT_KIND_D3D8_SURFACE);
+            if (!obj) return E_INVALIDARG;
+            return d8::locks(*obj).end(bridge_ctx, 0);
         }
 
         /* ---------- IDirect3DTexture8 ---------- */
@@ -1618,7 +1524,7 @@ int32_t dispatchD3D8State(
             auto* p = static_cast<umeshu_d3d8_lock_rect_params_t*>(raw_params);
             auto tex = lookupShared<MockD3D8Texture>(handles, p->object, UMESHU_DXMT_KIND_D3D8_TEXTURE);
             if (!tex || p->level >= tex->levels.size()) return UMESHU_D3DERR_INVALIDCALL;
-            const int32_t hr = mockLockSurface(p, tex->levels[p->level], counters);
+            const int32_t hr = mockLockSurface(p, tex->levels[p->level], counters, bridge_ctx, handles.lookup(p->object));
             if (hr == S_OK && p->level == 0 &&
                 (p->flags & (UMESHU_D3D8_LOCK_READONLY | UMESHU_D3D8_LOCK_NO_DIRTY_UPDATE)) == 0) {
                 if (p->has_rect) {
@@ -1633,10 +1539,9 @@ int32_t dispatchD3D8State(
 
         case UMESHU_DXMT_OP_D3D8_TEX_UNLOCK_RECT: {
             auto* p = static_cast<umeshu_d3d8_unlock_rect_params_t*>(raw_params);
-            auto tex = lookupShared<MockD3D8Texture>(handles, p->object, UMESHU_DXMT_KIND_D3D8_TEXTURE);
-            if (!tex || p->level >= tex->levels.size()) return UMESHU_D3DERR_INVALIDCALL;
-            mockUnlockSurface(p->object, p->level);
-            return S_OK;
+            auto obj = handles.lookup(p->object, UMESHU_DXMT_KIND_D3D8_TEXTURE);
+            if (!obj) return E_INVALIDARG;
+            return d8::locks(*obj).end(bridge_ctx, p->level);
         }
 
         case UMESHU_DXMT_OP_D3D8_TEX_ADD_DIRTY_RECT: {
@@ -1676,69 +1581,18 @@ int32_t dispatchD3D8State(
                 return E_INVALIDARG;
             }
             auto buf = static_cast<SharedHolder<MockD3D8Buffer>*>(obj->ptr)->ptr;
-            if (p->offset_to_lock > buf->data.size()) return UMESHU_D3DERR_INVALIDCALL;
-            uint64_t lock_bytes = p->size_to_lock;
-            if (lock_bytes == 0) {
-                lock_bytes = buf->data.size() - p->offset_to_lock;
-            } else if (p->offset_to_lock + lock_bytes > buf->data.size()) {
-                return UMESHU_D3DERR_INVALIDCALL;
-            }
-
-            uint8_t* base = buf->data.data() + p->offset_to_lock;
-            p->required_bytes = lock_bytes;
-
-            const uintptr_t va = reinterpret_cast<uintptr_t>(base);
-            const bool fits_32bit = fitsGuestAddress(va, p->required_bytes) && !p->force_bounce;
-            if (fits_32bit) {
-                p->direct_ptr = static_cast<uint64_t>(va);
-                p->used_bounce = 0;
-                {
-                    std::lock_guard<std::mutex> lock(mockLockState().mutex);
-                    mockLockState().buf_locks[p->buffer] = MockBufLock{base, 0, lock_bytes, p->flags, false};
-                }
-                counters.map_direct.fetch_add(1, std::memory_order_relaxed);
-                return S_OK;
-            }
-
-            if (p->bounce_ptr == 0 || p->bounce_capacity < lock_bytes) {
-                p->direct_ptr = 0;
-                p->used_bounce = 1;
-                return E_OUTOFMEMORY;
-            }
-
-            auto* guest_dst = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(p->bounce_ptr));
-            if ((p->flags & UMESHU_D3D8_LOCK_DISCARD) == 0 && lock_bytes > 0) {
-                std::memcpy(guest_dst, base, static_cast<size_t>(lock_bytes));
-            }
-            p->direct_ptr = 0;
-            p->used_bounce = 1;
-            {
-                std::lock_guard<std::mutex> lock(mockLockState().mutex);
-                mockLockState().buf_locks[p->buffer] = MockBufLock{base, p->bounce_ptr, lock_bytes, p->flags, true};
-            }
-            counters.map_bounce.fetch_add(1, std::memory_order_relaxed);
-            return S_OK;
+            d8::Rows rows{};
+            if (!d8::bufferRows(*p, buf->data.size(), rows)) return UMESHU_D3DERR_INVALIDCALL;
+            return d8::locks(*obj).begin(bridge_ctx, 0, *p, rows, counters,
+                [&](void*& bits, d8::Rows&) { bits = buf->data.data() + p->offset_to_lock; return S_OK; });
         }
 
         case UMESHU_DXMT_OP_D3D8_BUF_UNLOCK: {
             auto* p = static_cast<umeshu_d3d8_buf_unlock_params_t*>(raw_params);
             auto obj = handles.lookup(p->buffer);
             if (!obj || (obj->kind != UMESHU_DXMT_KIND_D3D8_VERTEX_BUFFER &&
-                         obj->kind != UMESHU_DXMT_KIND_D3D8_INDEX_BUFFER)) {
-                return E_INVALIDARG;
-            }
-            std::lock_guard<std::mutex> lock(mockLockState().mutex);
-            auto it = mockLockState().buf_locks.find(p->buffer);
-            if (it != mockLockState().buf_locks.end()) {
-                const MockBufLock al = it->second;
-                if (al.used_bounce && (al.flags & UMESHU_D3D8_LOCK_READONLY) == 0 &&
-                    al.bounce_ptr != 0 && al.base_ptr && al.byte_size > 0) {
-                    const auto* guest_src = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(al.bounce_ptr));
-                    std::memcpy(al.base_ptr, guest_src, static_cast<size_t>(al.byte_size));
-                }
-                mockLockState().buf_locks.erase(it);
-            }
-            return S_OK;
+                         obj->kind != UMESHU_DXMT_KIND_D3D8_INDEX_BUFFER)) return E_INVALIDARG;
+            return d8::locks(*obj).end(bridge_ctx, 0);
         }
 
         default:

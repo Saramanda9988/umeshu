@@ -552,6 +552,14 @@ typedef struct umeshu_d3d8_create_shader_params {
     uint32_t out_shader_handle;
 } umeshu_d3d8_create_shader_params_t;
 
+/* Length extension, present when hdr.struct_size covers both counts.
+ * The original prefix remains valid for identity-mode callers. */
+typedef struct umeshu_d3d8_sized_shader_params {
+    umeshu_d3d8_create_shader_params_t base;
+    uint32_t decl_dwords;
+    uint32_t func_dwords;
+} umeshu_d3d8_sized_shader_params_t;
+
 typedef struct umeshu_d3d8_shader_const_params {
     umeshu_dxmt_call_header_t hdr;
     umeshu_dxmt_handle_t device;
@@ -669,6 +677,9 @@ UMESHU_DXMT_STATIC_ASSERT(offsetof(umeshu_d3d8_lock_rect_params_t, bounce_ptr) =
 UMESHU_DXMT_STATIC_ASSERT(sizeof(umeshu_d3d8_tex_add_dirty_rect_params_t) == 48, "d3d8 tex add dirty rect params size");
 UMESHU_DXMT_STATIC_ASSERT(sizeof(umeshu_d3d8_buf_lock_params_t) == 80, "d3d8 buf_lock size");
 UMESHU_DXMT_STATIC_ASSERT(offsetof(umeshu_d3d8_buf_lock_params_t, bounce_ptr) == 40, "d3d8 buf_lock bounce_ptr offset");
+UMESHU_DXMT_STATIC_ASSERT(sizeof(umeshu_d3d8_create_shader_params_t) == 48, "d3d8 original shader size");
+UMESHU_DXMT_STATIC_ASSERT(sizeof(umeshu_d3d8_sized_shader_params_t) == 56, "d3d8 sized shader size");
+UMESHU_DXMT_STATIC_ASSERT(offsetof(umeshu_d3d8_sized_shader_params_t, decl_dwords) == 48, "d3d8 shader lengths");
 UMESHU_DXMT_STATIC_ASSERT(sizeof(umeshu_d3d8_draw_params_t) == 72, "d3d8 draw_params size");
 
 #ifdef __cplusplus

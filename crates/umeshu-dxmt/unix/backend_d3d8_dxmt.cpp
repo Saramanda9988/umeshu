@@ -3,6 +3,7 @@
 #include "umeshu_dxmt_d3d8_abi.h"
 #include "umeshu_dxmt_d3d8_defs.h"
 #include "d3d_raster.hpp"
+#include "../../umeshu-guest/include/umeshu_guest_d3d8.hpp"
 
 #include "d3d_fixed_function.hpp"
 
@@ -23,31 +24,6 @@ void releaseD3D8ComObject(void* ptr) {
     if (!ptr) return;
     auto* unk = static_cast<UmeshuIUnknown*>(ptr);
     unk->lpVtbl->Release(unk);
-}
-
-uint32_t d3d8FormatBytesPerPixel(uint32_t fmt) {
-    switch (fmt) {
-        case UMESHU_D3D8_FMT_A8:
-            return 1u;
-        case UMESHU_D3D8_FMT_R5G6B5:
-        case UMESHU_D3D8_FMT_X1R5G5B5:
-        case UMESHU_D3D8_FMT_A1R5G5B5:
-        case UMESHU_D3D8_FMT_A4R4G4B4:
-        case UMESHU_D3D8_FMT_D16_LOCKABLE:
-        case UMESHU_D3D8_FMT_D16:
-        case UMESHU_D3D8_FMT_D15S1:
-            return 2u;
-        case UMESHU_D3D8_FMT_R8G8B8:
-            return 3u;
-        case UMESHU_D3D8_FMT_A8R8G8B8:
-        case UMESHU_D3D8_FMT_X8R8G8B8:
-        case UMESHU_D3D8_FMT_D32:
-        case UMESHU_D3D8_FMT_D24S8:
-        case UMESHU_D3D8_FMT_D24X8:
-        case UMESHU_D3D8_FMT_D24X4S4:
-        default:
-            return 4u;
-    }
 }
 
 void toNativePresentParams(const umeshu_d3d8_present_params_t& in, UMESHU_D3DPRESENT_PARAMETERS8& out) {
@@ -111,116 +87,25 @@ void hintPresentWindowSize(uint64_t focus_hwnd, const umeshu_d3d8_present_params
     }
 }
 
-struct ActiveD3D8RectLock {
-    void*    mapped_va = nullptr;
-    uint64_t bounce_ptr = 0;
-    uint32_t pitch = 0;
-    uint32_t row_bytes = 0;
-    uint32_t rows = 0;
-    uint32_t flags = 0;
-    bool     used_bounce = false;
-};
-
-struct ActiveD3D8BufLock {
-    void*    mapped_va = nullptr;
-    uint64_t bounce_ptr = 0;
-    uint64_t byte_size = 0;
-    uint32_t flags = 0;
-    bool     used_bounce = false;
-};
-
-struct D3D8LockTracker {
-    std::mutex mutex;
-    std::unordered_map<uint64_t, ActiveD3D8RectLock> rect_locks;
-    std::unordered_map<uint64_t, ActiveD3D8BufLock>  buf_locks;
-};
-
-D3D8LockTracker& lockTracker() {
-    static D3D8LockTracker tracker;
-    return tracker;
-}
-
-uint64_t rectLockKey(umeshu_dxmt_handle_t obj, uint32_t level) {
-    return (obj * 0x9E3779B97F4A7C15ULL) ^ (static_cast<uint64_t>(level) << 17);
-}
-
-void copyRectRows(void* dst_base, const void* src_base, uint32_t pitch, uint32_t row_bytes, uint32_t rows) {
-    auto* dst = static_cast<uint8_t*>(dst_base);
-    const auto* src = static_cast<const uint8_t*>(src_base);
-    const uint32_t copy_w = std::min(row_bytes, pitch);
-    for (uint32_t y = 0; y < rows; y++) {
-        std::memcpy(dst + static_cast<size_t>(y) * pitch,
-                    src + static_cast<size_t>(y) * pitch,
-                    copy_w);
-    }
-}
-
-HRESULT finishRectLock(
-    umeshu_d3d8_lock_rect_params_t* p,
-    const UMESHU_D3DSURFACE_DESC8& desc,
-    const UMESHU_D3DLOCKED_RECT8& lr,
-    bool is_texture,
-    void* native_obj,
-    BackendCounters& counters)
-{
-    uint32_t region_w = desc.Width;
-    uint32_t region_h = desc.Height;
-    if (p->has_rect) {
-        if (p->rect.right > p->rect.left) {
-            region_w = static_cast<uint32_t>(p->rect.right - p->rect.left);
-        }
-        if (p->rect.bottom > p->rect.top) {
-            region_h = static_cast<uint32_t>(p->rect.bottom - p->rect.top);
-        }
-    }
-    const uint32_t bpp = d3d8FormatBytesPerPixel(desc.Format);
-    const uint32_t pitch = lr.Pitch > 0 ? static_cast<uint32_t>(lr.Pitch) : (desc.Width * bpp);
-    const uint32_t row_bytes = region_w * bpp;
-    const uint64_t required = static_cast<uint64_t>(pitch) * region_h;
-
-    p->pitch = static_cast<int32_t>(pitch);
-    p->required_bytes = required;
-
-    const uintptr_t va = reinterpret_cast<uintptr_t>(lr.pBits);
-    const bool fits_32bit = fitsGuestAddress(va, p->required_bytes) && !p->force_bounce;
-    if (fits_32bit) {
-        p->direct_ptr = static_cast<uint64_t>(va);
-        p->used_bounce = 0;
-        {
-            std::lock_guard<std::mutex> lock(lockTracker().mutex);
-            lockTracker().rect_locks[rectLockKey(p->object, p->level)] =
-                ActiveD3D8RectLock{lr.pBits, 0, pitch, row_bytes, region_h, p->flags, false};
-        }
-        counters.map_direct.fetch_add(1, std::memory_order_relaxed);
-        return S_OK;
-    }
-
-    if (p->bounce_ptr == 0 || p->bounce_capacity < required) {
-        if (is_texture) {
-            auto* tex = static_cast<UmeshuIDirect3DTexture8*>(native_obj);
-            tex->lpVtbl->UnlockRect(tex, p->level);
-        } else {
-            auto* surf = static_cast<UmeshuIDirect3DSurface8*>(native_obj);
-            surf->lpVtbl->UnlockRect(surf);
-        }
-        p->direct_ptr = 0;
-        p->used_bounce = 1;
-        return E_OUTOFMEMORY;
-    }
-
-    void* guest_dst = reinterpret_cast<void*>(static_cast<uintptr_t>(p->bounce_ptr));
-    if ((p->flags & UMESHU_D3D8_LOCK_DISCARD) == 0 && lr.pBits && region_h > 0 && row_bytes > 0) {
-        copyRectRows(guest_dst, lr.pBits, pitch, row_bytes, region_h);
-    }
-    p->direct_ptr = 0;
-    p->used_bounce = 1;
-    {
-        std::lock_guard<std::mutex> lock(lockTracker().mutex);
-        lockTracker().rect_locks[rectLockKey(p->object, p->level)] =
-            ActiveD3D8RectLock{lr.pBits, p->bounce_ptr, pitch, row_bytes, region_h, p->flags, true};
-    }
-    counters.map_bounce.fetch_add(1, std::memory_order_relaxed);
-    return S_OK;
+template<class Buffer, class Desc>
+HRESULT lockBuffer(const std::shared_ptr<BackendObject>& owner, umeshu_d3d8_buf_lock_params_t& p,
+                   const umeshu::guest::BridgeContext& ctx, BackendCounters& counters) {
+    namespace d8 = umeshu::guest::d3d8;
+    auto* buffer = static_cast<Buffer*>(owner->ptr);
+    Desc desc{};
+    HRESULT hr = buffer->lpVtbl->GetDesc(buffer, &desc);
+    if (FAILED(hr)) return hr;
+    d8::Rows rows{};
+    if (!d8::bufferRows(p, desc.Size, rows)) return UMESHU_D3DERR_INVALIDCALL;
+    return d8::locks(*owner).begin(ctx, 0, p, rows, counters, [&](void*& bits, d8::Rows&) {
+        BYTE* data = nullptr;
+        auto result = buffer->lpVtbl->Lock(buffer, p.offset_to_lock, p.size_to_lock, &data, p.flags);
+        bits = data;
+        return result;
+    }, [](void* ptr, uint32_t) -> int32_t {
+        auto* object = static_cast<Buffer*>(ptr);
+        return object->lpVtbl->Unlock(object);
+    });
 }
 
 } // namespace
@@ -233,7 +118,7 @@ int32_t dispatchD3D8Dxmt(
     BackendCounters& counters,
     const umeshu::guest::BridgeContext& bridge_ctx)
 {
-    (void)bridge_ctx;
+    namespace d8 = umeshu::guest::d3d8;
     switch (opcode) {
         /* ---------- Direct3DCreate8 & IDirect3D8 ---------- */
         case UMESHU_DXMT_OP_D3D8_CREATE: {
@@ -559,9 +444,9 @@ int32_t dispatchD3D8Dxmt(
             auto d = handles.lookup(p->device, UMESHU_DXMT_KIND_D3D8_DEVICE);
             if (!d) return E_INVALIDARG;
             auto* dev = static_cast<UmeshuIDirect3DDevice8*>(d->ptr);
-            const auto* rects = p->rects_ptr
-                ? reinterpret_cast<const UMESHU_D3DRECT8*>(static_cast<uintptr_t>(p->rects_ptr))
-                : nullptr;
+            const UMESHU_D3DRECT8* rects = nullptr;
+            if (p->count && !guest::decodeGuestArrayConst(bridge_ctx, p->rects_ptr, p->count, &rects))
+                return UMESHU_D3DERR_INVALIDCALL;
             return dev->lpVtbl->Clear(dev, p->count, rects, p->flags, p->color, p->z, p->stencil);
         }
 
@@ -851,12 +736,9 @@ int32_t dispatchD3D8Dxmt(
             auto dst = handles.lookup(p->dst_surface, UMESHU_DXMT_KIND_D3D8_SURFACE);
             if (!d || !s || !dst) return E_INVALIDARG;
             auto* dev = static_cast<UmeshuIDirect3DDevice8*>(d->ptr);
-            const auto* src_rects = p->src_rects_ptr
-                ? reinterpret_cast<const RECT*>(static_cast<uintptr_t>(p->src_rects_ptr))
-                : nullptr;
-            const auto* dst_pts = p->dst_points_ptr
-                ? reinterpret_cast<const POINT*>(static_cast<uintptr_t>(p->dst_points_ptr))
-                : nullptr;
+            const RECT* src_rects;
+            const POINT* dst_pts;
+            if (!d8::copyArrays(bridge_ctx, *p, src_rects, dst_pts)) return UMESHU_D3DERR_INVALIDCALL;
             return dev->lpVtbl->CopyRects(
                 dev,
                 static_cast<UmeshuIDirect3DSurface8*>(s->ptr),
@@ -930,12 +812,10 @@ int32_t dispatchD3D8Dxmt(
             auto d = handles.lookup(p->device, UMESHU_DXMT_KIND_D3D8_DEVICE);
             if (!d) return E_INVALIDARG;
             auto* dev = static_cast<UmeshuIDirect3DDevice8*>(d->ptr);
+            const DWORD *decl, *func;
+            if (!d8::shader(bridge_ctx, *p, true, decl, func)) return UMESHU_D3DERR_INVALIDCALL;
             DWORD h = 0;
-            HRESULT hr = dev->lpVtbl->CreateVertexShader(
-                dev,
-                reinterpret_cast<const DWORD*>(static_cast<uintptr_t>(p->decl_ptr)),
-                reinterpret_cast<const DWORD*>(static_cast<uintptr_t>(p->func_ptr)),
-                &h, p->usage);
+            HRESULT hr = dev->lpVtbl->CreateVertexShader(dev, decl, func, &h, p->usage);
             p->out_shader_handle = h;
             return hr;
         }
@@ -972,10 +852,9 @@ int32_t dispatchD3D8Dxmt(
             auto d = handles.lookup(p->device, UMESHU_DXMT_KIND_D3D8_DEVICE);
             if (!d || !p->data_ptr) return E_INVALIDARG;
             auto* dev = static_cast<UmeshuIDirect3DDevice8*>(d->ptr);
-            return dev->lpVtbl->SetVertexShaderConstant(
-                dev, p->start_register,
-                reinterpret_cast<const void*>(static_cast<uintptr_t>(p->data_ptr)),
-                p->constant_count);
+            const void* data;
+            if (!d8::constants(bridge_ctx, *p, data)) return UMESHU_D3DERR_INVALIDCALL;
+            return dev->lpVtbl->SetVertexShaderConstant(dev, p->start_register, data, p->constant_count);
         }
 
         case UMESHU_DXMT_OP_D3D8_DEV_CREATE_PIXEL_SHADER: {
@@ -983,11 +862,10 @@ int32_t dispatchD3D8Dxmt(
             auto d = handles.lookup(p->device, UMESHU_DXMT_KIND_D3D8_DEVICE);
             if (!d) return E_INVALIDARG;
             auto* dev = static_cast<UmeshuIDirect3DDevice8*>(d->ptr);
+            const DWORD *decl, *func;
+            if (!d8::shader(bridge_ctx, *p, false, decl, func)) return UMESHU_D3DERR_INVALIDCALL;
             DWORD h = 0;
-            HRESULT hr = dev->lpVtbl->CreatePixelShader(
-                dev,
-                reinterpret_cast<const DWORD*>(static_cast<uintptr_t>(p->func_ptr)),
-                &h);
+            HRESULT hr = dev->lpVtbl->CreatePixelShader(dev, func, &h);
             p->out_shader_handle = h;
             return hr;
         }
@@ -1024,10 +902,9 @@ int32_t dispatchD3D8Dxmt(
             auto d = handles.lookup(p->device, UMESHU_DXMT_KIND_D3D8_DEVICE);
             if (!d || !p->data_ptr) return E_INVALIDARG;
             auto* dev = static_cast<UmeshuIDirect3DDevice8*>(d->ptr);
-            return dev->lpVtbl->SetPixelShaderConstant(
-                dev, p->start_register,
-                reinterpret_cast<const void*>(static_cast<uintptr_t>(p->data_ptr)),
-                p->constant_count);
+            const void* data;
+            if (!d8::constants(bridge_ctx, *p, data)) return UMESHU_D3DERR_INVALIDCALL;
+            return dev->lpVtbl->SetPixelShaderConstant(dev, p->start_register, data, p->constant_count);
         }
 
         case UMESHU_DXMT_OP_D3D8_DEV_SET_STREAM_SOURCE: {
@@ -1080,9 +957,11 @@ int32_t dispatchD3D8Dxmt(
             auto d = handles.lookup(p->device, UMESHU_DXMT_KIND_D3D8_DEVICE);
             if (!d) return E_INVALIDARG;
             auto* dev = static_cast<UmeshuIDirect3DDevice8*>(d->ptr);
+            d8::Draw draw;
+            if (!draw.decode(bridge_ctx, *p, false)) return UMESHU_D3DERR_INVALIDCALL;
             HRESULT hr = dev->lpVtbl->DrawPrimitiveUP(
                 dev, p->primitive_type, p->primitive_count,
-                reinterpret_cast<const void*>(static_cast<uintptr_t>(p->vertex_data_ptr)),
+                draw.vertices,
                 p->vertex_stride);
             if (SUCCEEDED(hr)) counters.draw.fetch_add(1, std::memory_order_relaxed);
             return hr;
@@ -1093,11 +972,13 @@ int32_t dispatchD3D8Dxmt(
             auto d = handles.lookup(p->device, UMESHU_DXMT_KIND_D3D8_DEVICE);
             if (!d) return E_INVALIDARG;
             auto* dev = static_cast<UmeshuIDirect3DDevice8*>(d->ptr);
+            d8::Draw draw;
+            if (!draw.decode(bridge_ctx, *p, true)) return UMESHU_D3DERR_INVALIDCALL;
             HRESULT hr = dev->lpVtbl->DrawIndexedPrimitiveUP(
                 dev, p->primitive_type, p->min_vertex_index, p->num_vertices, p->primitive_count,
-                reinterpret_cast<const void*>(static_cast<uintptr_t>(p->index_data_ptr)),
+                draw.indices,
                 p->index_format,
-                reinterpret_cast<const void*>(static_cast<uintptr_t>(p->vertex_data_ptr)),
+                draw.vertices,
                 p->vertex_stride);
             if (SUCCEEDED(hr)) counters.draw.fetch_add(1, std::memory_order_relaxed);
             return hr;
@@ -1150,38 +1031,36 @@ int32_t dispatchD3D8Dxmt(
 
         case UMESHU_DXMT_OP_D3D8_SURF_LOCK_RECT: {
             auto* p = static_cast<umeshu_d3d8_lock_rect_params_t*>(raw_params);
-            auto s = handles.lookup(p->object, UMESHU_DXMT_KIND_D3D8_SURFACE);
-            if (!s) return E_INVALIDARG;
-            auto* surf = static_cast<UmeshuIDirect3DSurface8*>(s->ptr);
+            auto owner = handles.lookup(p->object, UMESHU_DXMT_KIND_D3D8_SURFACE);
+            if (!owner || p->level) return E_INVALIDARG;
+            auto* object = static_cast<UmeshuIDirect3DSurface8*>(owner->ptr);
             UMESHU_D3DSURFACE_DESC8 desc{};
-            HRESULT hr = surf->lpVtbl->GetDesc(surf, &desc);
+            HRESULT hr = object->lpVtbl->GetDesc(object, &desc);
             if (FAILED(hr)) return hr;
-            RECT r{ p->rect.left, p->rect.top, p->rect.right, p->rect.bottom };
-            UMESHU_D3DLOCKED_RECT8 lr{};
-            hr = surf->lpVtbl->LockRect(surf, &lr, p->has_rect ? &r : nullptr, p->flags);
-            if (FAILED(hr)) return hr;
-            return finishRectLock(p, desc, lr, false, surf, counters);
+            d8::Rows rows{};
+            uint32_t x, y;
+            if (!d8::rectRows(*p, desc.Width, desc.Height, desc.Format, rows, x, y))
+                return UMESHU_D3DERR_INVALIDCALL;
+            RECT r{p->rect.left, p->rect.top, p->rect.right, p->rect.bottom};
+            return d8::locks(*owner).begin(bridge_ctx, 0, *p, rows, counters,
+                [&](void*& bits, d8::Rows& region) {
+                    UMESHU_D3DLOCKED_RECT8 lr{};
+                    auto result = object->lpVtbl->LockRect(object, &lr, p->has_rect ? &r : nullptr, p->flags);
+                    bits = lr.pBits;
+                    p->pitch = lr.Pitch;
+                    region.pitch = lr.Pitch > 0 ? uint32_t(lr.Pitch) : 0;
+                    return result;
+                }, [](void* ptr, uint32_t) -> int32_t {
+                    auto* surface = static_cast<UmeshuIDirect3DSurface8*>(ptr);
+                    return surface->lpVtbl->UnlockRect(surface);
+                });
         }
 
         case UMESHU_DXMT_OP_D3D8_SURF_UNLOCK_RECT: {
             auto* p = static_cast<umeshu_d3d8_unlock_rect_params_t*>(raw_params);
-            auto s = handles.lookup(p->object, UMESHU_DXMT_KIND_D3D8_SURFACE);
-            if (!s) return E_INVALIDARG;
-            {
-                std::lock_guard<std::mutex> lock(lockTracker().mutex);
-                auto it = lockTracker().rect_locks.find(rectLockKey(p->object, 0));
-                if (it != lockTracker().rect_locks.end()) {
-                    const ActiveD3D8RectLock al = it->second;
-                    if (al.used_bounce && (al.flags & UMESHU_D3D8_LOCK_READONLY) == 0 &&
-                        al.bounce_ptr != 0 && al.mapped_va && al.rows > 0 && al.row_bytes > 0) {
-                        const void* guest_src = reinterpret_cast<const void*>(static_cast<uintptr_t>(al.bounce_ptr));
-                        copyRectRows(al.mapped_va, guest_src, al.pitch, al.row_bytes, al.rows);
-                    }
-                    lockTracker().rect_locks.erase(it);
-                }
-            }
-            auto* surf = static_cast<UmeshuIDirect3DSurface8*>(s->ptr);
-            return surf->lpVtbl->UnlockRect(surf);
+            auto owner = handles.lookup(p->object, UMESHU_DXMT_KIND_D3D8_SURFACE);
+            if (!owner || p->level) return E_INVALIDARG;
+            return d8::locks(*owner).end(bridge_ctx, 0);
         }
 
         /* ---------- IDirect3DTexture8 ---------- */
@@ -1220,38 +1099,36 @@ int32_t dispatchD3D8Dxmt(
 
         case UMESHU_DXMT_OP_D3D8_TEX_LOCK_RECT: {
             auto* p = static_cast<umeshu_d3d8_lock_rect_params_t*>(raw_params);
-            auto t = handles.lookup(p->object, UMESHU_DXMT_KIND_D3D8_TEXTURE);
-            if (!t) return E_INVALIDARG;
-            auto* tex = static_cast<UmeshuIDirect3DTexture8*>(t->ptr);
+            auto owner = handles.lookup(p->object, UMESHU_DXMT_KIND_D3D8_TEXTURE);
+            if (!owner) return E_INVALIDARG;
+            auto* object = static_cast<UmeshuIDirect3DTexture8*>(owner->ptr);
             UMESHU_D3DSURFACE_DESC8 desc{};
-            HRESULT hr = tex->lpVtbl->GetLevelDesc(tex, p->level, &desc);
+            HRESULT hr = object->lpVtbl->GetLevelDesc(object, p->level, &desc);
             if (FAILED(hr)) return hr;
-            RECT r{ p->rect.left, p->rect.top, p->rect.right, p->rect.bottom };
-            UMESHU_D3DLOCKED_RECT8 lr{};
-            hr = tex->lpVtbl->LockRect(tex, p->level, &lr, p->has_rect ? &r : nullptr, p->flags);
-            if (FAILED(hr)) return hr;
-            return finishRectLock(p, desc, lr, true, tex, counters);
+            d8::Rows rows{};
+            uint32_t x, y;
+            if (!d8::rectRows(*p, desc.Width, desc.Height, desc.Format, rows, x, y))
+                return UMESHU_D3DERR_INVALIDCALL;
+            RECT r{p->rect.left, p->rect.top, p->rect.right, p->rect.bottom};
+            return d8::locks(*owner).begin(bridge_ctx, p->level, *p, rows, counters,
+                [&](void*& bits, d8::Rows& region) {
+                    UMESHU_D3DLOCKED_RECT8 lr{};
+                    auto result = object->lpVtbl->LockRect(object, p->level, &lr, p->has_rect ? &r : nullptr, p->flags);
+                    bits = lr.pBits;
+                    p->pitch = lr.Pitch;
+                    region.pitch = lr.Pitch > 0 ? uint32_t(lr.Pitch) : 0;
+                    return result;
+                }, [](void* ptr, uint32_t mip) -> int32_t {
+                    auto* surface = static_cast<UmeshuIDirect3DTexture8*>(ptr);
+                    return surface->lpVtbl->UnlockRect(surface, mip);
+                });
         }
 
         case UMESHU_DXMT_OP_D3D8_TEX_UNLOCK_RECT: {
             auto* p = static_cast<umeshu_d3d8_unlock_rect_params_t*>(raw_params);
-            auto t = handles.lookup(p->object, UMESHU_DXMT_KIND_D3D8_TEXTURE);
-            if (!t) return E_INVALIDARG;
-            {
-                std::lock_guard<std::mutex> lock(lockTracker().mutex);
-                auto it = lockTracker().rect_locks.find(rectLockKey(p->object, p->level));
-                if (it != lockTracker().rect_locks.end()) {
-                    const ActiveD3D8RectLock al = it->second;
-                    if (al.used_bounce && (al.flags & UMESHU_D3D8_LOCK_READONLY) == 0 &&
-                        al.bounce_ptr != 0 && al.mapped_va && al.rows > 0 && al.row_bytes > 0) {
-                        const void* guest_src = reinterpret_cast<const void*>(static_cast<uintptr_t>(al.bounce_ptr));
-                        copyRectRows(al.mapped_va, guest_src, al.pitch, al.row_bytes, al.rows);
-                    }
-                    lockTracker().rect_locks.erase(it);
-                }
-            }
-            auto* tex = static_cast<UmeshuIDirect3DTexture8*>(t->ptr);
-            return tex->lpVtbl->UnlockRect(tex, p->level);
+            auto owner = handles.lookup(p->object, UMESHU_DXMT_KIND_D3D8_TEXTURE);
+            if (!owner) return E_INVALIDARG;
+            return d8::locks(*owner).end(bridge_ctx, p->level);
         }
 
         case UMESHU_DXMT_OP_D3D8_TEX_ADD_DIRTY_RECT: {
@@ -1289,106 +1166,21 @@ int32_t dispatchD3D8Dxmt(
 
         case UMESHU_DXMT_OP_D3D8_BUF_LOCK: {
             auto* p = static_cast<umeshu_d3d8_buf_lock_params_t*>(raw_params);
-            auto b = handles.lookup(p->buffer);
-            if (!b) return E_INVALIDARG;
-
-            uint32_t total_size = 0;
-            BYTE* mapped_ptr = nullptr;
-            HRESULT hr = E_INVALIDARG;
-
-            if (b->kind == UMESHU_DXMT_KIND_D3D8_VERTEX_BUFFER) {
-                auto* vb = static_cast<UmeshuIDirect3DVertexBuffer8*>(b->ptr);
-                UMESHU_D3DVERTEXBUFFER_DESC8 desc{};
-                hr = vb->lpVtbl->GetDesc(vb, &desc);
-                if (FAILED(hr)) return hr;
-                total_size = desc.Size;
-                hr = vb->lpVtbl->Lock(vb, p->offset_to_lock, p->size_to_lock, &mapped_ptr, p->flags);
-            } else if (b->kind == UMESHU_DXMT_KIND_D3D8_INDEX_BUFFER) {
-                auto* ib = static_cast<UmeshuIDirect3DIndexBuffer8*>(b->ptr);
-                UMESHU_D3DINDEXBUFFER_DESC8 desc{};
-                hr = ib->lpVtbl->GetDesc(ib, &desc);
-                if (FAILED(hr)) return hr;
-                total_size = desc.Size;
-                hr = ib->lpVtbl->Lock(ib, p->offset_to_lock, p->size_to_lock, &mapped_ptr, p->flags);
-            } else {
-                return E_INVALIDARG;
-            }
-            if (FAILED(hr)) return hr;
-
-            uint64_t lock_bytes = p->size_to_lock;
-            if (lock_bytes == 0) {
-                lock_bytes = (p->offset_to_lock < total_size) ? (total_size - p->offset_to_lock) : 0u;
-            }
-            p->required_bytes = lock_bytes;
-
-            const uintptr_t va = reinterpret_cast<uintptr_t>(mapped_ptr);
-            const bool fits_32bit = fitsGuestAddress(va, p->required_bytes) && !p->force_bounce;
-            if (fits_32bit) {
-                p->direct_ptr = static_cast<uint64_t>(va);
-                p->used_bounce = 0;
-                {
-                    std::lock_guard<std::mutex> lock(lockTracker().mutex);
-                    lockTracker().buf_locks[p->buffer] =
-                        ActiveD3D8BufLock{mapped_ptr, 0, lock_bytes, p->flags, false};
-                }
-                counters.map_direct.fetch_add(1, std::memory_order_relaxed);
-                return S_OK;
-            }
-
-            if (p->bounce_ptr == 0 || p->bounce_capacity < lock_bytes) {
-                if (b->kind == UMESHU_DXMT_KIND_D3D8_VERTEX_BUFFER) {
-                    auto* vb = static_cast<UmeshuIDirect3DVertexBuffer8*>(b->ptr);
-                    vb->lpVtbl->Unlock(vb);
-                } else {
-                    auto* ib = static_cast<UmeshuIDirect3DIndexBuffer8*>(b->ptr);
-                    ib->lpVtbl->Unlock(ib);
-                }
-                p->direct_ptr = 0;
-                p->used_bounce = 1;
-                return E_OUTOFMEMORY;
-            }
-
-            void* guest_dst = reinterpret_cast<void*>(static_cast<uintptr_t>(p->bounce_ptr));
-            if ((p->flags & UMESHU_D3D8_LOCK_DISCARD) == 0 && mapped_ptr && lock_bytes > 0) {
-                std::memcpy(guest_dst, mapped_ptr, static_cast<size_t>(lock_bytes));
-            }
-            p->direct_ptr = 0;
-            p->used_bounce = 1;
-            {
-                std::lock_guard<std::mutex> lock(lockTracker().mutex);
-                lockTracker().buf_locks[p->buffer] =
-                    ActiveD3D8BufLock{mapped_ptr, p->bounce_ptr, lock_bytes, p->flags, true};
-            }
-            counters.map_bounce.fetch_add(1, std::memory_order_relaxed);
-            return S_OK;
+            auto obj = handles.lookup(p->buffer);
+            if (!obj) return E_INVALIDARG;
+            if (obj->kind == UMESHU_DXMT_KIND_D3D8_VERTEX_BUFFER)
+                return lockBuffer<UmeshuIDirect3DVertexBuffer8, UMESHU_D3DVERTEXBUFFER_DESC8>(obj, *p, bridge_ctx, counters);
+            if (obj->kind == UMESHU_DXMT_KIND_D3D8_INDEX_BUFFER)
+                return lockBuffer<UmeshuIDirect3DIndexBuffer8, UMESHU_D3DINDEXBUFFER_DESC8>(obj, *p, bridge_ctx, counters);
+            return E_INVALIDARG;
         }
 
         case UMESHU_DXMT_OP_D3D8_BUF_UNLOCK: {
             auto* p = static_cast<umeshu_d3d8_buf_unlock_params_t*>(raw_params);
-            auto b = handles.lookup(p->buffer);
-            if (!b) return E_INVALIDARG;
-            {
-                std::lock_guard<std::mutex> lock(lockTracker().mutex);
-                auto it = lockTracker().buf_locks.find(p->buffer);
-                if (it != lockTracker().buf_locks.end()) {
-                    const ActiveD3D8BufLock al = it->second;
-                    if (al.used_bounce && (al.flags & UMESHU_D3D8_LOCK_READONLY) == 0 &&
-                        al.bounce_ptr != 0 && al.mapped_va && al.byte_size > 0) {
-                        const void* guest_src = reinterpret_cast<const void*>(static_cast<uintptr_t>(al.bounce_ptr));
-                        std::memcpy(al.mapped_va, guest_src, static_cast<size_t>(al.byte_size));
-                    }
-                    lockTracker().buf_locks.erase(it);
-                }
-            }
-            if (b->kind == UMESHU_DXMT_KIND_D3D8_VERTEX_BUFFER) {
-                auto* vb = static_cast<UmeshuIDirect3DVertexBuffer8*>(b->ptr);
-                return vb->lpVtbl->Unlock(vb);
-            }
-            if (b->kind == UMESHU_DXMT_KIND_D3D8_INDEX_BUFFER) {
-                auto* ib = static_cast<UmeshuIDirect3DIndexBuffer8*>(b->ptr);
-                return ib->lpVtbl->Unlock(ib);
-            }
-            return E_INVALIDARG;
+            auto obj = handles.lookup(p->buffer);
+            if (!obj || (obj->kind != UMESHU_DXMT_KIND_D3D8_VERTEX_BUFFER &&
+                         obj->kind != UMESHU_DXMT_KIND_D3D8_INDEX_BUFFER)) return E_INVALIDARG;
+            return d8::locks(*obj).end(bridge_ctx, 0);
         }
 
         default:

@@ -1,6 +1,7 @@
 #include "umeshu_dxmt_d3d8_abi.h"
 #include "umeshu_dxmt_d3d8_defs.h"
 #include "d3d_device_cache.h"
+#include "../../umeshu-guest/include/umeshu_guest_d3d8_tokens.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -281,12 +282,12 @@ static HRESULT lock_rect_common(
     memset(pLockedRect, 0, sizeof(*pLockedRect));
 
     size_t hint_bytes = 0;
-    if (o->cached_width > 0 && o->cached_height > 0) {
+    if (level < 32u && o->cached_width > 0 && o->cached_height > 0) {
         uint32_t w = o->cached_width >> level;
         uint32_t h = o->cached_height >> level;
         if (w == 0) w = 1;
         if (h == 0) h = 1;
-        hint_bytes = (size_t)w * (size_t)h * 4u;
+        if (w <= SIZE_MAX / 4u / h) hint_bytes = (size_t)w * h * 4u;
     }
 
     size_t bounce_cap = 0;
@@ -1351,14 +1352,17 @@ static HRESULT UMESHU_STDCALL dev8_create_vs(
     UmeshuIDirect3DDevice8* s, const DWORD* decl, const DWORD* func, DWORD* handle, DWORD usage)
 {
     if (!handle) return UMESHU_D3DERR_INVALIDCALL;
-    umeshu_d3d8_create_shader_params_t p;
+    umeshu_d3d8_sized_shader_params_t p;
     memset(&p, 0, sizeof(p));
-    p.device = ((ProxyD3d8Object*)s)->base.handle;
-    p.decl_ptr = (uint64_t)(uintptr_t)decl;
-    p.func_ptr = (uint64_t)(uintptr_t)func;
-    p.usage = usage;
+    p.decl_dwords = umeshu_d3d8_token_count(decl, UMESHU_D3D8_TOKEN_LIMIT, 1);
+    p.func_dwords = umeshu_d3d8_token_count(func, UMESHU_D3D8_TOKEN_LIMIT, 0);
+    if (!p.decl_dwords || (func && !p.func_dwords)) return UMESHU_D3DERR_INVALIDCALL;
+    p.base.device = ((ProxyD3d8Object*)s)->base.handle;
+    p.base.decl_ptr = (uint64_t)(uintptr_t)decl;
+    p.base.func_ptr = (uint64_t)(uintptr_t)func;
+    p.base.usage = usage;
     HRESULT hr = umeshu_proxy_call(UMESHU_DXMT_OP_D3D8_DEV_CREATE_VERTEX_SHADER, &p, (uint32_t)sizeof(p));
-    if (SUCCEEDED(hr)) *handle = p.out_shader_handle;
+    if (SUCCEEDED(hr)) *handle = p.base.out_shader_handle;
     return hr;
 }
 
@@ -1457,12 +1461,14 @@ static HRESULT UMESHU_STDCALL dev8_get_indices(
 
 static HRESULT UMESHU_STDCALL dev8_create_ps(UmeshuIDirect3DDevice8* s, const DWORD* func, DWORD* handle) {
     if (!handle) return UMESHU_D3DERR_INVALIDCALL;
-    umeshu_d3d8_create_shader_params_t p;
+    umeshu_d3d8_sized_shader_params_t p;
     memset(&p, 0, sizeof(p));
-    p.device = ((ProxyD3d8Object*)s)->base.handle;
-    p.func_ptr = (uint64_t)(uintptr_t)func;
+    p.func_dwords = umeshu_d3d8_token_count(func, UMESHU_D3D8_TOKEN_LIMIT, 0);
+    if (!p.func_dwords) return UMESHU_D3DERR_INVALIDCALL;
+    p.base.device = ((ProxyD3d8Object*)s)->base.handle;
+    p.base.func_ptr = (uint64_t)(uintptr_t)func;
     HRESULT hr = umeshu_proxy_call(UMESHU_DXMT_OP_D3D8_DEV_CREATE_PIXEL_SHADER, &p, (uint32_t)sizeof(p));
-    if (SUCCEEDED(hr)) *handle = p.out_shader_handle;
+    if (SUCCEEDED(hr)) *handle = p.base.out_shader_handle;
     return hr;
 }
 

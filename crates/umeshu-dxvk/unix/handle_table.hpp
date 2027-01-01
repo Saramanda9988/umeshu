@@ -17,6 +17,7 @@
 #include <mutex>
 #include <vector>
 
+namespace umeshu::guest::d3d8 { class Locks; }
 namespace umeshu::guest::d3d10 { class Maps; }
 
 namespace umeshu::dxvk_native {
@@ -26,9 +27,11 @@ struct BackendObject {
     void*    ptr  = nullptr;
     std::function<void(void*)> deleter;
 
+    std::shared_ptr<umeshu::guest::d3d8::Locks> d3d8_locks;
     std::shared_ptr<umeshu::guest::d3d10::Maps> d3d10_maps;
 
     ~BackendObject() {
+        d3d8_locks.reset();
         d3d10_maps.reset();
         if (ptr && deleter) {
             deleter(ptr);

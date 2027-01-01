@@ -10,6 +10,12 @@ namespace native10 = umeshu::dxmt_native;
 namespace native10 = umeshu::dxvk_native;
 #endif
 #include "../include/umeshu_guest_d3d10.hpp"
+#ifdef TEST_DXMT
+#include "umeshu_dxmt_d3d8_defs.h"
+#else
+#include "umeshu_dxvk_d3d8_defs.h"
+#endif
+#include "../include/umeshu_guest_d3d8.hpp"
 #include <array>
 #include <cassert>
 #include <cstdio>
@@ -50,6 +56,133 @@ static void release(uint64_t handle) {
     Ref r{};
     r.handle = handle;
     assert(invoke(OP(RELEASE), r) == 0);
+}
+
+static void check_d3d8(uint8_t* host, uint64_t guest) {
+    namespace d8 = umeshu::guest::d3d8;
+    umeshu::guest::BridgeContext ctx{};
+    ctx.layout = layout;
+    ctx.window_mode = ctx.translate_guest32 = layout.base != 0;
+    ctx.check_guest64_shared = !ctx.window_mode;
+    ctx.has_live_owner = true;
+    const uint64_t invalid = layout.base ? UINT32_MAX - 3 : UMESHU_GUEST_SHARED_ADDRESS + 4092;
+    umeshu_d3d8_create_params_t d8_create{};
+    assert(invoke(OP(D3D8_CREATE), d8_create) == UMESHU_D3DERR_NOTAVAILABLE);
+    assert(hook<uint32_t (*)()>("fixture_d3d8_create_calls")() == 1);
+
+    // Embedded terminators in declaration constants, DEF and COMMENT payloads
+    // are data. The declared lengths must include the actual terminators.
+    const DWORD declaration[] = {0x82000000, UINT32_MAX, 0, 0, 0, UINT32_MAX};
+    const DWORD program[] = {0xfffe0101, 81, 0xa00f0000, 0xffff, 1, 2, 3, 0x1fffe, 0xffff, 0xffff};
+    std::memcpy(host, declaration, sizeof(declaration));
+    std::memcpy(host + 64, program, sizeof(program));
+    umeshu_d3d8_sized_shader_params_t shader{};
+    shader.base.decl_ptr = guest;
+    shader.base.func_ptr = guest + 64;
+    shader.decl_dwords = std::size(declaration);
+    shader.func_dwords = std::size(program);
+    const DWORD *decl, *func;
+    shader.base.hdr.struct_size = sizeof(shader.base);
+    assert(!d8::shader(ctx, shader.base, true, decl, func));
+    shader.base.hdr.struct_size = sizeof(shader);
+    assert(d8::shader(ctx, shader.base, true, decl, func));
+    assert((const void*)decl == host && (const void*)func == host + 64);
+    --shader.func_dwords;
+    assert(!d8::shader(ctx, shader.base, true, decl, func));
+    shader.base.func_ptr = invalid;
+    assert(!d8::shader(ctx, shader.base, false, decl, func));
+    shader.base.func_ptr = shader.func_dwords = 0;
+    assert(d8::shader(ctx, shader.base, true, decl, func) && !func);
+    shader.decl_dwords = 2;
+    assert(!d8::shader(ctx, shader.base, true, decl, func));
+
+    umeshu_d3d8_draw_params_t up{};
+    up.primitive_type = 4;
+    up.primitive_count = 1;
+    up.vertex_stride = 16;
+    up.min_vertex_index = 1;
+    up.num_vertices = 3;
+    up.vertex_data_ptr = guest;
+    up.index_format = UMESHU_D3D8_FMT_INDEX16;
+    up.index_data_ptr = guest + 128;
+    d8::Draw draw;
+    assert(draw.decode(ctx, up, false) && draw.vertices == host && draw.vertex_bytes == 48);
+    assert(draw.decode(ctx, up, true) && draw.vertices == host && draw.vertex_bytes == 64);
+    assert(draw.indices == host + 128 && draw.index_bytes == 6);
+    up.min_vertex_index = UINT32_MAX;
+    assert(!draw.decode(ctx, up, true));
+    up.min_vertex_index = 0;
+    up.index_data_ptr = invalid;
+    assert(!draw.decode(ctx, up, true));
+    up.primitive_count = UINT32_MAX;
+    assert(!draw.decode(ctx, up, false));
+
+    umeshu_d3d8_copy_rects_params_t copy{};
+    copy.src_rects_ptr = guest;
+    copy.dst_points_ptr = guest + 128;
+    copy.rect_count = 2;
+    const umeshu_d3d8_rect_t* rects;
+    const umeshu_d3d8_point_t* pts;
+    assert(d8::copyArrays(ctx, copy, rects, pts));
+    assert((const void*)rects == host && (const void*)pts == host + 128);
+    copy.dst_points_ptr = invalid;
+    assert(!d8::copyArrays(ctx, copy, rects, pts));
+
+    d8::Rows rows{};
+    umeshu_d3d8_buf_lock_params_t buffer{};
+    buffer.offset_to_lock = 24;
+    assert(d8::bufferRows(buffer, 32, rows) && rows.span() == 8);
+    buffer.size_to_lock = 9;
+    assert(!d8::bufferRows(buffer, 32, rows));
+    umeshu_d3d8_lock_rect_params_t lock{};
+    uint32_t x, y;
+    assert(d8::rectRows(lock, 3, 2, 0x31545844, rows, x, y));
+    assert(rows.bytes == 8 && rows.count == 1);
+    lock.has_rect = 1;
+    lock.rect = {2, 1, 7, 3};
+    assert(!d8::rectRows(lock, 6, 3, 21, rows, x, y));
+    assert(d8::rectRows(lock, 7, 3, 21, rows, x, y));
+    rows.pitch = 32;
+    assert(x == 8 && y == 1 && rows.span() == 52);
+
+    struct Counts { std::atomic<unsigned> map_direct{0}, map_bounce{0}; } counters;
+    int unlocks = 0;
+    auto unlock = [](void* n, uint32_t) -> int32_t { ++*static_cast<int*>(n); return S_OK; };
+    auto acquire = [&](void*& bits, d8::Rows&) { bits = host + 256; return S_OK; };
+    {
+        d8::Locks locks(&unlocks);
+        if (layout.base) {
+            assert(locks.begin(ctx, 0, lock, rows, counters, acquire, unlock) == S_OK);
+            assert(!lock.used_bounce && lock.direct_ptr == guest + 256);
+            assert(locks.end(ctx, 0) == S_OK);
+            unlocks = 0;
+        }
+        lock.force_bounce = 1;
+        lock.bounce_ptr = guest + 512;
+        lock.bounce_capacity = 51;
+        assert(locks.begin(ctx, 0, lock, rows, counters, acquire, unlock) == E_OUTOFMEMORY);
+        assert(lock.required_bytes == 52 && unlocks == 1);
+        lock.bounce_capacity = 52;
+        lock.bounce_ptr = UMESHU_GUEST_SHARED_ADDRESS;
+        assert(locks.begin(ctx, 0, lock, rows, counters, acquire, unlock) < 0 && unlocks == 2);
+        lock.bounce_ptr = guest + 512;
+        for (unsigned mode = 0; mode < 3; ++mode) {
+            std::memset(host + 256, 1, 64);
+            std::memset(host + 512, 2, 64);
+            lock.flags = mode == 1 ? UMESHU_D3D8_LOCK_READONLY : 0;
+            assert(locks.begin(ctx, 1, lock, rows, counters, acquire, unlock) == S_OK);
+            assert(locks.begin(ctx, 1, lock, rows, counters, acquire, unlock) < 0);
+            assert(host[512] == 1 && host[532] == 2 && host[563] == 1 && host[564] == 2);
+            std::memset(host + 512, 3, 64);
+            if (mode == 2) ++ctx.layout.generation;
+            const int32_t hr = locks.end(ctx, 1);
+            assert(mode == 2 ? hr < 0 : hr == 0);
+            assert(host[256] == (mode ? 1 : 3) && host[276] == 1 && host[308] == 1);
+        }
+        assert(unlocks == 5);
+        assert(locks.begin(ctx, 1, lock, rows, counters, acquire, unlock) == S_OK);
+    }
+    assert(unlocks == 6);
 }
 
 static void check_d3d9(uint8_t* host, uint64_t guest) {
@@ -357,9 +490,7 @@ int main(int argc, char** argv) {
     assert(invoke(OP(D3D10_CREATE_DEVICE), d10) == E_INVALIDARG);
     assert(!hook<uint32_t (*)()>("fixture_d3d10_create_calls")());
     assert(invoke(0xffffffffu, ping) == E_NOTIMPL);
-    umeshu_d3d8_create_params_t d8{};
-    assert(invoke(OP(D3D8_CREATE), d8) == E_NOTIMPL);
-    assert(!hook<uint32_t (*)()>("fixture_d3d8_create_calls")());
+    check_d3d8(host, guest);
     check_d3d9(host, guest);
     check_d3d10(host, guest);
     check_d3d11(host, guest);
