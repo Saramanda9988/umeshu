@@ -1,0 +1,68 @@
+"""Check the macOS guest evidence requirements without Wine or any PE fixtures."""
+
+import importlib.util
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+
+path = Path(__file__).parent / "guest-probe/macos_matrix.py"
+spec = importlib.util.spec_from_file_location("macos_matrix", path)
+matrix = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(matrix)
+
+
+class MacGuestMatrixTests(unittest.TestCase):
+    def generate(self, *, defaults=False):
+        with tempfile.TemporaryDirectory() as temp:
+            probes = Path(temp)
+            (probes / "manifest.json").write_text(json.dumps({"games": {}}), encoding="utf-8")
+            _, entries = matrix.generate(probes, matrix.GROUPS, defaults=defaults)
+        self.assertEqual(len(entries), 13)
+        return {entry["inline"]["id"]: entry["inline"] for entry in entries}
+
+    def test_guest_layout_belongs_to_the_architecture_that_executed(self):
+        for key, case in self.generate().items():
+            mixed = "-mixed-" in key
+            x86 = "-x86-" in key
+            env = case["settings"]["env_overrides"]
+            self.assertEqual(env["UMESHU_SHARED_DATA_MODE"], "relocated")
+            self.assertEqual(env.get("UMESHU_GUEST32_MODE"), "window" if mixed or x86 else None)
+            exits = [step["assert_exit"] for step in case["steps"] if "assert_exit" in step]
+            self.assertTrue(exits, key)
+            for expected in exits:
+                events = expected["diagnostics"]["has_events"]
+                self.assertEqual(len(events), 2 if mixed else 1)
+                self.assertEqual(events[0]["process_role"], "game")
+                self.assertEqual(events[0]["details"]["guest_arch"], "x86" if x86 else "x64")
+                if mixed:
+                    self.assertEqual(events[1]["details"]["guest_arch"], "x86")
+                    self.assertNotIn("process_role", events[1])
+                for event in events:
+                    self.assertEqual(event["evidence"], "producer")
+                    details = event["details"]
+                    self.assertEqual(details["state"], "active")
+                    self.assertEqual(details["shared_data_mode"], "relocated")
+                    if details["guest_arch"] == "x86":
+                        self.assertEqual(details["guest32_mode"], "window")
+                    else:
+                        self.assertIn("guest32_mode", event["absent_details"])
+
+    def test_defaults_preserve_evidence_and_omit_layout_overrides(self):
+        explicit = self.generate()
+        for key, case in self.generate(defaults=True).items():
+            env = case["settings"]["env_overrides"]
+            self.assertNotIn("UMESHU_GUEST32_MODE", env)
+            self.assertNotIn("UMESHU_SHARED_DATA_MODE", env)
+            self.assertEqual(case["steps"], explicit[key.replace("-defaults", "-relocated")]["steps"])
+
+    def test_d3d9_requires_the_correct_dxmt_module_and_readback(self):
+        cases = self.generate()
+        for arch, module in (("x86", "dxmt_native.dll"), ("x64", "winemetal.dll")):
+            case = cases[f"macos-d3d9-{arch}-relocated"]
+            self.assertEqual(case["settings"]["graphics_override"], "dxmt")
+            outputs = [step["wait_output"] for step in case["steps"] if "wait_output" in step]
+            self.assertIn({"stream": "stderr", "contains": module}, outputs)
+            self.assertIn('"GetRenderTargetData": "0x00000000"', outputs)
+            self.assertIn('"corner_rgba": [26, 51, 77, 255]', outputs)

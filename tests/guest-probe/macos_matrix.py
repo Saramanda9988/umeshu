@@ -1,0 +1,111 @@
+"""Generate relocated macOS PE, desktop input and DXMT scenarios without launching Wine."""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+GROUPS = ("basic", "advanced", "mixed", "gdi", "story", "wgl", "d3d9")
+
+
+def load(stem):
+    return json.loads((ROOT / "tests/scenarios" / f"{stem}.json").read_text(encoding="utf-8"))
+
+
+def contract(arch):
+    source = load("guest_basic_x64_relocated" if arch == "x64" else "guest_advanced_x86_window_relocated")
+    return next(step["assert_exit"]["diagnostics"] for step in source["steps"] if "assert_exit" in step)
+
+
+def dxmt(arch, games):
+    key = "dxmt_d3d9_" + arch
+    image = "dxvk_probe_d3d9" + ("_x64" if arch == "x64" else "") + ".exe"
+    games[key] = dict(game_dir=str(ROOT / "target/dxvk-probe"), exe=image)
+    markers = [f'"arch": "{arch}"', '"ok": true', '"corner_rgba": [26, 51, 77, 255]']
+    markers.extend(f'"{call}": "0x00000000"' for call in
+                   ("CreateDevice", "DrawPrimitive", "GetRenderTargetData", "LockRead", "Reset", "Present2"))
+    return {
+        "schema_version": 1,
+        "game_key": key,
+        "settings": {"graphics_override": "dxmt", "env_overrides": {"WINEDEBUG": "-all,err+all,trace+loaddll"}},
+        "steps": [
+            {"wait_output": {"stream": "stderr", "contains": "dxmt_native.dll" if arch == "x86" else "winemetal.dll"},
+             "timeout_ms": 60000},
+            *({"wait_output": marker} for marker in markers),
+            {"assert_exit": {"code": 0, "private_server_stopped": True}},
+        ],
+    }
+
+
+def generate(probes, groups, *, defaults=False):
+    manifest = json.loads((probes / "manifest.json").read_text(encoding="utf-8"))
+    games = manifest["games"]
+    for entry in games.values():
+        entry["game_dir"] = str((probes / entry["game_dir"]).resolve())
+    scenarios = []
+    for group in groups:
+        for arch in ("x64", "x86"):
+            if group == "mixed" and arch == "x86":
+                continue
+            if group == "d3d9":
+                case = dxmt(arch, games)
+            else:
+                source = {
+                    "basic": "guest_basic_", "advanced": "guest_advanced_",
+                    "gdi": "gdi_click_and_key_", "story": "story_save_load_", "wgl": "wgl_swap_",
+                }.get(group)
+                case = load("guest_basic_x64_launches_x86" if group == "mixed" else source + arch)
+            mode = "defaults" if defaults else "relocated"
+            key = f"macos-{group}-{arch}-{mode}"
+            case["id"] = key
+            case["timeout_ms"] = max(case.get("timeout_ms", 0), 120000)
+            capabilities = case.setdefault("capabilities", [])
+            if "diagnostics" not in capabilities:
+                capabilities.append("diagnostics")
+            env = case.setdefault("settings", {}).setdefault("env_overrides", {})
+            env.setdefault("WINEDEBUG", "-all")
+            if defaults:
+                env.pop("UMESHU_SHARED_DATA_MODE", None)
+                env.pop("UMESHU_GUEST32_MODE", None)
+            else:
+                env["UMESHU_SHARED_DATA_MODE"] = "relocated"
+                # The CLI configures WoW64 helpers for an experimental prefix.
+                # Only an actual x86 workload needs x86 layout evidence.
+                if arch == "x86" or group == "mixed":
+                    env["UMESHU_GUEST32_MODE"] = "window"
+            diagnostics = contract(arch)
+            if group == "mixed":
+                child = contract("x86")["has_events"][0]
+                child.pop("process_role")
+                diagnostics["has_events"].append(child)
+            for step in case["steps"]:
+                if "assert_exit" in step:
+                    step["assert_exit"]["diagnostics"] = diagnostics
+            scenarios.append({"path": key + ".json", "critical": True, "inline": case})
+    return manifest, scenarios
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--probes", type=Path, default=ROOT / "target/harness/guest-pe")
+    parser.add_argument("--out-dir", type=Path, default=ROOT / "target/harness/guest-macos")
+    parser.add_argument("--groups", nargs="+", choices=GROUPS, default=GROUPS)
+    parser.add_argument("--defaults", action="store_true",
+                        help="Omit guest layout overrides while keeping the same producer assertions")
+    args = parser.parse_args()
+    manifest, scenarios = generate(args.probes, dict.fromkeys(args.groups), defaults=args.defaults)
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+
+    def write(path, obj):
+        (args.out_dir / path).write_text(json.dumps(obj, indent=2) + "\n", encoding="utf-8")
+
+    for entry in scenarios:
+        write(entry["path"], entry.pop("inline"))
+    write("manifest.json", manifest)
+    write("matrix.json", {"schema_version": 1, "id": "guest-macos", "scenarios": scenarios})
+    print(args.out_dir / "matrix.json")
+
+
+if __name__ == "__main__":
+    main()
