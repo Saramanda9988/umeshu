@@ -637,7 +637,27 @@ fn probe_respects_overrides_and_complete_component_sets() {
         json!(["i386-windows"])
     );
     assert_eq!(a["dxvk_x64"], true);
-    assert_eq!(a["dxvk_arm64ec"], true);
+    assert_eq!(a["dxvk_arm64ec"], false);
+    let root = g.root.join("assets/dxvk/arm64ec");
+    for name in umeshu_launch::graphics::required_pe_dlls() {
+        fs::write(root.join(name), arm64ec_image(name)).unwrap();
+    }
+    let available = || {
+        g.json(&["caps", "--runtime-dir", "assets"])["available_components"]["dxvk_arm64ec"].clone()
+    };
+    assert_eq!(available(), true);
+    fs::write(root.join("d3d8.dll"), b"x64").unwrap();
+    assert_eq!(available(), false);
+    for name in ["d3d8.dll", "d3d10.dll", "d3d10_1.dll", "d3d10core.dll"] {
+        fs::remove_file(root.join(name)).unwrap();
+    }
+    assert_eq!(available(), true);
+    for offset in [0x1af, 0x320, 0x324] {
+        let mut invalid = arm64ec_image("dxgi");
+        invalid[offset] = 0;
+        fs::write(root.join("dxgi.dll"), invalid).unwrap();
+        assert_eq!(available(), false);
+    }
     assert_eq!(a["wine_vulkan"], true);
     assert_eq!(a["fex_wow64"], true);
     assert_eq!(a["fex_arm64ec"], false);
@@ -683,6 +703,36 @@ fn dxmt_probe_rejects_bridge_only_and_incomplete_native_sets() {
     check(false);
 }
 
+// One executable section with a load config, CHPE metadata and an EC code map.
+fn arm64ec_image(name: &str) -> Vec<u8> {
+    let mut image = vec![0u8; 0x600];
+    image[..2].copy_from_slice(b"MZ");
+    image[60] = 0x80;
+    image[0x80..0x84].copy_from_slice(b"PE\0\0");
+    image[0x84..0x86].copy_from_slice(&0xaa64_u16.to_le_bytes());
+    image[0x86] = 1;
+    image[0x94] = 0xf0;
+    image[0x97] = 0x20;
+    image[0x98..0x9a].copy_from_slice(&0x20b_u16.to_le_bytes());
+    image[0xb0..0xb8].copy_from_slice(&0x180000000_u64.to_le_bytes());
+    image[0x104] = 16;
+    image[0x158..0x15c].copy_from_slice(&0x1000_u32.to_le_bytes());
+    image[0x15c] = 208;
+    image[0x194..0x198].copy_from_slice(&0x1000_u32.to_le_bytes());
+    image[0x198..0x19c].copy_from_slice(&0x400_u32.to_le_bytes());
+    image[0x19c..0x1a0].copy_from_slice(&0x200_u32.to_le_bytes());
+    image[0x1af] = 0x20;
+    image[0x200] = 208;
+    image[0x2c8..0x2d0].copy_from_slice(&0x180001100_u64.to_le_bytes());
+    image[0x300] = 1;
+    image[0x304..0x308].copy_from_slice(&0x1120_u32.to_le_bytes());
+    image[0x308] = 1;
+    image[0x320..0x324].copy_from_slice(&0x1201_u32.to_le_bytes());
+    image[0x324] = 4;
+    image.extend_from_slice(name.as_bytes());
+    image
+}
+
 #[test]
 fn macos_dxmt_probe_plan_and_prepare_native_arm64ec_and_x64() {
     for (machine, variant, bridge) in [
@@ -696,7 +746,11 @@ fn macos_dxmt_probe_plan_and_prepare_native_arm64ec_and_x64() {
         let stage = |file: &str| {
             let path = root.join(file);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, file).unwrap();
+            if file.starts_with("dxmt/arm64ec/") {
+                fs::write(path, arm64ec_image(file)).unwrap();
+            } else {
+                fs::write(path, file).unwrap();
+            }
         };
         for dir in ["x32-native", "x32", "x64", "arm64ec"] {
             for name in [
@@ -781,8 +835,8 @@ fn macos_dxmt_probe_plan_and_prepare_native_arm64ec_and_x64() {
         assert_eq!(env["WINEDLLPATH"], json!(g.prefix().join("umeshu-overrides")));
         let pe_dir = if native { "i386-windows" } else { "aarch64-windows" };
         assert_eq!(
-            fs::read_to_string(g.prefix().join(format!("umeshu-overrides/{pe_dir}/{bridge}.dll"))).unwrap(),
-            format!("dxmt/{variant}/{bridge}.dll")
+            fs::read(g.prefix().join(format!("umeshu-overrides/{pe_dir}/{bridge}.dll"))).unwrap(),
+            fs::read(root.join(format!("dxmt/{variant}/{bridge}.dll"))).unwrap()
         );
         assert_eq!(env["UMESHU_DXMT_NATIVE_DIR"], json!(root.join("dxmt")));
         assert!(
@@ -825,8 +879,8 @@ fn macos_dxmt_probe_plan_and_prepare_native_arm64ec_and_x64() {
             bridge,
         ] {
             assert_eq!(
-                fs::read_to_string(overrides.join(format!("{dll}.dll"))).unwrap(),
-                format!("dxmt/{variant}/{dll}.dll")
+                fs::read(overrides.join(format!("{dll}.dll"))).unwrap(),
+                fs::read(root.join(format!("dxmt/{variant}/{dll}.dll"))).unwrap()
             );
         }
         assert!(
@@ -1340,7 +1394,12 @@ fn launch_controls_are_flushed_and_reports_capture_stop_and_guest_output() {
     let mut input = child.stdin.take().unwrap();
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     let mut next = || serde_json::from_str::<Value>(&lines.next().unwrap().unwrap()).unwrap();
-    assert_eq!(next()["event"], "preparing");
+    let preparing = next();
+    assert_eq!(preparing["event"], "preparing");
+    assert_eq!(
+        preparing["live_controls"],
+        json!({"supports_live_fps":true,"initial_target_fps":60})
+    );
     assert_eq!(next()["event"], "launched");
     assert!(g.prefix().join("dxvk-cache").is_dir());
     assert!(
@@ -1354,6 +1413,12 @@ fn launch_controls_are_flushed_and_reports_capture_stop_and_guest_output() {
     assert_eq!(
         fs::read_to_string(g.prefix().join("controls/fps")).unwrap(),
         "45\n"
+    );
+    writeln!(input, "{}", json!({"cmd":"set_fps","fps":0})).unwrap();
+    assert_eq!(next(), json!({"event":"fps_updated","fps":0}));
+    assert_eq!(
+        fs::read_to_string(g.prefix().join("controls/fps")).unwrap(),
+        "0\n"
     );
     writeln!(input, "{}", json!({"cmd":"stop"})).unwrap();
     let exit = next();
@@ -1732,7 +1797,7 @@ fn assert_modes(report: &Value, shared: Option<&str>, guest: Option<&str>) {
 }
 
 #[test]
-fn experimental_macos_guest_modes_follow_the_selected_loader() {
+fn macos_guest_modes_follow_the_selected_loader() {
     let g = Game::new(0x14c);
     let app = g.install_macos_loader();
     let loader = app.join("MacOS/wine");
@@ -1785,11 +1850,11 @@ fn experimental_macos_guest_modes_follow_the_selected_loader() {
 }
 
 #[test]
-fn experimental_guest_modes_match_across_wineboot_and_game() {
+fn release_guest_modes_match_across_wineboot_and_game() {
     for arch in [0x14c, 0x8664] {
         let g = Game::new(arch);
         g.install_macos_loader();
-        fs::write(g.root.join(GUEST_MARKER), "experimental").unwrap();
+        fs::write(g.root.join("runtime/wine/.umeshu-guest-relocated"), "relocated\n").unwrap();
         let saved = g.plan();
         assert_modes(&saved, None, None);
         g.save_plan(&saved);
@@ -1895,4 +1960,333 @@ fn wine_updates_are_disabled_for_migrated_and_reused_prefixes() {
     g.json(&g.run_args("prepare"));
     check();
     assert_eq!(boot_count(), 2);
+}
+
+#[test]
+fn display_cli_params_resolve_plan_consistently_and_preserve_headless_defaults() {
+    let g = Game::new(0x14c);
+    g.install_tools();
+
+    // Headless defaults stay deterministic when no display flags are supplied.
+    let default_caps = g.json(&["caps"]);
+    assert_eq!(default_caps["display"]["width_px"], 0);
+    assert_eq!(default_caps["display"]["height_px"], 0);
+    assert_eq!(default_caps["display"]["refresh_mhz"], 0);
+    let default_plan = g.plan();
+    assert_eq!(
+        default_plan["display"],
+        json!({"virtual_width": 1920, "virtual_height": 1080, "max_refresh_mhz": 60000})
+    );
+
+    // Explicit host display caps flow through caps, plan, and launch session reports.
+    let retina_caps = g.json(&[
+        "caps",
+        "--display-width",
+        "3024",
+        "--display-height",
+        "1964",
+        "--display-refresh-mhz",
+        "120000",
+        "--display-density-dpi",
+        "144",
+    ]);
+    assert_eq!(
+        retina_caps["display"],
+        json!({"width_px": 3024, "height_px": 1964, "refresh_mhz": 120000, "density_dpi": 144})
+    );
+
+    let retina_plan = g.json(&[
+        "plan",
+        "--game-dir",
+        "game",
+        "--caps-file",
+        "caps.json",
+        "--display-width",
+        "3024",
+        "--display-height",
+        "1964",
+        "--display-refresh-mhz",
+        "120000",
+    ]);
+    assert_eq!(
+        retina_plan["display"],
+        json!({"virtual_width": 3024, "virtual_height": 1964, "max_refresh_mhz": 120000})
+    );
+
+    let portrait_plan = g.json(&[
+        "plan",
+        "--game-dir",
+        "game",
+        "--caps-file",
+        "caps.json",
+        "--display-width",
+        "1440",
+        "--display-height",
+        "2560",
+        "--display-refresh-mhz",
+        "144000",
+    ]);
+    assert_eq!(
+        portrait_plan["display"],
+        json!({"virtual_width": 2560, "virtual_height": 1440, "max_refresh_mhz": 144000})
+    );
+
+    let small_plan = g.json(&[
+        "plan",
+        "--game-dir",
+        "game",
+        "--caps-file",
+        "caps.json",
+        "--display-width",
+        "1440",
+        "--display-height",
+        "900",
+        "--display-refresh-mhz",
+        "75000",
+    ]);
+    assert_eq!(
+        small_plan["display"],
+        json!({"virtual_width": 1920, "virtual_height": 1080, "max_refresh_mhz": 75000})
+    );
+
+    let explicit_virtual = g.json(&[
+        "plan",
+        "--game-dir",
+        "game",
+        "--caps-file",
+        "caps.json",
+        "--display-width",
+        "3024",
+        "--display-height",
+        "1964",
+        "--display-refresh-mhz",
+        "120000",
+        "--settings-json",
+        r#"{"virtual_desktop":{"width":1280,"height":720}}"#,
+    ]);
+    assert_eq!(
+        explicit_virtual["display"],
+        json!({"virtual_width": 1280, "virtual_height": 720, "max_refresh_mhz": 120000})
+    );
+
+    let launch_out = g.output(&[
+        "launch",
+        "--game-dir",
+        "game",
+        "--prefix-root",
+        "prefixes",
+        "--caps-file",
+        "caps.json",
+        "--wine",
+        "./wine",
+        "--wineserver",
+        "./wineserver",
+        "--log-dir",
+        "logs-display",
+        "--display-width",
+        "3024",
+        "--display-height",
+        "1964",
+        "--display-refresh-mhz",
+        "120000",
+        "--display-density-dpi",
+        "144",
+    ]);
+    assert!(
+        launch_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&launch_out.stderr)
+    );
+    let session: Value = read_json(&g.root.join("logs-display/session-report.json")).unwrap();
+    assert_eq!(
+        session["plan"]["display"],
+        json!({"virtual_width": 3024, "virtual_height": 1964, "max_refresh_mhz": 120000})
+    );
+
+    // Invalid display flag combinations fail cleanly as usage errors.
+    g.save_plan(&default_plan);
+    for invalid in [
+        &["plan", "--game-dir", "game", "--display-width", "1920"][..],
+        &[
+            "plan",
+            "--game-dir",
+            "game",
+            "--display-width",
+            "0",
+            "--display-height",
+            "1080",
+        ][..],
+        &[
+            "plan",
+            "--game-dir",
+            "game",
+            "--display-refresh-mhz",
+            "0",
+        ][..],
+        &[
+            "launch",
+            "--game-dir",
+            "game",
+            "--prefix-root",
+            "prefixes",
+            "--plan-file",
+            "plan.json",
+            "--display-width",
+            "3024",
+            "--display-height",
+            "1964",
+        ][..],
+    ] {
+        let out = g.output(invalid);
+        assert_eq!(out.status.code(), Some(2), "{invalid:?}");
+    }
+}
+
+fn template_fixture() -> (Game, PathBuf) {
+    let game = Game::new(0x14c);
+    let wine = game.install_bundled_tools().join("wine");
+    for file in [
+        "share/wine/wine.inf",
+        "lib/wine/i386-windows/kernel32.dll",
+        "lib/wine/aarch64-windows/kernel32.dll",
+        "lib/wine/i386-windows/user32.dll",
+    ] {
+        let path = wine.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, file).unwrap();
+    }
+    game.save_plan(&game.plan());
+    (game, wine)
+}
+
+#[test]
+fn bundled_prefix_is_private_relocatable_and_repairs_only_damaged_hives() {
+    let (g, wine) = template_fixture();
+    let tpl = wine.join("prefix-template");
+    fs::create_dir(&tpl).unwrap();
+    fs::write(
+        tpl.join("template.json"),
+        r#"{"schema_version":1,"arch":"arm64","wow64":true,"platform":"macos"}"#,
+    )
+    .unwrap();
+    for name in ["user.reg", "system.reg", "userdef.reg"] {
+        fs::write(tpl.join(name), "WINE REGISTRY Version 2\n\n#arch=win64\n\n[Test] 0\n\"User\"=\"__UMESHU_WINE_USER__\"\n").unwrap();
+    }
+    let mut args = g.bundled_args("prepare");
+    args.extend(["--plan-file", "plan.json"]);
+    let prepare = || {
+        g.run_json(
+            g.cmd()
+                .args(&args)
+                .env("HOME", &g.root)
+                .env("USER", "TestUser"),
+        )
+    };
+    prepare();
+    let prefix = g.prefix();
+    let system = prefix.join("system.reg");
+    let dll = prefix.join("drive_c/windows/syswow64/user32.dll");
+    assert!(!dll.is_symlink());
+    assert!(fs::read_to_string(&system).unwrap().contains("TestUser"));
+    assert!(!prefix.join("calls").exists() && !prefix.join("server-calls").exists());
+    assert_eq!(
+        fs::read_to_string(prefix.join(".update-timestamp")).unwrap(),
+        "disable\n"
+    );
+    fs::write(&dll, "private replacement").unwrap();
+    let current = fs::read_to_string(&system).unwrap() + "\n[Private] 0\n\"UserValue\"=\"keep\"\n";
+    fs::write(&system, current).unwrap();
+    fs::write(prefix.join("user.reg"), "damaged").unwrap();
+    fs::remove_file(prefix.join("userdef.reg")).unwrap();
+    prepare();
+    assert!(fs::read_to_string(&system).unwrap().contains("UserValue"));
+    assert_eq!(fs::read_to_string(&dll).unwrap(), "private replacement");
+    assert_ne!(
+        fs::read_to_string(wine.join("lib/wine/i386-windows/user32.dll")).unwrap(),
+        "private replacement"
+    );
+    assert_eq!(
+        fs::read_to_string(prefix.join("user.reg.umeshu-backup-1")).unwrap(),
+        "damaged"
+    );
+    assert!(umeshu_host::prefix_ops::valid_template(&prefix, None));
+    assert!(
+        fs::read_to_string(tpl.join("system.reg"))
+            .unwrap()
+            .contains("__UMESHU_WINE_USER__")
+    );
+    // A runtime gain of Mac Japanese NLS must repair the existing prefix
+    // even when the Wine version and wine.inf were not modified.
+    let nls = wine.join("share/wine/nls");
+    fs::create_dir(&nls).unwrap();
+    fs::write(nls.join("c_10001.nls"), "Mac Japanese").unwrap();
+    let save = prefix.join("drive_c/users/TestUser/Saved Games/save.dat");
+    fs::write(&save, "keep").unwrap();
+    prepare();
+    for dir in ["system32", "syswow64"] {
+        let installed = prefix.join("drive_c/windows").join(dir).join("c_10001.nls");
+        assert_eq!(fs::read_to_string(installed).unwrap(), "Mac Japanese");
+    }
+    assert_eq!(fs::read_to_string(save).unwrap(), "keep");
+    assert!(fs::read_to_string(&system).unwrap().contains("UserValue"));
+    assert_eq!(fs::read_to_string(&dll).unwrap(), "private replacement");
+    assert!(!prefix.join("calls").exists() && !prefix.join("server-calls").exists());
+    assert!(!g.root.join("Library/Caches").exists());
+}
+
+#[test]
+fn missing_or_incompatible_template_boots_once_per_wine_revision() {
+    let (g, wine) = template_fixture();
+    let tpl = wine.join("prefix-template");
+    fs::create_dir(&tpl).unwrap();
+    fs::write(
+        tpl.join("template.json"),
+        r#"{"schema_version":1,"arch":"arm64","wow64":true,"platform":"android"}"#,
+    )
+    .unwrap();
+    for name in ["user.reg", "system.reg", "userdef.reg"] {
+        fs::write(tpl.join(name), "WINE REGISTRY Version 2\n\n#arch=win64\n").unwrap();
+    }
+    g.script(
+        "runtime/wine/bin/wine",
+        r#"#!/bin/sh
+set -eu
+test "$1" = wineboot && test "$2" = --init
+test "$UMESHU_WINEBOOT_QUIET" = 1
+test ! -e "$WINEPREFIX/.update-timestamp"
+echo boot >> "$HOME/boot-count"
+for file in user.reg system.reg userdef.reg; do
+    printf 'WINE REGISTRY Version 2\n\n#arch=win64\n' > "$WINEPREFIX/$file"
+done
+touch "$WINEPREFIX/drive_c/windows/syswow64/kernel32.dll"
+"#,
+    );
+    let prepare = |id: &str| {
+        let mut plan = g.plan();
+        plan["prefix_id"] = json!(id);
+        g.save_plan(&plan);
+        let mut args = g.bundled_args("prepare");
+        args.extend(["--plan-file", "plan.json"]);
+        g.run_json(g.cmd().args(&args).env("HOME", &g.root))
+    };
+    prepare("a");
+    prepare("b");
+    assert_eq!(
+        fs::read_to_string(g.root.join("boot-count")).unwrap(),
+        "boot\n"
+    );
+    fs::write(wine.join("share/wine/wine.inf"), "revision two").unwrap();
+    prepare("c");
+    assert_eq!(
+        fs::read_to_string(g.root.join("boot-count")).unwrap(),
+        "boot\nboot\n"
+    );
+    assert_eq!(
+        PrefixStore::new(&g.root.join("prefixes"))
+            .unwrap()
+            .list_prefixes()
+            .unwrap()
+            .len(),
+        3
+    );
 }
