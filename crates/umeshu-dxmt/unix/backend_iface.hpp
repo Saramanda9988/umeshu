@@ -3,6 +3,7 @@
 #include "umeshu_dxmt_abi.h"
 #include "handle_table.hpp"
 #include "renderer.hpp"
+#include "../../umeshu-guest/include/umeshu_guest_bridge.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -11,7 +12,7 @@
 namespace umeshu::dxmt_native {
 
 inline bool fitsGuestAddress(uint64_t address, uint64_t bytes) {
-    return address && address <= UINT32_MAX && bytes <= (1ull << 32) - address;
+    return umeshu::guest::fitsGuestSpanIdentity32(address, bytes);
 }
 
 struct BackendCounters {
@@ -27,7 +28,15 @@ public:
 
     virtual uint32_t backendType() const = 0;
     virtual const char* backendName() const = 0;
-    virtual int32_t dispatch(uint32_t opcode, void* params, HandleTable& handles) = 0;
+    virtual int32_t dispatch(
+        uint32_t opcode,
+        void* params,
+        HandleTable& handles,
+        const umeshu::guest::BridgeContext& ctx) = 0;
+
+    int32_t dispatch(uint32_t opcode, void* params, HandleTable& handles) {
+        return dispatch(opcode, params, handles, umeshu::guest::makeNativeHostContext());
+    }
 
     BackendCounters& counters() { return m_counters; }
     const BackendCounters& counters() const { return m_counters; }
@@ -59,11 +68,17 @@ struct DxmtFactories {
 std::shared_ptr<ColorTexture> swapChainBuffer(HandleTable& handles, umeshu_dxmt_handle_t handle);
 
 /* Modular sub-backend dispatchers (D3D10: 0x0400..0x04FF, D3D9: 0x0500..0x05FF, D3D8: 0x0600..0x06FF). */
-int32_t dispatchD3D10Dxmt(const DxmtFactories& factories, uint32_t opcode, void* params, HandleTable& handles, BackendCounters& counters);
-int32_t dispatchD3D10State(uint32_t opcode, void* params, HandleTable& handles, BackendCounters& counters);
-int32_t dispatchD3D9Dxmt(const DxmtFactories& factories, uint32_t opcode, void* params, HandleTable& handles, BackendCounters& counters);
-int32_t dispatchD3D9State(uint32_t opcode, void* params, HandleTable& handles, BackendCounters& counters);
-int32_t dispatchD3D8Dxmt(const DxmtFactories& factories, uint32_t opcode, void* params, HandleTable& handles, BackendCounters& counters);
-int32_t dispatchD3D8State(uint32_t opcode, void* params, HandleTable& handles, BackendCounters& counters);
+int32_t dispatchD3D10Dxmt(const DxmtFactories& factories, uint32_t opcode, void* params, HandleTable& handles, BackendCounters& counters,
+                          const umeshu::guest::BridgeContext& ctx = umeshu::guest::makeNativeHostContext());
+int32_t dispatchD3D10State(uint32_t opcode, void* params, HandleTable& handles, BackendCounters& counters,
+                           const umeshu::guest::BridgeContext& ctx = umeshu::guest::makeNativeHostContext());
+int32_t dispatchD3D9Dxmt(const DxmtFactories& factories, uint32_t opcode, void* params, HandleTable& handles, BackendCounters& counters,
+                         const umeshu::guest::BridgeContext& ctx = umeshu::guest::makeNativeHostContext());
+int32_t dispatchD3D9State(uint32_t opcode, void* params, HandleTable& handles, BackendCounters& counters,
+                          const umeshu::guest::BridgeContext& ctx = umeshu::guest::makeNativeHostContext());
+int32_t dispatchD3D8Dxmt(const DxmtFactories& factories, uint32_t opcode, void* params, HandleTable& handles, BackendCounters& counters,
+                         const umeshu::guest::BridgeContext& ctx = umeshu::guest::makeNativeHostContext());
+int32_t dispatchD3D8State(uint32_t opcode, void* params, HandleTable& handles, BackendCounters& counters,
+                          const umeshu::guest::BridgeContext& ctx = umeshu::guest::makeNativeHostContext());
 
 } // namespace umeshu::dxmt_native

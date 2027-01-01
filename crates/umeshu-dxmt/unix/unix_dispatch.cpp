@@ -44,8 +44,10 @@ RuntimeState& runtimeState() {
     return state;
 }
 
-int32_t dispatchImpl(void* raw_params) try {
+int32_t dispatchWithOrigin(void* raw_params, umeshu::guest::CallOrigin origin, wine_ntstatus_t* out_ntstatus) try {
+    if (out_ntstatus) *out_ntstatus = WINE_STATUS_SUCCESS;
     if (!raw_params) {
+        if (out_ntstatus) *out_ntstatus = WINE_STATUS_INVALID_PARAMETER;
         return E_INVALIDARG;
     }
     auto* hdr = static_cast<umeshu_dxmt_call_header_t*>(raw_params);
@@ -53,6 +55,21 @@ int32_t dispatchImpl(void* raw_params) try {
         hdr->struct_size < minimumCallSize(hdr->opcode)) {
         hdr->hresult = E_INVALIDARG;
         return E_INVALIDARG;
+    }
+
+    umeshu::guest::BridgeContext ctx{};
+    const auto resolved = umeshu::guest::resolveCallContext(origin, ctx);
+    if (!resolved.ok()) {
+        umeshu_report_d3d_failure("dxmt", hdr->opcode, resolved.hresult);
+        hdr->hresult = resolved.hresult;
+        if (out_ntstatus) *out_ntstatus = resolved.ntstatus;
+        return resolved.hresult;
+    }
+
+    if ((ctx.window_mode || ctx.check_guest64_shared) && !isOpcodeAdaptedForWindowMode(hdr->opcode)) {
+        umeshu_report_d3d_failure("dxmt", hdr->opcode, E_NOTIMPL);
+        hdr->hresult = E_NOTIMPL;
+        return E_NOTIMPL;
     }
 
     RuntimeState& st = runtimeState();
@@ -118,7 +135,7 @@ int32_t dispatchImpl(void* raw_params) try {
         return E_FAIL;
     }
 
-    const int32_t hr = backend->dispatch(hdr->opcode, raw_params, st.handles);
+    const int32_t hr = backend->dispatch(hdr->opcode, raw_params, st.handles, ctx);
     if (hr < 0) umeshu_report_d3d_failure("dxmt", hdr->opcode, hr);
     hdr->hresult = hr;
     return hr;
@@ -128,12 +145,16 @@ int32_t dispatchImpl(void* raw_params) try {
     return static_cast<umeshu_dxmt_call_header_t*>(raw_params)->hresult = E_FAIL;
 }
 
-wine_ntstatus_t wineUnixDispatch(void* args) {
-    if (!args) {
-        return WINE_STATUS_INVALID_PARAMETER;
-    }
-    dispatchImpl(args);
-    return WINE_STATUS_SUCCESS;
+wine_ntstatus_t wineUnixDispatchNative(void* args) {
+    wine_ntstatus_t nt = WINE_STATUS_SUCCESS;
+    dispatchWithOrigin(args, umeshu::guest::CallOrigin::WineNative, &nt);
+    return nt;
+}
+
+wine_ntstatus_t wineUnixDispatchWow64(void* args) {
+    wine_ntstatus_t nt = WINE_STATUS_SUCCESS;
+    dispatchWithOrigin(args, umeshu::guest::CallOrigin::WineWow64, &nt);
+    return nt;
 }
 
 } // namespace
@@ -143,15 +164,16 @@ wine_ntstatus_t wineUnixDispatch(void* args) {
 extern "C" {
 
 UMESHU_DXMT_EXPORT int32_t umeshu_dxmt_native_dispatch(void* params) {
-    return umeshu::dxmt_native::dispatchImpl(params);
+    return umeshu::dxmt_native::dispatchWithOrigin(
+        params, umeshu::guest::CallOrigin::NativeHost, nullptr);
 }
 
 extern const wine_unixlib_entry_t __wine_unix_call_funcs[] = {
-    umeshu::dxmt_native::wineUnixDispatch,
+    umeshu::dxmt_native::wineUnixDispatchNative,
 };
 
 extern const wine_unixlib_entry_t __wine_unix_call_wow64_funcs[] = {
-    umeshu::dxmt_native::wineUnixDispatch,
+    umeshu::dxmt_native::wineUnixDispatchWow64,
 };
 
 } // extern "C"

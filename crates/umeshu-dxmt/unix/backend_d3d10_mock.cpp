@@ -195,7 +195,13 @@ int32_t handleMockUnmap10(umeshu_d3d10_unmap_params_t* p) {
 
 } // namespace
 
-int32_t dispatchD3D10State(uint32_t opcode, void* raw_params, HandleTable& handles, BackendCounters& counters) {
+int32_t dispatchD3D10State(
+    uint32_t opcode,
+    void* raw_params,
+    HandleTable& handles,
+    BackendCounters& counters,
+    const umeshu::guest::BridgeContext& bridge_ctx) {
+    (void)bridge_ctx;
     switch (opcode) {
         case UMESHU_DXMT_OP_D3D10_CREATE_DEVICE: {
             auto* p = static_cast<umeshu_d3d10_create_device_params_t*>(raw_params);

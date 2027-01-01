@@ -230,8 +230,10 @@ int32_t dispatchD3D8Dxmt(
     uint32_t opcode,
     void* raw_params,
     HandleTable& handles,
-    BackendCounters& counters)
+    BackendCounters& counters,
+    const umeshu::guest::BridgeContext& bridge_ctx)
 {
+    (void)bridge_ctx;
     switch (opcode) {
         /* ---------- Direct3DCreate8 & IDirect3D8 ---------- */
         case UMESHU_DXMT_OP_D3D8_CREATE: {

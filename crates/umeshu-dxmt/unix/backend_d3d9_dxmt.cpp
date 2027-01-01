@@ -24,7 +24,7 @@ using PfnDirect3DCreate9Ex = HRESULT (*)(UINT, UmeshuIDirect3D9Ex**);
 
 struct D3D9DxmtRuntime {
     std::mutex mutex;
-    std::unordered_map<uint64_t, ActiveD3D9Lock> active_locks;
+    std::unordered_map<D3D9LockKey, ActiveD3D9Lock, D3D9LockKeyHash> active_locks;
 };
 
 D3D9DxmtRuntime& d3d9Runtime() {
@@ -38,8 +38,8 @@ void releaseComD3D9(void* ptr) {
     unk->lpVtbl->Release(unk);
 }
 
-uint64_t d3d9LockKey(umeshu_dxmt_handle_t obj, uint32_t level) {
-    return obj ^ (static_cast<uint64_t>(level) * 0x9E3779B97F4A7C15ULL);
+D3D9LockKey d3d9LockKey(umeshu_dxmt_handle_t obj, uint32_t level) {
+    return D3D9LockKey{obj, level};
 }
 
 void toNativePresentParams(const umeshu_d3d9_present_params_t& in, UMESHU_D3DPRESENT_PARAMETERS& out) {
@@ -120,7 +120,13 @@ void hintPresentWindowSize(uint64_t focus_window, const umeshu_d3d9_present_para
 
 } // namespace
 
-int32_t dispatchD3D9Dxmt(const DxmtFactories& factories, uint32_t opcode, void* raw_params, HandleTable& handles, BackendCounters& counters) {
+int32_t dispatchD3D9Dxmt(
+    const DxmtFactories& factories,
+    uint32_t opcode,
+    void* raw_params,
+    HandleTable& handles,
+    BackendCounters& counters,
+    const umeshu::guest::BridgeContext& ctx) {
     D3D9DxmtRuntime& rt = d3d9Runtime();
 
     switch (opcode) {
@@ -567,10 +573,17 @@ int32_t dispatchD3D9Dxmt(const DxmtFactories& factories, uint32_t opcode, void* 
             auto* p = static_cast<umeshu_d3d9_clear_params_t*>(raw_params);
             auto d = handles.lookup(p->device, UMESHU_DXMT_KIND_D3D9_DEVICE);
             if (!d) return UMESHU_D3DERR_INVALIDCALL;
+            const UMESHU_D3DRECT* rects = nullptr;
+            if (p->count > 0) {
+                if (!p->rects_ptr) return UMESHU_D3DERR_INVALIDCALL;
+                const umeshu_d3d9_rect_t* decoded = nullptr;
+                if (!umeshu::guest::decodeGuestArrayConst(ctx, p->rects_ptr, p->count, &decoded)) {
+                    return UMESHU_D3DERR_INVALIDCALL;
+                }
+                static_assert(sizeof(UMESHU_D3DRECT) == sizeof(umeshu_d3d9_rect_t));
+                rects = reinterpret_cast<const UMESHU_D3DRECT*>(decoded);
+            }
             auto* dev = static_cast<UmeshuIDirect3DDevice9*>(d->ptr);
-            const UMESHU_D3DRECT* rects = (p->count > 0 && p->rects_ptr)
-                ? reinterpret_cast<const UMESHU_D3DRECT*>(static_cast<uintptr_t>(p->rects_ptr))
-                : nullptr;
             return dev->lpVtbl->Clear(dev, p->count, rects, p->flags, p->color, p->z, p->stencil);
         }
 
@@ -973,9 +986,15 @@ int32_t dispatchD3D9Dxmt(const DxmtFactories& factories, uint32_t opcode, void* 
         case UMESHU_DXMT_OP_D3D9_DEV_CREATE_VERTEX_DECL: {
             auto* p = static_cast<umeshu_d3d9_create_vertex_decl_params_t*>(raw_params);
             auto d = handles.lookup(p->device, UMESHU_DXMT_KIND_D3D9_DEVICE);
-            if (!d || !p->elements_ptr) return UMESHU_D3DERR_INVALIDCALL;
+            if (!d || !p->elements_ptr || p->num_elements == 0) return UMESHU_D3DERR_INVALIDCALL;
+            const umeshu_d3d9_vertex_element_t* decoded = nullptr;
+            if (!umeshu::guest::decodeGuestArrayConst(ctx, p->elements_ptr, p->num_elements, &decoded) ||
+                !umeshu::guest::validateD3D9VertexElements(decoded, p->num_elements)) {
+                return UMESHU_D3DERR_INVALIDCALL;
+            }
+            static_assert(sizeof(UMESHU_D3DVERTEXELEMENT9) == sizeof(umeshu_d3d9_vertex_element_t));
             auto* dev = static_cast<UmeshuIDirect3DDevice9*>(d->ptr);
-            const auto* elems = reinterpret_cast<const UMESHU_D3DVERTEXELEMENT9*>(static_cast<uintptr_t>(p->elements_ptr));
+            const auto* elems = reinterpret_cast<const UMESHU_D3DVERTEXELEMENT9*>(decoded);
             UmeshuIDirect3DVertexDeclaration9* decl = nullptr;
             HRESULT hr = dev->lpVtbl->CreateVertexDeclaration(dev, elems, &decl);
             if (FAILED(hr) || !decl) return hr;
@@ -1015,11 +1034,15 @@ int32_t dispatchD3D9Dxmt(const DxmtFactories& factories, uint32_t opcode, void* 
         case UMESHU_DXMT_OP_D3D9_DEV_CREATE_VS: {
             auto* p = static_cast<umeshu_d3d9_create_shader_params_t*>(raw_params);
             auto d = handles.lookup(p->device, UMESHU_DXMT_KIND_D3D9_DEVICE);
-            if (!d || !p->bytecode_ptr) return UMESHU_D3DERR_INVALIDCALL;
+            if (!d || !p->bytecode_ptr || p->bytecode_dwords == 0) return UMESHU_D3DERR_INVALIDCALL;
+            const uint32_t* words = nullptr;
+            if (!umeshu::guest::decodeGuestArrayConst(ctx, p->bytecode_ptr, p->bytecode_dwords, &words) ||
+                !umeshu::guest::validateD3D9ShaderBytecode(words, p->bytecode_dwords)) {
+                return UMESHU_D3DERR_INVALIDCALL;
+            }
             auto* dev = static_cast<UmeshuIDirect3DDevice9*>(d->ptr);
             UmeshuIDirect3DVertexShader9* vs = nullptr;
-            HRESULT hr = dev->lpVtbl->CreateVertexShader(
-                dev, reinterpret_cast<const DWORD*>(static_cast<uintptr_t>(p->bytecode_ptr)), &vs);
+            HRESULT hr = dev->lpVtbl->CreateVertexShader(dev, reinterpret_cast<const DWORD*>(words), &vs);
             if (FAILED(hr) || !vs) return hr;
             p->out_shader = handles.insert(UMESHU_DXMT_KIND_D3D9_VERTEX_SHADER, vs, releaseComD3D9);
             return p->out_shader ? UMESHU_D3D_OK : E_OUTOFMEMORY;
@@ -1038,41 +1061,63 @@ int32_t dispatchD3D9Dxmt(const DxmtFactories& factories, uint32_t opcode, void* 
         case UMESHU_DXMT_OP_D3D9_DEV_SET_VS_CONST_F: {
             auto* p = static_cast<umeshu_d3d9_set_shader_const_params_t*>(raw_params);
             auto d = handles.lookup(p->device, UMESHU_DXMT_KIND_D3D9_DEVICE);
-            if (!d || (!p->data_ptr && p->count > 0)) return UMESHU_D3DERR_INVALIDCALL;
+            if (!d) return UMESHU_D3DERR_INVALIDCALL;
+            if (p->count == 0) return UMESHU_D3D_OK;
+            uint64_t bytes = 0;
+            const void* data_host = nullptr;
+            if (!umeshu::guest::checkedMulU64(p->count, 16u, &bytes) ||
+                !umeshu::guest::decodeGuestSpanConst(ctx, p->data_ptr, bytes, &data_host)) {
+                return UMESHU_D3DERR_INVALIDCALL;
+            }
             auto* dev = static_cast<UmeshuIDirect3DDevice9*>(d->ptr);
             return dev->lpVtbl->SetVertexShaderConstantF(
-                dev, p->start_register,
-                reinterpret_cast<const FLOAT*>(static_cast<uintptr_t>(p->data_ptr)), p->count);
+                dev, p->start_register, static_cast<const FLOAT*>(data_host), p->count);
         }
 
         case UMESHU_DXMT_OP_D3D9_DEV_SET_VS_CONST_I: {
             auto* p = static_cast<umeshu_d3d9_set_shader_const_params_t*>(raw_params);
             auto d = handles.lookup(p->device, UMESHU_DXMT_KIND_D3D9_DEVICE);
-            if (!d || (!p->data_ptr && p->count > 0)) return UMESHU_D3DERR_INVALIDCALL;
+            if (!d) return UMESHU_D3DERR_INVALIDCALL;
+            if (p->count == 0) return UMESHU_D3D_OK;
+            uint64_t bytes = 0;
+            const void* data_host = nullptr;
+            if (!umeshu::guest::checkedMulU64(p->count, 16u, &bytes) ||
+                !umeshu::guest::decodeGuestSpanConst(ctx, p->data_ptr, bytes, &data_host)) {
+                return UMESHU_D3DERR_INVALIDCALL;
+            }
             auto* dev = static_cast<UmeshuIDirect3DDevice9*>(d->ptr);
             return dev->lpVtbl->SetVertexShaderConstantI(
-                dev, p->start_register,
-                reinterpret_cast<const int*>(static_cast<uintptr_t>(p->data_ptr)), p->count);
+                dev, p->start_register, static_cast<const int*>(data_host), p->count);
         }
 
         case UMESHU_DXMT_OP_D3D9_DEV_SET_VS_CONST_B: {
             auto* p = static_cast<umeshu_d3d9_set_shader_const_params_t*>(raw_params);
             auto d = handles.lookup(p->device, UMESHU_DXMT_KIND_D3D9_DEVICE);
-            if (!d || (!p->data_ptr && p->count > 0)) return UMESHU_D3DERR_INVALIDCALL;
+            if (!d) return UMESHU_D3DERR_INVALIDCALL;
+            if (p->count == 0) return UMESHU_D3D_OK;
+            uint64_t bytes = 0;
+            const void* data_host = nullptr;
+            if (!umeshu::guest::checkedMulU64(p->count, 4u, &bytes) ||
+                !umeshu::guest::decodeGuestSpanConst(ctx, p->data_ptr, bytes, &data_host)) {
+                return UMESHU_D3DERR_INVALIDCALL;
+            }
             auto* dev = static_cast<UmeshuIDirect3DDevice9*>(d->ptr);
             return dev->lpVtbl->SetVertexShaderConstantB(
-                dev, p->start_register,
-                reinterpret_cast<const BOOL*>(static_cast<uintptr_t>(p->data_ptr)), p->count);
+                dev, p->start_register, static_cast<const BOOL*>(data_host), p->count);
         }
 
         case UMESHU_DXMT_OP_D3D9_DEV_CREATE_PS: {
             auto* p = static_cast<umeshu_d3d9_create_shader_params_t*>(raw_params);
             auto d = handles.lookup(p->device, UMESHU_DXMT_KIND_D3D9_DEVICE);
-            if (!d || !p->bytecode_ptr) return UMESHU_D3DERR_INVALIDCALL;
+            if (!d || !p->bytecode_ptr || p->bytecode_dwords == 0) return UMESHU_D3DERR_INVALIDCALL;
+            const uint32_t* words = nullptr;
+            if (!umeshu::guest::decodeGuestArrayConst(ctx, p->bytecode_ptr, p->bytecode_dwords, &words) ||
+                !umeshu::guest::validateD3D9ShaderBytecode(words, p->bytecode_dwords)) {
+                return UMESHU_D3DERR_INVALIDCALL;
+            }
             auto* dev = static_cast<UmeshuIDirect3DDevice9*>(d->ptr);
             UmeshuIDirect3DPixelShader9* ps = nullptr;
-            HRESULT hr = dev->lpVtbl->CreatePixelShader(
-                dev, reinterpret_cast<const DWORD*>(static_cast<uintptr_t>(p->bytecode_ptr)), &ps);
+            HRESULT hr = dev->lpVtbl->CreatePixelShader(dev, reinterpret_cast<const DWORD*>(words), &ps);
             if (FAILED(hr) || !ps) return hr;
             p->out_shader = handles.insert(UMESHU_DXMT_KIND_D3D9_PIXEL_SHADER, ps, releaseComD3D9);
             return p->out_shader ? UMESHU_D3D_OK : E_OUTOFMEMORY;
@@ -1091,31 +1136,49 @@ int32_t dispatchD3D9Dxmt(const DxmtFactories& factories, uint32_t opcode, void* 
         case UMESHU_DXMT_OP_D3D9_DEV_SET_PS_CONST_F: {
             auto* p = static_cast<umeshu_d3d9_set_shader_const_params_t*>(raw_params);
             auto d = handles.lookup(p->device, UMESHU_DXMT_KIND_D3D9_DEVICE);
-            if (!d || (!p->data_ptr && p->count > 0)) return UMESHU_D3DERR_INVALIDCALL;
+            if (!d) return UMESHU_D3DERR_INVALIDCALL;
+            if (p->count == 0) return UMESHU_D3D_OK;
+            uint64_t bytes = 0;
+            const void* data_host = nullptr;
+            if (!umeshu::guest::checkedMulU64(p->count, 16u, &bytes) ||
+                !umeshu::guest::decodeGuestSpanConst(ctx, p->data_ptr, bytes, &data_host)) {
+                return UMESHU_D3DERR_INVALIDCALL;
+            }
             auto* dev = static_cast<UmeshuIDirect3DDevice9*>(d->ptr);
             return dev->lpVtbl->SetPixelShaderConstantF(
-                dev, p->start_register,
-                reinterpret_cast<const FLOAT*>(static_cast<uintptr_t>(p->data_ptr)), p->count);
+                dev, p->start_register, static_cast<const FLOAT*>(data_host), p->count);
         }
 
         case UMESHU_DXMT_OP_D3D9_DEV_SET_PS_CONST_I: {
             auto* p = static_cast<umeshu_d3d9_set_shader_const_params_t*>(raw_params);
             auto d = handles.lookup(p->device, UMESHU_DXMT_KIND_D3D9_DEVICE);
-            if (!d || (!p->data_ptr && p->count > 0)) return UMESHU_D3DERR_INVALIDCALL;
+            if (!d) return UMESHU_D3DERR_INVALIDCALL;
+            if (p->count == 0) return UMESHU_D3D_OK;
+            uint64_t bytes = 0;
+            const void* data_host = nullptr;
+            if (!umeshu::guest::checkedMulU64(p->count, 16u, &bytes) ||
+                !umeshu::guest::decodeGuestSpanConst(ctx, p->data_ptr, bytes, &data_host)) {
+                return UMESHU_D3DERR_INVALIDCALL;
+            }
             auto* dev = static_cast<UmeshuIDirect3DDevice9*>(d->ptr);
             return dev->lpVtbl->SetPixelShaderConstantI(
-                dev, p->start_register,
-                reinterpret_cast<const int*>(static_cast<uintptr_t>(p->data_ptr)), p->count);
+                dev, p->start_register, static_cast<const int*>(data_host), p->count);
         }
 
         case UMESHU_DXMT_OP_D3D9_DEV_SET_PS_CONST_B: {
             auto* p = static_cast<umeshu_d3d9_set_shader_const_params_t*>(raw_params);
             auto d = handles.lookup(p->device, UMESHU_DXMT_KIND_D3D9_DEVICE);
-            if (!d || (!p->data_ptr && p->count > 0)) return UMESHU_D3DERR_INVALIDCALL;
+            if (!d) return UMESHU_D3DERR_INVALIDCALL;
+            if (p->count == 0) return UMESHU_D3D_OK;
+            uint64_t bytes = 0;
+            const void* data_host = nullptr;
+            if (!umeshu::guest::checkedMulU64(p->count, 4u, &bytes) ||
+                !umeshu::guest::decodeGuestSpanConst(ctx, p->data_ptr, bytes, &data_host)) {
+                return UMESHU_D3DERR_INVALIDCALL;
+            }
             auto* dev = static_cast<UmeshuIDirect3DDevice9*>(d->ptr);
             return dev->lpVtbl->SetPixelShaderConstantB(
-                dev, p->start_register,
-                reinterpret_cast<const BOOL*>(static_cast<uintptr_t>(p->data_ptr)), p->count);
+                dev, p->start_register, static_cast<const BOOL*>(data_host), p->count);
         }
 
         case UMESHU_DXMT_OP_D3D9_DEV_SET_STREAM_SOURCE: {
@@ -1123,6 +1186,7 @@ int32_t dispatchD3D9Dxmt(const DxmtFactories& factories, uint32_t opcode, void* 
             auto d = handles.lookup(p->device, UMESHU_DXMT_KIND_D3D9_DEVICE);
             if (!d) return UMESHU_D3DERR_INVALIDCALL;
             auto vb = p->vb ? handles.lookup(p->vb, UMESHU_DXMT_KIND_D3D9_VERTEX_BUFFER) : nullptr;
+            if (p->vb && !vb) return UMESHU_D3DERR_INVALIDCALL;
             auto* dev = static_cast<UmeshuIDirect3DDevice9*>(d->ptr);
             return dev->lpVtbl->SetStreamSource(
                 dev, p->stream_number,
@@ -1146,6 +1210,7 @@ int32_t dispatchD3D9Dxmt(const DxmtFactories& factories, uint32_t opcode, void* 
             auto d = handles.lookup(p->device, UMESHU_DXMT_KIND_D3D9_DEVICE);
             if (!d) return UMESHU_D3DERR_INVALIDCALL;
             auto ib = p->object ? handles.lookup(p->object, UMESHU_DXMT_KIND_D3D9_INDEX_BUFFER) : nullptr;
+            if (p->object && !ib) return UMESHU_D3DERR_INVALIDCALL;
             auto* dev = static_cast<UmeshuIDirect3DDevice9*>(d->ptr);
             return dev->lpVtbl->SetIndices(
                 dev, ib ? static_cast<UmeshuIDirect3DIndexBuffer9*>(ib->ptr) : nullptr);
@@ -1176,12 +1241,18 @@ int32_t dispatchD3D9Dxmt(const DxmtFactories& factories, uint32_t opcode, void* 
         case UMESHU_DXMT_OP_D3D9_DEV_DRAW_PRIMITIVE_UP: {
             auto* p = static_cast<umeshu_d3d9_draw_up_params_t*>(raw_params);
             auto d = handles.lookup(p->device, UMESHU_DXMT_KIND_D3D9_DEVICE);
-            if (!d || !p->vertex_data_ptr) return UMESHU_D3DERR_INVALIDCALL;
+            if (!d || !p->vertex_data_ptr || p->vertex_stride == 0) return UMESHU_D3DERR_INVALIDCALL;
+            uint64_t vcount = 0;
+            uint64_t vbytes = 0;
+            const void* vhost = nullptr;
+            if (!umeshu::guest::computeD3D9PrimitiveElementCount(p->primitive_type, p->primitive_count, &vcount) ||
+                !umeshu::guest::checkedMulU64(vcount, p->vertex_stride, &vbytes) ||
+                !umeshu::guest::decodeGuestSpanConst(ctx, p->vertex_data_ptr, vbytes, &vhost)) {
+                return UMESHU_D3DERR_INVALIDCALL;
+            }
             auto* dev = static_cast<UmeshuIDirect3DDevice9*>(d->ptr);
             HRESULT hr = dev->lpVtbl->DrawPrimitiveUP(
-                dev, p->primitive_type, p->primitive_count,
-                reinterpret_cast<const void*>(static_cast<uintptr_t>(p->vertex_data_ptr)),
-                p->vertex_stride);
+                dev, p->primitive_type, p->primitive_count, vhost, p->vertex_stride);
             if (SUCCEEDED(hr)) counters.draw.fetch_add(1, std::memory_order_relaxed);
             return hr;
         }
@@ -1189,14 +1260,29 @@ int32_t dispatchD3D9Dxmt(const DxmtFactories& factories, uint32_t opcode, void* 
         case UMESHU_DXMT_OP_D3D9_DEV_DRAW_INDEXED_PRIM_UP: {
             auto* p = static_cast<umeshu_d3d9_draw_up_params_t*>(raw_params);
             auto d = handles.lookup(p->device, UMESHU_DXMT_KIND_D3D9_DEVICE);
-            if (!d || !p->vertex_data_ptr || !p->index_data_ptr) return UMESHU_D3DERR_INVALIDCALL;
+            if (!d || !p->vertex_data_ptr || !p->index_data_ptr ||
+                p->vertex_stride == 0 || p->num_vertices == 0) {
+                return UMESHU_D3DERR_INVALIDCALL;
+            }
+            if (p->index_format != UMESHU_D3DFMT_INDEX16 && p->index_format != UMESHU_D3DFMT_INDEX32) {
+                return UMESHU_D3DERR_INVALIDCALL;
+            }
+            const uint64_t ielem = (p->index_format == UMESHU_D3DFMT_INDEX32) ? 4u : 2u;
+            uint64_t icount = 0, ibytes = 0, total_verts = 0, vbytes = 0;
+            const void* ihost = nullptr;
+            const void* vhost = nullptr;
+            if (!umeshu::guest::computeD3D9PrimitiveElementCount(p->primitive_type, p->primitive_count, &icount) ||
+                !umeshu::guest::checkedMulU64(icount, ielem, &ibytes) ||
+                !umeshu::guest::checkedAddU64(p->min_vertex_index, p->num_vertices, &total_verts) ||
+                !umeshu::guest::checkedMulU64(total_verts, p->vertex_stride, &vbytes) ||
+                !umeshu::guest::decodeGuestSpanConst(ctx, p->index_data_ptr, ibytes, &ihost) ||
+                !umeshu::guest::decodeGuestSpanConst(ctx, p->vertex_data_ptr, vbytes, &vhost)) {
+                return UMESHU_D3DERR_INVALIDCALL;
+            }
             auto* dev = static_cast<UmeshuIDirect3DDevice9*>(d->ptr);
             HRESULT hr = dev->lpVtbl->DrawIndexedPrimitiveUP(
                 dev, p->primitive_type, p->min_vertex_index, p->num_vertices, p->primitive_count,
-                reinterpret_cast<const void*>(static_cast<uintptr_t>(p->index_data_ptr)),
-                p->index_format,
-                reinterpret_cast<const void*>(static_cast<uintptr_t>(p->vertex_data_ptr)),
-                p->vertex_stride);
+                ihost, p->index_format, vhost, p->vertex_stride);
             if (SUCCEEDED(hr)) counters.draw.fetch_add(1, std::memory_order_relaxed);
             return hr;
         }
@@ -1289,9 +1375,12 @@ int32_t dispatchD3D9Dxmt(const DxmtFactories& factories, uint32_t opcode, void* 
                 return hr;
             }
             UMESHU_D3DSURFACE_DESC desc{};
+            uint8_t* dib_host = nullptr;
             if (FAILED(surf->lpVtbl->GetDesc(surf, &desc)) ||
                 (desc.Format != UMESHU_D3DFMT_A8R8G8B8 && desc.Format != UMESHU_D3DFMT_X8R8G8B8) ||
-                !validDib(p->dib, desc.Width, desc.Height)) return UMESHU_D3DERR_INVALIDCALL;
+                !resolveDibBits(ctx, p->dib, desc.Width, desc.Height, acquire, &dib_host)) {
+                return UMESHU_D3DERR_INVALIDCALL;
+            }
             UMESHU_D3DLOCKED_RECT lr{};
             HRESULT hr = surf->lpVtbl->LockRect(surf, &lr, nullptr, acquire ? UMESHU_D3DLOCK_READONLY : 0);
             if (FAILED(hr)) return hr;
@@ -1299,7 +1388,7 @@ int32_t dispatchD3D9Dxmt(const DxmtFactories& factories, uint32_t opcode, void* 
                 surf->lpVtbl->UnlockRect(surf);
                 return UMESHU_D3DERR_INVALIDCALL;
             }
-            copyDib(p->dib, lr.pBits, lr.Pitch, acquire, {0, 0, desc.Width, desc.Height});
+            copyDibHost(dib_host, p->dib.width, lr.pBits, lr.Pitch, acquire, {0, 0, desc.Width, desc.Height});
             p->dc = umeshu_dxmt_handle_slot(p->object);
             return surf->lpVtbl->UnlockRect(surf);
         }
@@ -1323,30 +1412,42 @@ int32_t dispatchD3D9Dxmt(const DxmtFactories& factories, uint32_t opcode, void* 
             const auto layout = computeLockedRectLayout(desc.Format, desc.Width, desc.Height, lr.Pitch,
                                                         p->has_rect ? &p->rect : nullptr);
             ActiveD3D9Lock active{};
-            hr = prepareD3D9Lock(*p, lr.pBits, lr.Pitch, layout, active, counters);
+            hr = prepareD3D9Lock(*p, lr.pBits, lr.Pitch, layout, s, ctx, active, counters);
             if (FAILED(hr)) {
                 surf->lpVtbl->UnlockRect(surf);
                 return hr;
             }
             std::lock_guard<std::mutex> lock(rt.mutex);
-            rt.active_locks[d3d9LockKey(p->object, 0)] = active;
+            rt.active_locks[d3d9LockKey(p->object, 0)] = std::move(active);
             return UMESHU_D3D_OK;
         }
 
         case UMESHU_DXMT_OP_D3D9_SURF_UNLOCK_RECT: {
             auto* p = static_cast<umeshu_d3d9_unlock_rect_params_t*>(raw_params);
             auto s = handles.lookup(p->object, UMESHU_DXMT_KIND_D3D9_SURFACE);
-            if (!s) return UMESHU_D3DERR_INVALIDCALL;
+            ActiveD3D9Lock active{};
+            bool found = false;
             {
                 std::lock_guard<std::mutex> lock(rt.mutex);
                 auto it = rt.active_locks.find(d3d9LockKey(p->object, 0));
                 if (it != rt.active_locks.end()) {
-                    it->second.copyBack();
+                    active = std::move(it->second);
+                    found = true;
                     rt.active_locks.erase(it);
                 }
             }
+            if (!s) {
+                if (found && active.owner_ref && active.owner_ref->kind == UMESHU_DXMT_KIND_D3D9_SURFACE) {
+                    auto* surf = static_cast<UmeshuIDirect3DSurface9*>(active.owner_ref->ptr);
+                    surf->lpVtbl->UnlockRect(surf);
+                }
+                return UMESHU_D3DERR_INVALIDCALL;
+            }
+            const bool stale = found && !active.matchesInstance(ctx);
+            if (found && !stale) active.copyBack();
             auto* surf = static_cast<UmeshuIDirect3DSurface9*>(s->ptr);
-            return surf->lpVtbl->UnlockRect(surf);
+            const HRESULT hr = surf->lpVtbl->UnlockRect(surf);
+            return stale ? UMESHU_D3DERR_INVALIDCALL : hr;
         }
 
         /* ---------- IDirect3DTexture9 ---------- */
@@ -1419,30 +1520,42 @@ int32_t dispatchD3D9Dxmt(const DxmtFactories& factories, uint32_t opcode, void* 
             const auto layout = computeLockedRectLayout(desc.Format, desc.Width, desc.Height, lr.Pitch,
                                                         p->has_rect ? &p->rect : nullptr);
             ActiveD3D9Lock active{};
-            hr = prepareD3D9Lock(*p, lr.pBits, lr.Pitch, layout, active, counters);
+            hr = prepareD3D9Lock(*p, lr.pBits, lr.Pitch, layout, t, ctx, active, counters);
             if (FAILED(hr)) {
                 tex->lpVtbl->UnlockRect(tex, p->level);
                 return hr;
             }
             std::lock_guard<std::mutex> lock(rt.mutex);
-            rt.active_locks[d3d9LockKey(p->object, p->level)] = active;
+            rt.active_locks[d3d9LockKey(p->object, p->level)] = std::move(active);
             return UMESHU_D3D_OK;
         }
 
         case UMESHU_DXMT_OP_D3D9_TEX_UNLOCK_RECT: {
             auto* p = static_cast<umeshu_d3d9_unlock_rect_params_t*>(raw_params);
             auto t = handles.lookup(p->object, UMESHU_DXMT_KIND_D3D9_TEXTURE);
-            if (!t) return UMESHU_D3DERR_INVALIDCALL;
+            ActiveD3D9Lock active{};
+            bool found = false;
             {
                 std::lock_guard<std::mutex> lock(rt.mutex);
                 auto it = rt.active_locks.find(d3d9LockKey(p->object, p->level));
                 if (it != rt.active_locks.end()) {
-                    it->second.copyBack();
+                    active = std::move(it->second);
+                    found = true;
                     rt.active_locks.erase(it);
                 }
             }
+            if (!t) {
+                if (found && active.owner_ref && active.owner_ref->kind == UMESHU_DXMT_KIND_D3D9_TEXTURE) {
+                    auto* tex = static_cast<UmeshuIDirect3DTexture9*>(active.owner_ref->ptr);
+                    tex->lpVtbl->UnlockRect(tex, p->level);
+                }
+                return UMESHU_D3DERR_INVALIDCALL;
+            }
+            const bool stale = found && !active.matchesInstance(ctx);
+            if (found && !stale) active.copyBack();
             auto* tex = static_cast<UmeshuIDirect3DTexture9*>(t->ptr);
-            return tex->lpVtbl->UnlockRect(tex, p->level);
+            const HRESULT hr = tex->lpVtbl->UnlockRect(tex, p->level);
+            return stale ? UMESHU_D3DERR_INVALIDCALL : hr;
         }
 
         case UMESHU_DXMT_OP_D3D9_TEX_ADD_DIRTY_RECT: {
@@ -1482,26 +1595,7 @@ int32_t dispatchD3D9Dxmt(const DxmtFactories& factories, uint32_t opcode, void* 
             if (FAILED(hr)) return hr;
 
             uint64_t req = p->size_to_lock;
-            if (req == 0) {
-                req = (p->offset_to_lock < total_size) ? static_cast<uint64_t>(total_size - p->offset_to_lock) : 0ULL;
-            }
-            p->required_bytes = req;
-
-            const uintptr_t va = reinterpret_cast<uintptr_t>(mapped_va);
-            const bool fits_32bit = fitsGuestAddress(va, p->required_bytes) && !p->force_bounce;
-            if (fits_32bit) {
-                p->direct_ptr = static_cast<uint64_t>(va);
-                p->used_bounce = 0;
-                {
-                    std::lock_guard<std::mutex> lock(rt.mutex);
-                    rt.active_locks[d3d9LockKey(p->buffer, 0)] =
-                        ActiveD3D9Lock{mapped_va, 0, req, p->flags, false};
-                }
-                counters.map_direct.fetch_add(1, std::memory_order_relaxed);
-                return UMESHU_D3D_OK;
-            }
-
-            if (p->bounce_ptr == 0 || p->bounce_capacity < req) {
+            if (p->offset_to_lock > total_size || req > total_size - p->offset_to_lock) {
                 if (b->kind == UMESHU_DXMT_KIND_D3D9_VERTEX_BUFFER) {
                     auto* vb = static_cast<UmeshuIDirect3DVertexBuffer9*>(b->ptr);
                     vb->lpVtbl->Unlock(vb);
@@ -1509,46 +1603,68 @@ int32_t dispatchD3D9Dxmt(const DxmtFactories& factories, uint32_t opcode, void* 
                     auto* ib = static_cast<UmeshuIDirect3DIndexBuffer9*>(b->ptr);
                     ib->lpVtbl->Unlock(ib);
                 }
-                p->direct_ptr = 0;
-                p->used_bounce = 1;
-                return E_OUTOFMEMORY;
+                return UMESHU_D3DERR_INVALIDCALL;
+            }
+            if (req == 0) {
+                req = static_cast<uint64_t>(total_size - p->offset_to_lock);
             }
 
-            void* guest_dst = reinterpret_cast<void*>(static_cast<uintptr_t>(p->bounce_ptr));
-            if (!(p->flags & (UMESHU_D3DLOCK_DISCARD | UMESHU_D3DLOCK_NOOVERWRITE)) && req > 0 && mapped_va) {
-                std::memcpy(guest_dst, mapped_va, static_cast<size_t>(req));
+            ActiveD3D9Lock active{};
+            hr = prepareD3D9BufLock(*p, mapped_va, req, b, ctx, active, counters);
+            if (FAILED(hr)) {
+                if (b->kind == UMESHU_DXMT_KIND_D3D9_VERTEX_BUFFER) {
+                    auto* vb = static_cast<UmeshuIDirect3DVertexBuffer9*>(b->ptr);
+                    vb->lpVtbl->Unlock(vb);
+                } else {
+                    auto* ib = static_cast<UmeshuIDirect3DIndexBuffer9*>(b->ptr);
+                    ib->lpVtbl->Unlock(ib);
+                }
+                return hr;
             }
-            p->direct_ptr = 0;
-            p->used_bounce = 1;
             {
                 std::lock_guard<std::mutex> lock(rt.mutex);
-                rt.active_locks[d3d9LockKey(p->buffer, 0)] =
-                    ActiveD3D9Lock{mapped_va, p->bounce_ptr, req, p->flags, true};
+                rt.active_locks[d3d9LockKey(p->buffer, 0)] = std::move(active);
             }
-            counters.map_bounce.fetch_add(1, std::memory_order_relaxed);
             return UMESHU_D3D_OK;
         }
 
         case UMESHU_DXMT_OP_D3D9_BUF_UNLOCK: {
             auto* p = static_cast<umeshu_d3d9_unlock_rect_params_t*>(raw_params);
             auto b = handles.lookup(p->object);
-            if (!b || (b->kind != UMESHU_DXMT_KIND_D3D9_VERTEX_BUFFER && b->kind != UMESHU_DXMT_KIND_D3D9_INDEX_BUFFER)) {
-                return UMESHU_D3DERR_INVALIDCALL;
-            }
+            ActiveD3D9Lock active{};
+            bool found = false;
             {
                 std::lock_guard<std::mutex> lock(rt.mutex);
                 auto it = rt.active_locks.find(d3d9LockKey(p->object, 0));
                 if (it != rt.active_locks.end()) {
-                    it->second.copyBack();
+                    active = std::move(it->second);
+                    found = true;
                     rt.active_locks.erase(it);
                 }
             }
+            if (!b || (b->kind != UMESHU_DXMT_KIND_D3D9_VERTEX_BUFFER && b->kind != UMESHU_DXMT_KIND_D3D9_INDEX_BUFFER)) {
+                if (found && active.owner_ref) {
+                    if (active.owner_ref->kind == UMESHU_DXMT_KIND_D3D9_VERTEX_BUFFER) {
+                        auto* vb = static_cast<UmeshuIDirect3DVertexBuffer9*>(active.owner_ref->ptr);
+                        vb->lpVtbl->Unlock(vb);
+                    } else if (active.owner_ref->kind == UMESHU_DXMT_KIND_D3D9_INDEX_BUFFER) {
+                        auto* ib = static_cast<UmeshuIDirect3DIndexBuffer9*>(active.owner_ref->ptr);
+                        ib->lpVtbl->Unlock(ib);
+                    }
+                }
+                return UMESHU_D3DERR_INVALIDCALL;
+            }
+            const bool stale = found && !active.matchesInstance(ctx);
+            if (found && !stale) active.copyBack();
+            HRESULT hr = UMESHU_D3DERR_INVALIDCALL;
             if (b->kind == UMESHU_DXMT_KIND_D3D9_VERTEX_BUFFER) {
                 auto* vb = static_cast<UmeshuIDirect3DVertexBuffer9*>(b->ptr);
-                return vb->lpVtbl->Unlock(vb);
+                hr = vb->lpVtbl->Unlock(vb);
+            } else {
+                auto* ib = static_cast<UmeshuIDirect3DIndexBuffer9*>(b->ptr);
+                hr = ib->lpVtbl->Unlock(ib);
             }
-            auto* ib = static_cast<UmeshuIDirect3DIndexBuffer9*>(b->ptr);
-            return ib->lpVtbl->Unlock(ib);
+            return stale ? UMESHU_D3DERR_INVALIDCALL : hr;
         }
 
         case UMESHU_DXMT_OP_D3D9_BUF_GET_DESC: {
@@ -1636,8 +1752,14 @@ int32_t dispatchD3D9Dxmt(const DxmtFactories& factories, uint32_t opcode, void* 
             auto* p = static_cast<umeshu_d3d9_query_get_data_params_t*>(raw_params);
             auto q_obj = handles.lookup(p->query, UMESHU_DXMT_KIND_D3D9_QUERY);
             if (!q_obj) return UMESHU_D3DERR_INVALIDCALL;
+            void* dst = nullptr;
+            if (p->data_size > 0) {
+                if (!p->data_ptr ||
+                    !umeshu::guest::decodeGuestSpan(ctx, p->data_ptr, p->data_size, true, &dst)) {
+                    return UMESHU_D3DERR_INVALIDCALL;
+                }
+            }
             auto* q = static_cast<UmeshuIDirect3DQuery9*>(q_obj->ptr);
-            void* dst = p->data_ptr ? reinterpret_cast<void*>(static_cast<uintptr_t>(p->data_ptr)) : nullptr;
             return q->lpVtbl->GetData(q, dst, p->data_size, p->flags);
         }
 

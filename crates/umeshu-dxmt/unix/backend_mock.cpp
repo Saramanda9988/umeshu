@@ -119,11 +119,16 @@ struct MockSwapChain {
 };
 
 struct ActiveMap {
+    std::shared_ptr<BackendObject> owner_ref;
     void*    host_ptr = nullptr;
+    void*    bounce_host = nullptr;
     uint64_t bounce_ptr = 0;
     uint64_t byte_size = 0;
+    uint64_t instance_id = 0;
+    uint64_t generation = 0;
     uint32_t map_type = 0;
     bool     used_bounce = false;
+    bool     has_live_owner = false;
 };
 
 struct MockContext;
@@ -235,13 +240,17 @@ public:
     }
     const char* backendName() const override { return "umeshu-dxmt-mock"; }
 
-    int32_t dispatch(uint32_t opcode, void* raw_params, HandleTable& handles) override {
+    int32_t dispatch(
+        uint32_t opcode,
+        void* raw_params,
+        HandleTable& handles,
+        const umeshu::guest::BridgeContext& bridge_ctx) override {
         if (opcode >= UMESHU_DXMT_OP_D3D10_BASE && opcode <= UMESHU_DXMT_OP_D3D10_MAX)
-            return dispatchD3D10State(opcode, raw_params, handles, m_counters);
+            return dispatchD3D10State(opcode, raw_params, handles, m_counters, bridge_ctx);
         if (opcode >= UMESHU_DXMT_OP_D3D9_BASE && opcode <= UMESHU_DXMT_OP_D3D9_MAX)
-            return dispatchD3D9State(opcode, raw_params, handles, m_counters);
+            return dispatchD3D9State(opcode, raw_params, handles, m_counters, bridge_ctx);
         if (opcode >= UMESHU_DXMT_OP_D3D8_BASE && opcode <= UMESHU_DXMT_OP_D3D8_MAX)
-            return dispatchD3D8State(opcode, raw_params, handles, m_counters);
+            return dispatchD3D8State(opcode, raw_params, handles, m_counters, bridge_ctx);
         switch (opcode) {
             case UMESHU_DXMT_OP_DXGI_CREATE_FACTORY: {
                 auto* p = static_cast<umeshu_dxgi_create_factory_params_t*>(raw_params);
@@ -366,9 +375,14 @@ public:
                     p->num_modes = 2u;
                     return S_OK;
                 }
-                auto* dst = reinterpret_cast<UMESHU_DXGI_MODE_DESC*>(static_cast<uintptr_t>(p->modes_ptr));
                 const uint32_t n = std::min(p->capacity, 2u);
-                for (uint32_t i = 0; i < n; i++) dst[i] = modes[i];
+                if (p->capacity > 0) {
+                    UMESHU_DXGI_MODE_DESC* dst = nullptr;
+                    if (!umeshu::guest::decodeGuestArray(bridge_ctx, p->modes_ptr, p->capacity, true, &dst)) {
+                        return E_INVALIDARG;
+                    }
+                    for (uint32_t i = 0; i < n; i++) dst[i] = modes[i];
+                }
                 p->num_modes = n;
                 return (p->capacity < 2u) ? DXGI_ERROR_MORE_DATA : S_OK;
             }
@@ -539,7 +553,7 @@ public:
                 create.flags = p->flags;
                 create.feature_levels[0] = p->feature_level;
                 create.feature_level_count = 1;
-                HRESULT hr = dispatch(UMESHU_DXMT_OP_D3D11_CREATE_DEVICE, &create, handles);
+                HRESULT hr = dispatch(UMESHU_DXMT_OP_D3D11_CREATE_DEVICE, &create, handles, bridge_ctx);
                 if (FAILED(hr)) return hr;
                 handles.release(create.out_context, nullptr);
                 p->out_device = create.out_device;
@@ -577,10 +591,13 @@ public:
                 if (p->hdr.struct_size >= sizeof(umeshu_dxgi_surface_dib_params_t)) {
                     const auto& dib = static_cast<umeshu_dxgi_surface_dib_params_t*>(raw_params)->dib;
                     DibRect area;
-                    if (!validDib(dib, tex->desc.width, tex->desc.height) || !area.init(*p, dib))
+                    uint8_t* dib_host = nullptr;
+                    if (!resolveDibBits(bridge_ctx, dib, tex->desc.width, tex->desc.height, acquire, &dib_host) ||
+                        !area.init(*p, dib)) {
                         return DXGI_ERROR_INVALID_CALL;
+                    }
                     if (!acquire || !p->discard)
-                        copyDib(dib, tex->pixels.data(), tex->row_pitch, acquire, area);
+                        copyDibHost(dib_host, dib.width, tex->pixels.data(), tex->row_pitch, acquire, area);
                 }
                 tex->dc_outstanding = acquire;
                 if (acquire) p->out_dc = umeshu_dxmt_handle_slot(p->texture);
@@ -660,7 +677,11 @@ public:
                 if (!handles.lookup(p->device, UMESHU_DXMT_KIND_D3D11_DEVICE) || !p->data_ptr || p->data_size == 0) {
                     return E_INVALIDARG;
                 }
-                auto* out = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(p->data_ptr));
+                void* out_raw = nullptr;
+                if (!umeshu::guest::decodeGuestSpan(bridge_ctx, p->data_ptr, p->data_size, true, &out_raw)) {
+                    return E_INVALIDARG;
+                }
+                auto* out = static_cast<uint8_t*>(out_raw);
                 if (p->feature == 2u && p->data_size >= 8u) {
                     /* D3D11_FEATURE_FORMAT_SUPPORT: preserve InFormat[0..3], populate OutFormatSupport[4..7] */
                     uint32_t sup = 0x0000FFFFu;
@@ -691,11 +712,24 @@ public:
                 if (!handles.lookup(p->device, UMESHU_DXMT_KIND_D3D11_DEVICE) || p->desc.width == 0) {
                     return E_INVALIDARG;
                 }
+                const uint32_t arr = p->desc.array_size ? p->desc.array_size : 1u;
+                std::vector<const void*> init_ptrs;
+                if (p->initial_data_count > 0 || p->initial_data_ptr != 0) {
+                    if (!decodeMockInitialSubresources(
+                            bridge_ctx, p->desc.format, p->desc.width, 1u, 1u,
+                            p->desc.mip_levels, arr, p->initial_data_ptr, p->initial_data_count,
+                            init_ptrs, nullptr)) {
+                        return E_INVALIDARG;
+                    }
+                }
                 auto* tex = new MockTexture1D();
                 tex->desc = p->desc;
                 if (tex->desc.mip_levels == 0) tex->desc.mip_levels = 1;
                 if (tex->desc.array_size == 0) tex->desc.array_size = 1;
                 tex->data.assign(static_cast<size_t>(tex->desc.width) * bytesPerPixel(tex->desc.format), 0u);
+                if (!init_ptrs.empty() && init_ptrs[0]) {
+                    std::memcpy(tex->data.data(), init_ptrs[0], tex->data.size());
+                }
                 p->out_texture = handles.insert(
                     UMESHU_DXMT_KIND_D3D11_TEXTURE1D, tex,
                     [](void* ptr) { delete static_cast<MockTexture1D*>(ptr); });
@@ -707,6 +741,15 @@ public:
                 if (!handles.lookup(p->device, UMESHU_DXMT_KIND_D3D11_DEVICE) ||
                     p->desc.width == 0 || p->desc.height == 0 || p->desc.depth == 0) {
                     return E_INVALIDARG;
+                }
+                std::vector<const void*> init_ptrs;
+                if (p->initial_data_count > 0 || p->initial_data_ptr != 0) {
+                    if (!decodeMockInitialSubresources(
+                            bridge_ctx, p->desc.format, p->desc.width, p->desc.height, p->desc.depth,
+                            p->desc.mip_levels, 1u, p->initial_data_ptr, p->initial_data_count,
+                            init_ptrs, nullptr)) {
+                        return E_INVALIDARG;
+                    }
                 }
                 auto* tex = new MockTexture3D();
                 tex->desc = p->desc;
@@ -740,8 +783,12 @@ public:
                 if (!handles.lookup(p->device, UMESHU_DXMT_KIND_D3D11_DEVICE) || !p->bytecode_ptr || p->bytecode_length == 0) {
                     return E_INVALIDARG;
                 }
+                const void* bc_raw = nullptr;
+                if (!umeshu::guest::decodeGuestSpanConst(bridge_ctx, p->bytecode_ptr, p->bytecode_length, &bc_raw)) {
+                    return E_INVALIDARG;
+                }
                 auto* sh = new MockShader();
-                const auto* bc = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(p->bytecode_ptr));
+                const auto* bc = static_cast<const uint8_t*>(bc_raw);
                 sh->bytecode.assign(bc, bc + static_cast<size_t>(p->bytecode_length));
                 uint32_t kind = UMESHU_DXMT_KIND_D3D11_COMPUTE_SHADER;
                 if (opcode == UMESHU_DXMT_OP_D3D11_DEVICE_CREATE_GS) kind = UMESHU_DXMT_KIND_D3D11_GEOM_SHADER;
@@ -778,12 +825,19 @@ public:
                 if (!handles.lookup(p->device, UMESHU_DXMT_KIND_D3D11_DEVICE) || p->desc.byte_width == 0) {
                     return E_INVALIDARG;
                 }
+                const void* init_src = nullptr;
+                if (p->has_initial_data) {
+                    if (!p->initial_data.sys_mem_ptr ||
+                        !umeshu::guest::decodeGuestSpanConst(
+                            bridge_ctx, p->initial_data.sys_mem_ptr, p->desc.byte_width, &init_src)) {
+                        return E_INVALIDARG;
+                    }
+                }
                 auto* buf = new MockBuffer();
                 buf->desc = p->desc;
                 buf->data.assign(p->desc.byte_width, 0u);
-                if (p->has_initial_data && p->initial_data.sys_mem_ptr != 0) {
-                    const void* src = reinterpret_cast<const void*>(static_cast<uintptr_t>(p->initial_data.sys_mem_ptr));
-                    std::memcpy(buf->data.data(), src, buf->data.size());
+                if (init_src) {
+                    std::memcpy(buf->data.data(), init_src, buf->data.size());
                 }
                 p->out_buffer = handles.insert(
                     UMESHU_DXMT_KIND_D3D11_BUFFER, buf,
@@ -797,6 +851,17 @@ public:
                     p->desc.width == 0 || p->desc.height == 0) {
                     return E_INVALIDARG;
                 }
+                const uint32_t arr = p->desc.array_size ? p->desc.array_size : 1u;
+                std::vector<const void*> init_ptrs;
+                uint32_t mip0_pitch = 0;
+                if (p->initial_data_count > 0 || p->initial_data_ptr != 0) {
+                    if (!decodeMockInitialSubresources(
+                            bridge_ctx, p->desc.format, p->desc.width, p->desc.height, 1u,
+                            p->desc.mip_levels, arr, p->initial_data_ptr, p->initial_data_count,
+                            init_ptrs, &mip0_pitch)) {
+                        return E_INVALIDARG;
+                    }
+                }
                 auto* tex = new MockTexture2D();
                 tex->desc = p->desc;
                 if (tex->desc.mip_levels == 0) tex->desc.mip_levels = 1;
@@ -804,18 +869,13 @@ public:
                 if (tex->desc.sample_desc.count == 0) tex->desc.sample_desc.count = 1;
                 tex->row_pitch = tex->desc.width * bytesPerPixel(tex->desc.format);
                 tex->pixels.assign(static_cast<size_t>(tex->row_pitch) * tex->desc.height, 0u);
-                if (p->initial_data_count > 0 && p->initial_data_ptr != 0) {
-                    const auto* init = reinterpret_cast<const umeshu_d3d11_subresource_data_t*>(
-                        static_cast<uintptr_t>(p->initial_data_ptr));
-                    if (init[0].sys_mem_ptr != 0) {
-                        const auto* src = reinterpret_cast<const uint8_t*>(
-                            static_cast<uintptr_t>(init[0].sys_mem_ptr));
-                        const uint32_t src_pitch = init[0].sys_mem_pitch ? init[0].sys_mem_pitch : tex->row_pitch;
-                        const uint32_t copy_row = std::min(src_pitch, tex->row_pitch);
-                        for (uint32_t y = 0; y < tex->desc.height; y++) {
-                            std::memcpy(tex->pixels.data() + static_cast<size_t>(y) * tex->row_pitch,
-                                        src + static_cast<size_t>(y) * src_pitch, copy_row);
-                        }
+                if (!init_ptrs.empty() && init_ptrs[0]) {
+                    const auto* src = static_cast<const uint8_t*>(init_ptrs[0]);
+                    const uint32_t src_pitch = mip0_pitch ? mip0_pitch : tex->row_pitch;
+                    const uint32_t copy_row = std::min(src_pitch, tex->row_pitch);
+                    for (uint32_t y = 0; y < tex->desc.height; y++) {
+                        std::memcpy(tex->pixels.data() + static_cast<size_t>(y) * tex->row_pitch,
+                                    src + static_cast<size_t>(y) * src_pitch, copy_row);
                     }
                 }
                 p->out_texture = handles.insert(
@@ -933,8 +993,12 @@ public:
                     p->bytecode_ptr == 0 || p->bytecode_length < 4) {
                     return E_INVALIDARG;
                 }
+                const void* bc_raw = nullptr;
+                if (!umeshu::guest::decodeGuestSpanConst(bridge_ctx, p->bytecode_ptr, p->bytecode_length, &bc_raw)) {
+                    return E_INVALIDARG;
+                }
                 auto* sh = new MockShader();
-                const auto* bytes = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(p->bytecode_ptr));
+                const auto* bytes = static_cast<const uint8_t*>(bc_raw);
                 sh->bytecode.assign(bytes, bytes + p->bytecode_length);
                 const uint32_t kind = (opcode == UMESHU_DXMT_OP_D3D11_DEVICE_CREATE_VS)
                     ? UMESHU_DXMT_KIND_D3D11_VERTEX_SHADER
@@ -951,9 +1015,18 @@ public:
                     p->bytecode_ptr == 0 || p->bytecode_length < 4) {
                     return E_INVALIDARG;
                 }
+                const umeshu_d3d11_input_element_desc_t* elems = nullptr;
+                const void* bc_raw = nullptr;
+                if (!umeshu::guest::decodeGuestArrayConst(bridge_ctx, p->elements_ptr, p->num_elements, &elems) ||
+                    !umeshu::guest::decodeGuestSpanConst(bridge_ctx, p->bytecode_ptr, p->bytecode_length, &bc_raw)) {
+                    return E_INVALIDARG;
+                }
+                for (uint32_t i = 0; i < p->num_elements; ++i) {
+                    if (!umeshu::guest::hasNulTerminator(elems[i].semantic_name, sizeof(elems[i].semantic_name))) {
+                        return E_INVALIDARG;
+                    }
+                }
                 auto* layout = new MockInputLayout();
-                const auto* elems = reinterpret_cast<const umeshu_d3d11_input_element_desc_t*>(
-                    static_cast<uintptr_t>(p->elements_ptr));
                 layout->elements.assign(elems, elems + p->num_elements);
                 p->out_layout = handles.insert(
                     UMESHU_DXMT_KIND_D3D11_INPUT_LAYOUT, layout,
@@ -1221,14 +1294,23 @@ public:
                 p->row_pitch = row_pitch;
                 p->depth_pitch = depth_pitch;
 
-                const uintptr_t raw_va = reinterpret_cast<uintptr_t>(host_ptr);
-                const bool fits_32bit = fitsGuestAddress(raw_va, p->required_bytes) && !p->force_bounce;
+                uint64_t direct_guest = 0;
+                const bool fits_32bit = !p->force_bounce &&
+                                        umeshu::guest::encodeHostSpan32(bridge_ctx, host_ptr, byte_size, &direct_guest);
                 if (fits_32bit) {
-                    p->direct_ptr = static_cast<uint64_t>(raw_va);
+                    p->direct_ptr = direct_guest;
                     p->used_bounce = 0;
+                    ActiveMap am{};
+                    am.owner_ref = r;
+                    am.host_ptr = host_ptr;
+                    am.byte_size = byte_size;
+                    am.instance_id = bridge_ctx.layout.instance_id;
+                    am.generation = bridge_ctx.layout.generation;
+                    am.map_type = p->map_type;
+                    am.used_bounce = false;
+                    am.has_live_owner = bridge_ctx.has_live_owner;
                     std::lock_guard<std::mutex> lock(ctx->map_mutex);
-                    ctx->active_maps[mapKey(p->resource, p->subresource)] =
-                        ActiveMap{host_ptr, 0, byte_size, p->map_type, false};
+                    ctx->active_maps[mapKey(p->resource, p->subresource)] = std::move(am);
                     m_counters.map_direct.fetch_add(1, std::memory_order_relaxed);
                     return S_OK;
                 }
@@ -1239,16 +1321,31 @@ public:
                     return E_OUTOFMEMORY;
                 }
 
-                void* guest_dst = reinterpret_cast<void*>(static_cast<uintptr_t>(p->bounce_ptr));
+                void* guest_dst = nullptr;
+                if (!umeshu::guest::decodeGuestSpan(bridge_ctx, p->bounce_ptr, p->bounce_capacity, true, &guest_dst)) {
+                    p->direct_ptr = 0;
+                    p->used_bounce = 1;
+                    return E_INVALIDARG;
+                }
                 if (isReadMap(p->map_type) && byte_size > 0) {
                     std::memcpy(guest_dst, host_ptr, static_cast<size_t>(byte_size));
                 }
                 p->direct_ptr = 0;
                 p->used_bounce = 1;
                 {
+                    ActiveMap am{};
+                    am.owner_ref = r;
+                    am.host_ptr = host_ptr;
+                    am.bounce_host = guest_dst;
+                    am.bounce_ptr = p->bounce_ptr;
+                    am.byte_size = byte_size;
+                    am.instance_id = bridge_ctx.layout.instance_id;
+                    am.generation = bridge_ctx.layout.generation;
+                    am.map_type = p->map_type;
+                    am.used_bounce = true;
+                    am.has_live_owner = bridge_ctx.has_live_owner;
                     std::lock_guard<std::mutex> lock(ctx->map_mutex);
-                    ctx->active_maps[mapKey(p->resource, p->subresource)] =
-                        ActiveMap{host_ptr, p->bounce_ptr, byte_size, p->map_type, true};
+                    ctx->active_maps[mapKey(p->resource, p->subresource)] = std::move(am);
                 }
                 m_counters.map_bounce.fetch_add(1, std::memory_order_relaxed);
                 return S_OK;
@@ -1260,17 +1357,27 @@ public:
                 auto c = handles.lookup(p->context, UMESHU_DXMT_KIND_D3D11_CONTEXT);
                 if (!c) return E_INVALIDARG;
                 auto* ctx = static_cast<MockContext*>(c->ptr);
-                std::lock_guard<std::mutex> lock(ctx->map_mutex);
-                auto it = ctx->active_maps.find(mapKey(p->resource, p->subresource));
-                if (opcode == UMESHU_DXMT_OP_DXGI_SURFACE_UNMAP && it == ctx->active_maps.end())
-                    return DXGI_ERROR_INVALID_CALL;
-                if (it != ctx->active_maps.end()) {
-                    const ActiveMap am = it->second;
-                    if (am.used_bounce && isWriteMap(am.map_type) && am.bounce_ptr != 0 && am.byte_size > 0) {
-                        const void* guest_src = reinterpret_cast<const void*>(static_cast<uintptr_t>(am.bounce_ptr));
-                        std::memcpy(am.host_ptr, guest_src, static_cast<size_t>(am.byte_size));
+                ActiveMap am{};
+                bool found = false;
+                {
+                    std::lock_guard<std::mutex> lock(ctx->map_mutex);
+                    auto it = ctx->active_maps.find(mapKey(p->resource, p->subresource));
+                    if (opcode == UMESHU_DXMT_OP_DXGI_SURFACE_UNMAP && it == ctx->active_maps.end())
+                        return DXGI_ERROR_INVALID_CALL;
+                    if (it != ctx->active_maps.end()) {
+                        am = std::move(it->second);
+                        found = true;
+                        ctx->active_maps.erase(it);
                     }
-                    ctx->active_maps.erase(it);
+                }
+                if (found) {
+                    if (!umeshu::guest::checkLiveInstance(
+                            bridge_ctx, am.instance_id, am.generation, am.has_live_owner)) {
+                        return E_INVALIDARG;
+                    }
+                    if (am.used_bounce && isWriteMap(am.map_type) && am.bounce_host && am.byte_size > 0) {
+                        std::memcpy(am.host_ptr, am.bounce_host, static_cast<size_t>(am.byte_size));
+                    }
                 }
                 return S_OK;
             }
@@ -1281,15 +1388,26 @@ public:
                 if (!handles.lookup(p->context, UMESHU_DXMT_KIND_D3D11_CONTEXT) || !r || p->src_data_ptr == 0) {
                     return E_INVALIDARG;
                 }
-                const auto* src = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(p->src_data_ptr));
                 if (r->kind == UMESHU_DXMT_KIND_D3D11_BUFFER) {
                     auto* b = static_cast<MockBuffer*>(r->ptr);
-                    std::memcpy(b->data.data(), src, b->data.size());
+                    const void* src_raw = nullptr;
+                    if (!umeshu::guest::decodeGuestSpanConst(bridge_ctx, p->src_data_ptr, b->data.size(), &src_raw)) {
+                        return E_INVALIDARG;
+                    }
+                    std::memcpy(b->data.data(), src_raw, b->data.size());
                     return S_OK;
                 }
                 if (r->kind == UMESHU_DXMT_KIND_D3D11_TEXTURE2D) {
                     auto* t = static_cast<MockTexture2D*>(r->ptr);
                     const uint32_t sp = p->src_row_pitch ? p->src_row_pitch : t->row_pitch;
+                    uint64_t src_bytes = 0;
+                    const void* src_raw = nullptr;
+                    if (!umeshu::guest::computeDxgiSubresourceUploadSpan(
+                            t->desc.format, t->desc.width, t->desc.height, 1u, sp, p->src_depth_pitch, &src_bytes) ||
+                        !umeshu::guest::decodeGuestSpanConst(bridge_ctx, p->src_data_ptr, src_bytes, &src_raw)) {
+                        return E_INVALIDARG;
+                    }
+                    const auto* src = static_cast<const uint8_t*>(src_raw);
                     const uint32_t cp = std::min(sp, t->row_pitch);
                     for (uint32_t y = 0; y < t->desc.height; y++) {
                         std::memcpy(t->pixels.data() + static_cast<size_t>(y) * t->row_pitch,
@@ -1374,11 +1492,18 @@ public:
                 auto* p = static_cast<umeshu_d3d11_ctx_get_data_params_t*>(raw_params);
                 auto q = handles.lookup(p->async_obj, UMESHU_DXMT_KIND_D3D11_QUERY);
                 if (!handles.lookup(p->context, UMESHU_DXMT_KIND_D3D11_CONTEXT) || !q) return E_INVALIDARG;
+                void* dst = nullptr;
+                if (p->data_size > 0) {
+                    if (!p->data_ptr ||
+                        !umeshu::guest::decodeGuestSpan(bridge_ctx, p->data_ptr, p->data_size, true, &dst)) {
+                        return E_INVALIDARG;
+                    }
+                }
                 auto* mq = static_cast<MockQuery*>(q->ptr);
                 if (!mq->ended) return S_FALSE;
-                if (p->data_ptr != 0 && p->data_size >= sizeof(uint32_t)) {
+                if (dst && p->data_size >= sizeof(uint32_t)) {
                     uint32_t signaled = 1u;
-                    std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(p->data_ptr)), &signaled, sizeof(signaled));
+                    std::memcpy(dst, &signaled, sizeof(signaled));
                 }
                 return S_OK;
             }
@@ -1475,6 +1600,54 @@ public:
     }
 
 private:
+    static bool decodeMockInitialSubresources(
+        const umeshu::guest::BridgeContext& bridge_ctx,
+        uint32_t format,
+        uint32_t width,
+        uint32_t height,
+        uint32_t depth,
+        uint32_t mip_levels_in,
+        uint32_t array_size,
+        uint64_t initial_data_ptr,
+        uint32_t initial_data_count,
+        std::vector<const void*>& out_ptrs,
+        uint32_t* out_mip0_pitch)
+    {
+        if (width == 0 || height == 0 || depth == 0 || array_size == 0 || initial_data_count == 0) {
+            return false;
+        }
+        const uint32_t mips = mip_levels_in ? mip_levels_in
+            : umeshu::guest::computeFullMipLevels(width, height, depth);
+        uint64_t expected = 0;
+        if (mips == 0 || !umeshu::guest::checkedMulU64(mips, array_size, &expected) ||
+            expected != initial_data_count || initial_data_count > 65536u) {
+            return false;
+        }
+        const umeshu_d3d11_subresource_data_t* in = nullptr;
+        if (!umeshu::guest::decodeGuestArrayConst(bridge_ctx, initial_data_ptr, initial_data_count, &in)) {
+            return false;
+        }
+        out_ptrs.resize(initial_data_count, nullptr);
+        for (uint32_t i = 0; i < initial_data_count; ++i) {
+            const uint32_t mip = i % mips;
+            const uint32_t mw = (mip < 32u && (width >> mip) > 0u) ? (width >> mip) : 1u;
+            const uint32_t mh = (mip < 32u && (height >> mip) > 0u) ? (height >> mip) : 1u;
+            const uint32_t md = (mip < 32u && (depth >> mip) > 0u) ? (depth >> mip) : 1u;
+            uint64_t sub_bytes = 0;
+            const void* sys_mem_host = nullptr;
+            if (!umeshu::guest::computeDxgiSubresourceUploadSpan(
+                    format, mw, mh, md, in[i].sys_mem_pitch, in[i].sys_mem_slice_pitch, &sub_bytes) ||
+                !umeshu::guest::decodeGuestSpanConst(bridge_ctx, in[i].sys_mem_ptr, sub_bytes, &sys_mem_host)) {
+                return false;
+            }
+            out_ptrs[i] = sys_mem_host;
+            if (i == 0 && out_mip0_pitch) {
+                *out_mip0_pitch = in[i].sys_mem_pitch;
+            }
+        }
+        return true;
+    }
+
     std::mutex m_shared_mutex;
     uint32_t m_next_shared_token = 0x40000001u;
     std::unordered_map<void*, uint64_t> m_shared_by_ptr;

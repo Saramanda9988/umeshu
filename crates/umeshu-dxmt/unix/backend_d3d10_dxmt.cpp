@@ -78,7 +78,14 @@ uint64_t mapKey10(umeshu_dxmt_handle_t res, uint32_t sub) {
 
 } // namespace
 
-int32_t dispatchD3D10Dxmt(const DxmtFactories& factories, uint32_t opcode, void* raw_params, HandleTable& handles, BackendCounters& counters) {
+int32_t dispatchD3D10Dxmt(
+    const DxmtFactories& factories,
+    uint32_t opcode,
+    void* raw_params,
+    HandleTable& handles,
+    BackendCounters& counters,
+    const umeshu::guest::BridgeContext& bridge_ctx) {
+    (void)bridge_ctx;
     switch (opcode) {
         case UMESHU_DXMT_OP_D3D10_CREATE_DEVICE: {
             auto* p = static_cast<umeshu_d3d10_create_device_params_t*>(raw_params);
