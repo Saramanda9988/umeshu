@@ -657,6 +657,69 @@ static void fastForwardTest() {
     puts("fast-forward callbacks, peer disconnect and detach passed");
 }
 
+// Exercise the real AppKit conversion before the shared display mapper. The
+// automation controller uses guest pixels and never performs this conversion.
+static void appKitInputTest(UmeshuMacHost *host, int fd) {
+    CFDictionaryRef session = CGSessionCopyCurrentDictionary();
+    if (!session) {
+        puts("SKIP AppKit window input: no GUI session");
+        return;
+    }
+    CFRelease(session);
+    uint32_t displays = 0;
+    if (CGGetActiveDisplayList(0, nullptr, &displays) != kCGErrorSuccess || !displays) {
+        puts("SKIP AppKit window input: no active display");
+        return;
+    }
+    [NSApplication sharedApplication];
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+    NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 192, 128)
+                                                 styleMask:NSWindowStyleMaskTitled
+                                                   backing:NSBackingStoreBuffered defer:NO];
+    auto view = (__bridge_transfer UmeshuMetalView *)umeshu_macos_host_create_view(host, 192, 128);
+    window.contentView = view;
+    assert(view.isFlipped && [window makeFirstResponder:view] && window.firstResponder == view);
+    assert(window.acceptsMouseMovedEvents);
+    auto expect = [&](uint8_t kind, uint32_t code, int x, int y) {
+        auto input = receive<umeshu_input_event_payload>(fd, UMESHU_MSG_INPUT_EVENT);
+        assert(input.kind == kind && input.code == code && input.window_id == 7);
+        assert(input.x == x && input.y == y);
+    };
+    auto mouse = [&](NSEventType type, NSPoint local) {
+        NSPoint point = [view convertPoint:local toView:nil];
+        return [NSEvent mouseEventWithType:type location:point modifierFlags:0 timestamp:0
+                               windowNumber:window.windowNumber context:nil eventNumber:1
+                                  clickCount:1 pressure:1];
+    };
+    // A square 16x16 guest has 32 points of padding on each side.
+    assert(stats(host).content_width == 16 && stats(host).content_height == 16);
+    assert(umeshu_macos_host_set_scaling_mode(host, 0, nullptr));
+    [view mouseMoved:mouse(NSEventTypeMouseMoved, NSMakePoint(52, 20))];
+    expect(UMESHU_INPUT_POINTER_MOVE, 0, 2, 2);
+    NSEvent *down = mouse(NSEventTypeLeftMouseDown, NSMakePoint(140, 108));
+    assert([view acceptsFirstMouse:down]);
+    [window makeFirstResponder:nil];
+    [view mouseDown:down];
+    assert(window.firstResponder == view);
+    expect(UMESHU_INPUT_MOUSE_DOWN, UMESHU_MOUSE_LEFT, 13, 13);
+    [view mouseUp:mouse(NSEventTypeLeftMouseUp, NSMakePoint(140, 108))];
+    expect(UMESHU_INPUT_MOUSE_UP, UMESHU_MOUSE_LEFT, 13, 13);
+    // An embedded view may scroll its local coordinate system.
+    [view setBoundsOrigin:NSMakePoint(16, 24)];
+    [view mouseMoved:mouse(NSEventTypeMouseMoved, NSMakePoint(68, 44))];
+    expect(UMESHU_INPUT_POINTER_MOVE, 0, 2, 2);
+    for (auto type : {NSEventTypeKeyDown, NSEventTypeKeyUp}) {
+        NSEvent *key = [NSEvent keyEventWithType:type location:NSZeroPoint modifierFlags:0 timestamp:0
+                                    windowNumber:window.windowNumber context:nil characters:@"\r"
+                     charactersIgnoringModifiers:@"\r" isARepeat:NO keyCode:36];
+        [window sendEvent:key];
+        expect(type == NSEventTypeKeyDown ? UMESHU_INPUT_KEY_DOWN : UMESHU_INPUT_KEY_UP, 13, 0, 0);
+    }
+    assert(!window.visible);
+    window.contentView = nil;
+    puts("AppKit flipped coordinates, click focus and key dispatch passed");
+}
+
 static void keyboardTest(UmeshuMacHost *host, int fd) {
     auto view = (__bridge_transfer UmeshuMetalView *)umeshu_macos_host_create_view(host, 64, 64);
     auto event = [](unsigned short code, NSEventType type, NSEventModifierFlags flags = 0, bool repeat = false) {
@@ -1067,6 +1130,7 @@ static void socketTest(UmeshuMacHost *host, CALayer *layer, IOSurfaceRef surface
     waitEvent();
     expectInput(fd, 7, UMESHU_INPUT_KEY_UP, 0, 0);
     keyboardTest(host, fd);
+    appKitInputTest(host, fd);
     assert(!umeshu_macos_host_send_lifecycle(host, UMESHU_LIFECYCLE_REQUEST_SHUTDOWN, 42));
     for (int client : {vk, fd})
         assert(receive<umeshu_lifecycle_cmd_payload>(client, UMESHU_MSG_LIFECYCLE_CMD).epoch == 42);

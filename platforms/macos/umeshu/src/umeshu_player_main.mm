@@ -1531,6 +1531,7 @@ static int selfTest() {
         _window.title = _options[@"title"] ?: [_options[@"game-dir"] lastPathComponent];
         _gameView = (__bridge_transfer UmeshuMetalView *)umeshu_macos_host_create_view(_session.host, w, h);
         _window.contentView = _gameView;
+        _window.initialFirstResponder = _gameView;
         [self controls];
         [_window center];
         // Keep an attached layer so the first frame can be produced while
@@ -1547,9 +1548,9 @@ static int selfTest() {
                 return;
             [timer invalidate];
             player->_presenting = YES;
-            [NSApp activate];
             [player->_window makeKeyAndOrderFront:player];
-            [player->_window makeFirstResponder:player->_window.contentView];
+            [player->_window makeFirstResponder:player->_gameView];
+            [NSApp activate];
         }];
         __weak NSWindow *hostWindow = _window;
         _session.hideHostWindow = ^{ [hostWindow orderOut:nil]; };
@@ -1582,6 +1583,10 @@ static int selfTest() {
             umeshu_macos_host_send_lifecycle(_session.host, UMESHU_LIFECYCLE_PREPARE_BACKGROUND, ++_session.epoch);
         }
     }
+}
+- (void)windowDidBecomeKey:(NSNotification *)notification {
+    if (notification.object == _window && (!_window.firstResponder || _window.firstResponder == _window))
+        [_window makeFirstResponder:_gameView];
 }
 - (void)windowDidResignKey:(NSNotification *)notification {
     [self fast:NO];
