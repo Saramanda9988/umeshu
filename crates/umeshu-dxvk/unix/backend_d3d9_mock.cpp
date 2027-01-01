@@ -361,7 +361,7 @@ struct MockD3D9Device {
 
 struct MockD3D9LockTable {
     std::mutex mutex;
-    std::unordered_map<uint64_t, ActiveD3D9Lock> locks;
+    std::unordered_map<D3D9LockKey, ActiveD3D9Lock, D3D9LockKeyHash> locks;
 };
 
 MockD3D9LockTable& mockLocks() {
@@ -369,8 +369,8 @@ MockD3D9LockTable& mockLocks() {
     return tbl;
 }
 
-uint64_t mockLockKey(umeshu_dxvk_handle_t h, uint32_t level) {
-    return h ^ (static_cast<uint64_t>(level) * 0x9E3779B97F4A7C15ULL);
+D3D9LockKey mockLockKey(umeshu_dxvk_handle_t h, uint32_t level) {
+    return D3D9LockKey{h, level};
 }
 
 umeshu_d3d9_matrix_t identityMatrix() {
@@ -648,8 +648,10 @@ int32_t lockMockSurfaceRect(
     umeshu_dxvk_handle_t handle,
     uint32_t level,
     MockD3D9Surface& surf,
+    std::shared_ptr<BackendObject> owner_ref,
     umeshu_d3d9_lock_rect_params_t* p,
-    BackendCounters& counters)
+    BackendCounters& counters,
+    const umeshu::guest::BridgeContext& ctx)
 {
     const auto layout = computeLockedRectLayout(surf.desc.format, surf.desc.width, surf.desc.height,
                                                 surf.row_pitch, p->has_rect ? &p->rect : nullptr);
@@ -666,24 +668,40 @@ int32_t lockMockSurfaceRect(
     const auto key = mockLockKey(handle, level);
     if (tbl.locks.count(key)) return UMESHU_D3DERR_INVALIDCALL;
     ActiveD3D9Lock active{};
-    HRESULT hr = prepareD3D9Lock(*p, bits, surf.row_pitch, layout, active, counters);
-    if (SUCCEEDED(hr)) tbl.locks[key] = active;
+    HRESULT hr = prepareD3D9Lock(*p, bits, surf.row_pitch, layout, std::move(owner_ref), ctx, active, counters);
+    if (SUCCEEDED(hr)) tbl.locks[key] = std::move(active);
     return hr;
 }
 
-void unlockMockKey(umeshu_dxvk_handle_t handle, uint32_t level) {
-    auto& tbl = mockLocks();
-    std::lock_guard<std::mutex> lock(tbl.mutex);
-    auto it = tbl.locks.find(mockLockKey(handle, level));
-    if (it != tbl.locks.end()) {
-        it->second.copyBack();
-        tbl.locks.erase(it);
+HRESULT unlockMockKey(umeshu_dxvk_handle_t handle, uint32_t level, const umeshu::guest::BridgeContext& ctx) {
+    ActiveD3D9Lock active{};
+    bool found = false;
+    {
+        auto& tbl = mockLocks();
+        std::lock_guard<std::mutex> lock(tbl.mutex);
+        auto it = tbl.locks.find(mockLockKey(handle, level));
+        if (it != tbl.locks.end()) {
+            active = std::move(it->second);
+            found = true;
+            tbl.locks.erase(it);
+        }
     }
+    if (found && !active.matchesInstance(ctx)) {
+        return UMESHU_D3DERR_INVALIDCALL;
+    }
+    if (found) active.copyBack();
+    return UMESHU_D3D_OK;
 }
 
 } // namespace
 
-int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles, BackendCounters& counters) {
+int32_t dispatchD3D9Mock(
+    uint32_t opcode,
+    void* raw_params,
+    HandleTable& handles,
+    BackendCounters& counters,
+    const umeshu::guest::BridgeContext& ctx)
+{
     switch (opcode) {
         case UMESHU_DXVK_OP_D3D9_CREATE: {
             auto* p = static_cast<umeshu_d3d9_create_params_t*>(raw_params);
@@ -1023,6 +1041,12 @@ int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles
             auto* p = static_cast<umeshu_d3d9_clear_params_t*>(raw_params);
             auto dev = lookupShared<MockD3D9Device>(handles, p->device, UMESHU_DXVK_KIND_D3D9_DEVICE);
             if (!dev) return UMESHU_D3DERR_INVALIDCALL;
+            const umeshu_d3d9_rect_t* rects = nullptr;
+            if (p->count > 0) {
+                if (!umeshu::guest::decodeGuestArrayConst(ctx, p->rects_ptr, p->count, &rects)) {
+                    return UMESHU_D3DERR_INVALIDCALL;
+                }
+            }
             if ((p->flags & UMESHU_D3DCLEAR_TARGET) && dev->render_targets[0]) {
                 auto& rt = *dev->render_targets[0];
                 if (d3d9BytesPerPixel(rt.desc.format) == 4u) {
@@ -1042,8 +1066,7 @@ int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles
                             }
                         }
                     };
-                    if (p->count > 0 && p->rects_ptr) {
-                        const auto* rects = reinterpret_cast<const umeshu_d3d9_rect_t*>(static_cast<uintptr_t>(p->rects_ptr));
+                    if (rects) {
                         for (uint32_t i = 0; i < p->count; i++) {
                             clearRect(rects[i].left, rects[i].top, rects[i].right, rects[i].bottom);
                         }
@@ -1510,8 +1533,12 @@ int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles
                 !p->elements_ptr || p->num_elements == 0) {
                 return UMESHU_D3DERR_INVALIDCALL;
             }
+            const umeshu_d3d9_vertex_element_t* elems = nullptr;
+            if (!umeshu::guest::decodeGuestArrayConst(ctx, p->elements_ptr, p->num_elements, &elems) ||
+                !umeshu::guest::validateD3D9VertexElements(elems, p->num_elements)) {
+                return UMESHU_D3DERR_INVALIDCALL;
+            }
             auto decl = std::make_shared<MockD3D9VertexDecl>();
-            const auto* elems = reinterpret_cast<const umeshu_d3d9_vertex_element_t*>(static_cast<uintptr_t>(p->elements_ptr));
             decl->elements.assign(elems, elems + p->num_elements);
             for (const auto& e : decl->elements) {
                 if (e.stream == 0xFFu) break;
@@ -1566,14 +1593,17 @@ int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles
         case UMESHU_DXVK_OP_D3D9_DEV_CREATE_VS:
         case UMESHU_DXVK_OP_D3D9_DEV_CREATE_PS: {
             auto* p = static_cast<umeshu_d3d9_create_shader_params_t*>(raw_params);
-            if (!lookupShared<MockD3D9Device>(handles, p->device, UMESHU_DXVK_KIND_D3D9_DEVICE) || !p->bytecode_ptr) {
+            if (!lookupShared<MockD3D9Device>(handles, p->device, UMESHU_DXVK_KIND_D3D9_DEVICE) ||
+                !p->bytecode_ptr || p->bytecode_dwords == 0) {
+                return UMESHU_D3DERR_INVALIDCALL;
+            }
+            const uint32_t* src = nullptr;
+            if (!umeshu::guest::decodeGuestArrayConst(ctx, p->bytecode_ptr, p->bytecode_dwords, &src) ||
+                !umeshu::guest::validateD3D9ShaderBytecode(src, p->bytecode_dwords)) {
                 return UMESHU_D3DERR_INVALIDCALL;
             }
             auto sh = std::make_shared<MockD3D9Shader>();
-            if (p->bytecode_dwords > 0) {
-                const auto* src = reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(p->bytecode_ptr));
-                sh->tokens.assign(src, src + p->bytecode_dwords);
-            }
+            sh->tokens.assign(src, src + p->bytecode_dwords);
             const uint32_t kind = (opcode == UMESHU_DXVK_OP_D3D9_DEV_CREATE_VS)
                 ? UMESHU_DXVK_KIND_D3D9_VERTEX_SHADER
                 : UMESHU_DXVK_KIND_D3D9_PIXEL_SHADER;
@@ -1606,13 +1636,18 @@ int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles
             auto* p = static_cast<umeshu_d3d9_set_shader_const_params_t*>(raw_params);
             auto dev = lookupShared<MockD3D9Device>(handles, p->device, UMESHU_DXVK_KIND_D3D9_DEVICE);
             if (!dev) return UMESHU_D3DERR_INVALIDCALL;
+            if (p->count == 0) return UMESHU_D3D_OK;
+            uint64_t bytes = 0;
+            const void* data_host = nullptr;
+            if (!umeshu::guest::checkedMulU64(p->count, 16u, &bytes) ||
+                !umeshu::guest::decodeGuestSpanConst(ctx, p->data_ptr, bytes, &data_host)) {
+                return UMESHU_D3DERR_INVALIDCALL;
+            }
             const uint32_t max_reg = (opcode == UMESHU_DXVK_OP_D3D9_DEV_SET_VS_CONST_F) ? 256u : 224u;
             float* dst = (opcode == UMESHU_DXVK_OP_D3D9_DEV_SET_VS_CONST_F) ? dev->vs_const_f : dev->ps_const_f;
-            if (p->data_ptr && p->start_register < max_reg) {
+            if (p->start_register < max_reg) {
                 const uint32_t n = std::min(p->count, max_reg - p->start_register);
-                std::memcpy(dst + p->start_register * 4u,
-                            reinterpret_cast<const void*>(static_cast<uintptr_t>(p->data_ptr)),
-                            static_cast<size_t>(n) * 16u);
+                std::memcpy(dst + p->start_register * 4u, data_host, static_cast<size_t>(n) * 16u);
             }
             return UMESHU_D3D_OK;
         }
@@ -1622,12 +1657,17 @@ int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles
             auto* p = static_cast<umeshu_d3d9_set_shader_const_params_t*>(raw_params);
             auto dev = lookupShared<MockD3D9Device>(handles, p->device, UMESHU_DXVK_KIND_D3D9_DEVICE);
             if (!dev) return UMESHU_D3DERR_INVALIDCALL;
+            if (p->count == 0) return UMESHU_D3D_OK;
+            uint64_t bytes = 0;
+            const void* data_host = nullptr;
+            if (!umeshu::guest::checkedMulU64(p->count, 16u, &bytes) ||
+                !umeshu::guest::decodeGuestSpanConst(ctx, p->data_ptr, bytes, &data_host)) {
+                return UMESHU_D3DERR_INVALIDCALL;
+            }
             int32_t* dst = (opcode == UMESHU_DXVK_OP_D3D9_DEV_SET_VS_CONST_I) ? dev->vs_const_i : dev->ps_const_i;
-            if (p->data_ptr && p->start_register < 16u) {
+            if (p->start_register < 16u) {
                 const uint32_t n = std::min(p->count, 16u - p->start_register);
-                std::memcpy(dst + p->start_register * 4u,
-                            reinterpret_cast<const void*>(static_cast<uintptr_t>(p->data_ptr)),
-                            static_cast<size_t>(n) * 16u);
+                std::memcpy(dst + p->start_register * 4u, data_host, static_cast<size_t>(n) * 16u);
             }
             return UMESHU_D3D_OK;
         }
@@ -1637,12 +1677,17 @@ int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles
             auto* p = static_cast<umeshu_d3d9_set_shader_const_params_t*>(raw_params);
             auto dev = lookupShared<MockD3D9Device>(handles, p->device, UMESHU_DXVK_KIND_D3D9_DEVICE);
             if (!dev) return UMESHU_D3DERR_INVALIDCALL;
+            if (p->count == 0) return UMESHU_D3D_OK;
+            uint64_t bytes = 0;
+            const void* data_host = nullptr;
+            if (!umeshu::guest::checkedMulU64(p->count, 4u, &bytes) ||
+                !umeshu::guest::decodeGuestSpanConst(ctx, p->data_ptr, bytes, &data_host)) {
+                return UMESHU_D3DERR_INVALIDCALL;
+            }
             uint32_t* dst = (opcode == UMESHU_DXVK_OP_D3D9_DEV_SET_VS_CONST_B) ? dev->vs_const_b : dev->ps_const_b;
-            if (p->data_ptr && p->start_register < 16u) {
+            if (p->start_register < 16u) {
                 const uint32_t n = std::min(p->count, 16u - p->start_register);
-                std::memcpy(dst + p->start_register,
-                            reinterpret_cast<const void*>(static_cast<uintptr_t>(p->data_ptr)),
-                            static_cast<size_t>(n) * 4u);
+                std::memcpy(dst + p->start_register, data_host, static_cast<size_t>(n) * 4u);
             }
             return UMESHU_D3D_OK;
         }
@@ -1718,12 +1763,17 @@ int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles
             auto* p = static_cast<umeshu_d3d9_draw_up_params_t*>(raw_params);
             auto dev = lookupShared<MockD3D9Device>(handles, p->device, UMESHU_DXVK_KIND_D3D9_DEVICE);
             if (!dev || !p->vertex_data_ptr || p->vertex_stride == 0) return UMESHU_D3DERR_INVALIDCALL;
-            uint32_t vcount = (p->primitive_type == UMESHU_D3DPT_TRIANGLELIST)
-                ? (p->primitive_count * 3u) : (p->primitive_count + 2u);
-            const auto* vb = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(p->vertex_data_ptr));
+            uint64_t vcount = 0, vbytes = 0;
+            const void* vhost = nullptr;
+            if (!umeshu::guest::computeD3D9PrimitiveElementCount(p->primitive_type, p->primitive_count, &vcount) ||
+                !umeshu::guest::checkedMulU64(vcount, p->vertex_stride, &vbytes) ||
+                !umeshu::guest::decodeGuestSpanConst(ctx, p->vertex_data_ptr, vbytes, &vhost)) {
+                return UMESHU_D3DERR_INVALIDCALL;
+            }
+            const auto* vb = static_cast<const uint8_t*>(vhost);
             drawTrianglesFromStream(
                 *dev, p->primitive_type, p->primitive_count,
-                vb, static_cast<size_t>(vcount) * p->vertex_stride,
+                vb, static_cast<size_t>(vbytes),
                 p->vertex_stride, 0, 0,
                 nullptr, 0, 0, 0, 0);
             counters.draw.fetch_add(1, std::memory_order_relaxed);
@@ -1733,19 +1783,31 @@ int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles
         case UMESHU_DXVK_OP_D3D9_DEV_DRAW_INDEXED_PRIM_UP: {
             auto* p = static_cast<umeshu_d3d9_draw_up_params_t*>(raw_params);
             auto dev = lookupShared<MockD3D9Device>(handles, p->device, UMESHU_DXVK_KIND_D3D9_DEVICE);
-            if (!dev || !p->vertex_data_ptr || !p->index_data_ptr || p->vertex_stride == 0) {
+            if (!dev || !p->vertex_data_ptr || !p->index_data_ptr ||
+                p->vertex_stride == 0 || p->num_vertices == 0) {
                 return UMESHU_D3DERR_INVALIDCALL;
             }
-            const uint32_t icount = (p->primitive_type == UMESHU_D3DPT_TRIANGLELIST)
-                ? (p->primitive_count * 3u) : (p->primitive_count + 2u);
-            const size_t isize = static_cast<size_t>(icount) * (p->index_format == UMESHU_D3DFMT_INDEX32 ? 4u : 2u);
-            const size_t vsize = static_cast<size_t>(p->min_vertex_index + p->num_vertices) * p->vertex_stride;
-            const auto* vb = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(p->vertex_data_ptr));
-            const auto* ib = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(p->index_data_ptr));
+            if (p->index_format != UMESHU_D3DFMT_INDEX16 && p->index_format != UMESHU_D3DFMT_INDEX32) {
+                return UMESHU_D3DERR_INVALIDCALL;
+            }
+            const uint64_t ielem = (p->index_format == UMESHU_D3DFMT_INDEX32) ? 4u : 2u;
+            uint64_t icount = 0, ibytes = 0, total_verts = 0, vbytes = 0;
+            const void* ihost = nullptr;
+            const void* vhost = nullptr;
+            if (!umeshu::guest::computeD3D9PrimitiveElementCount(p->primitive_type, p->primitive_count, &icount) ||
+                !umeshu::guest::checkedMulU64(icount, ielem, &ibytes) ||
+                !umeshu::guest::checkedAddU64(p->min_vertex_index, p->num_vertices, &total_verts) ||
+                !umeshu::guest::checkedMulU64(total_verts, p->vertex_stride, &vbytes) ||
+                !umeshu::guest::decodeGuestSpanConst(ctx, p->index_data_ptr, ibytes, &ihost) ||
+                !umeshu::guest::decodeGuestSpanConst(ctx, p->vertex_data_ptr, vbytes, &vhost)) {
+                return UMESHU_D3DERR_INVALIDCALL;
+            }
+            const auto* vb = static_cast<const uint8_t*>(vhost);
+            const auto* ib = static_cast<const uint8_t*>(ihost);
             drawTrianglesFromStream(
                 *dev, p->primitive_type, p->primitive_count,
-                vb, vsize, p->vertex_stride, 0, 0,
-                ib, isize, p->index_format, 0, 0);
+                vb, static_cast<size_t>(vbytes), p->vertex_stride, 0, 0,
+                ib, static_cast<size_t>(ibytes), p->index_format, 0, 0);
             counters.draw.fetch_add(1, std::memory_order_relaxed);
             return UMESHU_D3D_OK;
         }
@@ -1803,9 +1865,10 @@ int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles
 
         case UMESHU_DXVK_OP_D3D9_SURF_LOCK_RECT: {
             auto* p = static_cast<umeshu_d3d9_lock_rect_params_t*>(raw_params);
+            auto obj = handles.lookup(p->object, UMESHU_DXVK_KIND_D3D9_SURFACE);
             auto surf = lookupShared<MockD3D9Surface>(handles, p->object, UMESHU_DXVK_KIND_D3D9_SURFACE);
-            if (!surf) return UMESHU_D3DERR_INVALIDCALL;
-            return lockMockSurfaceRect(p->object, 0, *surf, p, counters);
+            if (!obj || !surf) return UMESHU_D3DERR_INVALIDCALL;
+            return lockMockSurfaceRect(p->object, 0, *surf, std::move(obj), p, counters, ctx);
         }
 
         case UMESHU_DXVK_OP_D3D9_SURF_UNLOCK_RECT: {
@@ -1813,8 +1876,7 @@ int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles
             if (!lookupShared<MockD3D9Surface>(handles, p->object, UMESHU_DXVK_KIND_D3D9_SURFACE)) {
                 return UMESHU_D3DERR_INVALIDCALL;
             }
-            unlockMockKey(p->object, 0);
-            return UMESHU_D3D_OK;
+            return unlockMockKey(p->object, 0, ctx);
         }
 
         /* ---------- IDirect3DTexture9 ---------- */
@@ -1880,9 +1942,10 @@ int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles
 
         case UMESHU_DXVK_OP_D3D9_TEX_LOCK_RECT: {
             auto* p = static_cast<umeshu_d3d9_lock_rect_params_t*>(raw_params);
+            auto obj = handles.lookup(p->object, UMESHU_DXVK_KIND_D3D9_TEXTURE);
             auto tex = lookupShared<MockD3D9Texture>(handles, p->object, UMESHU_DXVK_KIND_D3D9_TEXTURE);
-            if (!tex || p->level >= tex->exposedLevels()) return UMESHU_D3DERR_INVALIDCALL;
-            const int32_t hr = lockMockSurfaceRect(p->object, p->level, *tex->levels[p->level], p, counters);
+            if (!obj || !tex || p->level >= tex->exposedLevels()) return UMESHU_D3DERR_INVALIDCALL;
+            const int32_t hr = lockMockSurfaceRect(p->object, p->level, *tex->levels[p->level], std::move(obj), p, counters, ctx);
             if (hr == UMESHU_D3D_OK && p->level == 0 &&
                 (p->flags & (UMESHU_D3DLOCK_READONLY | UMESHU_D3DLOCK_NO_DIRTY_UPDATE)) == 0) {
                 if (p->has_rect) {
@@ -1899,8 +1962,7 @@ int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles
             auto* p = static_cast<umeshu_d3d9_unlock_rect_params_t*>(raw_params);
             auto tex = lookupShared<MockD3D9Texture>(handles, p->object, UMESHU_DXVK_KIND_D3D9_TEXTURE);
             if (!tex || p->level >= tex->exposedLevels()) return UMESHU_D3DERR_INVALIDCALL;
-            unlockMockKey(p->object, p->level);
-            return UMESHU_D3D_OK;
+            return unlockMockKey(p->object, p->level, ctx);
         }
 
         case UMESHU_DXVK_OP_D3D9_TEX_ADD_DIRTY_RECT: {
@@ -1923,9 +1985,12 @@ int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles
 
         case UMESHU_DXVK_OP_D3D9_BUF_LOCK: {
             auto* p = static_cast<umeshu_d3d9_buf_lock_params_t*>(raw_params);
-            auto buf = lookupShared<MockD3D9Buffer>(handles, p->buffer, UMESHU_DXVK_KIND_D3D9_VERTEX_BUFFER);
-            if (!buf) buf = lookupShared<MockD3D9Buffer>(handles, p->buffer, UMESHU_DXVK_KIND_D3D9_INDEX_BUFFER);
-            if (!buf) return UMESHU_D3DERR_INVALIDCALL;
+            auto obj = handles.lookup(p->buffer);
+            if (!obj || (obj->kind != UMESHU_DXVK_KIND_D3D9_VERTEX_BUFFER &&
+                         obj->kind != UMESHU_DXVK_KIND_D3D9_INDEX_BUFFER)) {
+                return UMESHU_D3DERR_INVALIDCALL;
+            }
+            auto buf = *static_cast<std::shared_ptr<MockD3D9Buffer>*>(obj->ptr);
 
             const uint32_t total = static_cast<uint32_t>(buf->data.size());
             if (p->offset_to_lock > total) return UMESHU_D3DERR_INVALIDCALL;
@@ -1933,40 +1998,14 @@ int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles
             if (p->offset_to_lock + req > total) req = total - p->offset_to_lock;
 
             uint8_t* host_ptr = buf->data.data() + p->offset_to_lock;
-            p->required_bytes = req;
-
-            const uintptr_t va = reinterpret_cast<uintptr_t>(host_ptr);
-            const bool fits_32bit = (static_cast<uint64_t>(va) < 0x100000000ULL) && (p->force_bounce == 0);
-            if (fits_32bit) {
-                p->direct_ptr = static_cast<uint64_t>(va);
-                p->used_bounce = 0;
-                {
-                    auto& tbl = mockLocks();
-                    std::lock_guard<std::mutex> lock(tbl.mutex);
-                    tbl.locks[mockLockKey(p->buffer, 0)] = ActiveD3D9Lock{host_ptr, 0, req, p->flags, false};
-                }
-                counters.map_direct.fetch_add(1, std::memory_order_relaxed);
-                return UMESHU_D3D_OK;
-            }
-
-            if (p->bounce_ptr == 0 || p->bounce_capacity < req) {
-                p->direct_ptr = 0;
-                p->used_bounce = 1;
-                return E_OUTOFMEMORY;
-            }
-
-            void* guest_dst = reinterpret_cast<void*>(static_cast<uintptr_t>(p->bounce_ptr));
-            if (!(p->flags & (UMESHU_D3DLOCK_DISCARD | UMESHU_D3DLOCK_NOOVERWRITE)) && req > 0) {
-                std::memcpy(guest_dst, host_ptr, static_cast<size_t>(req));
-            }
-            p->direct_ptr = 0;
-            p->used_bounce = 1;
+            ActiveD3D9Lock active{};
+            HRESULT hr = prepareD3D9BufLock(*p, host_ptr, req, std::move(obj), ctx, active, counters);
+            if (FAILED(hr)) return hr;
             {
                 auto& tbl = mockLocks();
                 std::lock_guard<std::mutex> lock(tbl.mutex);
-                tbl.locks[mockLockKey(p->buffer, 0)] = ActiveD3D9Lock{host_ptr, p->bounce_ptr, req, p->flags, true};
+                tbl.locks[mockLockKey(p->buffer, 0)] = std::move(active);
             }
-            counters.map_bounce.fetch_add(1, std::memory_order_relaxed);
             return UMESHU_D3D_OK;
         }
 
@@ -1975,8 +2014,7 @@ int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles
             auto buf = lookupShared<MockD3D9Buffer>(handles, p->object, UMESHU_DXVK_KIND_D3D9_VERTEX_BUFFER);
             if (!buf) buf = lookupShared<MockD3D9Buffer>(handles, p->object, UMESHU_DXVK_KIND_D3D9_INDEX_BUFFER);
             if (!buf) return UMESHU_D3DERR_INVALIDCALL;
-            unlockMockKey(p->object, 0);
-            return UMESHU_D3D_OK;
+            return unlockMockKey(p->object, 0, ctx);
         }
 
         case UMESHU_DXVK_OP_D3D9_BUF_GET_DESC: {
@@ -2050,8 +2088,13 @@ int32_t dispatchD3D9Mock(uint32_t opcode, void* raw_params, HandleTable& handles
             auto* p = static_cast<umeshu_d3d9_query_get_data_params_t*>(raw_params);
             auto q = lookupShared<MockD3D9Query>(handles, p->query, UMESHU_DXVK_KIND_D3D9_QUERY);
             if (!q) return UMESHU_D3DERR_INVALIDCALL;
-            if (p->data_ptr && p->data_size > 0) {
-                void* dst = reinterpret_cast<void*>(static_cast<uintptr_t>(p->data_ptr));
+            if (p->data_ptr == 0) {
+                if (p->data_size != 0) return UMESHU_D3DERR_INVALIDCALL;
+            } else if (p->data_size > 0) {
+                void* dst = nullptr;
+                if (!umeshu::guest::decodeGuestSpan(ctx, p->data_ptr, p->data_size, true, &dst)) {
+                    return UMESHU_D3DERR_INVALIDCALL;
+                }
                 std::memset(dst, 0, p->data_size);
                 if (q->type == UMESHU_D3DQUERYTYPE_EVENT && p->data_size >= sizeof(BOOL)) {
                     BOOL done = TRUE;

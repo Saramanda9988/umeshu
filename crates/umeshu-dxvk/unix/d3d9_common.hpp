@@ -164,36 +164,132 @@ inline void copyD3D9RectRows(void* native, void* guest, const D3D9RectCopyLayout
     }
 }
 
-struct ActiveD3D9Lock {
-    void* mapped_va;
-    uint64_t bounce_ptr;
-    uint64_t byte_size;
-    uint32_t flags;
-    bool used_bounce;
-    D3D9RectCopyLayout layout{};
-
-    void copyBack() const {
-        if (!used_bounce || (flags & UMESHU_D3DLOCK_READONLY)) return;
-        void* guest = reinterpret_cast<void*>(uintptr_t(bounce_ptr));
-        if (layout.required_bytes) copyD3D9RectRows(mapped_va, guest, layout, true);
-        else if (byte_size) std::memcpy(mapped_va, guest, byte_size);
+struct D3D9LockKey {
+    umeshu_dxvk_handle_t handle = 0;
+    uint32_t level = 0;
+    bool operator==(const D3D9LockKey& o) const {
+        return handle == o.handle && level == o.level;
     }
 };
 
-inline HRESULT prepareD3D9Lock(umeshu_d3d9_lock_rect_params_t& p, void* bits, int32_t pitch,
-                              const D3D9RectCopyLayout& layout, ActiveD3D9Lock& lock, BackendCounters& counters) {
+struct D3D9LockKeyHash {
+    size_t operator()(const D3D9LockKey& k) const {
+        const uint64_t mixed = (k.handle * 0x9E3779B97F4A7C15ULL) ^ (static_cast<uint64_t>(k.level) << 17);
+        return static_cast<size_t>(mixed ^ (mixed >> 32));
+    }
+};
+
+struct ActiveD3D9Lock {
+    std::shared_ptr<BackendObject> owner_ref;
+    void* mapped_va = nullptr;
+    void* bounce_host = nullptr;
+    uint64_t bounce_guest = 0;
+    uint64_t byte_size = 0;
+    uint64_t instance_id = 0;
+    uint64_t generation = 0;
+    uint32_t flags = 0;
+    bool used_bounce = false;
+    bool has_live_owner = false;
+    D3D9RectCopyLayout layout{};
+
+    bool matchesInstance(const umeshu::guest::BridgeContext& ctx) const {
+        return umeshu::guest::checkLiveInstance(ctx, instance_id, generation, has_live_owner);
+    }
+
+    void copyBack() const {
+        if (!used_bounce || (flags & UMESHU_D3DLOCK_READONLY) || !bounce_host || !mapped_va) return;
+        if (layout.required_bytes) copyD3D9RectRows(mapped_va, bounce_host, layout, true);
+        else if (byte_size) std::memcpy(mapped_va, bounce_host, static_cast<size_t>(byte_size));
+    }
+};
+
+inline HRESULT prepareD3D9Lock(
+    umeshu_d3d9_lock_rect_params_t& p,
+    void* bits,
+    int32_t pitch,
+    const D3D9RectCopyLayout& layout,
+    std::shared_ptr<BackendObject> owner_ref,
+    const umeshu::guest::BridgeContext& ctx,
+    ActiveD3D9Lock& lock,
+    BackendCounters& counters)
+{
     if (!bits || !layout.required_bytes) return UMESHU_D3DERR_INVALIDCALL;
     p.pitch = pitch;
     p.required_bytes = layout.required_bytes;
-    const uint64_t va = reinterpret_cast<uintptr_t>(bits);
-    p.used_bounce = p.force_bounce || layout.repack || va > UINT32_MAX || p.required_bytes > (1ull << 32) - va;
-    p.direct_ptr = p.used_bounce ? 0 : va;
+
+    uint64_t direct_guest = 0;
+    const bool direct_ok = !p.force_bounce && !layout.repack &&
+                           umeshu::guest::encodeHostSpan32(ctx, bits, layout.required_bytes, &direct_guest);
+    p.used_bounce = direct_ok ? 0u : 1u;
+    p.direct_ptr = direct_ok ? direct_guest : 0u;
+
+    void* bounce_host = nullptr;
     if (p.used_bounce) {
         if (!p.bounce_ptr || p.bounce_capacity < p.required_bytes) return E_OUTOFMEMORY;
-        if (!(p.flags & UMESHU_D3DLOCK_DISCARD))
-            copyD3D9RectRows(bits, reinterpret_cast<void*>(uintptr_t(p.bounce_ptr)), layout, false);
+        if (!umeshu::guest::decodeGuestSpan(ctx, p.bounce_ptr, p.bounce_capacity, true, &bounce_host)) {
+            return UMESHU_D3DERR_INVALIDCALL;
+        }
+        if (!(p.flags & UMESHU_D3DLOCK_DISCARD)) {
+            copyD3D9RectRows(bits, bounce_host, layout, false);
+        }
     }
-    lock = {bits, p.bounce_ptr, p.required_bytes, p.flags, !!p.used_bounce, layout};
+
+    lock = ActiveD3D9Lock{};
+    lock.owner_ref = std::move(owner_ref);
+    lock.mapped_va = bits;
+    lock.bounce_host = bounce_host;
+    lock.bounce_guest = p.used_bounce ? p.bounce_ptr : 0u;
+    lock.byte_size = p.required_bytes;
+    lock.instance_id = ctx.layout.instance_id;
+    lock.generation = ctx.layout.generation;
+    lock.flags = p.flags;
+    lock.used_bounce = (p.used_bounce != 0u);
+    lock.has_live_owner = ctx.has_live_owner;
+    lock.layout = layout;
+    (p.used_bounce ? counters.map_bounce : counters.map_direct).fetch_add(1, std::memory_order_relaxed);
+    return UMESHU_D3D_OK;
+}
+
+inline HRESULT prepareD3D9BufLock(
+    umeshu_d3d9_buf_lock_params_t& p,
+    void* mapped_va,
+    uint64_t req,
+    std::shared_ptr<BackendObject> owner_ref,
+    const umeshu::guest::BridgeContext& ctx,
+    ActiveD3D9Lock& lock,
+    BackendCounters& counters)
+{
+    if (!mapped_va || req == 0u) return UMESHU_D3DERR_INVALIDCALL;
+    p.required_bytes = req;
+
+    uint64_t direct_guest = 0;
+    const bool direct_ok = !p.force_bounce &&
+                           umeshu::guest::encodeHostSpan32(ctx, mapped_va, req, &direct_guest);
+    p.used_bounce = direct_ok ? 0u : 1u;
+    p.direct_ptr = direct_ok ? direct_guest : 0u;
+
+    void* bounce_host = nullptr;
+    if (p.used_bounce) {
+        if (!p.bounce_ptr || p.bounce_capacity < req) return E_OUTOFMEMORY;
+        if (!umeshu::guest::decodeGuestSpan(ctx, p.bounce_ptr, p.bounce_capacity, true, &bounce_host)) {
+            return UMESHU_D3DERR_INVALIDCALL;
+        }
+        if (!(p.flags & (UMESHU_D3DLOCK_DISCARD | UMESHU_D3DLOCK_NOOVERWRITE))) {
+            std::memcpy(bounce_host, mapped_va, static_cast<size_t>(req));
+        }
+    }
+
+    lock = ActiveD3D9Lock{};
+    lock.owner_ref = std::move(owner_ref);
+    lock.mapped_va = mapped_va;
+    lock.bounce_host = bounce_host;
+    lock.bounce_guest = p.used_bounce ? p.bounce_ptr : 0u;
+    lock.byte_size = req;
+    lock.instance_id = ctx.layout.instance_id;
+    lock.generation = ctx.layout.generation;
+    lock.flags = p.flags;
+    lock.used_bounce = (p.used_bounce != 0u);
+    lock.has_live_owner = ctx.has_live_owner;
     (p.used_bounce ? counters.map_bounce : counters.map_direct).fetch_add(1, std::memory_order_relaxed);
     return UMESHU_D3D_OK;
 }

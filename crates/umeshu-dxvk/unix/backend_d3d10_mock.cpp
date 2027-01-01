@@ -262,7 +262,7 @@ int32_t handleMockMap10(
     p->row_pitch = row_pitch;
 
     const uintptr_t raw_va = reinterpret_cast<uintptr_t>(host_ptr);
-    const bool fits_32bit = (static_cast<uint64_t>(raw_va) < 0x100000000ULL) && (p->force_bounce == 0);
+    const bool fits_32bit = umeshu::guest::fitsGuestSpanIdentity32(static_cast<uint64_t>(raw_va), byte_size) && (p->force_bounce == 0);
     if (fits_32bit) {
         p->direct_ptr = static_cast<uint64_t>(raw_va);
         p->used_bounce = 0;
@@ -313,7 +313,13 @@ int32_t handleMockUnmap10(umeshu_d3d10_unmap_params_t* p) {
 
 } // namespace
 
-int32_t dispatchD3D10Mock(uint32_t opcode, void* raw_params, HandleTable& handles, BackendCounters& counters) {
+int32_t dispatchD3D10Mock(
+    uint32_t opcode,
+    void* raw_params,
+    HandleTable& handles,
+    BackendCounters& counters,
+    const umeshu::guest::BridgeContext& bridge_ctx) {
+    (void)bridge_ctx;
     switch (opcode) {
         case UMESHU_DXVK_OP_D3D10_CREATE_DEVICE: {
             auto* p = static_cast<umeshu_d3d10_create_device_params_t*>(raw_params);

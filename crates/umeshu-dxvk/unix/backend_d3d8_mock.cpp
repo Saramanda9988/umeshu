@@ -389,7 +389,7 @@ HRESULT mockLockSurface(
     p->required_bytes = required;
 
     const uintptr_t va = reinterpret_cast<uintptr_t>(base);
-    const bool fits_32bit = (static_cast<uint64_t>(va) < 0x100000000ULL) && (p->force_bounce == 0);
+    const bool fits_32bit = umeshu::guest::fitsGuestSpanIdentity32(static_cast<uint64_t>(va), required) && (p->force_bounce == 0);
     if (fits_32bit) {
         p->direct_ptr = static_cast<uint64_t>(va);
         p->used_bounce = 0;
@@ -613,8 +613,10 @@ int32_t dispatchD3D8Mock(
     uint32_t opcode,
     void* raw_params,
     HandleTable& handles,
-    BackendCounters& counters)
+    BackendCounters& counters,
+    const umeshu::guest::BridgeContext& bridge_ctx)
 {
+    (void)bridge_ctx;
     switch (opcode) {
         /* ---------- Direct3DCreate8 & IDirect3D8 ---------- */
         case UMESHU_DXVK_OP_D3D8_CREATE: {
@@ -1684,7 +1686,7 @@ int32_t dispatchD3D8Mock(
             p->required_bytes = lock_bytes;
 
             const uintptr_t va = reinterpret_cast<uintptr_t>(base);
-            const bool fits_32bit = (static_cast<uint64_t>(va) < 0x100000000ULL) && (p->force_bounce == 0);
+            const bool fits_32bit = umeshu::guest::fitsGuestSpanIdentity32(static_cast<uint64_t>(va), lock_bytes) && (p->force_bounce == 0);
             if (fits_32bit) {
                 p->direct_ptr = static_cast<uint64_t>(va);
                 p->used_bounce = 0;

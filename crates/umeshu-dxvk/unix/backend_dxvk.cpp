@@ -396,12 +396,17 @@ uint64_t mapKey(const void* ctx_ptr, const void* res_ptr, uint32_t sub) {
 }
 
 struct ActiveDxvkMap {
+    std::shared_ptr<BackendObject> owner_ref;
     void*    mapped_va = nullptr;
+    void*    bounce_host = nullptr;
     uint64_t bounce_ptr = 0;
     uint64_t byte_size = 0;
+    uint64_t instance_id = 0;
+    uint64_t generation = 0;
     uint32_t map_type = 0;
     uint32_t row_pitch = 0;
     bool     used_bounce = false;
+    bool     has_live_owner = false;
 };
 
 constexpr uint64_t kMaxBounceShadowBytes = 16u * 1024u * 1024u;
@@ -1181,7 +1186,11 @@ public:
     uint32_t backendType() const override { return UMESHU_DXVK_BACKEND_DXVK_NATIVE; }
     const char* backendName() const override { return "umeshu-dxvk-arm64-native"; }
 
-    int32_t dispatch(uint32_t opcode, void* raw_params, HandleTable& handles) override {
+    int32_t dispatch(
+        uint32_t opcode,
+        void* raw_params,
+        HandleTable& handles,
+        const umeshu::guest::BridgeContext& bridge_ctx) override {
         switch (opcode) {
             case UMESHU_DXVK_OP_DXGI_CREATE_FACTORY: {
                 auto* p = static_cast<umeshu_dxgi_create_factory_params_t*>(raw_params);
@@ -1339,7 +1348,14 @@ public:
                     p->num_modes = static_cast<uint32_t>(modes.size());
                     return S_OK;
                 }
-                auto* dst = reinterpret_cast<UMESHU_DXGI_MODE_DESC*>(static_cast<uintptr_t>(p->modes_ptr));
+                if (p->capacity == 0) {
+                    p->num_modes = 0;
+                    return modes.empty() ? S_OK : DXGI_ERROR_MORE_DATA;
+                }
+                UMESHU_DXGI_MODE_DESC* dst = nullptr;
+                if (!umeshu::guest::decodeGuestArray(bridge_ctx, p->modes_ptr, p->capacity, true, &dst)) {
+                    return E_INVALIDARG;
+                }
                 const uint32_t n = std::min(p->capacity, static_cast<uint32_t>(modes.size()));
                 for (uint32_t i = 0; i < n; i++) dst[i] = modes[i];
                 p->num_modes = n;
@@ -1691,9 +1707,12 @@ public:
                 auto* p = static_cast<umeshu_d3d11_device_check_feature_params_t*>(raw_params);
                 auto d = handles.lookup(p->device, UMESHU_DXVK_KIND_D3D11_DEVICE);
                 if (!d || !p->data_ptr || p->data_size == 0) return E_INVALIDARG;
+                void* data_host = nullptr;
+                if (!umeshu::guest::decodeGuestSpan(bridge_ctx, p->data_ptr, p->data_size, true, &data_host)) {
+                    return E_INVALIDARG;
+                }
                 auto* dev = static_cast<UmeshuID3D11Device*>(d->ptr);
-                return dev->lpVtbl->CheckFeatureSupport(
-                    dev, p->feature, reinterpret_cast<void*>(static_cast<uintptr_t>(p->data_ptr)), p->data_size);
+                return dev->lpVtbl->CheckFeatureSupport(dev, p->feature, data_host, p->data_size);
             }
 
             case UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_TEXTURE1D: {
@@ -1706,14 +1725,13 @@ public:
                     p->desc.usage, p->desc.bind_flags, p->desc.cpu_access_flags, p->desc.misc_flags
                 };
                 std::vector<UMESHU_D3D11_SUBRESOURCE_DATA> init_vec;
-                if (p->initial_data_count > 0 && p->initial_data_ptr != 0) {
-                    const auto* in = reinterpret_cast<const umeshu_d3d11_subresource_data_t*>(
-                        static_cast<uintptr_t>(p->initial_data_ptr));
-                    init_vec.resize(p->initial_data_count);
-                    for (uint32_t i = 0; i < p->initial_data_count; i++) {
-                        init_vec[i].pSysMem = reinterpret_cast<const void*>(static_cast<uintptr_t>(in[i].sys_mem_ptr));
-                        init_vec[i].SysMemPitch = in[i].sys_mem_pitch;
-                        init_vec[i].SysMemSlicePitch = in[i].sys_mem_slice_pitch;
+                if (p->initial_data_count > 0 || p->initial_data_ptr != 0) {
+                    if (p->initial_data_count == 0 || p->initial_data_ptr == 0) return E_INVALIDARG;
+                    if (!decodeInitialSubresources(
+                            bridge_ctx, p->desc.format, p->desc.width, 1u, 1u,
+                            p->desc.mip_levels, p->desc.array_size ? p->desc.array_size : 1u,
+                            p->initial_data_ptr, p->initial_data_count, init_vec)) {
+                        return E_INVALIDARG;
                     }
                 }
                 void* tex = nullptr;
@@ -1734,14 +1752,13 @@ public:
                     p->desc.usage, p->desc.bind_flags, p->desc.cpu_access_flags, p->desc.misc_flags
                 };
                 std::vector<UMESHU_D3D11_SUBRESOURCE_DATA> init_vec;
-                if (p->initial_data_count > 0 && p->initial_data_ptr != 0) {
-                    const auto* in = reinterpret_cast<const umeshu_d3d11_subresource_data_t*>(
-                        static_cast<uintptr_t>(p->initial_data_ptr));
-                    init_vec.resize(p->initial_data_count);
-                    for (uint32_t i = 0; i < p->initial_data_count; i++) {
-                        init_vec[i].pSysMem = reinterpret_cast<const void*>(static_cast<uintptr_t>(in[i].sys_mem_ptr));
-                        init_vec[i].SysMemPitch = in[i].sys_mem_pitch;
-                        init_vec[i].SysMemSlicePitch = in[i].sys_mem_slice_pitch;
+                if (p->initial_data_count > 0 || p->initial_data_ptr != 0) {
+                    if (p->initial_data_count == 0 || p->initial_data_ptr == 0) return E_INVALIDARG;
+                    if (!decodeInitialSubresources(
+                            bridge_ctx, p->desc.format, p->desc.width, p->desc.height, p->desc.depth,
+                            p->desc.mip_levels, 1u,
+                            p->initial_data_ptr, p->initial_data_count, init_vec)) {
+                        return E_INVALIDARG;
                     }
                 }
                 void* tex = nullptr;
@@ -1775,9 +1792,12 @@ public:
             case UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_CS: {
                 auto* p = static_cast<umeshu_d3d11_create_shader_params_t*>(raw_params);
                 auto d = handles.lookup(p->device, UMESHU_DXVK_KIND_D3D11_DEVICE);
-                if (!d || !p->bytecode_ptr) return E_INVALIDARG;
+                if (!d || !p->bytecode_ptr || p->bytecode_length == 0) return E_INVALIDARG;
+                const void* bc = nullptr;
+                if (!umeshu::guest::decodeGuestSpanConst(bridge_ctx, p->bytecode_ptr, p->bytecode_length, &bc)) {
+                    return E_INVALIDARG;
+                }
                 auto* dev = static_cast<UmeshuID3D11Device*>(d->ptr);
-                const void* bc = reinterpret_cast<const void*>(static_cast<uintptr_t>(p->bytecode_ptr));
                 const SIZE_T len = static_cast<SIZE_T>(p->bytecode_length);
                 void* sh = nullptr;
                 uint32_t kind = UMESHU_DXVK_KIND_NONE;
@@ -1848,7 +1868,13 @@ public:
                 UMESHU_D3D11_SUBRESOURCE_DATA init{};
                 const UMESHU_D3D11_SUBRESOURCE_DATA* init_ptr = nullptr;
                 if (p->has_initial_data) {
-                    init.pSysMem = reinterpret_cast<const void*>(static_cast<uintptr_t>(p->initial_data.sys_mem_ptr));
+                    const void* sys_mem_host = nullptr;
+                    if (p->desc.byte_width == 0 ||
+                        !umeshu::guest::decodeGuestSpanConst(
+                            bridge_ctx, p->initial_data.sys_mem_ptr, p->desc.byte_width, &sys_mem_host)) {
+                        return E_INVALIDARG;
+                    }
+                    init.pSysMem = sys_mem_host;
                     init.SysMemPitch = p->initial_data.sys_mem_pitch;
                     init.SysMemSlicePitch = p->initial_data.sys_mem_slice_pitch;
                     init_ptr = &init;
@@ -1874,14 +1900,13 @@ public:
                     p->desc.usage, p->desc.bind_flags, p->desc.cpu_access_flags, p->desc.misc_flags
                 };
                 std::vector<UMESHU_D3D11_SUBRESOURCE_DATA> init_vec;
-                if (p->initial_data_count > 0 && p->initial_data_ptr != 0) {
-                    const auto* in = reinterpret_cast<const umeshu_d3d11_subresource_data_t*>(
-                        static_cast<uintptr_t>(p->initial_data_ptr));
-                    init_vec.resize(p->initial_data_count);
-                    for (uint32_t i = 0; i < p->initial_data_count; i++) {
-                        init_vec[i].pSysMem = reinterpret_cast<const void*>(static_cast<uintptr_t>(in[i].sys_mem_ptr));
-                        init_vec[i].SysMemPitch = in[i].sys_mem_pitch;
-                        init_vec[i].SysMemSlicePitch = in[i].sys_mem_slice_pitch;
+                if (p->initial_data_count > 0 || p->initial_data_ptr != 0) {
+                    if (p->initial_data_count == 0 || p->initial_data_ptr == 0) return E_INVALIDARG;
+                    if (!decodeInitialSubresources(
+                            bridge_ctx, p->desc.format, p->desc.width, p->desc.height, 1u,
+                            p->desc.mip_levels, p->desc.array_size ? p->desc.array_size : 1u,
+                            p->initial_data_ptr, p->initial_data_count, init_vec)) {
+                        return E_INVALIDARG;
                     }
                 }
                 const bool wants_shared = (td.MiscFlags & kSharedMiscMask) != 0;
@@ -2086,12 +2111,15 @@ public:
             case UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_VS: {
                 auto* p = static_cast<umeshu_d3d11_create_shader_params_t*>(raw_params);
                 auto d = handles.lookup(p->device, UMESHU_DXVK_KIND_D3D11_DEVICE);
-                if (!d || !p->bytecode_ptr) return E_INVALIDARG;
+                if (!d || !p->bytecode_ptr || p->bytecode_length == 0) return E_INVALIDARG;
+                const void* bc = nullptr;
+                if (!umeshu::guest::decodeGuestSpanConst(bridge_ctx, p->bytecode_ptr, p->bytecode_length, &bc)) {
+                    return E_INVALIDARG;
+                }
                 auto* dev = static_cast<UmeshuID3D11Device*>(d->ptr);
                 UmeshuID3D11VertexShader* vs = nullptr;
                 HRESULT hr = dev->lpVtbl->CreateVertexShader(
-                    dev, reinterpret_cast<const void*>(static_cast<uintptr_t>(p->bytecode_ptr)),
-                    static_cast<SIZE_T>(p->bytecode_length), nullptr, &vs);
+                    dev, bc, static_cast<SIZE_T>(p->bytecode_length), nullptr, &vs);
                 if (FAILED(hr) || !vs) {
                     logDxvkError(
                         "CreateVertexShader failed: op=0x%x len=%llu hr=0x%08x",
@@ -2106,12 +2134,15 @@ public:
             case UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_PS: {
                 auto* p = static_cast<umeshu_d3d11_create_shader_params_t*>(raw_params);
                 auto d = handles.lookup(p->device, UMESHU_DXVK_KIND_D3D11_DEVICE);
-                if (!d || !p->bytecode_ptr) return E_INVALIDARG;
+                if (!d || !p->bytecode_ptr || p->bytecode_length == 0) return E_INVALIDARG;
+                const void* bc = nullptr;
+                if (!umeshu::guest::decodeGuestSpanConst(bridge_ctx, p->bytecode_ptr, p->bytecode_length, &bc)) {
+                    return E_INVALIDARG;
+                }
                 auto* dev = static_cast<UmeshuID3D11Device*>(d->ptr);
                 UmeshuID3D11PixelShader* ps = nullptr;
                 HRESULT hr = dev->lpVtbl->CreatePixelShader(
-                    dev, reinterpret_cast<const void*>(static_cast<uintptr_t>(p->bytecode_ptr)),
-                    static_cast<SIZE_T>(p->bytecode_length), nullptr, &ps);
+                    dev, bc, static_cast<SIZE_T>(p->bytecode_length), nullptr, &ps);
                 if (FAILED(hr) || !ps) {
                     logDxvkError(
                         "CreatePixelShader failed: op=0x%x len=%llu hr=0x%08x",
@@ -2126,12 +2157,22 @@ public:
             case UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_INPUT_LAYOUT: {
                 auto* p = static_cast<umeshu_d3d11_create_input_layout_params_t*>(raw_params);
                 auto d = handles.lookup(p->device, UMESHU_DXVK_KIND_D3D11_DEVICE);
-                if (!d || !p->elements_ptr || !p->bytecode_ptr || p->num_elements == 0) return E_INVALIDARG;
+                if (!d || !p->elements_ptr || !p->bytecode_ptr ||
+                    p->num_elements == 0 || p->num_elements > 64u || p->bytecode_length == 0) {
+                    return E_INVALIDARG;
+                }
+                const umeshu_d3d11_input_element_desc_t* in = nullptr;
+                const void* bc = nullptr;
+                if (!umeshu::guest::decodeGuestArrayConst(bridge_ctx, p->elements_ptr, p->num_elements, &in) ||
+                    !umeshu::guest::decodeGuestSpanConst(bridge_ctx, p->bytecode_ptr, p->bytecode_length, &bc)) {
+                    return E_INVALIDARG;
+                }
                 auto* dev = static_cast<UmeshuID3D11Device*>(d->ptr);
-                const auto* in = reinterpret_cast<const umeshu_d3d11_input_element_desc_t*>(
-                    static_cast<uintptr_t>(p->elements_ptr));
                 std::vector<UMESHU_D3D11_INPUT_ELEMENT_DESC> elems(p->num_elements);
                 for (uint32_t i = 0; i < p->num_elements; i++) {
+                    if (!umeshu::guest::hasNulTerminator(in[i].semantic_name, sizeof(in[i].semantic_name))) {
+                        return E_INVALIDARG;
+                    }
                     elems[i].SemanticName = in[i].semantic_name;
                     elems[i].SemanticIndex = in[i].semantic_index;
                     elems[i].Format = in[i].format;
@@ -2143,8 +2184,7 @@ public:
                 UmeshuID3D11InputLayout* layout = nullptr;
                 HRESULT hr = dev->lpVtbl->CreateInputLayout(
                     dev, elems.data(), p->num_elements,
-                    reinterpret_cast<const void*>(static_cast<uintptr_t>(p->bytecode_ptr)),
-                    static_cast<SIZE_T>(p->bytecode_length), &layout);
+                    bc, static_cast<SIZE_T>(p->bytecode_length), &layout);
                 if (FAILED(hr) || !layout) {
                     logDxvkError(
                         "CreateInputLayout failed: op=0x%x elems=%u bc_len=%llu hr=0x%08x",
@@ -2538,15 +2578,25 @@ public:
                 p->row_pitch = mapped.RowPitch;
                 p->depth_pitch = mapped.DepthPitch;
 
-                const uintptr_t va = reinterpret_cast<uintptr_t>(mapped.pData);
-                const bool fits_32bit = va <= UINT32_MAX && byte_size <= (1ull << 32) - va && !p->force_bounce;
-                if (fits_32bit) {
-                    p->direct_ptr = static_cast<uint64_t>(va);
+                uint64_t encoded_direct = 0;
+                const bool fits_direct = !p->force_bounce &&
+                    umeshu::guest::encodeHostSpan32(bridge_ctx, mapped.pData, byte_size, &encoded_direct);
+                if (fits_direct) {
+                    p->direct_ptr = encoded_direct;
                     p->used_bounce = 0;
                     {
                         std::lock_guard<std::mutex> lock(m_map_mutex);
-                        m_active_maps[mapKey(ctx, res, p->subresource)] =
-                            ActiveDxvkMap{mapped.pData, 0, byte_size, p->map_type, mapped.RowPitch, false};
+                        ActiveDxvkMap entry{};
+                        entry.owner_ref = r;
+                        entry.mapped_va = mapped.pData;
+                        entry.byte_size = byte_size;
+                        entry.instance_id = bridge_ctx.layout.instance_id;
+                        entry.generation = bridge_ctx.layout.generation;
+                        entry.map_type = p->map_type;
+                        entry.row_pitch = mapped.RowPitch;
+                        entry.used_bounce = false;
+                        entry.has_live_owner = bridge_ctx.has_live_owner;
+                        m_active_maps[mapKey(ctx, res, p->subresource)] = std::move(entry);
                     }
                     if (p->map_type == UMESHU_D3D11_MAP_WRITE_NO_OVERWRITE) {
                         m_diag.no_overwrite_maps.fetch_add(1, std::memory_order_relaxed);
@@ -2565,7 +2615,15 @@ public:
                     return E_OUTOFMEMORY;
                 }
 
-                void* guest_dst = reinterpret_cast<void*>(static_cast<uintptr_t>(p->bounce_ptr));
+                void* guest_dst = nullptr;
+                if (!umeshu::guest::decodeGuestSpan(bridge_ctx, p->bounce_ptr, p->bounce_capacity, true, &guest_dst)) {
+                    if (surface) surface->lpVtbl->Unmap(surface.get());
+                    else ctx->lpVtbl->Unmap(ctx, res, p->subresource);
+                    p->direct_ptr = 0;
+                    p->used_bounce = 1;
+                    return E_INVALIDARG;
+                }
+                const uint64_t shadow_tag = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(guest_dst));
                 if (isReadMap(p->map_type)) {
                     if (byte_size > 0 && mapped.pData) {
                         std::memcpy(guest_dst, mapped.pData, static_cast<size_t>(byte_size));
@@ -2573,19 +2631,19 @@ public:
                     }
                     if (m_bounce_shadows->entry_count.load(std::memory_order_acquire) != 0) {
                         std::lock_guard<std::mutex> slock(m_bounce_shadows->mutex);
-                        m_bounce_shadows->claimBouncePtrLocked(res, p->subresource, p->bounce_ptr);
+                        m_bounce_shadows->claimBouncePtrLocked(res, p->subresource, shadow_tag);
                     }
                 } else if (p->map_type == UMESHU_D3D11_MAP_WRITE_NO_OVERWRITE ||
                            p->map_type == UMESHU_D3D11_MAP_WRITE) {
                     if (byte_size > 0) {
                         std::lock_guard<std::mutex> slock(m_bounce_shadows->mutex);
-                        m_bounce_shadows->claimBouncePtrLocked(res, p->subresource, p->bounce_ptr);
+                        m_bounce_shadows->claimBouncePtrLocked(res, p->subresource, shadow_tag);
                         auto* shadow = m_bounce_shadows->findLocked(res, p->subresource);
                         if (shadow && shadow->data.size() == byte_size) {
                             shadow->row_pitch = mapped.RowPitch;
-                            if (shadow->last_bounce_ptr != p->bounce_ptr) {
+                            if (shadow->last_bounce_ptr != shadow_tag) {
                                 std::memcpy(guest_dst, shadow->data.data(), static_cast<size_t>(byte_size));
-                                shadow->last_bounce_ptr = p->bounce_ptr;
+                                shadow->last_bounce_ptr = shadow_tag;
                                 m_diag.map_memcpy_bytes.fetch_add(byte_size, std::memory_order_relaxed);
                             }
                         } else if (mapped.pData) {
@@ -2594,14 +2652,14 @@ public:
                             if (byte_size <= kMaxBounceShadowBytes) {
                                 m_bounce_shadows->storeLocked(
                                     res, p->subresource, guest_dst, static_cast<size_t>(byte_size),
-                                    p->bounce_ptr, mapped.RowPitch);
+                                    shadow_tag, mapped.RowPitch);
                             }
                         }
                     }
                 } else if (p->map_type == UMESHU_D3D11_MAP_WRITE_DISCARD) {
                     std::lock_guard<std::mutex> slock(m_bounce_shadows->mutex);
                     m_bounce_shadows->clearSubresourceLocked(res, p->subresource);
-                    m_bounce_shadows->claimBouncePtrLocked(res, p->subresource, p->bounce_ptr);
+                    m_bounce_shadows->claimBouncePtrLocked(res, p->subresource, shadow_tag);
                 }
 
                 if (p->map_type == UMESHU_D3D11_MAP_WRITE_NO_OVERWRITE) {
@@ -2614,8 +2672,19 @@ public:
                 p->used_bounce = 1;
                 {
                     std::lock_guard<std::mutex> lock(m_map_mutex);
-                    m_active_maps[mapKey(ctx, res, p->subresource)] =
-                        ActiveDxvkMap{mapped.pData, p->bounce_ptr, byte_size, p->map_type, mapped.RowPitch, true};
+                    ActiveDxvkMap entry{};
+                    entry.owner_ref = r;
+                    entry.mapped_va = mapped.pData;
+                    entry.bounce_host = guest_dst;
+                    entry.bounce_ptr = p->bounce_ptr;
+                    entry.byte_size = byte_size;
+                    entry.instance_id = bridge_ctx.layout.instance_id;
+                    entry.generation = bridge_ctx.layout.generation;
+                    entry.map_type = p->map_type;
+                    entry.row_pitch = mapped.RowPitch;
+                    entry.used_bounce = true;
+                    entry.has_live_owner = bridge_ctx.has_live_owner;
+                    m_active_maps[mapKey(ctx, res, p->subresource)] = std::move(entry);
                 }
                 m_counters.map_bounce.fetch_add(1, std::memory_order_relaxed);
                 return S_OK;
@@ -2641,16 +2710,19 @@ public:
                     std::lock_guard<std::mutex> lock(m_map_mutex);
                     auto it = m_active_maps.find(mapKey(ctx, res, p->subresource));
                     if (it != m_active_maps.end()) {
-                        am = it->second;
+                        am = std::move(it->second);
                         found = true;
                         m_active_maps.erase(it);
                     }
                 }
-                if (found && am.used_bounce && isWriteMap(am.map_type) &&
-                    am.bounce_ptr != 0 && am.mapped_va && am.byte_size > 0) {
-                    const auto* guest_src = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(am.bounce_ptr));
+                const bool stale = found && !umeshu::guest::checkLiveInstance(
+                    bridge_ctx, am.instance_id, am.generation, am.has_live_owner);
+                if (found && !stale && am.used_bounce && isWriteMap(am.map_type) &&
+                    am.bounce_host && am.mapped_va && am.byte_size > 0) {
+                    const auto* guest_src = static_cast<const uint8_t*>(am.bounce_host);
                     auto* dst_va = static_cast<uint8_t*>(am.mapped_va);
                     const size_t total = static_cast<size_t>(am.byte_size);
+                    const uint64_t shadow_tag = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(am.bounce_host));
                     std::lock_guard<std::mutex> slock(m_bounce_shadows->mutex);
                     if (am.map_type == UMESHU_D3D11_MAP_WRITE_NO_OVERWRITE ||
                         am.map_type == UMESHU_D3D11_MAP_WRITE) {
@@ -2692,12 +2764,12 @@ public:
                                 }
                                 pos = scan;
                             }
-                            if (shadow->last_bounce_ptr != 0 && shadow->last_bounce_ptr != am.bounce_ptr) {
+                            if (shadow->last_bounce_ptr != 0 && shadow->last_bounce_ptr != shadow_tag) {
                                 m_bounce_shadows->releaseBounceOwnerLocked(shadow->last_bounce_ptr, res, p->subresource);
                             }
-                            shadow->last_bounce_ptr = am.bounce_ptr;
+                            shadow->last_bounce_ptr = shadow_tag;
                             shadow->row_pitch = am.row_pitch;
-                            m_bounce_shadows->claimBouncePtrLocked(res, p->subresource, am.bounce_ptr);
+                            m_bounce_shadows->claimBouncePtrLocked(res, p->subresource, shadow_tag);
                             if (copied_bytes > 0) {
                                 m_diag.unmap_copy_bytes.fetch_add(copied_bytes, std::memory_order_relaxed);
                             }
@@ -2706,7 +2778,7 @@ public:
                             m_diag.unmap_copy_bytes.fetch_add(total, std::memory_order_relaxed);
                             if (am.byte_size <= kMaxBounceShadowBytes) {
                                 m_bounce_shadows->storeLocked(
-                                    res, p->subresource, guest_src, total, am.bounce_ptr, am.row_pitch);
+                                    res, p->subresource, guest_src, total, shadow_tag, am.row_pitch);
                             } else {
                                 m_bounce_shadows->clearSubresourceLocked(res, p->subresource);
                             }
@@ -2716,17 +2788,17 @@ public:
                         m_diag.unmap_copy_bytes.fetch_add(total, std::memory_order_relaxed);
                         if (am.byte_size <= kMaxBounceShadowBytes) {
                             m_bounce_shadows->storeLocked(
-                                res, p->subresource, guest_src, total, am.bounce_ptr, am.row_pitch);
+                                res, p->subresource, guest_src, total, shadow_tag, am.row_pitch);
                         } else {
                             m_bounce_shadows->clearSubresourceLocked(res, p->subresource);
                         }
                     }
                 }
-                if (found && isWriteMap(am.map_type) && p->subresource == 0) {
+                if (found && !stale && isWriteMap(am.map_type) && p->subresource == 0) {
                     if (auto st = m_shared->findSource(res)) {
                         if (st->kind == UMESHU_DXVK_KIND_D3D11_TEXTURE2D) {
-                            const void* cap_src = (am.used_bounce && am.bounce_ptr != 0)
-                                ? reinterpret_cast<const void*>(static_cast<uintptr_t>(am.bounce_ptr))
+                            const void* cap_src = (am.used_bounce && am.bounce_host)
+                                ? am.bounce_host
                                 : am.mapped_va;
                             if (cap_src) {
                                 captureFromCpuBuffer(st, cap_src, am.row_pitch);
@@ -2734,9 +2806,12 @@ public:
                         }
                     }
                 }
-                if (surface) return found ? surface->lpVtbl->Unmap(surface.get()) : DXGI_ERROR_INVALID_CALL;
+                if (surface) {
+                    HRESULT hr = found ? surface->lpVtbl->Unmap(surface.get()) : DXGI_ERROR_INVALID_CALL;
+                    return stale ? E_INVALIDARG : hr;
+                }
                 ctx->lpVtbl->Unmap(ctx, res, p->subresource);
-                return S_OK;
+                return stale ? E_INVALIDARG : S_OK;
             }
 
             case UMESHU_DXVK_OP_D3D11_CTX_UPDATE_SUBRESOURCE: {
@@ -2744,10 +2819,17 @@ public:
                 auto c = handles.lookup(p->context, UMESHU_DXVK_KIND_D3D11_CONTEXT);
                 auto r = handles.lookup(p->dst_resource);
                 if (!c || !r || !p->src_data_ptr) return E_INVALIDARG;
+                uint64_t upload_bytes = 0;
+                if (!computeUpdateSubresourceSpan(r.get(), p, &upload_bytes)) {
+                    return E_INVALIDARG;
+                }
+                const void* src_ptr = nullptr;
+                if (!umeshu::guest::decodeGuestSpanConst(bridge_ctx, p->src_data_ptr, upload_bytes, &src_ptr)) {
+                    return E_INVALIDARG;
+                }
                 auto* ctx = static_cast<UmeshuID3D11DeviceContext*>(c->ptr);
                 UMESHU_D3D11_BOX box{p->dst_box.left, p->dst_box.top, p->dst_box.front,
                                      p->dst_box.right, p->dst_box.bottom, p->dst_box.back};
-                const void* src_ptr = reinterpret_cast<const void*>(static_cast<uintptr_t>(p->src_data_ptr));
                 m_bounce_shadows->eraseResource(r->ptr);
                 ctx->lpVtbl->UpdateSubresource(
                     ctx, static_cast<UmeshuID3D11Resource*>(r->ptr), p->dst_subresource,
@@ -2847,11 +2929,19 @@ public:
                 auto c = handles.lookup(p->context, UMESHU_DXVK_KIND_D3D11_CONTEXT);
                 auto q = handles.lookup(p->async_obj, UMESHU_DXVK_KIND_D3D11_QUERY);
                 if (!c || !q) return E_INVALIDARG;
+                void* dst = nullptr;
+                uint32_t dst_size = 0;
+                if (p->data_ptr == 0) {
+                    if (p->data_size != 0) return E_INVALIDARG;
+                } else if (p->data_size > 0) {
+                    if (!umeshu::guest::decodeGuestSpan(bridge_ctx, p->data_ptr, p->data_size, true, &dst)) {
+                        return E_INVALIDARG;
+                    }
+                    dst_size = p->data_size;
+                }
                 auto* ctx = static_cast<UmeshuID3D11DeviceContext*>(c->ptr);
                 return ctx->lpVtbl->GetData(
-                    ctx, static_cast<UmeshuID3D11Query*>(q->ptr),
-                    p->data_ptr ? reinterpret_cast<void*>(static_cast<uintptr_t>(p->data_ptr)) : nullptr,
-                    p->data_size, p->get_data_flags);
+                    ctx, static_cast<UmeshuID3D11Query*>(q->ptr), dst, dst_size, p->get_data_flags);
             }
 
             case UMESHU_DXVK_OP_D3D11_CTX_FLUSH: {
@@ -3160,6 +3250,107 @@ public:
     }
 
 private:
+    static bool decodeInitialSubresources(
+        const umeshu::guest::BridgeContext& bridge_ctx,
+        uint32_t format,
+        uint32_t width,
+        uint32_t height,
+        uint32_t depth,
+        uint32_t mip_levels_in,
+        uint32_t array_size,
+        uint64_t initial_data_ptr,
+        uint32_t initial_data_count,
+        std::vector<UMESHU_D3D11_SUBRESOURCE_DATA>& out)
+    {
+        if (width == 0 || height == 0 || depth == 0 || array_size == 0 || initial_data_count == 0) {
+            return false;
+        }
+        const uint32_t mips = mip_levels_in ? mip_levels_in
+            : umeshu::guest::computeFullMipLevels(width, height, depth);
+        uint64_t expected = 0;
+        if (mips == 0 || !umeshu::guest::checkedMulU64(mips, array_size, &expected) ||
+            expected != initial_data_count || initial_data_count > 65536u) {
+            return false;
+        }
+        const umeshu_d3d11_subresource_data_t* in = nullptr;
+        if (!umeshu::guest::decodeGuestArrayConst(bridge_ctx, initial_data_ptr, initial_data_count, &in)) {
+            return false;
+        }
+        out.resize(initial_data_count);
+        for (uint32_t i = 0; i < initial_data_count; ++i) {
+            const uint32_t mip = i % mips;
+            const uint32_t mw = (mip < 32u && (width >> mip) > 0u) ? (width >> mip) : 1u;
+            const uint32_t mh = (mip < 32u && (height >> mip) > 0u) ? (height >> mip) : 1u;
+            const uint32_t md = (mip < 32u && (depth >> mip) > 0u) ? (depth >> mip) : 1u;
+            uint64_t sub_bytes = 0;
+            const void* sys_mem_host = nullptr;
+            if (!umeshu::guest::computeDxgiSubresourceUploadSpan(
+                    format, mw, mh, md, in[i].sys_mem_pitch, in[i].sys_mem_slice_pitch, &sub_bytes) ||
+                !umeshu::guest::decodeGuestSpanConst(bridge_ctx, in[i].sys_mem_ptr, sub_bytes, &sys_mem_host)) {
+                return false;
+            }
+            out[i].pSysMem = sys_mem_host;
+            out[i].SysMemPitch = in[i].sys_mem_pitch;
+            out[i].SysMemSlicePitch = in[i].sys_mem_slice_pitch;
+        }
+        return true;
+    }
+
+    static bool computeUpdateSubresourceSpan(
+        BackendObject* r,
+        const umeshu_d3d11_ctx_update_subresource_params_t* p,
+        uint64_t* out_bytes)
+    {
+        if (!r || !p || !out_bytes) return false;
+        if (r->kind == UMESHU_DXVK_KIND_D3D11_BUFFER) {
+            auto* b = static_cast<UmeshuID3D11Buffer*>(r->ptr);
+            UMESHU_D3D11_BUFFER_DESC bd{};
+            b->lpVtbl->GetDesc(b, &bd);
+            if (p->has_dst_box) {
+                if (p->dst_box.left >= p->dst_box.right || p->dst_box.right > bd.ByteWidth) return false;
+                *out_bytes = static_cast<uint64_t>(p->dst_box.right - p->dst_box.left);
+                return *out_bytes > 0u;
+            }
+            *out_bytes = bd.ByteWidth;
+            return bd.ByteWidth > 0u;
+        }
+        uint32_t fmt = 0, w = 0, h = 1, d = 1, mips = 1;
+        if (r->kind == UMESHU_DXVK_KIND_D3D11_TEXTURE1D) {
+            auto* t = static_cast<UmeshuID3D11Texture1D*>(r->ptr);
+            UMESHU_D3D11_TEXTURE1D_DESC td{};
+            t->lpVtbl->GetDesc(t, &td);
+            fmt = td.Format; w = td.Width; mips = td.MipLevels ? td.MipLevels : 1u;
+        } else if (r->kind == UMESHU_DXVK_KIND_D3D11_TEXTURE2D) {
+            auto* t = static_cast<UmeshuID3D11Texture2D*>(r->ptr);
+            UMESHU_D3D11_TEXTURE2D_DESC td{};
+            t->lpVtbl->GetDesc(t, &td);
+            fmt = td.Format; w = td.Width; h = td.Height; mips = td.MipLevels ? td.MipLevels : 1u;
+        } else if (r->kind == UMESHU_DXVK_KIND_D3D11_TEXTURE3D) {
+            auto* t = static_cast<UmeshuID3D11Texture3D*>(r->ptr);
+            UMESHU_D3D11_TEXTURE3D_DESC td{};
+            t->lpVtbl->GetDesc(t, &td);
+            fmt = td.Format; w = td.Width; h = td.Height; d = td.Depth; mips = td.MipLevels ? td.MipLevels : 1u;
+        } else {
+            return false;
+        }
+        const uint32_t mip = p->dst_subresource % mips;
+        uint32_t mw = (mip < 32u && (w >> mip) > 0u) ? (w >> mip) : 1u;
+        uint32_t mh = (mip < 32u && (h >> mip) > 0u) ? (h >> mip) : 1u;
+        uint32_t md = (mip < 32u && (d >> mip) > 0u) ? (d >> mip) : 1u;
+        if (p->has_dst_box) {
+            if (p->dst_box.left >= p->dst_box.right || p->dst_box.right > mw ||
+                p->dst_box.top >= p->dst_box.bottom || p->dst_box.bottom > mh ||
+                p->dst_box.front >= p->dst_box.back || p->dst_box.back > md) {
+                return false;
+            }
+            mw = p->dst_box.right - p->dst_box.left;
+            mh = p->dst_box.bottom - p->dst_box.top;
+            md = p->dst_box.back - p->dst_box.front;
+        }
+        return umeshu::guest::computeDxgiSubresourceUploadSpan(
+            fmt, mw, mh, md, p->src_row_pitch, p->src_depth_pitch, out_bytes);
+    }
+
     static void toNativeSwapChainDesc(const umeshu_dxgi_swapchain_desc_t& in, UMESHU_DXGI_SWAP_CHAIN_DESC& out) {
         out.BufferDesc.Width = in.buffer_desc.width;
         out.BufferDesc.Height = in.buffer_desc.height;

@@ -1,4 +1,5 @@
 #include "backend_iface.hpp"
+#include "call_sizes.hpp"
 #include "handle_table.hpp"
 #include "umeshu_dxvk_abi.h"
 #include "umeshu_dxvk_d3d11_defs.h"
@@ -49,57 +50,10 @@ RuntimeState& runtimeState() {
     return state;
 }
 
-// Validate the complete record before either backend can cast its payload.
-size_t minimumCallSize(uint32_t opcode) {
-    switch (opcode) {
-        case UMESHU_DXVK_OP_D3D8_DEV_CLIP_STATE:
-        case UMESHU_DXVK_OP_D3D9_DEV_CLIP_STATE: return sizeof(umeshu_d3d_clip_params_t);
-        case UMESHU_DXVK_OP_D3D9_DEV_GET_LIGHT_ENABLE: return sizeof(umeshu_d3d9_state_kv_params_t);
-        case UMESHU_DXVK_OP_D3D9_DEV_GET_SCISSOR_RECT: return sizeof(umeshu_d3d9_scissor_params_t);
-        case UMESHU_DXVK_OP_D3D9_DEV_GET_LIGHT: return sizeof(umeshu_d3d9_light_params_t);
-        case UMESHU_DXVK_OP_D3D9_DEV_GET_MATERIAL: return sizeof(umeshu_d3d9_material_params_t);
-        case UMESHU_DXVK_OP_D3D8_DEV_GET_LIGHT_ENABLE: return sizeof(umeshu_d3d8_light_params_t);
-        case UMESHU_DXVK_OP_D3D8_DEV_GET_LIGHT: return sizeof(umeshu_d3d8_light_params_t);
-        case UMESHU_DXVK_OP_D3D8_DEV_GET_MATERIAL: return sizeof(umeshu_d3d8_material_params_t);
-        case UMESHU_DXVK_OP_D3D8_DEV_PRESENT:
-        case UMESHU_DXVK_OP_D3D8_SC_PRESENT: return sizeof(umeshu_d3d8_present_call_params_t);
-        case UMESHU_DXVK_OP_D3D9_DEV_PRESENT:
-        case UMESHU_DXVK_OP_D3D9_SC_PRESENT: return sizeof(umeshu_d3d9_present_call_params_t);
-        case UMESHU_DXVK_OP_DXGI_SWAPCHAIN_PRESENT: return sizeof(umeshu_dxgi_swapchain_present_params_t);
-        case UMESHU_DXVK_OP_D3D8_DEV_COLOR_STATE:
-        case UMESHU_DXVK_OP_D3D9_DEV_COLOR_STATE: return sizeof(umeshu_d3d_color_params_t);
-        case UMESHU_DXVK_OP_D3D8_DEV_GET_RASTER_STATUS: return sizeof(umeshu_d3d8_raster_params_t);
-        case UMESHU_DXVK_OP_D3D9_DEV_GET_TEX_STAGE_STATE:
-        case UMESHU_DXVK_OP_D3D9_DEV_GET_SAMPLER_STATE:
-        case UMESHU_DXVK_OP_D3D9_DEV_GET_STREAM_SOURCE_FREQ: return sizeof(umeshu_d3d9_state_kv_params_t);
-        case UMESHU_DXVK_OP_DXGI_SURFACE_GET_DESC:
-        case UMESHU_DXVK_OP_DXGI_SURFACE_GET_DEVICE:
-        case UMESHU_DXVK_OP_DXGI_SURFACE_GET_PARENT: return sizeof(umeshu_dxgi_surface_info_params_t);
-        case UMESHU_DXVK_OP_DXGI_SURFACE_GET_DC:
-        case UMESHU_DXVK_OP_DXGI_SURFACE_RELEASE_DC: return sizeof(umeshu_dxgi_surface_dc_params_t);
-        case UMESHU_DXVK_OP_DXGI_SURFACE_MAP: return sizeof(umeshu_d3d11_ctx_map_params_t);
-        case UMESHU_DXVK_OP_DXGI_SURFACE_UNMAP: return sizeof(umeshu_d3d11_ctx_unmap_params_t);
-        case UMESHU_DXVK_OP_DXGI_QUERY_D3D11_DEVICE: return sizeof(umeshu_dxgi_query_device_params_t);
-        case UMESHU_DXVK_OP_D3D11_DEVICE_CREATE_CONTEXT_STATE: return sizeof(umeshu_d3d11_create_context_state_params_t);
-        case UMESHU_DXVK_OP_D3D11_CTX_SWAP_STATE: return sizeof(umeshu_d3d11_swap_state_params_t);
-        case UMESHU_DXVK_OP_D3D9_DEV_GET_FRONT_BUFFER:
-        case UMESHU_DXVK_OP_D3D9_SC_GET_FRONT_BUFFER: return sizeof(umeshu_d3d9_front_buffer_params_t);
-        case UMESHU_DXVK_OP_D3D9_DEV_GET_RASTER_STATUS:
-        case UMESHU_DXVK_OP_D3D9_SC_GET_RASTER_STATUS:
-        case UMESHU_DXVK_OP_D3D9_DEV_WAIT_VBLANK: return sizeof(umeshu_d3d9_raster_params_t);
-        case UMESHU_DXVK_OP_D3D9_TEX_GENERATE_MIPS: return sizeof(umeshu_d3d9_dev_simple_params_t);
-        case UMESHU_DXVK_OP_D3D9_DEV_GET_FVF:
-        case UMESHU_DXVK_OP_D3D9_TEX_SET_AUTOGEN_FILTER: return sizeof(umeshu_d3d9_dev_u32_out_params_t);
-        case UMESHU_DXVK_OP_D3D9_TEX_LOCK_RECT:
-        case UMESHU_DXVK_OP_D3D9_SURF_LOCK_RECT: return sizeof(umeshu_d3d9_lock_rect_params_t);
-        case UMESHU_DXVK_OP_D3D9_TEX_UNLOCK_RECT:
-        case UMESHU_DXVK_OP_D3D9_SURF_UNLOCK_RECT: return sizeof(umeshu_d3d9_unlock_rect_params_t);
-        default: return sizeof(umeshu_dxvk_call_header_t);
-    }
-}
-
-int32_t dispatchImpl(void* raw_params) {
+int32_t dispatchWithOrigin(void* raw_params, umeshu::guest::CallOrigin origin, wine_ntstatus_t* out_ntstatus) {
+    if (out_ntstatus) *out_ntstatus = WINE_STATUS_SUCCESS;
     if (!raw_params) {
+        if (out_ntstatus) *out_ntstatus = WINE_STATUS_INVALID_PARAMETER;
         return E_INVALIDARG;
     }
     auto* hdr = static_cast<umeshu_dxvk_call_header_t*>(raw_params);
@@ -109,15 +63,26 @@ int32_t dispatchImpl(void* raw_params) {
         return E_INVALIDARG;
     }
 
+    umeshu::guest::BridgeContext ctx{};
+    const auto resolved = umeshu::guest::resolveCallContext(origin, ctx);
+    if (!resolved.ok()) {
+        umeshu_report_d3d_failure("dxvk", hdr->opcode, resolved.hresult);
+        hdr->hresult = resolved.hresult;
+        if (out_ntstatus) *out_ntstatus = resolved.ntstatus;
+        return resolved.hresult;
+    }
+
+    if ((ctx.window_mode || ctx.check_guest64_shared) && !isOpcodeAdaptedForWindowMode(hdr->opcode)) {
+        umeshu_report_d3d_failure("dxvk", hdr->opcode, E_NOTIMPL);
+        hdr->hresult = E_NOTIMPL;
+        return E_NOTIMPL;
+    }
+
     RuntimeState& st = runtimeState();
     NativeBackend* backend = st.ensureBackend();
 
     switch (hdr->opcode) {
         case UMESHU_DXVK_OP_PING_INFO: {
-            if (hdr->struct_size < sizeof(umeshu_dxvk_ping_info_params_t)) {
-                hdr->hresult = E_INVALIDARG;
-                return E_INVALIDARG;
-            }
             auto* p = static_cast<umeshu_dxvk_ping_info_params_t*>(raw_params);
             p->backend_type = backend
                 ? backend->backendType()
@@ -136,10 +101,6 @@ int32_t dispatchImpl(void* raw_params) {
         }
 
         case UMESHU_DXVK_OP_ADDREF: {
-            if (hdr->struct_size < sizeof(umeshu_dxvk_ref_params_t)) {
-                hdr->hresult = E_INVALIDARG;
-                return E_INVALIDARG;
-            }
             auto* p = static_cast<umeshu_dxvk_ref_params_t*>(raw_params);
             const uint32_t rc = st.handles.addRef(p->handle);
             p->new_refcount = rc;
@@ -148,10 +109,6 @@ int32_t dispatchImpl(void* raw_params) {
         }
 
         case UMESHU_DXVK_OP_RELEASE: {
-            if (hdr->struct_size < sizeof(umeshu_dxvk_ref_params_t)) {
-                hdr->hresult = E_INVALIDARG;
-                return E_INVALIDARG;
-            }
             auto* p = static_cast<umeshu_dxvk_ref_params_t*>(raw_params);
             uint32_t rc = 0;
             const bool ok = st.handles.release(p->handle, &rc);
@@ -161,10 +118,6 @@ int32_t dispatchImpl(void* raw_params) {
         }
 
         case UMESHU_DXVK_OP_GET_STATS: {
-            if (hdr->struct_size < sizeof(umeshu_dxvk_stats_params_t)) {
-                hdr->hresult = E_INVALIDARG;
-                return E_INVALIDARG;
-            }
             auto* p = static_cast<umeshu_dxvk_stats_params_t*>(raw_params);
             const HandleStats hs = st.handles.stats();
             p->created_total = hs.created_total;
@@ -192,30 +145,34 @@ int32_t dispatchImpl(void* raw_params) {
     const bool is_mock = (backend->backendType() == UMESHU_DXVK_BACKEND_MOCK);
     if (hdr->opcode >= UMESHU_DXVK_OP_D3D10_BASE && hdr->opcode <= UMESHU_DXVK_OP_D3D10_MAX) {
         hr = is_mock
-            ? dispatchD3D10Mock(hdr->opcode, raw_params, st.handles, backend->counters())
-            : dispatchD3D10Dxvk(hdr->opcode, raw_params, st.handles, backend->counters());
+            ? dispatchD3D10Mock(hdr->opcode, raw_params, st.handles, backend->counters(), ctx)
+            : dispatchD3D10Dxvk(hdr->opcode, raw_params, st.handles, backend->counters(), ctx);
     } else if (hdr->opcode >= UMESHU_DXVK_OP_D3D9_BASE && hdr->opcode <= UMESHU_DXVK_OP_D3D9_MAX) {
         hr = is_mock
-            ? dispatchD3D9Mock(hdr->opcode, raw_params, st.handles, backend->counters())
-            : dispatchD3D9Dxvk(hdr->opcode, raw_params, st.handles, backend->counters());
+            ? dispatchD3D9Mock(hdr->opcode, raw_params, st.handles, backend->counters(), ctx)
+            : dispatchD3D9Dxvk(hdr->opcode, raw_params, st.handles, backend->counters(), ctx);
     } else if (hdr->opcode >= UMESHU_DXVK_OP_D3D8_BASE && hdr->opcode <= UMESHU_DXVK_OP_D3D8_MAX) {
         hr = is_mock
-            ? dispatchD3D8Mock(hdr->opcode, raw_params, st.handles, backend->counters())
-            : dispatchD3D8Dxvk(hdr->opcode, raw_params, st.handles, backend->counters());
+            ? dispatchD3D8Mock(hdr->opcode, raw_params, st.handles, backend->counters(), ctx)
+            : dispatchD3D8Dxvk(hdr->opcode, raw_params, st.handles, backend->counters(), ctx);
     } else {
-        hr = backend->dispatch(hdr->opcode, raw_params, st.handles);
+        hr = backend->dispatch(hdr->opcode, raw_params, st.handles, ctx);
     }
     if (hr < 0) umeshu_report_d3d_failure("dxvk", hdr->opcode, hr);
     hdr->hresult = hr;
     return hr;
 }
 
-wine_ntstatus_t wineUnixDispatch(void* args) {
-    if (!args) {
-        return WINE_STATUS_INVALID_PARAMETER;
-    }
-    dispatchImpl(args);
-    return WINE_STATUS_SUCCESS;
+wine_ntstatus_t wineUnixDispatchNative(void* args) {
+    wine_ntstatus_t nt = WINE_STATUS_SUCCESS;
+    dispatchWithOrigin(args, umeshu::guest::CallOrigin::WineNative, &nt);
+    return nt;
+}
+
+wine_ntstatus_t wineUnixDispatchWow64(void* args) {
+    wine_ntstatus_t nt = WINE_STATUS_SUCCESS;
+    dispatchWithOrigin(args, umeshu::guest::CallOrigin::WineWow64, &nt);
+    return nt;
 }
 
 } // namespace
@@ -225,15 +182,16 @@ wine_ntstatus_t wineUnixDispatch(void* args) {
 extern "C" {
 
 UMESHU_DXVK_EXPORT int32_t umeshu_dxvk_native_dispatch(void* params) {
-    return umeshu::dxvk_native::dispatchImpl(params);
+    return umeshu::dxvk_native::dispatchWithOrigin(
+        params, umeshu::guest::CallOrigin::NativeHost, nullptr);
 }
 
 extern const wine_unixlib_entry_t __wine_unix_call_funcs[] = {
-    umeshu::dxvk_native::wineUnixDispatch,
+    umeshu::dxvk_native::wineUnixDispatchNative,
 };
 
 extern const wine_unixlib_entry_t __wine_unix_call_wow64_funcs[] = {
-    umeshu::dxvk_native::wineUnixDispatch,
+    umeshu::dxvk_native::wineUnixDispatchWow64,
 };
 
 } // extern "C"

@@ -2,6 +2,7 @@
 
 #include "umeshu_dxvk_abi.h"
 #include "handle_table.hpp"
+#include "../../umeshu-guest/include/umeshu_guest_bridge.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -22,7 +23,15 @@ public:
 
     virtual uint32_t backendType() const = 0;
     virtual const char* backendName() const = 0;
-    virtual int32_t dispatch(uint32_t opcode, void* params, HandleTable& handles) = 0;
+    virtual int32_t dispatch(
+        uint32_t opcode,
+        void* params,
+        HandleTable& handles,
+        const umeshu::guest::BridgeContext& ctx) = 0;
+
+    int32_t dispatch(uint32_t opcode, void* params, HandleTable& handles) {
+        return dispatch(opcode, params, handles, umeshu::guest::makeNativeHostContext());
+    }
 
     BackendCounters& counters() { return m_counters; }
     const BackendCounters& counters() const { return m_counters; }
@@ -53,11 +62,17 @@ bool mockGetSwapChainInfo(
     uint32_t* out_format);
 
 /* Modular sub-backend dispatchers (D3D10: 0x0400..0x04FF, D3D9: 0x0500..0x05FF, D3D8: 0x0600..0x06FF). */
-int32_t dispatchD3D10Dxvk(uint32_t opcode, void* params, HandleTable& handles, BackendCounters& counters);
-int32_t dispatchD3D10Mock(uint32_t opcode, void* params, HandleTable& handles, BackendCounters& counters);
-int32_t dispatchD3D9Dxvk(uint32_t opcode, void* params, HandleTable& handles, BackendCounters& counters);
-int32_t dispatchD3D9Mock(uint32_t opcode, void* params, HandleTable& handles, BackendCounters& counters);
-int32_t dispatchD3D8Dxvk(uint32_t opcode, void* params, HandleTable& handles, BackendCounters& counters);
-int32_t dispatchD3D8Mock(uint32_t opcode, void* params, HandleTable& handles, BackendCounters& counters);
+int32_t dispatchD3D10Dxvk(uint32_t opcode, void* params, HandleTable& handles, BackendCounters& counters,
+                          const umeshu::guest::BridgeContext& ctx = umeshu::guest::makeNativeHostContext());
+int32_t dispatchD3D10Mock(uint32_t opcode, void* params, HandleTable& handles, BackendCounters& counters,
+                          const umeshu::guest::BridgeContext& ctx = umeshu::guest::makeNativeHostContext());
+int32_t dispatchD3D9Dxvk(uint32_t opcode, void* params, HandleTable& handles, BackendCounters& counters,
+                         const umeshu::guest::BridgeContext& ctx = umeshu::guest::makeNativeHostContext());
+int32_t dispatchD3D9Mock(uint32_t opcode, void* params, HandleTable& handles, BackendCounters& counters,
+                         const umeshu::guest::BridgeContext& ctx = umeshu::guest::makeNativeHostContext());
+int32_t dispatchD3D8Dxvk(uint32_t opcode, void* params, HandleTable& handles, BackendCounters& counters,
+                         const umeshu::guest::BridgeContext& ctx = umeshu::guest::makeNativeHostContext());
+int32_t dispatchD3D8Mock(uint32_t opcode, void* params, HandleTable& handles, BackendCounters& counters,
+                         const umeshu::guest::BridgeContext& ctx = umeshu::guest::makeNativeHostContext());
 
 } // namespace umeshu::dxvk_native
