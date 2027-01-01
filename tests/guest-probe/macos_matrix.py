@@ -73,6 +73,10 @@ def generate(probes, groups, *, defaults=False):
                     "gdi": "gdi_click_and_key_", "story": "story_save_load_", "wgl": "wgl_swap_",
                 }.get(group)
                 case = load("guest_basic_x64_launches_x86" if group == "mixed" else source + arch)
+            if group == "gdi":
+                # A clean prefix on a hosted runner gets the same startup
+                # allowance as a console probe. Keep all input deadlines.
+                case["steps"][0].setdefault("timeout_ms", 60000)
             mode = "defaults" if defaults else "relocated"
             key = f"macos-{group}-{arch}-{mode}"
             case["id"] = key

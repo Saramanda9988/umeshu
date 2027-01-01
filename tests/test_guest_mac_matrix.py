@@ -22,6 +22,16 @@ class MacGuestMatrixTests(unittest.TestCase):
         self.assertEqual(len(entries), 20)
         return {entry["inline"]["id"]: entry["inline"] for entry in entries}
 
+    def test_gdi_startup_budget_matches_basic_probes_without_relaxing_input(self):
+        cases = self.generate(defaults=True)
+        for arch in ("x86", "x64"):
+            steps = cases[f"macos-gdi-{arch}-defaults"]["steps"]
+            self.assertEqual(steps[0]["wait_output"], "GDI_PROBE_READY")
+            self.assertEqual(steps[0]["timeout_ms"], cases[f"macos-basic-{arch}-defaults"]["steps"][0]["timeout_ms"])
+            original = matrix.load(f"gdi_click_and_key_{arch}")["steps"]
+            self.assertEqual(steps[1:-1], original[1:-1])
+            self.assertEqual(steps[-1].get("timeout_ms"), original[-1].get("timeout_ms"))
+
     def test_guest_layout_belongs_to_the_architecture_that_executed(self):
         for key, case in self.generate().items():
             mixed = "-mixed-" in key
