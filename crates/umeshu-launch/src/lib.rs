@@ -295,7 +295,7 @@ pub struct PresentationPlan {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SurfaceBackendKind {
-    /// CPU 表面呈现，供 GDI、cnc-ddraw 和 macOS Apple OpenGL 使用。
+    /// 宿主图像表面呈现，供 GDI、cnc-ddraw 和 macOS 离屏 OpenGL 使用。
     Cpu,
     /// Vulkan 交换链呈现，供 DXVK 和 Android OpenGL 使用。
     Vulkan,
@@ -2828,6 +2828,18 @@ mod tests {
             "expected macOS OpenGL warning: {:?}",
             p_mac.warnings
         );
+
+        let mut host_gl = GameSettings::default();
+        host_gl
+            .env_overrides
+            .insert("UMESHU_MACOS_PRESENT".into(), "host".into());
+        let auto = plan(&facts, &host_gl, &macos_caps()).unwrap();
+        assert!(!auto.warnings.iter().any(|w| w.contains("Apple OpenGL")));
+        host_gl
+            .env_overrides
+            .insert("UMESHU_MACOS_OPENGL".into(), "apple".into());
+        let apple = plan(&facts, &host_gl, &macos_caps()).unwrap();
+        assert!(apple.warnings.iter().any(|w| w.contains("OpenGL 4.1")));
 
         // Backwards-compatible AvailableComponents JSON without new fields.
         let legacy_caps: AvailableComponents =

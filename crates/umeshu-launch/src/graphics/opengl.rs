@@ -1,4 +1,4 @@
-//! Android 使用 Mesa Zink 将 OpenGL 转译到 Vulkan，macOS 使用 Apple OpenGL。
+//! Android 使用 Mesa Zink 将 OpenGL 转译到 Vulkan，macOS 由桌面执行器选择 WineMetalGL 或 Apple OpenGL。
 
 use super::GraphicsPlanOutput;
 use super::dxvk::{
@@ -82,10 +82,21 @@ pub(crate) fn plan_opengl(
             SurfaceBackendKind::Vulkan
         }
         Platform::Macos => {
-            warnings.push(
-                "Bundled Wine on macOS uses Apple OpenGL, limited to OpenGL 4.1 Core and 2.1 Compatibility."
-                    .to_string(),
-            );
+            // The executor chooses a bundled core at launch. A saved plan
+            // cannot know whether the target runtime contains WineMetalGL.
+            if settings
+                .env_overrides
+                .get("UMESHU_MACOS_PRESENT")
+                .is_none_or(|v| v != "host")
+                || settings
+                    .env_overrides
+                    .get("UMESHU_MACOS_OPENGL")
+                    .is_some_and(|v| v == "apple")
+            {
+                warnings.push(
+                    "Apple OpenGL is limited to OpenGL 4.1 Core and 2.1 Compatibility.".into(),
+                );
+            }
             SurfaceBackendKind::Cpu
         }
     };
