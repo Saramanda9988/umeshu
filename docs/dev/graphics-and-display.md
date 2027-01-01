@@ -1,7 +1,7 @@
 # 图形、显示与增量超分规范
 
-> 最后更新：2027-01-01 15:06 +08:00
-> 覆盖范围：`crates/umeshu-display`、`crates/umeshu-gl`、`crates/umeshu-dxvk/`、`crates/umeshu-dxmt/`、`platforms/android/umeshu/src/main/cpp/vk_loader/`。
+> 最后更新：2027-01-01 18:44 +08:00
+> 覆盖范围：`upstream/wine/dlls/winemac.drv`、`upstream/winemetalgl`、`crates/umeshu-display`、`crates/umeshu-gl`、`crates/umeshu-dxvk/`、`crates/umeshu-dxmt/`、`platforms/android/umeshu/src/main/cpp/vk_loader/`。
 > 本文件只约束架构边界、同步不变量与校验规则，文件落点见 [anchors.md](anchors.md)。
 
 ## 职责边界与共享核心
@@ -27,6 +27,16 @@
 - MUST 遵循游戏进程内组件铁律（见 [protocol-and-inproc.md](protocol-and-inproc.md)）：不安装信号处理器、不引入带运行时的依赖（仅允许 `libc`）。
 - MUST `umeshu_gl.h`、WGL 上下文状态机、像素格式转换与帧率控制逻辑保持桌面可测，且与 C ABI 测试同步。
 - MUST 通过 `UMESHU_TARGET_FPS_FILE` 支持运行期动态帧率控制（`0` 不限帧或有效帧率区间），采用原生单调时钟节流，不依赖宿主回调阻塞渲染线程。
+
+## macOS 的 WineMetalGL 驱动
+
+**组件选择。** 宿主呈现时优先使用随包的 `winemetalgl/libwinemetalgl.dylib`。传统 Wine 窗口使用 Apple OpenGL。只有启动器可以指定内部变量 `UMESHU_WMGL_LIBRARY` 的绝对位置。MUST 在加载核心前禁用其崩溃处理器，并校验 ABI 和必需的导出符号。驱动初始化失败时报告 `graphics_failed`。
+
+**客体地址。** MUST 保留 Wine 内置的 `opengl32` 和 WoW64 地址转换。通过 `wmgl_set_buffer_memory` 在首个上下文建立前注册由 Wine 管理的页分配函数。32 位客体使用客体窗口，64 位程序经 Wine 分配 FEX 可访问的页面。处理顶点及索引数组时按绑定状态区分客体指针和缓冲区偏移。每次变更后均需覆盖持久映射和解除映射。
+
+**宿主呈现。** MUST 保留默认帧缓冲的客户区像素尺寸，由合成器执行缩放。WineMetalGL 在 `wmgl_surface_present_bytes` 中等待 Metal 完成 BGRA 输出，`umeshu_macdrv_publish_gl` 再将像素转换为 RGBA 并复制到带释放确认的共享内存槽。禁止向游戏暴露跨进程缓冲地址。分别验证前缓冲刷新、后缓冲交换和窗口尺寸变化。离屏 pbuffer 应仅供渲染使用。
+
+**验收。** 在两种架构下执行[开发包测试](../../platforms/macos/README.md#opengl)，同时核实渲染器、像素、输入和进程退出。合成器启用 Metal 与游戏使用 WineMetalGL 是两项独立证据。
 
 ## `crates/umeshu-dxvk` 的 32 位 COM 代理与 ARM64 原生 DXVK
 

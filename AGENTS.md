@@ -1,6 +1,6 @@
 # Umeshu Agent 地图
 
-> 最后更新：2027-01-01 15:06 +08:00
+> 最后更新：2027-01-01 18:47 +08:00
 > 这是一份**地图**，不是手册。先读这里，按任务所属领域按需跳转 [docs/dev/](docs/dev/) 下的专题约束文档。
 
 ## 项目概况
@@ -8,7 +8,7 @@
 Umeshu 是主要面向 ARM64 平台的 Proton-like Windows 兼容层（基于 Wine 与 FEX），针对视觉小说及同类游戏优化，作为嵌入式库或独立插件供游戏管理器（如 LunaBox）调用。
 
 - **Android**：面向 Android 13+、高通骁龙与 Adreno GPU 的 ARM64 设备，按系统与驱动能力选择后端（核心支持为骁龙 8 Gen 2 和 8 Gen 3），采用 Bionic Wine + FEX + 单一全量 AAR / 独立插件 APK。
-- **macOS**：面向 Apple Silicon ARM64 设备，采用 Umeshu 自打包的原生 ARM64 Wine + FEX + DXMT（Metal 原生 D3D8–D3D11/DXGI，通过 `umeshu-dxmt` 原生桥与 ARM64EC PE 运行，MoltenVK + `umeshu-display` 作为 Vulkan 回退通路，不依赖本机预装 Wine 或 Rosetta）；支持默认宿主呈现（`UMESHU_MACOS_PRESENT=host` + `UMESHU_HOST_SOCKET` 接入 `UmeshuMacHost` / `UmeshuMetalView`）与传统 Wine 窗口回退（`UMESHU_MACOS_PRESENT=wine`）。普通签名包采用重定位共享页与 WoW64 客体窗口。固定共享页和 4 KiB 模式仍需 Apple `com.apple.developer.cross-architecture-support` 授权。
+- **macOS**：面向 Apple Silicon ARM64 设备，采用 Umeshu 自打包的原生 ARM64 Wine + FEX + DXMT（Metal 原生 D3D8–D3D11/DXGI，通过 `umeshu-dxmt` 原生桥与 ARM64EC PE 运行），OpenGL 使用 ARM64 原生 WineMetalGL，保留系统 OpenGL 选项。MoltenVK 与 `umeshu-display` 可提供 Vulkan 兼容支持，用户无需预装 Wine 或 Rosetta。支持默认宿主呈现（`UMESHU_MACOS_PRESENT=host` + `UMESHU_HOST_SOCKET` 接入 `UmeshuMacHost` / `UmeshuMetalView`）与传统 Wine 窗口回退（`UMESHU_MACOS_PRESENT=wine`）。普通签名包采用重定位共享页与 WoW64 客体窗口。固定共享页和 4 KiB 模式仍需 Apple `com.apple.developer.cross-architecture-support` 授权。
 
 ## 仓库结构
 
@@ -20,7 +20,7 @@ Umeshu 是主要面向 ARM64 平台的 Proton-like Windows 兼容层（基于 Wi
 | `apps/` | `apps/mobile/`（Android 验证应用，含仅 Debug 构建的 `AutomationActivity`）与 `apps/plugin-android/`（独立 AIDL 插件 APK） |
 | `bindings/` | 面向外部框架的绑定包（`flutter/`、`mygo/`、`react-native/`） |
 | `.github/workflows/` | 宿主与各框架绑定按变更文件分别执行检查，`release.yml` 负责发布打包 |
-| `upstream/` | `upstream/wine`（git submodule，fork 分支 `umeshu-12.0`）、`upstream/mesa`（git submodule，fork 分支 `umeshu-26.3.0`）、`upstream/dxmt`（git submodule，fork 分支 `umeshu-0.81`）、`upstream/versions.toml` 与其余上游补丁目录 `upstream/<名称>/patches/` |
+| `upstream/` | `upstream/wine`（git submodule，fork 分支 `umeshu-12.0`）、`upstream/mesa`（git submodule，fork 分支 `umeshu-26.3.0`）、`upstream/dxmt`（git submodule，fork 分支 `umeshu-0.81`）、`upstream/winemetalgl`（git submodule，fork 分支 `main`）、`upstream/versions.toml` 与其余上游补丁目录 `upstream/<名称>/patches/` |
 | `tools/` | 验证（`verify.py` 含 `host`/`wine`/`scenario`）、跨平台场景自动化框架（`tools/scenarios/`）、构建打包（`build_android.py`、`build_macos.py`、`build_prefix_template.py`）、上游同步（`upstream.py`）、Wine 裁剪（`wine_prune.py`）与着色器生成（`compile_display_shaders.py`） |
 | `tests/` | Python 单测、公开场景示例（`tests/scenarios/`）、x86/x64 PE/GDI/DXVK/诊断探针（`tests/diagnostic-probe/`）、macOS 跨进程宿主联测（`tests/macos-host/`）、MIDI 与运行时包测试 |
 | `docs/dev/` | 面向 Agent 与贡献者的开发规范（只写约束、规则与边界，不写实现教程） |
@@ -44,7 +44,7 @@ Umeshu 是主要面向 ARM64 平台的 Proton-like Windows 兼容层（基于 Wi
 2. **以合理性为先的收敛改动**：不做无意义的无关改写或格式化，但在发现重复逻辑、职责错位或抽象不足时，应主动抽离通用实现、提出并实施必要重构，不要为了凑“最小 diff”而堆叠临时补丁；涉及较大重构、跨模块调整或破坏性契约变更时，先与用户讨论确认。
 3. **双端非通用逻辑同步修改（MUST）**：对于未能收敛到跨平台共享层的非通用逻辑（如 Android 与 macOS 各自的平台宿主、窗口/输入/合成器、驱动桥接或平台专属分支），修改一端时必须排查另一端是否存在同类问题并同步修复；若因平台架构差异确实不适用，须在汇报中明确说明。
 4. **先搜再设计**：新增类型、函数、C ABI 符号或模块前，先通过 [docs/dev/anchors.md](docs/dev/anchors.md) 与源码确认现有实现，优先复用或扩展，确有必要时合理抽象。
-5. **上游源码管理（MUST）**：Wine（`https://github.com/Saramanda9988/wine`，分支 `umeshu-12.0`）、Mesa（`https://github.com/Saramanda9988/mesa`，分支 `umeshu-26.3.0`）与 DXMT（`https://github.com/Saramanda9988/dxmt`，分支 `umeshu-0.81`）在独立 fork 中维护并通过 git submodule 固定在 `upstream/wine`、`upstream/mesa` 与 `upstream/dxmt`（裁剪模块分别通过 `configure` / Meson 开关进行，不直接删除上游源码目录）；FEX、DXVK、cnc-ddraw、FreeType、FFmpeg 不修改上游源码本身，改动以补丁形式放在 `upstream/<名称>/patches/`，并在 `upstream/versions.toml` 中固定版本。
+5. **上游源码管理（MUST）**：Wine（`https://github.com/Saramanda9988/wine`，分支 `umeshu-12.0`）、Mesa（`https://github.com/Saramanda9988/mesa`，分支 `umeshu-26.3.0`）、DXMT（`https://github.com/Saramanda9988/dxmt`，分支 `umeshu-0.81`）与 WineMetalGL（`https://github.com/Saramanda9988/WineMetalGL`，分支 `main`）在独立 fork 中维护并通过 git submodule 固定在 `upstream/wine`、`upstream/mesa`、`upstream/dxmt` 与 `upstream/winemetalgl`（按需配置 `configure`、Meson 与 CMake 构建目标，保留完整上游源码）；FEX、DXVK、cnc-ddraw、FreeType、FFmpeg 不修改上游源码本身，改动以补丁形式放在 `upstream/<名称>/patches/`，并在 `upstream/versions.toml` 中固定版本。
 6. **游戏进程内铁律（MUST）**：运行在游戏进程内的代码（`umeshu-sync`、`umeshu_vk_loader`、Wine 驱动等）不安装信号处理器、不引入带运行时的依赖；`umeshu-sync` 不分配内存。
 7. **跨进程协议与诊断唯一真源（MUST）**：跨进程图形/输入消息与独立结构化诊断数据报只在 `umeshu-protocol` 中定义，Rust、C 头文件与 `upstream/wine` 镜像保持严格同步；不兼容的改动递增对应协议版本。
 8. **不写回游戏目录（MUST）**：任何规划器、宿主或执行器都不得向用户的 `gameDir` 写回生成配置、补丁或临时文件。
@@ -74,7 +74,7 @@ Umeshu 是主要面向 ARM64 平台的 Proton-like Windows 兼容层（基于 Wi
 | 变更流程、提交规范、验证矩阵与交付自检 | 全仓库 | [workflow.md](docs/dev/workflow.md) |
 | 游戏识别、字体子系统、启动规划、宿主存储与桌面后端 | `umeshu-profile`、`umeshu-font`、`umeshu-launch`、`umeshu-host`、`umeshu-cli` | [core-and-host.md](docs/dev/core-and-host.md) |
 | 客体地址、跨进程协议与游戏进程内同步/多媒体组件 | `umeshu-guest`、`umeshu-protocol`、`umeshu-sync`、`umeshu-audio`、`umeshu-midi`、`umeshu-media` | [protocol-and-inproc.md](docs/dev/protocol-and-inproc.md) |
-| 增量呈现、着色器、OpenGL、原生 DXVK 与原生 DXMT | `umeshu-display`、`umeshu-gl`、`umeshu-dxvk`、`umeshu-dxmt`、`vk_loader` | [graphics-and-display.md](docs/dev/graphics-and-display.md) |
+| 增量呈现、着色器、OpenGL、原生 DXVK、DXMT 与 WineMetalGL | `umeshu-display`、`umeshu-gl`、`umeshu-dxvk`、`umeshu-dxmt`、`upstream/winemetalgl`、`vk_loader` | [graphics-and-display.md](docs/dev/graphics-and-display.md) |
 | Android / macOS 平台宿主、示例应用与框架绑定 | `platforms/{android,macos}/`、`apps/`、`bindings/` | [platforms-and-bindings.md](docs/dev/platforms-and-bindings.md) |
 | 上游源码、Wine 裁剪、构建与发布打包 | `upstream/`、`tools/`、`.github/workflows/` | [upstream-and-build.md](docs/dev/upstream-and-build.md) |
 

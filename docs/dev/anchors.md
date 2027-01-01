@@ -1,6 +1,6 @@
 # 关键文件落点（Anchors）
 
-> 最后更新：2027-01-01 15:06 +08:00
+> 最后更新：2027-01-01 18:45 +08:00
 > 路径均相对仓库根目录。先查本表定位职责，再读对应领域规范与源码。
 
 ## Rust Workspace（`crates/`）
@@ -23,7 +23,7 @@
 | 原生 ARM64 视频解码（`AMediaCodec`/AHB）与 NEON 色彩转换 | `crates/umeshu-media/src/`（含 `color.rs`）、`crates/umeshu-media/include/umeshu_media.h` | [protocol-and-inproc.md](protocol-and-inproc.md) |
 | 8×8 分块变化跟踪、多区域脏区债务、去抖动/复古风格着色器、Vulkan 显示核心、Present Layer 与 macOS 宿主呈现共享发送器/离屏交换链 | `crates/umeshu-display/src/`、`crates/umeshu-display/shaders/`、`crates/umeshu-display/cpp/`（含共享的 `frame_pacer.hpp`、`damage_regions.hpp`、`macos_frame_sender.hpp`、`macos_host_present.hpp`、`umeshu_vk_layer.cpp`）、`crates/umeshu-display/include/umeshu_display.h` | [graphics-and-display.md](graphics-and-display.md) |
 | Android 原生 ARM64 OpenGL（EGL/Zink）桥接、WGL 状态机与帧率控制 | `crates/umeshu-gl/src/`、`crates/umeshu-gl/include/umeshu_gl.h` | [graphics-and-display.md](graphics-and-display.md) |
-| macOS Apple OpenGL 离屏呈现、WGL 测试 | `upstream/wine/dlls/win32u/opengl.c`、`upstream/wine/dlls/winemac.drv/`（`opengl.c`、`umeshu_opengl.c`、`umeshu_host.c`）、`tests/macos-host/cgl.c`、`tests/wgl-probe/build.sh`、`tests/scenarios/wgl_swap_*.json` | [platforms-and-bindings.md](platforms-and-bindings.md) |
+| macOS WineMetalGL 与 Apple OpenGL 离屏呈现、WGL 测试 | `upstream/wine/dlls/win32u/opengl.c`、`upstream/wine/dlls/winemac.drv/`（`opengl.c`、`umeshu_opengl.c`、`umeshu_wmgl.c`、`umeshu_host.c`）、`tests/macos-host/cgl.c`、`tests/wgl-probe/build.sh`、`tests/scenarios/wgl_swap_*.json` | [platforms-and-bindings.md](platforms-and-bindings.md) |
 | 32 位 x86 D3D8–D3D11/DXGI/Direct2D 互操作 COM 代理、Wine builtin PE 桥接与 ARM64 原生 DXVK Unix 后端 | `crates/umeshu-dxvk/`（`src/lib.rs`、`include/`、`pe/`、`unix/`、`tests/`） | [graphics-and-display.md](graphics-and-display.md) |
 | macOS ARM64 原生 DXMT 绑定（32 位 x86 D3D8–D3D11/DXGI/Direct2D COM 代理、`dxmt_native.dll`、原生 DXMT 动态库与独立测试后端、宿主呈现与 `test_host_present_e2e`） | `crates/umeshu-dxmt/`（`src/lib.rs`、`include/`、`pe/`、`unix/`、`tests/`） | [graphics-and-display.md](graphics-and-display.md) |
 
@@ -44,12 +44,12 @@
 
 | 职责 | 路径 | 所属领域规范 |
 | --- | --- | --- |
-| Wine、Mesa 与 DXMT fork 子模块（`umeshu-12.0` 含共享 `umeshu_bridge.h`、`winemac.drv/umeshu_host.c`、诊断头文件与 `wine_arm64_entitlements.plist`；`umeshu-26.3.0`；`umeshu-0.81` 含 `winemetal/unix/umeshu_host_present.{h,cpp}`） | `upstream/wine`、`upstream/mesa`、`upstream/dxmt` | [upstream-and-build.md](upstream-and-build.md) |
+| Wine、Mesa、DXMT 与 WineMetalGL fork 子模块（`umeshu-12.0` 含共享 `umeshu_bridge.h`、`winemac.drv/umeshu_host.c`、诊断头文件与 `wine_arm64_entitlements.plist`；`umeshu-26.3.0`；`umeshu-0.81` 含 `winemetal/unix/umeshu_host_present.{h,cpp}`，WineMetalGL 的 `main` 分支含 `include/winemetalgl/driver.h`） | `upstream/wine`、`upstream/mesa`、`upstream/dxmt`、`upstream/winemetalgl` | [upstream-and-build.md](upstream-and-build.md) |
 | 上游组件版本、提交号、校验和与许可清单 | `upstream/versions.toml` | [upstream-and-build.md](upstream-and-build.md) |
 | 上游补丁目录（FEX / DXVK / FreeType / FFmpeg 等，含 FEX 诊断补丁） | `upstream/<名称>/patches/` | [upstream-and-build.md](upstream-and-build.md) |
 | 宿主、Wine 与场景自动化统一验证入口、DXVK↔DXMT 对齐评测工具 | `tools/verify.py`、`tools/eval_dxmt_parity.py` | [workflow.md](workflow.md) |
 | 跨平台场景自动化、视觉对比、结构化诊断断言、矩阵、基线与性能评测框架 | `tools/scenarios/`（详见 `tools/scenarios/README.md`） | [workflow.md](workflow.md) |
-| Android 与 macOS 共用的基础前缀模板、构建和打包（含 `build_macos.py fex` 与代码签名校验）、共享 FFmpeg 配置与设备报告采集脚本 | `tools/build_android.py`、`tools/build_macos.py`、`tools/build_prefix_template.py`、`tools/ffmpeg_config.py` | [upstream-and-build.md](upstream-and-build.md) |
+| Android 与 macOS 共用的基础前缀模板、构建和打包（含 `build_macos.py fex`、`build_macos.py winemetalgl` 与代码签名校验）、共享 FFmpeg 配置与设备报告采集脚本 | `tools/build_android.py`、`tools/build_macos.py`、`tools/build_prefix_template.py`、`tools/ffmpeg_config.py` | [upstream-and-build.md](upstream-and-build.md) |
 | 上游拉取与 pin 校验、Wine 裁剪与 NLS 同步、着色器编译生成 | `tools/upstream.py`、`tools/wine_prune.py`、`tools/compile_display_shaders.py` | [upstream-and-build.md](upstream-and-build.md) |
 | 真机差异对比与 PC 只读游戏串流调试工具 | `tools/diff_compare.py`、`tools/pc_game_bridge.py` | [workflow.md](workflow.md) |
 | Python 单元与场景测试、公开场景示例、Windows 诊断探针、macOS 跨进程驱动↔框架联测、PE/GDI/DXVK/MIDI/运行时包探针 | `tests/`（含 `tests/scenarios/`、`tests/test_scenarios*.py`、`tests/diagnostic-probe/`、`tests/macos-host/run.py`） | [workflow.md](workflow.md) |
