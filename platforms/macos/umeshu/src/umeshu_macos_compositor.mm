@@ -1607,6 +1607,10 @@ int presentPopup(UmeshuMacHost *host, uint32_t pid, uint64_t window, const uint8
 - (BOOL)acceptsFirstResponder {
     return YES;
 }
+- (BOOL)acceptsFirstMouse:(NSEvent *)event {
+    // The click that activates the game also belongs to its client area.
+    return YES;
+}
 
 - (void)syncSize {
     CGFloat scale = self.window.backingScaleFactor ?: 1;
@@ -1634,9 +1638,15 @@ int presentPopup(UmeshuMacHost *host, uint32_t pid, uint64_t window, const uint8
 }
 
 - (void)pointer:(NSEvent *)event kind:(uint8_t)kind {
-    NSPoint p = [self convertPointToBacking:[self convertPoint:event.locationInWindow fromView:nil]];
+    // This view is flipped. AppKit backing coordinates can have a negative
+    // y-axis, while the host expects pixels measured from the top left.
+    // Use the same local bounds and pixel scale as syncSize.
+    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    NSRect bounds = self.bounds;
+    CGFloat scale = self.window.backingScaleFactor ?: 1;
     int32_t x, y;
-    if (!umeshu_macos_host_map_pointer(_host, p.x, p.y, &x, &y)) return;
+    if (!umeshu_macos_host_map_pointer(_host, (p.x - NSMinX(bounds)) * scale,
+                                       (p.y - NSMinY(bounds)) * scale, &x, &y)) return;
     uint32_t code = 0;
     int value = 0;
     if (kind == UMESHU_INPUT_MOUSE_UP || kind == UMESHU_INPUT_MOUSE_DOWN) {
