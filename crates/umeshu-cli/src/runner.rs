@@ -38,7 +38,7 @@ pub struct Executor<'a> {
 }
 
 /// One resolved stage declaration.
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct StageAction {
     /// Asset declaration from the plan.
     pub asset_id: String,
@@ -52,7 +52,7 @@ pub struct StageAction {
     pub optional: bool,
 }
 /// One resolved configuration-file declaration.
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct WriteAction {
     /// Absolute destination inside the prefix.
     pub target: PathBuf,
@@ -62,7 +62,7 @@ pub struct WriteAction {
     pub overwrite: bool,
 }
 /// Complete preflight result; constructing this report performs no writes or Wine calls.
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct DryRunReport {
     /// Loader, absolute executable, and each individual argument.
     pub command: Vec<String>,
@@ -161,10 +161,8 @@ pub fn build_desktop_env(
                 .to_string(),
         );
     }
-    let native_dxvk = plan
-        .env
-        .get("DXVK_WSI_DRIVER")
-        .is_some_and(|v| v == "Umeshu");
+    let native_dxvk = plan.arch == umeshu_profile::ExecutableArch::X86
+        && plan.env.get("DXVK_WSI_DRIVER").is_some_and(|v| v == "Umeshu");
     let native_dxmt = plan.env.get("UMESHU_DXMT_NATIVE").is_some_and(|v| v == "1");
     for (key, rel) in &plan.prefix_env_paths {
         let target = resolve_target_in_prefix(prefix, rel)?;
@@ -599,7 +597,169 @@ fn sync_disc(report: &DryRunReport) -> io::Result<()> {
     Ok(())
 }
 
-fn prepare_locked(plan: &LaunchPlan, report: &DryRunReport, log: &Path) -> Result<()> {
+// Custom tool overrides may refer to an unrelated Wine installation. Never
+// mix those binaries with bundled registry hives and system modules.
+fn template_runtime(exec: &Executor<'_>) -> Option<PathBuf> {
+    let wine = exec.runtime.runtime_dir.as_ref()?.join("wine");
+    let loader = exec.runtime.wine.as_ref()?;
+    let server = exec.runtime.wineserver.as_ref()?;
+    if !loader.starts_with(wine.join("bin"))
+        || server != &wine.join("bin/wineserver")
+        || !wine.join("lib/wine/aarch64-windows/kernel32.dll").is_file()
+        || !wine.join("lib/wine/i386-windows/kernel32.dll").is_file()
+        || !wine.join("share/wine/wine.inf").is_file()
+    {
+        return None;
+    }
+    Some(wine)
+}
+
+fn build_cached_template(
+    plan: &LaunchPlan,
+    report: &DryRunReport,
+    staging: &Path,
+    log: &Path,
+) -> Result<()> {
+    let mut setup = report.clone();
+    setup.prefix_dir = staging.to_owned();
+    setup.env.retain(|key, _| {
+        matches!(
+            key.as_str(),
+            "WINELOADER"
+                | "WINESERVER"
+                | "HOME"
+                | "USER"
+                | "LOGNAME"
+                | "PATH"
+                | "TMPDIR"
+                | "DYLD_FALLBACK_LIBRARY_PATH"
+                | "UMESHU_GUEST32_MODE"
+                | "UMESHU_SHARED_DATA_MODE"
+                | "UMESHU_WINE_4K_PAGES"
+                | "UMESHU_DIAGNOSTIC_SOCKET"
+        )
+    });
+    setup
+        .env
+        .insert("WINEPREFIX".into(), staging.display().to_string());
+    setup.env.insert(
+        "WINEDLLOVERRIDES".into(),
+        "mscoree,mshtml,winemenubuilder.exe=d".into(),
+    );
+    setup.env.insert("WINEDEBUG".into(), "-all,err+all".into());
+    fs::create_dir_all(staging.join("drive_c/windows/syswow64"))?;
+    prefix_ops::prepare_user_and_music(staging)?;
+    stage(plan, &setup, true)?;
+    let boot = run_setup(
+        &setup,
+        &setup.env["WINELOADER"],
+        &["wineboot", "--init"],
+        log,
+        "wineboot-template.log",
+        90,
+    );
+    let stopped = stop_server(&setup, log);
+    boot?;
+    stopped?;
+    if !prefix_ops::valid_template(staging, None)
+        || !staging
+            .join("drive_c/windows/syswow64/kernel32.dll")
+            .is_file()
+    {
+        return Err("Wine produced an incomplete WoW64 prefix template".into());
+    }
+    umeshu_host::wine_registry::prune_desktop_services(staging)?;
+    for rel in ["dosdevices", ".wineserver", "drive_c/users"] {
+        umeshu_host::paths::delete_tree(&staging.join(rel))?;
+    }
+    for rel in ["system32", "syswow64"] {
+        prefix_ops::strip_template_binaries(&staging.join("drive_c/windows").join(rel))?;
+    }
+    Ok(())
+}
+
+fn runtime_stamp(wine: &Path) -> Result<String> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    wine.hash(&mut hash);
+    env::var_os("USER").hash(&mut hash);
+    fs::read(wine.join("share/wine/wine.inf"))?.hash(&mut hash);
+    // A runtime can add a missing code page independently of wine.inf.
+    // Include the inventory so already initialized prefixes get those files.
+    let nls = wine.join("share/wine/nls");
+    if nls.is_dir() {
+        let mut files = fs::read_dir(nls)?
+            .map(|entry| entry.map(|file| file.file_name()))
+            .collect::<io::Result<Vec<_>>>()?;
+        files.sort();
+        files.hash(&mut hash);
+    }
+    for rel in [
+        "lib/wine/aarch64-windows/kernel32.dll",
+        "lib/wine/i386-windows/kernel32.dll",
+    ] {
+        let meta = wine.join(rel).metadata()?;
+        meta.len().hash(&mut hash);
+        meta.modified()?.hash(&mut hash);
+    }
+    Ok(format!("v1-{:016x}\n", hash.finish()))
+}
+
+fn initialize_from_template(
+    exec: &Executor<'_>,
+    plan: &LaunchPlan,
+    report: &DryRunReport,
+    log: &Path,
+    wine: &Path,
+    stamp: &str,
+) -> Result<()> {
+    let prefix = &report.prefix_dir;
+    let bundled = wine.join("prefix-template");
+    if prefix_ops::valid_template(&bundled, Some("macos")) {
+        prefix_ops::clone_from_template(&bundled, prefix, wine)?;
+        return Ok(());
+    }
+    // PrefixStore lists every subdirectory. Store the cache outside that
+    // inventory, and never write to the game directory or the signed bundle.
+    let home = env::var_os("HOME").ok_or("missing HOME for Wine template cache")?;
+    let cache = PathBuf::from(home).join("Library/Caches/io.umeshu/prefix-template");
+    reject_link(&cache)?;
+    let cache = location(&cache)?;
+    separate(&exec.game_dir.canonicalize()?, &cache)?;
+    separate(prefix, &cache)?;
+    separate(wine.parent().ok_or("invalid Wine root")?, &cache)?;
+    fs::create_dir_all(&cache)?;
+    let lock = File::open(&cache)?;
+    lock.lock()?;
+
+    let cached = cache.join("current");
+    if !prefix_ops::valid_template(&cached, None)
+        || fs::read_to_string(cached.join(".umeshu-template"))
+            .ok()
+            .as_deref()
+            != Some(stamp)
+    {
+        let staging = cache.join("staging");
+        umeshu_host::paths::delete_tree(&staging)?;
+        let built = build_cached_template(plan, report, &staging, log);
+        if built.is_err() {
+            let _ = umeshu_host::paths::delete_tree(&staging);
+            return built;
+        }
+        write_atomic(&staging.join(".umeshu-template"), stamp.as_bytes())?;
+        umeshu_host::paths::delete_tree(&cached)?;
+        fs::rename(staging, &cached)?;
+    }
+    prefix_ops::clone_from_template(&cached, prefix, wine)?;
+    Ok(())
+}
+
+fn prepare_locked(
+    exec: &Executor<'_>,
+    plan: &LaunchPlan,
+    report: &DryRunReport,
+    log: &Path,
+) -> Result<()> {
     let prefix = &report.prefix_dir;
     let wine = &report.env["WINELOADER"];
     let stamp = prefix.join(".umeshu-prefix-v2");
@@ -614,7 +774,11 @@ fn prepare_locked(plan: &LaunchPlan, report: &DryRunReport, log: &Path) -> Resul
             .stage_files
             .iter()
             .any(|file| file.asset_id == "fex/libwow64fex.dll");
-    let init = !stamp.is_file() || !sysreg.is_file() || (needs_wow64 && !kernel.is_file());
+    let template_wine = template_runtime(exec);
+    let init = !stamp.is_file()
+        || !sysreg.is_file()
+        || (needs_wow64 && !kernel.is_file())
+        || (template_wine.is_some() && !prefix_ops::valid_template(prefix, None));
     // Migrate an older managed prefix before regedit or any pre-command
     // can trigger a Wine update and overwrite the staged translators.
     if !init {
@@ -623,9 +787,34 @@ fn prepare_locked(plan: &LaunchPlan, report: &DryRunReport, log: &Path) -> Resul
     let expected = format!("{}\n", plan.font_stamp_key);
     let needs_registry = !plan.registry.is_empty()
         && (init || fs::read_to_string(&fonts).ok().as_deref() != Some(&expected));
-    let needs_wine = init || needs_registry || !plan.pre_commands.is_empty();
+    let needs_wine =
+        (template_wine.is_none() && (init || needs_registry)) || !plan.pre_commands.is_empty();
     let prepared = (|| -> Result<()> {
-        if needs_wine {
+        if let Some(root) = &template_wine {
+            let sync_file = prefix.join(".umeshu-runtime-sync-v1");
+            let revision = runtime_stamp(root)?;
+            let changed = fs::read_to_string(&sync_file).ok().as_deref() != Some(&revision);
+            if init {
+                remove_file(&stamp)?;
+                remove_file(&fonts)?;
+                if prefix_ops::valid_template(prefix, None) {
+                    // Repair missing modules without discarding existing user hives.
+                    prefix_ops::sync_runtime_links(prefix, root)?;
+                    prefix_ops::disable_wine_auto_update(prefix)?;
+                } else {
+                    initialize_from_template(exec, plan, report, log, root, &revision)?;
+                }
+            } else if changed {
+                prefix_ops::sync_runtime_links(prefix, root)?;
+            }
+            if changed {
+                write_atomic(&sync_file, revision.as_bytes())?;
+            }
+            if needs_registry {
+                umeshu_host::wine_registry::apply_entries(prefix, &plan.registry)?;
+            }
+        }
+        if needs_wine && template_wine.is_none() {
             run_setup(
                 report,
                 &report.env["WINESERVER"],
@@ -636,7 +825,7 @@ fn prepare_locked(plan: &LaunchPlan, report: &DryRunReport, log: &Path) -> Resul
             )?;
         }
         prefix_ops::prepare_user_and_music(prefix)?;
-        if init {
+        if init && template_wine.is_none() {
             for file in [&stamp, &fonts, &prefix.join(".update-timestamp")] {
                 remove_file(file)?;
             }
@@ -653,7 +842,7 @@ fn prepare_locked(plan: &LaunchPlan, report: &DryRunReport, log: &Path) -> Resul
         }
         stage(plan, report, true)?;
         stage(plan, report, false)?;
-        if needs_registry {
+        if needs_registry && template_wine.is_none() {
             let reg = prefix.join("umeshu-setup.reg");
             write_atomic(&reg, &registry::encode(&report.registry_reg_preview))?;
             let windows = windows_path(&reg);
@@ -668,7 +857,7 @@ fn prepare_locked(plan: &LaunchPlan, report: &DryRunReport, log: &Path) -> Resul
         }
         prefix_ops::prepare_planned_files(prefix, plan)?;
         // Both mounting and unmounting edit system.reg offline.
-        if needs_wine || report.disc_image.is_some() {
+        if template_wine.is_none() && (needs_wine || report.disc_image.is_some()) {
             stop_server(report, log)?;
         }
         sync_disc(report)?;
@@ -729,7 +918,7 @@ pub fn prepare_prefix(
     let report = exec.resolve(plan)?;
     if !dry_run {
         let (_guard, log) = exec.begin(&report.prefix_dir)?;
-        prepare_locked(plan, &report, &log)?;
+        prepare_locked(exec, plan, &report, &log)?;
     }
     Ok(report)
 }
@@ -961,7 +1150,17 @@ pub fn launch_with_diagnostics(
             .unwrap_or_default()
             .as_nanos()
     );
-    let mut preparing = json!({"event":"preparing","session_id":session_id,"prefix_dir":report.prefix_dir,"log_dir":log});
+    let mut preparing = json!({
+        "event": "preparing",
+        "session_id": session_id,
+        "prefix_dir": report.prefix_dir,
+        "log_dir": log,
+        "live_controls": {
+            "supports_live_fps": plan.live_controls.supports_live_fps
+                && plan.live_controls.target_fps_file.as_deref().is_some_and(|path| !path.trim().is_empty()),
+            "initial_target_fps": plan.live_controls.initial_target_fps,
+        }
+    });
     let mut issues = Vec::new();
     if let Some(mode) = report.env.get("UMESHU_MACOS_PRESENT") {
         preparing["presentation"] = json!(mode);
@@ -1011,7 +1210,7 @@ pub fn launch_with_diagnostics(
             // The previous session released D: even if staging remains current.
             sync_disc(&report)?;
         } else {
-            prepare_locked(plan, &report, &log)?;
+            prepare_locked(exec, plan, &report, &log)?;
         }
         phase = "wineserver";
         run_setup(

@@ -33,6 +33,8 @@ Usage:
 Tool options: --wine FILE --wineserver FILE --runtime-dir DIR
 Planning options: --facts-file FILE --settings-file FILE | --settings-json JSON
                   --caps-file FILE --overrides-file FILE
+Display options:  --display-width PX --display-height PX
+                  --display-refresh-mhz MHZ --display-density-dpi DPI
 Dry runs print the resolved launch without executing Wine or creating files.
 Launch emits JSON events and accepts set_fps and stop commands on piped stdin.
 Serve accepts one JSON request per line, for example:
@@ -58,6 +60,12 @@ impl Args {
             );
         }
         let tools = ["wine", "wineserver", "runtime-dir"];
+        let display = [
+            "display-width",
+            "display-height",
+            "display-refresh-mhz",
+            "display-density-dpi",
+        ];
         let planning = [
             "game-dir",
             "facts-file",
@@ -68,8 +76,13 @@ impl Args {
         ];
         let mut allowed = Vec::new();
         let required: &[&str] = match method.as_str() {
-            "info" | "caps" => {
+            "info" => {
                 allowed.extend(tools);
+                &[]
+            }
+            "caps" => {
+                allowed.extend(tools);
+                allowed.extend(display);
                 &[]
             }
             "serve" => {
@@ -80,6 +93,7 @@ impl Args {
             "detect" | "schema" => &[],
             "plan" => {
                 allowed.extend(planning);
+                allowed.extend(display);
                 allowed.push("runtime-dir");
                 &["game-dir"]
             }
@@ -92,6 +106,7 @@ impl Args {
             "launch" => {
                 allowed.extend(tools);
                 allowed.extend(planning);
+                allowed.extend(display);
                 allowed.extend([
                     "plan-file",
                     "log-dir",
@@ -148,11 +163,64 @@ impl Args {
             return Err("settings file and inline settings are mutually exclusive".into());
         }
         if params.contains_key("plan_file")
-            && ["settings_file", "settings_json", "facts_file", "caps_file"]
-                .iter()
-                .any(|k| params.contains_key(*k))
+            && [
+                "settings_file",
+                "settings_json",
+                "facts_file",
+                "caps_file",
+                "display_width",
+                "display_height",
+                "display_refresh_mhz",
+                "display_density_dpi",
+            ]
+            .iter()
+            .any(|k| params.contains_key(*k))
         {
             return Err("planning options cannot be combined with --plan-file".into());
+        }
+        fn parse_pos_u32(
+            params: &mut Map<String, Value>,
+            key: &str,
+            flag: &str,
+        ) -> std::result::Result<Option<u32>, String> {
+            let Some(raw) = params.remove(key) else {
+                return Ok(None);
+            };
+            let text = raw
+                .as_str()
+                .ok_or_else(|| format!("invalid value for {flag}"))?;
+            let value = text
+                .parse::<u32>()
+                .ok()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| format!("{flag} must be a positive integer"))?;
+            Ok(Some(value))
+        }
+        let display_w = parse_pos_u32(&mut params, "display_width", "--display-width")?;
+        let display_h = parse_pos_u32(&mut params, "display_height", "--display-height")?;
+        if display_w.is_some() != display_h.is_some() {
+            return Err("--display-width and --display-height must be provided together".into());
+        }
+        let display_mhz = parse_pos_u32(
+            &mut params,
+            "display_refresh_mhz",
+            "--display-refresh-mhz",
+        )?;
+        let display_dpi = parse_pos_u32(
+            &mut params,
+            "display_density_dpi",
+            "--display-density-dpi",
+        )?;
+        if display_w.is_some() || display_mhz.is_some() || display_dpi.is_some() {
+            params.insert(
+                "display".into(),
+                json!({
+                    "width_px": display_w.unwrap_or(0),
+                    "height_px": display_h.unwrap_or(0),
+                    "refresh_mhz": display_mhz.unwrap_or(0),
+                    "density_dpi": display_dpi.unwrap_or(0),
+                }),
+            );
         }
         Ok(Self { method, params })
     }

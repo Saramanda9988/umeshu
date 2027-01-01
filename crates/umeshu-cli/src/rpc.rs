@@ -12,7 +12,7 @@ use std::{
     io::{BufRead, Write},
     path::{Path, PathBuf},
 };
-use umeshu_launch::{LaunchPlan, Platform, validate_plan};
+use umeshu_launch::{DisplayCaps, LaunchPlan, Platform, validate_plan};
 use umeshu_profile::{GameSettings, detect_facts};
 
 /// Read one typed JSON input file.
@@ -40,6 +40,8 @@ pub struct PlanParams {
     pub caps: Option<umeshu_launch::DeviceCaps>,
     /// Serialized device capabilities.
     pub caps_file: Option<PathBuf>,
+    /// Optional host display capability overrides applied to resolved caps.
+    pub display: Option<DisplayCaps>,
     /// Inline launch overrides.
     pub overrides: Option<LaunchOverrides>,
     /// Serialized launch overrides.
@@ -55,6 +57,23 @@ fn input<T: DeserializeOwned>(inline: Option<T>, path: Option<PathBuf>) -> Resul
     }
 }
 
+fn apply_display_caps(target: &mut DisplayCaps, display: DisplayCaps) -> Result<()> {
+    if (display.width_px == 0) != (display.height_px == 0) {
+        return Err("display requires both width_px and height_px".into());
+    }
+    if display.width_px > 0 {
+        target.width_px = display.width_px;
+        target.height_px = display.height_px;
+    }
+    if display.refresh_mhz > 0 {
+        target.refresh_mhz = display.refresh_mhz;
+    }
+    if display.density_dpi > 0 {
+        target.density_dpi = display.density_dpi;
+    }
+    Ok(())
+}
+
 impl PlanParams {
     /// Merge settings before planning, or patch an existing serialized plan.
     pub fn resolve(self, runtime: &Runtime) -> Result<LaunchPlan> {
@@ -66,8 +85,11 @@ impl PlanParams {
                 || self.facts_file.is_some()
                 || self.caps.is_some()
                 || self.caps_file.is_some()
+                || self.display.is_some()
             {
-                return Err("settings, facts and caps apply only when generating a plan".into());
+                return Err(
+                    "settings, facts, caps and display apply only when generating a plan".into(),
+                );
             }
             let mut plan = read_json(&path)?;
             if let Some(overrides) = overrides {
@@ -76,7 +98,7 @@ impl PlanParams {
                 validate_plan(&plan)?;
             }
             // Saved plans carry no platform field. Use the selected Wine bundle.
-            runtime.apply_experimental_guest_env(&mut plan.env);
+            runtime.apply_macos_guest_env(&mut plan.env);
             return Ok(plan);
         }
         let facts = match input(self.facts, self.facts_file)? {
@@ -88,11 +110,14 @@ impl PlanParams {
             )?,
         };
         let settings = input(self.settings, self.settings_file)?.unwrap_or_default();
-        let caps = input(self.caps, self.caps_file)?.unwrap_or_else(|| runtime.caps());
+        let mut caps = input(self.caps, self.caps_file)?.unwrap_or_else(|| runtime.caps());
+        if let Some(display) = self.display {
+            apply_display_caps(&mut caps.display, display)?;
+        }
         let mut plan =
             umeshu_launch::plan_with_overrides(&facts, &settings, overrides.as_ref(), &caps)?;
         if caps.platform == Platform::Macos {
-            runtime.apply_experimental_guest_env(&mut plan.env);
+            runtime.apply_macos_guest_env(&mut plan.env);
         }
         Ok(plan)
     }
@@ -151,7 +176,13 @@ impl Server {
         };
         match method {
             "info" => Ok(serde_json::to_value(self.runtime.info())?),
-            "caps" => Ok(serde_json::to_value(self.runtime.caps())?),
+            "caps" => {
+                let mut caps = self.runtime.caps();
+                if let Some(display) = p.get("display").cloned() {
+                    apply_display_caps(&mut caps.display, serde_json::from_value(display)?)?;
+                }
+                Ok(serde_json::to_value(caps)?)
+            }
             "schema" => Ok(serde_json::to_value(umeshu_launch::settings_schema())?),
             "detect" => Ok(serde_json::to_value(detect_facts(Path::new(required(
                 &p, "game_dir",
@@ -310,5 +341,44 @@ mod tests {
             .find(|file| file.target_in_prefix == "dxvk.conf")
             .unwrap();
         assert_eq!(conf.contents.matches("maxFrameRate = 0\n").count(), 2);
+    }
+
+    #[test]
+    fn resolve_applies_display_caps_and_honors_virtual_desktop() {
+        let runtime = Runtime::discover(None, None, None);
+        let base_facts = json!({
+            "primary_executable": "game.exe", "arch": "x86", "engine": "generic_windows",
+            "detected_locale": "utf8", "recommended_graphics": "gdi_dirty_surface"
+        });
+        let auto: PlanParams = serde_json::from_value(json!({
+            "facts": base_facts,
+            "caps": {},
+            "display": {"width_px": 3024, "height_px": 1964, "refresh_mhz": 120000, "density_dpi": 144}
+        }))
+        .unwrap();
+        let plan = auto.resolve(&runtime).unwrap();
+        assert_eq!(plan.display.virtual_width, 3024);
+        assert_eq!(plan.display.virtual_height, 1964);
+        assert_eq!(plan.display.max_refresh_mhz, 120_000);
+
+        let fixed: PlanParams = serde_json::from_value(json!({
+            "facts": base_facts,
+            "caps": {},
+            "settings": {"virtual_desktop": {"width": 1280, "height": 720}},
+            "display": {"width_px": 3024, "height_px": 1964, "refresh_mhz": 120000}
+        }))
+        .unwrap();
+        let fixed_plan = fixed.resolve(&runtime).unwrap();
+        assert_eq!(fixed_plan.display.virtual_width, 1280);
+        assert_eq!(fixed_plan.display.virtual_height, 720);
+        assert_eq!(fixed_plan.display.max_refresh_mhz, 120_000);
+
+        let partial: PlanParams = serde_json::from_value(json!({
+            "facts": base_facts,
+            "caps": {},
+            "display": {"width_px": 3024, "height_px": 0}
+        }))
+        .unwrap();
+        assert!(partial.resolve(&runtime).is_err());
     }
 }

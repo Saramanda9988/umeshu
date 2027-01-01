@@ -97,9 +97,9 @@ impl Runtime {
         }
     }
 
-    /// The experiment marker is shared with Android. Require the Apple loader
-    /// belonging to the selected Wine installation before choosing macOS defaults.
-    pub(crate) fn apply_experimental_guest_env(&self, env: &mut BTreeMap<String, String>) {
+    /// Select the layout supported by the selected Wine loader, including
+    /// older isolated development builds. Provisioned loaders use fixed addresses.
+    pub(crate) fn apply_macos_guest_env(&self, env: &mut BTreeMap<String, String>) {
         const CONTENTS: &str = "lib/wine/aarch64-unix/wine.app/Contents";
         let root = match self.wine.as_deref() {
             Some(binary) => {
@@ -119,7 +119,8 @@ impl Runtime {
         };
         let Some(root) = root else { return };
         let app = root.join(CONTENTS);
-        if root.join(".umeshu-guest-experimental").is_file()
+        if (root.join(".umeshu-guest-relocated").is_file()
+            || root.join(".umeshu-guest-experimental").is_file())
             && executable(&app.join("MacOS/wine"))
             && !app.join("embedded.provisionprofile").exists()
         {
@@ -193,6 +194,11 @@ impl Runtime {
                 .as_ref()
                 .is_some_and(|r| r.join(name).is_file())
         };
+        let hybrid = |backend: &str, dll: &str| {
+            self.runtime_dir.as_ref().is_some_and(|dir| {
+                umeshu_profile::is_arm64ec_dll(&dir.join(backend).join("arm64ec").join(dll))
+            })
+        };
         let dxvk = |arch: &str| {
             ["d3d9", "d3d11", "dxgi"]
                 .iter()
@@ -250,13 +256,18 @@ impl Runtime {
                 dxvk_x86_native_d3d8: Some(native_proxy("d3d8")),
                 dxvk_x86_native_d3d9: Some(native_proxy("d3d9")),
                 dxvk_x64: dxvk("x64"),
-                dxvk_arm64ec: dxvk("arm64ec"),
+                dxvk_arm64ec: dxvk("arm64ec")
+                    && umeshu_launch::graphics::required_pe_dlls().all(|dll| {
+                        !has(&format!("dxvk/arm64ec/{dll}")) || hybrid("dxvk", dll)
+                    }),
                 dxmt_x86: dxmt("x32"),
                 dxmt_x86_native: dxmt_native,
                 dxmt_x86_native_d3d8: Some(dxmt_native),
                 dxmt_x86_native_d3d9: Some(dxmt_native),
                 dxmt_x64: dxmt("x64"),
-                dxmt_arm64ec: dxmt("arm64ec"),
+                dxmt_arm64ec: dxmt_winemetal
+                    && hybrid("dxmt", "winemetal.dll")
+                    && umeshu_launch::graphics::required_pe_dlls().all(|dll| hybrid("dxmt", dll)),
                 dxmt_winemetal,
                 moltenvk: has("moltenvk/MoltenVK_icd.json") && has("moltenvk/libMoltenVK.dylib"),
                 display_vk_layer: has("display/umeshu_display_layer.json")
