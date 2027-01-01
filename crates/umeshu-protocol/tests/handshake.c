@@ -1,6 +1,25 @@
 #include "umeshu_protocol.h"
 #include "umeshu_diagnostic_unix.h"
+#include <stddef.h>
 _Static_assert(sizeof(struct umeshu_diagnostic) == 256, "diagnostic ABI");
+_Static_assert(offsetof(struct umeshu_diagnostic, magic) == 0, "magic offset");
+_Static_assert(offsetof(struct umeshu_diagnostic, version) == 4, "version offset");
+_Static_assert(offsetof(struct umeshu_diagnostic, kind) == 6, "kind offset");
+_Static_assert(offsetof(struct umeshu_diagnostic, pid) == 8, "pid offset");
+_Static_assert(offsetof(struct umeshu_diagnostic, guest_pid) == 12, "guest_pid offset");
+_Static_assert(offsetof(struct umeshu_diagnostic, guest_tid) == 16, "guest_tid offset");
+_Static_assert(offsetof(struct umeshu_diagnostic, parent_guest_pid) == 20, "parent_guest_pid offset");
+_Static_assert(offsetof(struct umeshu_diagnostic, status) == 24, "status offset");
+_Static_assert(offsetof(struct umeshu_diagnostic, flags) == 28, "flags offset");
+_Static_assert(offsetof(struct umeshu_diagnostic, address) == 32, "address offset");
+_Static_assert(offsetof(struct umeshu_diagnostic, module) == 40, "module offset");
+_Static_assert(offsetof(struct umeshu_diagnostic, detail) == 136, "detail offset");
+_Static_assert(UMESHU_DIAG_GUEST_WINDOW == 16u, "guest window flag");
+_Static_assert(UMESHU_DIAG_GUEST_RELOCATED == 32u, "guest relocated flag");
+_Static_assert(UMESHU_DIAG_GUEST_32 == 64u, "guest 32 flag");
+_Static_assert(UMESHU_DIAG_GUEST_64 == 128u, "guest 64 flag");
+_Static_assert(UMESHU_DIAG_GUEST_ADDRESS_SPACE_UNAVAILABLE == 16, "guest address space kind");
+_Static_assert(UMESHU_DIAG_GUEST_LAYOUT == 19, "guest layout kind");
 _Static_assert(UMESHU_ROLE_FLAG_FRAME_RELEASE == 0x80000000u, "client release bit");
 _Static_assert(UMESHU_FEATURE_FRAME_RELEASE == 4, "host release bit");
 #include <stdio.h>
@@ -27,6 +46,25 @@ int main(int argc, char **argv)
         umeshu_diagnostic_send(UMESHU_DIAG_PRESENT_FAILED, (uint32_t)-4, UMESHU_DIAGNOSTIC_VK_RESULT,
                                "renderer", "vkQueuePresentKHR");
         return errno != EDOM;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--diagnostic-guest"))
+    {
+        struct umeshu_diagnostic fail = {0};
+        errno = ERANGE;
+        umeshu_diagnostic_send(UMESHU_DIAG_GUEST_LAYOUT, 16384u,
+                               UMESHU_DIAG_GUEST_WINDOW | UMESHU_DIAG_GUEST_RELOCATED,
+                               "ntdll", "requested");
+        if (errno != ERANGE) return 1;
+        fail.kind = UMESHU_DIAG_GUEST_ADDRESS_SPACE_UNAVAILABLE;
+        fail.status = 0xc0000017u;
+        fail.address = UINT64_C(0x7ffe0000);
+        memcpy(fail.module, "ntdll", 5);
+        memcpy(fail.detail, "guest_window_alias", 18);
+        umeshu_diagnostic_emit(&fail);
+        if (errno != ERANGE) return 1;
+        umeshu_diagnostic_send(UMESHU_DIAG_GUEST_ADDRESS_SPACE_UNAVAILABLE, 0xc0000141u, 0,
+                               "ntdll", "guest_address_range");
+        return errno != ERANGE;
     }
     const struct umeshu_handshake_payload hello = {
         .pid = 0x12345678u,
@@ -106,6 +144,14 @@ int main(int argc, char **argv)
         .status = 0xc0000005, .flags = UMESHU_DIAGNOSTIC_TRUNCATED,
         .address = UINT64_C(0xfedcba9876543210), .module = "game.exe", .detail = "read"
     };
+    const struct umeshu_diagnostic guest_layout = {
+        .magic = UMESHU_DIAGNOSTIC_MAGIC, .version = UMESHU_DIAGNOSTIC_VERSION,
+        .kind = UMESHU_DIAG_GUEST_LAYOUT,
+        .pid = 10, .guest_pid = 20, .guest_tid = 30, .parent_guest_pid = 40,
+        .status = 16384u,
+        .flags = UMESHU_DIAG_GUEST_WINDOW | UMESHU_DIAG_GUEST_RELOCATED | UMESHU_DIAG_GUEST_32,
+        .address = 0, .module = "ntdll", .detail = "active"
+    };
     const uint16_t kinds[] = {
         UMESHU_DIAG_PROCESS_STARTED, UMESHU_DIAG_PROCESS_EXITED, UMESHU_DIAG_DLL_LOAD_FAILED,
         UMESHU_DIAG_LOADER_INIT_FAILED, UMESHU_DIAG_MISSING_EXPORT_CALLED,
@@ -113,7 +159,14 @@ int main(int argc, char **argv)
         UMESHU_DIAG_FEX_UNIMPLEMENTED, UMESHU_DIAG_ERROR_DIALOG, UMESHU_DIAG_AAUDIO_FAILED,
         UMESHU_DIAG_COREAUDIO_FAILED, UMESHU_DIAG_MEDIA_DECODER_FAILED,
         UMESHU_DIAG_GRAPHICS_FAILED, UMESHU_DIAG_PRESENT_FAILED,
-        UMESHU_DIAG_GUEST_ADDRESS_SPACE_UNAVAILABLE, UMESHU_DIAG_WINDOW_SHOWN, UMESHU_DIAG_AUDIO_METRICS
+        UMESHU_DIAG_GUEST_ADDRESS_SPACE_UNAVAILABLE, UMESHU_DIAG_WINDOW_SHOWN,
+        UMESHU_DIAG_AUDIO_METRICS, UMESHU_DIAG_GUEST_LAYOUT
+    };
+    const uint32_t flags[] = {
+        UMESHU_DIAGNOSTIC_SYSTEM_PROCESS, UMESHU_DIAGNOSTIC_TRUNCATED,
+        UMESHU_DIAGNOSTIC_VK_RESULT, UMESHU_DIAGNOSTIC_AUDIO_UNDERRUNS,
+        UMESHU_DIAG_GUEST_WINDOW, UMESHU_DIAG_GUEST_RELOCATED,
+        UMESHU_DIAG_GUEST_32, UMESHU_DIAG_GUEST_64
     };
     return write_packet(UMESHU_MSG_HANDSHAKE, 0, &hello, sizeof hello) ||
            write_packet(UMESHU_MSG_HANDSHAKE_ACK, 0, &hello_ack, sizeof hello_ack) ||
@@ -129,5 +182,7 @@ int main(int argc, char **argv)
            write_packet(UMESHU_MSG_SURFACE_ACK, 0, &ack, sizeof ack) ||
            write_packet(UMESHU_MSG_PRODUCER_SWITCH, 0, &sw, sizeof sw) ||
            fwrite(&diag, sizeof diag, 1, stdout) != 1 ||
-           fwrite(kinds, sizeof kinds, 1, stdout) != 1;
+           fwrite(&guest_layout, sizeof guest_layout, 1, stdout) != 1 ||
+           fwrite(kinds, sizeof kinds, 1, stdout) != 1 ||
+           fwrite(flags, sizeof flags, 1, stdout) != 1;
 }
