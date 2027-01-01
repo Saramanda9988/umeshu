@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "id": "guest-basic-matrix",
+  "repeats": 1,
+  "scenarios": [
+    {"path": "guest_basic_x86.json", "critical": true},
+    {"path": "guest_basic_x86_window.json", "critical": true},
+    {"path": "guest_basic_x86_noreloc.json", "critical": true},
+    {"path": "guest_basic_x64.json", "critical": true},
+    {"path": "guest_basic_x64_relocated.json", "critical": true},
+    {"path": "guest_basic_x64_noreloc.json", "critical": true},
+    {"path": "guest_basic_x64_launches_x86.json", "critical": true}
+  ]
+}

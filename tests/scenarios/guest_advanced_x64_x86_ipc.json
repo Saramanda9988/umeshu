@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "id": "guest-advanced-x64-x86-ipc",
+  "description": "C1 cross-architecture IPC: x64 parent and WoW64 x86 child verify shared section, VirtualAllocEx/QueryEx/ProtectEx, remote KUSER read/reject, and stale-handle isolation.",
+  "game_key": "guest_launcher_x64",
+  "capabilities": ["diagnostics"],
+  "args": ["--mode", "ipc", "--child", "guest_probe_x86.exe"],
+  "settings": {
+    "env_overrides": {
+      "WINEDEBUG": "-all"
+    }
+  },
+  "timeout_ms": 150000,
+  "steps": [
+    {"wait_output": "GUEST_LAUNCHER_X64_START version=1", "label": "launcher-start", "timeout_ms": 60000},
+    {"wait_output": "GUEST_LAUNCHER_X64_IPC_OK child_exit=42", "label": "cross-arch-ipc-ok"},
+    {
+      "assert_exit": {
+        "code": 42,
+        "private_server_stopped": true,
+        "diagnostics": {
+          "min_coverage": "partial",
+          "max_dropped_count": 0,
+          "forbid_codes": [
+            "unhandled_exception",
+            "fail_fast",
+            "fex_assert",
+            "fex_unimplemented",
+            "dll_not_found",
+            "loader_init_failed",
+            "guest_address_space_unavailable"
+          ],
+          "forbid_events": [
+            {
+              "code": "guest_layout",
+              "details": {
+                "state": "active",
+                "guest32_mode": "window"
+              }
+            },
+            {
+              "code": "guest_layout",
+              "details": {
+                "state": "active",
+                "shared_data_mode": "relocated"
+              }
+            }
+          ]
+        }
+      },
+      "label": "exit-42",
+      "timeout_ms": 30000
+    }
+  ]
+}

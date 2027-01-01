@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "id": "guest-advanced-matrix",
+  "repeats": 1,
+  "scenarios": [
+    {"path": "guest_advanced_x86.json", "critical": true},
+    {"path": "guest_advanced_x86_window_relocated.json", "critical": true},
+    {"path": "guest_advanced_x86_laa.json", "critical": true},
+    {"path": "guest_advanced_x86_noreloc.json", "critical": true},
+    {"path": "guest_advanced_x64.json", "critical": true},
+    {"path": "guest_advanced_x64_relocated.json", "critical": true},
+    {"path": "guest_advanced_x64_x86_ipc.json", "critical": true}
+  ]
+}

@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "id": "guest-advanced-x86",
+  "description": "C1 advanced x86 relocatable probe: OOB/RO/16K-mixed/KUSER exceptions, 25 concurrent threads FS/TEB/PEB, shared section and remote IPC.",
+  "game_key": "guest_probe_x86",
+  "capabilities": ["diagnostics"],
+  "args": ["advanced"],
+  "settings": {
+    "env_overrides": {
+      "WINEDEBUG": "-all"
+    }
+  },
+  "timeout_ms": 150000,
+  "steps": [
+    {"wait_output": "GUEST_PROBE_START version=1 arch=x86 ptr_size=4", "label": "probe-start", "timeout_ms": 60000},
+    {"wait_output": "reloc=1 stripped=0 dynbase=1 laa=0", "label": "image-reloc"},
+    {"wait_output": "GUEST_ADV_EXCEPTIONS_OK", "label": "adv-exceptions"},
+    {"wait_output": "GUEST_ADV_THREADS_OK count=25 distinct_tebs=25", "label": "adv-threads"},
+    {"wait_output": "GUEST_ADV_IPC_OK", "label": "adv-ipc"},
+    {"wait_output": "GUEST_ADV_PASS", "label": "adv-pass"},
+    {
+      "assert_exit": {
+        "code": 42,
+        "private_server_stopped": true,
+        "diagnostics": {
+          "min_coverage": "partial",
+          "max_dropped_count": 0,
+          "forbid_codes": [
+            "unhandled_exception",
+            "fail_fast",
+            "fex_assert",
+            "fex_unimplemented",
+            "dll_not_found",
+            "loader_init_failed",
+            "guest_address_space_unavailable"
+          ],
+          "forbid_events": [
+            {
+              "code": "guest_layout",
+              "details": {
+                "state": "active",
+                "guest32_mode": "window"
+              }
+            },
+            {
+              "code": "guest_layout",
+              "details": {
+                "state": "active",
+                "shared_data_mode": "relocated"
+              }
+            }
+          ]
+        }
+      },
+      "label": "exit-42",
+      "timeout_ms": 30000
+    }
+  ]
+}
