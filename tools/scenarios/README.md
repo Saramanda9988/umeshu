@@ -1,6 +1,6 @@
 # 游戏场景验证
 
-> 最后更新：2026-12-31 16:42 +08:00
+> 最后更新：2027-01-01 10:43 +08:00
 
 从仓库根目录执行。默认的 `mock` 驱动启动模拟播放器，五个示例验证脚本判据、报告生成和故障处理。游戏兼容性以实际设备与运行时为准。
 
@@ -21,7 +21,7 @@ python3 -m tools.scenarios run tests/scenarios/diagnostics_missing_dll_x64.json 
   --driver android --serial "$ANDROID_SERIAL"
 ```
 
-[macOS 播放器](../../platforms/macos/README.md)读取控制目录内的 `settings.json`。图像采集和输入控制要求宿主呈现。Wine 原生窗口模式、自动切换为原生窗口的 OpenGL 游戏和缺少必要地址空间权限的环境会限制验收范围。[Android 验证应用](../../apps/mobile/README.md)要求安装 Debug APK。图像采集和交互测试需要解锁屏幕。
+[macOS 播放器](../../platforms/macos/README.md)读取控制目录内的 `settings.json`。图像采集和输入控制要求宿主呈现。macOS 宿主模式支持 Apple OpenGL 离屏呈现。显式启用 Wine 原生窗口或缺少必要地址空间权限时，场景会报告相应限制。[Android 验证应用](../../apps/mobile/README.md)要求安装 Debug APK。图像采集和交互测试需要解锁屏幕。
 
 每次运行使用独立游戏副本与 Wine prefix，`relaunch` 在同次测试内保留副本和存档。原目录和存档种子应位于报告目录之外，来源含符号链接时拒绝复制。默认清理仅针对本次创建的副本。结束时核对原游戏目录的文件清单与 SHA-256。
 

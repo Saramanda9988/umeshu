@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "id": "wgl-swap-x64",
+  "fixture": "wgl_probe_x64",
+  "description": "Win32 WGL double-buffered swap and front-buffer flush, host capture, orientation, keyboard input and cleanup.",
+  "capabilities": ["capture", "input"],
+  "client_size": [320, 240],
+  "settings": {"graphics_override": "opengl"},
+  "timeout_ms": 90000,
+  "steps": [
+    {"wait_output": "WGL_READY back"},
+    {"wait_pixels": {"pixels": [{"xy": [40, 40], "rgb": [255, 0, 0]}, {"xy": [40, 200], "rgb": [0, 0, 255]}]}},
+    {"key": "SPACE"},
+    {"wait_pixels": {"after": "key", "pixels": [{"xy": [40, 40], "rgb": [0, 0, 255]}, {"xy": [40, 200], "rgb": [255, 0, 0]}]}},
+    {"key": "ESC"},
+    {"assert_exit": {"code": 0, "private_server_stopped": true}},
+    {"relaunch": {"args": ["front"]}},
+    {"wait_output": "WGL_READY front"},
+    {"wait_pixels": {"pixels": [{"xy": [40, 40], "rgb": [255, 0, 0]}, {"xy": [40, 200], "rgb": [0, 0, 255]}]}},
+    {"key": "SPACE"},
+    {"wait_pixels": {"after": "key", "pixels": [{"xy": [40, 40], "rgb": [0, 0, 255]}, {"xy": [40, 200], "rgb": [255, 0, 0]}]}},
+    {"key": "ESC"},
+    {"assert_exit": {"code": 0, "private_server_stopped": true}}
+  ]
+}

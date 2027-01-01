@@ -352,6 +352,15 @@ class ContractTests(unittest.TestCase):
                 self.assertFalse(resolved.virtual)
                 with self.assertRaises(ScenarioBlockedError):
                     resolve_target(scenario, repo_root=repo, allow_virtual=True)
+                wgl = load_scenario(ROOT / "tests/scenarios" / f"wgl_swap_{arch}.json")
+                wgl_dir = repo / "target/wgl-probe" / folder
+                wgl_dir.mkdir(parents=True)
+                (wgl_dir / "wgl.exe").touch()
+                wgl_target = resolve_target(wgl, repo_root=repo)
+                self.assertEqual(wgl_target.game_dir, wgl_dir.resolve())
+                self.assertEqual(wgl_target.settings["graphics_override"], "opengl")
+                with self.assertRaises(ScenarioBlockedError):
+                    resolve_target(wgl, repo_root=repo, allow_virtual=True)
                 story = load_scenario(ROOT / "tests/scenarios" / f"story_save_load_{arch}.json")
                 story_dir = repo / "target/story-probe" / folder
                 story_dir.mkdir(parents=True)

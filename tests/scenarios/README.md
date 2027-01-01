@@ -1,9 +1,10 @@
 # 公开测试场景
 
-> 最后更新：2026-12-31 16:42 +08:00
+> 最后更新：2027-01-01 10:44 +08:00
 
 | 场景 | 验证内容 |
 | --- | --- |
+| `wgl_swap_x86.json`、`wgl_swap_x64.json` | 使用 `sh tests/wgl-probe/build.sh` 构建探针，验证 WGL 后缓冲交换、前缓冲刷新、图像方向、键盘输入和退出 |
 | `gdi_click_and_key_x86.json`、`gdi_click_and_key_x64.json` | 点击色块后核对图像，用空格键切换选择，按 Esc 退出并确认私有服务停止 |
 | `diagnostics_missing_dll_x86.json`、`diagnostics_missing_dll_x64.json` | 在 `WINEDEBUG=-all` 环境验证 `missing.exe` 缺少必需 DLL 时的实际加载错误 |
 | `diagnostics_missing_dll.json` | 模拟加载错误与光盘清理失败同时发生 |
@@ -17,7 +18,7 @@
 
 ## 真机与模拟器
 
-[Android 验收矩阵](../diagnostic-probe/README.md)提供完整构建和执行命令。x86 与 x64 各执行 12 项，另有 3 项通过 x64 启动器运行 x86 子进程，共 27 项。GDI 优先读取 `target/gdi-probe/`，其次查找 [GDI 探针目录](../gdi-probe/)。真实诊断、剧情、混合架构和音频样例要求对应的 Windows 程序与运行时。默认的 `matrix_example.json` 包含 5 个模拟场景。
+[Android 验收矩阵](../diagnostic-probe/README.md)提供完整构建和执行命令。x86 与 x64 各执行 12 项，另有 3 项通过 x64 启动器运行 x86 子进程，共 27 项。GDI 优先读取 `target/gdi-probe/`，其次查找 [GDI 探针目录](../gdi-probe/)。WGL、诊断、剧情、混合架构和音频样例要求对应的 Windows 程序与运行时。默认的 `matrix_example.json` 包含 5 个模拟场景。
 
 ## 私有游戏
 

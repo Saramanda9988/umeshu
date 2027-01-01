@@ -50,6 +50,18 @@ KNOWN_STEP_KEYS = frozenset(
 STEP_META_KEYS = frozenset({"label", "name", "timeout_ms", "checkpoint", "note"})
 
 PUBLIC_FIXTURES: dict[str, dict[str, Any]] = {
+    "wgl_probe_x86": {
+        "game_dir": "target/wgl-probe/i686",
+        "exe": "wgl.exe",
+        "requires_runtime": True,
+        "arch": "x86",
+    },
+    "wgl_probe_x64": {
+        "game_dir": "target/wgl-probe/x86_64",
+        "exe": "wgl.exe",
+        "requires_runtime": True,
+        "arch": "x64",
+    },
     "audio_probe_x86": {
         "game_dir": "target/diagnostic-probe/audio-i686",
         "exe": "audio.exe",
