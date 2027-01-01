@@ -11,7 +11,7 @@ use crate::paths::{
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::Path;
 use umeshu_launch::{LaunchPlan, StageFile, StageMode, WriteFile};
 
@@ -96,7 +96,105 @@ pub fn strip_template_binaries(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn link_runtime_directory(src_dir: &Path, dst_dir: &Path) -> io::Result<()> {
+/// Check that a cached Wine prefix has all three ARM64/WoW64 registry hives.
+/// Bundled templates also carry the schema and target from build_prefix_template.py.
+pub fn valid_template(dir: &Path, platform: Option<&str>) -> bool {
+    if !dir.is_dir() || dir.is_symlink() || dir.join("drive_c").is_symlink() {
+        return false;
+    }
+    if let Some(platform) = platform {
+        let manifest = dir.join("template.json");
+        if manifest.is_symlink()
+            || fs::read(manifest)
+                .ok()
+                .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok())
+                != Some(serde_json::json!({
+                    "schema_version": 1, "arch": "arm64", "wow64": true, "platform": platform
+                }))
+        {
+            return false;
+        }
+    }
+    BASE_REGISTRY_HIVES
+        .iter()
+        .all(|name| valid_hive(&dir.join(name)))
+}
+
+fn valid_hive(path: &Path) -> bool {
+    if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let mut header = Vec::new();
+    fs::File::open(path)
+        .and_then(|file| file.take(512).read_to_end(&mut header))
+        .is_ok()
+        && header.starts_with(b"WINE REGISTRY Version 2\n")
+        && header
+            .split(|c| *c == b'\n')
+            .any(|line| line == b"#arch=win64")
+}
+
+// Keep a damaged hive for manual recovery and leave all other valid hives
+// intact. Existing profile data may predate the managed initialization stamp.
+fn restore_hive(source: &Path, target: &Path, user: &str) -> io::Result<()> {
+    reject_link(source)?;
+    reject_link(target)?;
+    if valid_hive(target) {
+        return Ok(());
+    }
+    let text = fs::read_to_string(source)?;
+    if target.is_file() {
+        for n in 1.. {
+            let backup = target.with_extension(format!("reg.umeshu-backup-{n}"));
+            match fs::hard_link(target, &backup) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                result => {
+                    result?;
+                    break;
+                }
+            }
+        }
+    }
+    write_atomic(
+        target,
+        text.replace("__UMESHU_WINE_USER__", user).as_bytes(),
+    )
+}
+
+fn copy_private(src: &Path, dst: &Path) -> io::Result<()> {
+    // On APFS clonefile creates the destination exclusively with private
+    // copy-on-write extents. Other volumes use an atomic byte copy.
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let from = CString::new(src.as_os_str().as_bytes())?;
+        let to = CString::new(dst.as_os_str().as_bytes())?;
+        // SAFETY: both NUL-terminated strings outlive the call. clonefile
+        // never replaces an existing destination or follows a leaf there.
+        if unsafe { libc::clonefile(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+            return Ok(());
+        }
+    }
+    copy_atomic(src, dst)
+}
+
+// Preserve third-party replacements. Only Wine builtins carry this stamp.
+// A stale symbolic link is replaced atomically without following its target.
+fn install_module(src: &Path, dst: &Path, install: InstallFile) -> io::Result<()> {
+    if fs::symlink_metadata(dst).is_ok_and(|m| m.is_file()) {
+        let mut header = [0; 80];
+        let mut file = fs::File::open(dst)?;
+        if file.read_exact(&mut header).is_err() || &header[64..] != b"Wine builtin DLL" {
+            return Ok(());
+        }
+    }
+    install(src, dst)
+}
+
+type InstallFile = fn(&Path, &Path) -> io::Result<()>;
+
+fn install_directory(src_dir: &Path, dst_dir: &Path, install: InstallFile) -> io::Result<()> {
     if !src_dir.is_dir() {
         return Ok(());
     }
@@ -105,78 +203,145 @@ fn link_runtime_directory(src_dir: &Path, dst_dir: &Path) -> io::Result<()> {
         let entry = entry?;
         let src_path = entry.path();
         if src_path.is_file() {
-            symlink_or_copy(&src_path, &dst_dir.join(entry.file_name()))?;
+            install_module(&src_path, &dst_dir.join(entry.file_name()), install)?;
         }
     }
     Ok(())
 }
 
-/// Symlink (or atomically copy) Wine PE modules, drivers, `explorer.exe`, NLS
-/// tables, and WinMD metadata from `wine_dir` into `prefix/drive_c/windows`.
+// The build host's PE files must not be installed alongside native modules.
+// Rebuild each side-by-side assembly from this runtime's Wine DLLs.
+fn install_assemblies(
+    windows: &Path,
+    arm64: &Path,
+    x86: &Path,
+    install: InstallFile,
+) -> io::Result<()> {
+    let winsxs = windows.join("winsxs");
+    let manifests = winsxs.join("manifests");
+    reject_link(&winsxs)?;
+    reject_link(&manifests)?;
+    if !manifests.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(&manifests)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(assembly) = name.to_str().and_then(|s| s.strip_suffix(".manifest")) else {
+            continue;
+        };
+        let Some((arch, identity)) = assembly.split_once('_') else {
+            continue;
+        };
+        let modules = match arch {
+            "arm64" => arm64,
+            "x86" => x86,
+            _ => continue,
+        };
+        let files: &[(&str, &str)] = match identity.split('_').next() {
+            Some("microsoft.windows.common-controls") => &[("comctl32_v6.dll", "comctl32.dll")],
+            Some("microsoft.windows.gdiplus") => &[("gdiplus.dll", "gdiplus.dll")],
+            Some("microsoft.vc80.crt") => &[
+                ("msvcr80.dll", "msvcr80.dll"),
+                ("msvcp80.dll", "msvcp80.dll"),
+            ],
+            Some("microsoft.vc90.crt") => &[
+                ("msvcr90.dll", "msvcr90.dll"),
+                ("msvcp90.dll", "msvcp90.dll"),
+            ],
+            _ => continue,
+        };
+        let dst = winsxs.join(assembly);
+        reject_link(&dst)?;
+        for (source, target) in files {
+            let src = modules.join(source);
+            if src.is_file() {
+                install_module(&src, &dst.join(target), install)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Populate an independent prefix when the caller has not supplied a COW-capable wineserver.
 pub fn sync_runtime_links(prefix: &Path, wine_dir: &Path) -> io::Result<()> {
+    install_runtime(prefix, wine_dir, copy_private)
+}
+
+fn install_runtime(prefix: &Path, wine_dir: &Path, install: InstallFile) -> io::Result<()> {
     reject_link(prefix)?;
     let prefix = location(prefix)?;
     let wine_dir = location(wine_dir)?;
-
-    let dst_drive_c = prefix.join("drive_c");
     let wine_lib = wine_dir.join("lib/wine");
     let aarch64_win = wine_lib.join("aarch64-windows");
     let i386_win = wine_lib.join("i386-windows");
-    let system32 = dst_drive_c.join("windows/system32");
-    let syswow64 = dst_drive_c.join("windows/syswow64");
+    for rel in [
+        "system32/drivers",
+        "syswow64",
+        "system32/winmetadata",
+        "syswow64/winmetadata",
+        "globalization/sorting",
+        "command",
+    ] {
+        create_prefix_dir(&prefix, &format!("drive_c/windows/{rel}"))?;
+    }
+    let windows = prefix.join("drive_c/windows");
+    let system32 = windows.join("system32");
+    let syswow64 = windows.join("syswow64");
     let drivers_dir = system32.join("drivers");
 
-    link_runtime_directory(&aarch64_win, &system32)?;
-    link_runtime_directory(&i386_win, &syswow64)?;
-
-    let explorer = aarch64_win.join("explorer.exe");
-    if explorer.is_file() {
-        symlink_or_copy(&explorer, &dst_drive_c.join("windows/explorer.exe"))?;
+    install_directory(&aarch64_win, &system32, install)?;
+    install_directory(&i386_win, &syswow64, install)?;
+    install_assemblies(&windows, &aarch64_win, &i386_win, install)?;
+    for name in [
+        "explorer.exe",
+        "hh.exe",
+        "notepad.exe",
+        "regedit.exe",
+        "winhlp32.exe",
+    ] {
+        let file = aarch64_win.join(name);
+        if file.is_file() {
+            install_module(&file, &windows.join(name), install)?;
+        }
     }
-
+    let start = i386_win.join("start.exe");
+    if start.is_file() {
+        install_module(&start, &windows.join("command/start.exe"), install)?;
+    }
     if aarch64_win.is_dir() {
         for entry in fs::read_dir(&aarch64_win)? {
             let entry = entry?;
             let src_path = entry.path();
             if src_path.is_file() && has_extension_ascii_ci(&src_path, "sys") {
-                symlink_or_copy(&src_path, &drivers_dir.join(entry.file_name()))?;
+                install_module(&src_path, &drivers_dir.join(entry.file_name()), install)?;
             }
         }
     }
 
-    let nls_dir = wine_dir.join("share/wine/nls");
-    if nls_dir.is_dir() {
-        for entry in fs::read_dir(&nls_dir)? {
-            let entry = entry?;
-            let src_path = entry.path();
-            if src_path.is_file() && has_extension_ascii_ci(&src_path, "nls") {
-                symlink_or_copy(&src_path, &system32.join(entry.file_name()))?;
-                symlink_or_copy(&src_path, &syswow64.join(entry.file_name()))?;
-            }
-        }
-        let sort_default = nls_dir.join("sortdefault.nls");
-        if sort_default.is_file() {
-            symlink_or_copy(
-                &sort_default,
-                &dst_drive_c.join("windows/globalization/sorting/sortdefault.nls"),
-            )?;
-        }
-    }
-
-    let winmd_dir = wine_dir.join("share/wine/winmd");
-    if winmd_dir.is_dir() {
-        let sys32_winmd = system32.join("winmetadata");
-        let wow64_winmd = syswow64.join("winmetadata");
-        for entry in fs::read_dir(&winmd_dir)? {
-            let entry = entry?;
-            let src_path = entry.path();
-            if src_path.is_file() && has_extension_ascii_ci(&src_path, "winmd") {
-                symlink_or_copy(&src_path, &sys32_winmd.join(entry.file_name()))?;
-                symlink_or_copy(&src_path, &wow64_winmd.join(entry.file_name()))?;
+    // The wineserver's module COW protection only covers WINE_DLL_DIR.
+    // NLS and WinMD live in share/wine, so always give them private copies.
+    for (dir, suffix, dst) in [("nls", "nls", ""), ("winmd", "winmd", "winmetadata")] {
+        let source = wine_dir.join("share/wine").join(dir);
+        if source.is_dir() {
+            for entry in fs::read_dir(&source)? {
+                let entry = entry?;
+                let file = entry.path();
+                if file.is_file() && has_extension_ascii_ci(&file, suffix) {
+                    for system in [&system32, &syswow64] {
+                        copy_private(&file, &system.join(dst).join(entry.file_name()))?;
+                    }
+                }
             }
         }
     }
-
+    let sort_default = wine_dir.join("share/wine/nls/sortdefault.nls");
+    if sort_default.is_file() {
+        copy_private(
+            &sort_default,
+            &windows.join("globalization/sorting/sortdefault.nls"),
+        )?;
+    }
     Ok(())
 }
 
@@ -307,10 +472,32 @@ pub fn prepare_user_and_music(prefix: &Path) -> io::Result<()> {
     }
 }
 
-/// Clone a Wine prefix from a stripped template directory, populate standard
-/// `drive_c` directories and `dosdevices` symlinks, link shared Wine runtime
-/// modules, copy base registry hives atomically, and disable Wine auto-updates.
+/// Clone a template using private copies. Use install_prefix_runtime to enable
+/// Wine's protected module links when the host has a suitable wineserver.
 pub fn clone_from_template(template_dir: &Path, prefix: &Path, wine_dir: &Path) -> io::Result<()> {
+    install_prefix_runtime(Some(template_dir), prefix, wine_dir, None)
+}
+
+/// Install runtime files, optionally cloning a prefix first. Only a wineserver
+/// with the COW marker may share modules, and it must run with WINE_DLL_DIR.
+pub fn install_prefix_runtime(
+    template: Option<&Path>,
+    prefix: &Path,
+    wine_dir: &Path,
+    wineserver: Option<&Path>,
+) -> io::Result<()> {
+    let install: InstallFile = if let Some(server) = wineserver
+        && crate::prefix_links::server_supports_module_links(server)?
+    {
+        symlink_or_copy
+    } else {
+        copy_private
+    };
+    let Some(template_dir) = template else {
+        return install_runtime(prefix, wine_dir, install);
+    };
+    reject_link(template_dir)?;
+    reject_link(&template_dir.join("drive_c"))?;
     reject_link(prefix)?;
     fs::create_dir_all(prefix)?;
 
@@ -318,14 +505,9 @@ pub fn clone_from_template(template_dir: &Path, prefix: &Path, wine_dir: &Path) 
     let dst_drive_c = prefix.join("drive_c");
     if tpl_drive_c.is_dir() {
         copy_directory_tree_with(&tpl_drive_c, &dst_drive_c, |src, dst| {
-            if dst
-                .strip_prefix(prefix)
-                .is_ok_and(|rel| rel.as_os_str().eq_ignore_ascii_case(GM_DLS))
-            {
-                reject_link(dst)?;
-                if dst.is_file() {
-                    return Ok(());
-                }
+            reject_link(dst)?;
+            if dst.is_file() {
+                return Ok(());
             }
             copy_atomic(src, dst)
         })?;
@@ -341,12 +523,13 @@ pub fn clone_from_template(template_dir: &Path, prefix: &Path, wine_dir: &Path) 
     ensure_symlink(Path::new("../drive_c"), &dosdevices.join("c:"))?;
     ensure_symlink(Path::new("/"), &dosdevices.join("z:"))?;
 
-    sync_runtime_links(prefix, wine_dir)?;
+    install_runtime(prefix, wine_dir, install)?;
+    let user = crate::wine_registry::encode_wine_string(&current_wine_user(), false);
 
     for hive in BASE_REGISTRY_HIVES {
         let src = template_dir.join(hive);
         if src.is_file() {
-            copy_atomic(&src, &prefix.join(hive))?;
+            restore_hive(&src, &prefix.join(hive), &user)?;
         }
     }
 
@@ -854,7 +1037,10 @@ mod tests {
         fs::write(nls.join("sortdefault.nls"), b"sort").unwrap();
         fs::write(winmd.join("windows.foundation.winmd"), b"winmd").unwrap();
 
-        clone_from_template(&template, &prefix, &wine).unwrap();
+        let server = wine.join("wineserver");
+        fs::write(&server, crate::prefix_links::MODULE_LINKS_FEATURE).unwrap();
+        install_prefix_runtime(Some(&template), &prefix, &wine, Some(&server)).unwrap();
+
 
         assert_eq!(
             fs::read_to_string(prefix.join("drive_c/windows/system32/drivers/etc/hosts")).unwrap(),
@@ -890,33 +1076,17 @@ mod tests {
             fs::read_link(prefix.join("drive_c/windows/system32/drivers/mountmgr.sys")).unwrap(),
             aarch64.join("mountmgr.sys")
         );
-        assert_eq!(
-            fs::read_link(prefix.join("drive_c/windows/system32/c_932.nls")).unwrap(),
-            nls.join("c_932.nls")
-        );
-        assert_eq!(
-            fs::read_link(prefix.join("drive_c/windows/syswow64/c_932.nls")).unwrap(),
-            nls.join("c_932.nls")
-        );
-        assert_eq!(
-            fs::read_link(prefix.join("drive_c/windows/globalization/sorting/sortdefault.nls"))
-                .unwrap(),
-            nls.join("sortdefault.nls")
-        );
-        assert_eq!(
-            fs::read_link(
-                prefix.join("drive_c/windows/system32/winmetadata/windows.foundation.winmd")
-            )
-            .unwrap(),
-            winmd.join("windows.foundation.winmd")
-        );
-        assert_eq!(
-            fs::read_link(
-                prefix.join("drive_c/windows/syswow64/winmetadata/windows.foundation.winmd")
-            )
-            .unwrap(),
-            winmd.join("windows.foundation.winmd")
-        );
+        for (rel, contents) in [
+            ("system32/c_932.nls", "nls932"),
+            ("syswow64/c_932.nls", "nls932"),
+            ("globalization/sorting/sortdefault.nls", "sort"),
+            ("system32/winmetadata/windows.foundation.winmd", "winmd"),
+            ("syswow64/winmetadata/windows.foundation.winmd", "winmd"),
+        ] {
+            let path = prefix.join("drive_c/windows").join(rel);
+            assert!(!path.is_symlink());
+            assert_eq!(fs::read_to_string(path).unwrap(), contents);
+        }
         for hive in BASE_REGISTRY_HIVES {
             assert_eq!(
                 fs::read_to_string(prefix.join(hive)).unwrap(),

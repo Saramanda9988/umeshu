@@ -216,21 +216,25 @@ fn patch_entries<'a>(
 pub fn prune_desktop_services(prefix: &Path) -> io::Result<()> {
     let system_reg = prefix.join(Hive::System.file_name());
     let mut sections: OrderedMap<String, Vec<Mutation>> = OrderedMap::new();
-    for &service in DISABLED_DESKTOP_SERVICES {
+    for control in ["CurrentControlSet", "ControlSet001"] {
+        for &service in DISABLED_DESKTOP_SERVICES {
+            sections.insert(
+                format!(r"System\{control}\Services\{service}"),
+                vec![Mutation::SetValue {
+                    name: "Start".to_string(),
+                    value: RegistryValue::Dword(4),
+                }],
+            );
+        }
+    }
+    for key in ["Run", "RunServices"] {
         sections.insert(
-            format!("System\\CurrentControlSet\\Services\\{service}"),
-            vec![Mutation::SetValue {
-                name: "Start".to_string(),
-                value: RegistryValue::Dword(4),
+            format!(r"Software\Microsoft\Windows\CurrentVersion\{key}"),
+            vec![Mutation::DeleteValue {
+                name: "winemenubuilder".to_string(),
             }],
         );
     }
-    sections.insert(
-        "Software\\Microsoft\\Windows\\CurrentVersion\\Run".to_string(),
-        vec![Mutation::DeleteValue {
-            name: "winemenubuilder".to_string(),
-        }],
-    );
     patch_hive_file(&system_reg, Hive::System.default_header(), &sections, false)
 }
 
@@ -664,7 +668,7 @@ fn decode_wine_escape(chars: &[char], idx: usize, out: &mut Vec<u16>) -> usize {
     }
 }
 
-fn encode_wine_string(value: &str, escape_brackets: bool) -> String {
+pub(crate) fn encode_wine_string(value: &str, escape_brackets: bool) -> String {
     let mut out = String::with_capacity(value.len() + 16);
     for unit in value.encode_utf16() {
         match unit {
