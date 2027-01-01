@@ -10,6 +10,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <functional>
+#include <future>
 #include <poll.h>
 #include <string>
 #include <sys/socket.h>
@@ -32,9 +33,18 @@ static int test_poll(pollfd *fds, nfds_t count, int timeout) {
     return last_poll = ::poll(fds, count, timeout);
 }
 
+// Only the standalone sender test can suspend its clock. The condition
+// variable, socket and frame-pacer integration tests still use real waits.
+#include "frame_pacer.hpp"
+static thread_local std::function<int64_t()> sender_clock;
+static int64_t senderNowNs() {
+    return sender_clock ? sender_clock() : umeshu_display::monotonicNowNs();
+}
+#define monotonicNowNs senderNowNs
 #define poll test_poll
 #include "macos_frame_sender.hpp"
 #undef poll
+#undef monotonicNowNs
 
 namespace {
 
@@ -338,6 +348,21 @@ void testFramePacerMathAndHotReload() {
     assert(pacer.peekDeadlineNs(stall_t + 2000000LL) == saved_next);
     assert(pacer.next_present_ns == saved_next);
     assert(pacer.peekDeadlineNs(saved_next) == 0LL);
+    // The caller budget wins even if the scheduler wakes us after both
+    // deadlines. Equal deadlines still allow a frame, as does unlimited FPS.
+    const auto budget = stall_t + 15000000LL;
+    const auto late = saved_next + interval;
+    assert(pacer.slotWaitNs(stall_t, -1) == interval);
+    assert(pacer.slotWaitNs(stall_t, stall_t) < 0);
+    assert(pacer.slotWaitNs(stall_t, budget) == 15000000LL);
+    assert(pacer.slotWaitNs(budget, budget) < 0);
+    assert(pacer.slotWaitNs(late, budget) < 0);
+    assert(pacer.slotWaitNs(late, saved_next) == 0);
+    assert(pacer.slotWaitNs(late, saved_next + 1) == 0);
+    auto uncapped = pacer;
+    assert(uncapped.applyTargetFps(0));
+    assert(uncapped.slotWaitNs(late, budget) == 0);
+    assert(pacer.next_present_ns == saved_next);
     pacer.commitPresent(saved_next + 100000LL);
     assert(pacer.next_present_ns == saved_next + interval);
 
@@ -403,6 +428,25 @@ void testFramePacerMathAndHotReload() {
     std::puts("PASS FramePacer math, clamping and atomic hot-reload");
 }
 
+// Use a free slot and zero timeout to check the exact eligibility boundary
+// independently of socket acknowledgements or scheduling delays.
+void checkFrameInterval(umeshu_display::MacosFrameSender &sender, uint64_t window,
+                        int64_t &now, uint32_t fps) {
+    using namespace umeshu_display;
+    sender_clock = [&] { return now; };
+    MacosSlotLease lease{};
+    assert(sender.acquireSlot(window, 32, 16, lease, 0) == 0);
+    sender.cancelSlot(lease);
+    if (fps) {
+        now += frameIntervalNsForFps(fps) - 1;
+        assert(sender.acquireSlot(window, 32, 16, lease, 0) == -ETIMEDOUT);
+        ++now;
+    }
+    assert(sender.acquireSlot(window, 32, 16, lease, 0) == 0);
+    sender.cancelSlot(lease);
+    sender_clock = {};
+}
+
 void testMacosFrameSenderPacingAndContracts() {
     using namespace umeshu_display;
     EnvGuard g_fps("UMESHU_TARGET_FPS");
@@ -419,6 +463,8 @@ void testMacosFrameSenderPacingAndContracts() {
         MacosFrameSender sender(3);
         assert(sender.connectFd(sv[0], 2000) == 0);
 
+        auto uncapped = monotonicNowNs();
+        checkFrameInterval(sender, 2, uncapped, 0);
         const int64_t t0 = monotonicNowNs();
         for (int i = 0; i < 10; ++i) {
             MacosSlotLease lease{};
@@ -426,7 +472,7 @@ void testMacosFrameSenderPacingAndContracts() {
             assert(sender.presentSlot(lease) == 0);
         }
         const int64_t elapsed_ms = (monotonicNowNs() - t0) / 1000000LL;
-        assert(elapsed_ms < 80);
+
         sender.disconnect();
         server.stop();
         std::printf("PASS uncapped default producer (10 frames in %lld ms)\n",
@@ -448,73 +494,68 @@ void testMacosFrameSenderPacingAndContracts() {
         MacosFrameSender sender(3);
         assert(sender.connectFd(sv[0], 2000) == 0);
 
-        // Window 1 Frame 1 acquires immediately (arms ~66.7 ms deadline for Frame 2).
-        MacosSlotLease w1_f1{};
-        const int64_t f1_start = monotonicNowNs();
+        // Freeze frame time while checking concurrency. The first read of
+        // the worker clock occurs under the sender lock, so the main thread
+        // can only present once the worker releases that lock for its wait.
+        const int64_t first = monotonicNowNs();
+        const int64_t interval = frameIntervalNsForFps(15);
+        std::atomic<int64_t> now{first};
+        sender_clock = [&] { return now.load(); };
+        MacosSlotLease w1_f1{}, w1_f2{};
         assert(sender.acquireSlot(1, 32, 16, w1_f1, 2000) == 0);
-
-        // Launch Window 1 Frame 2 in background thread (must wait ~66.7 ms).
-        MacosSlotLease w1_f2{};
+        std::promise<void> started;
         std::atomic<int> w1_f2_rc{-999};
-        std::atomic<int64_t> w1_f2_done_ns{0};
         std::thread w1_thread([&]() {
-            const int rc = sender.acquireSlot(1, 32, 16, w1_f2, 2000);
-            w1_f2_done_ns.store(monotonicNowNs(), std::memory_order_release);
-            w1_f2_rc.store(rc, std::memory_order_release);
+            sender_clock = [&, signaled = false]() mutable {
+                if (!std::exchange(signaled, true)) started.set_value();
+                return now.load();
+            };
+            w1_f2_rc = sender.acquireSlot(1, 32, 16, w1_f2, 2000);
         });
 
-        // Wait until w1_thread is sleeping in pacing wait.
-        std::this_thread::sleep_for(std::chrono::milliseconds(12));
-        assert(w1_f2_rc.load(std::memory_order_acquire) == -999);
-
-        // While Window 1 is pacing-sleeping:
-        // (a) GPU completion callback (presentSlot) must NOT block!
-        const int64_t op_t0 = monotonicNowNs();
+        started.get_future().wait();
         assert(sender.presentSlot(w1_f1) == 0);
-        // (b) Receiver / ack drain (pollAcks) must NOT block!
         assert(sender.pollAcks(0) >= 0);
-        // (c) Independent Window 2 must NOT be delayed by Window 1's pacer!
         MacosSlotLease w2_f1{};
-        assert(sender.acquireSlot(2, 32, 16, w2_f1, 2000) == 0);
-        assert(sender.presentSlot(w2_f1) == 0);
-        const int64_t concurrent_ops_ms = (monotonicNowNs() - op_t0) / 1000000LL;
-        assert(concurrent_ops_ms < 25);
-
+        assert(sender.acquireSlot(2, 32, 16, w2_f1, 0) == 0);
+        assert(w1_f2_rc.load() == -999);
+        now = first + interval;
+        assert(sender.presentSlot(w2_f1) == 0); // Wake the waiting window.
         w1_thread.join();
         assert(w1_f2_rc.load() == 0);
-        const int64_t w1_gap_ms = (w1_f2_done_ns.load() - f1_start) / 1000000LL;
-        assert(w1_gap_ms >= 55 && w1_gap_ms < 250);
         assert(sender.presentSlot(w1_f2) == 0);
 
-        // (d) Non-blocking contract (ack_timeout_ms == 0) immediately returns -ETIMEDOUT
-        //     without sleeping and without corrupting next_present_ns.
-        MacosSlotLease nb_lease{};
-        const int64_t nb_t0 = monotonicNowNs();
-        assert(sender.acquireSlot(1, 32, 16, nb_lease, 0) == -ETIMEDOUT);
-        const int64_t nb_ms = (monotonicNowNs() - nb_t0) / 1000000LL;
-        assert(nb_ms < 10);
+        // Start with a fresh window. After a real 15 ms wait, simulate the
+        // scheduler returning at the frame deadline. The expired request
+        // must time out without advancing the phase for the next request.
+        MacosSlotLease arm_timeout{}, lease{};
+        assert(sender.acquireSlot(3, 32, 16, arm_timeout, 2000) == 0);
+        sender.cancelSlot(arm_timeout);
+        assert(sender.acquireSlot(3, 32, 16, lease, 0) == -ETIMEDOUT);
+        const int64_t origin = now.load();
+        int64_t start = 0;
+        sender_clock = [&] {
+            const auto sample = monotonicNowNs();
+            if (!start) start = sample;
+            return origin + (sample - start >= 15000000LL ? interval : sample - start);
+        };
+        assert(sender.acquireSlot(3, 32, 16, lease, 15) == -ETIMEDOUT);
+        assert(monotonicNowNs() - start >= 15000000LL);
+        assert(sender.acquireSlot(3, 32, 16, lease, 0) == 0);
+        sender.cancelSlot(lease);
+        sender_clock = {};
+        std::puts("PASS independent windows, non-blocking and bounded waits");
 
-        // (e) Bounded short timeout (ack_timeout_ms == 15) returns -ETIMEDOUT around 15ms,
-        //     never sleeping the full 66.7ms frame interval.
-        MacosSlotLease short_lease{};
-        const int64_t short_t0 = monotonicNowNs();
-        assert(sender.acquireSlot(1, 32, 16, short_lease, 15) == -ETIMEDOUT);
-        const int64_t short_ms = (monotonicNowNs() - short_t0) / 1000000LL;
-        assert(short_ms >= 10 && short_ms < 45);
-
-        // After the original 66.7ms deadline passes, non-blocking acquireSlot(0) succeeds!
-        std::this_thread::sleep_for(std::chrono::milliseconds(60));
-        MacosSlotLease w1_f3{};
-        assert(sender.acquireSlot(1, 32, 16, w1_f3, 0) == 0);
-        assert(sender.presentSlot(w1_f3) == 0);
-        std::printf("PASS per-window pacing, non-blocking ops (%lld ms) & timeout contracts (0ms=%lldms, 15ms=%lldms)\n",
-                    static_cast<long long>(concurrent_ops_ms),
-                    static_cast<long long>(nb_ms),
-                    static_cast<long long>(short_ms));
-
-        // (f) Runtime hot-reload 15 -> 0 (unlimited).
-        write_file_atomic(fps_file, "0\n");
-        std::this_thread::sleep_for(std::chrono::milliseconds(270));
+        // Check each live transition on the same window, then measure real
+        // pacing on window 1. Scheduling delays can only extend those waits.
+        auto tick = origin + interval;
+        auto changeFps = [&](uint32_t fps) {
+            write_file_atomic(fps_file, (std::to_string(fps) + "\n").c_str());
+            tick += kFramePacerDefaultPollIntervalNs;
+            checkFrameInterval(sender, 3, tick, fps);
+            std::this_thread::sleep_for(std::chrono::milliseconds(270));
+        };
+        changeFps(0);
         const int64_t uncap_t0 = monotonicNowNs();
         for (int i = 0; i < 8; ++i) {
             MacosSlotLease l{};
@@ -522,11 +563,9 @@ void testMacosFrameSenderPacingAndContracts() {
             assert(sender.presentSlot(l) == 0);
         }
         const int64_t uncap_ms = (monotonicNowNs() - uncap_t0) / 1000000LL;
-        assert(uncap_ms < 80);
 
-        // (g) Runtime hot-reload 0 -> 120 FPS (5 intervals ~= 41.7 ms).
-        write_file_atomic(fps_file, "120\n");
-        std::this_thread::sleep_for(std::chrono::milliseconds(270));
+        // Runtime hot-reload 0 -> 120 FPS (5 intervals ~= 41.7 ms).
+        changeFps(120);
         const int64_t fps120_t0 = monotonicNowNs();
         for (int i = 0; i < 6; ++i) {
             MacosSlotLease l{};
@@ -534,11 +573,10 @@ void testMacosFrameSenderPacingAndContracts() {
             assert(sender.presentSlot(l) == 0);
         }
         const int64_t fps120_ms = (monotonicNowNs() - fps120_t0) / 1000000LL;
-        assert(fps120_ms >= 32 && fps120_ms < 180);
+        assert(fps120_ms >= 32);
 
-        // (h) Runtime hot-reload 120 -> 30 FPS (3 intervals ~= 100 ms).
-        write_file_atomic(fps_file, "30\n");
-        std::this_thread::sleep_for(std::chrono::milliseconds(270));
+        // Runtime hot-reload 120 -> 30 FPS (3 intervals ~= 100 ms).
+        changeFps(30);
         const int64_t fps30_t0 = monotonicNowNs();
         for (int i = 0; i < 4; ++i) {
             MacosSlotLease l{};
@@ -546,36 +584,36 @@ void testMacosFrameSenderPacingAndContracts() {
             assert(sender.presentSlot(l) == 0);
         }
         const int64_t fps30_ms = (monotonicNowNs() - fps30_t0) / 1000000LL;
-        assert(fps30_ms >= 85 && fps30_ms < 260);
+        assert(fps30_ms >= 85);
         std::printf("PASS live hot-reload transitions (0=%lldms/8f, 120=%lldms/6f, 30=%lldms/4f)\n",
                     static_cast<long long>(uncap_ms),
                     static_cast<long long>(fps120_ms),
                     static_cast<long long>(fps30_ms));
 
-        // (i) disconnect() wakes a thread blocked in pacing wait immediately.
-        write_file_atomic(fps_file, "15\n");
-        std::this_thread::sleep_for(std::chrono::milliseconds(270));
+        // disconnect() wakes a thread blocked in pacing wait immediately.
+        changeFps(15);
+        const auto frozen = monotonicNowNs();
+        sender_clock = [&] { return frozen; };
         MacosSlotLease arm{};
         assert(sender.acquireSlot(1, 32, 16, arm, 2000) == 0);
         assert(sender.presentSlot(arm) == 0);
 
-        std::atomic<int> disc_rc{0};
-        std::atomic<int64_t> disc_done_ns{0};
+        std::promise<void> waiting;
+        int disc_rc = 0;
         std::thread disc_waiter([&]() {
+            sender_clock = [&, signaled = false]() mutable {
+                if (!std::exchange(signaled, true)) waiting.set_value();
+                return frozen;
+            };
             MacosSlotLease l{};
-            const int rc = sender.acquireSlot(1, 32, 16, l, 2000);
-            disc_done_ns.store(monotonicNowNs(), std::memory_order_release);
-            disc_rc.store(rc, std::memory_order_release);
+            disc_rc = sender.acquireSlot(1, 32, 16, l, 2000);
         });
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        const int64_t disc_t0 = monotonicNowNs();
+        waiting.get_future().wait();
         sender.disconnect();
         disc_waiter.join();
-        const int64_t disc_wake_ms = (disc_done_ns.load() - disc_t0) / 1000000LL;
-        assert(disc_rc.load() == -ECONNRESET);
-        assert(disc_wake_ms < 30);
-        std::printf("PASS disconnect wakes pacing waiter promptly (%lld ms)\n",
-                    static_cast<long long>(disc_wake_ms));
+        assert(disc_rc == -ECONNRESET);
+        sender_clock = {};
+        std::puts("PASS disconnect wakes pacing waiter");
 
         server.stop();
         assert(::unlink(fps_file.c_str()) == 0);
