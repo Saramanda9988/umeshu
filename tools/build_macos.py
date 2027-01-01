@@ -14,8 +14,10 @@ import sys
 import tempfile
 
 from build_android import (
-    DXVK_PE_DLLS, FEX_COMMANDS, add_pe_commands, build_d3d10_frontend, check_pe_any,
+    DXVK_PE_DLLS, FEX_COMMANDS, WINE_GUEST_EXPERIMENTAL_FLAG, WINE_GUEST_EXPERIMENTAL_MARKER,
+    WINE_GUEST_HEADER_CHECK, add_pe_commands, build_d3d10_frontend, check_pe_any,
     check_wine_builtin_stamp, mingw, stage_file, verify_dxvk_pe_set,
+    verify_wine_guest_header_mirror,
 )
 from ffmpeg_config import FFMPEG_FLAGS
 import upstream
@@ -621,6 +623,7 @@ def fex(args):
         _seed_local_fex_submodules(src, checkout)
         script = (
             "set -eu\n"
+            f"root={shlex.quote(str(ROOT))}\n"
             f"src={shlex.quote(str(src))}\n"
             f"work={shlex.quote(str(work))}\n"
             f"mingw={shlex.quote(str(mingw_bin))}\n"
@@ -761,14 +764,33 @@ fi
 WINE_COMMANDS = r'''
 scripts=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 src="$root/upstream/wine"
-prefix="${WINE_INSTALL_PREFIX:-$root/target/macos-runtime/wine}"
-build_root="${MACOS_BUILD_DIR:-$root/target/macos-build}"
+prefix="${WINE_INSTALL_PREFIX:-${wine_default_prefix:-$root/target/macos-runtime/wine}}"
+build_root="${MACOS_BUILD_DIR:-${wine_default_build_root:-$root/target/macos-build}}"
 export LC_ALL=C
 test "$(uname -s)-$(uname -m)" = Darwin-arm64 || { echo "Requires Apple Silicon macOS" >&2; exit 1; }
 test -f "$src/configure" || { echo "Run git submodule update --init upstream/wine" >&2; exit 1; }
 if [ "${WINE_ALLOW_UNPINNED:-0}" != "1" ] && [ "$(git -C "$src" rev-parse HEAD)" != "$revision" ]; then
     echo "Unexpected Wine revision (set WINE_ALLOW_UNPINNED=1 for local development)" >&2
     exit 1
+fi
+''' + WINE_GUEST_HEADER_CHECK + r'''
+if [ -n "${wine_experimental_marker:-}" ]; then
+    canon_prefix=$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$prefix")
+    canon_build=$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$build_root")
+    canon_release_runtime=$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$root/target/macos-runtime")
+    canon_release_build=$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$root/target/macos-build")
+    case "$canon_prefix" in
+        "$canon_release_runtime"|"$canon_release_runtime"/*)
+            echo "ERROR: Refusing to install experimental Wine into release runtime directory: $prefix" >&2
+            exit 1
+            ;;
+    esac
+    case "$canon_build" in
+        "$canon_release_build"|"$canon_release_build"/*)
+            echo "ERROR: Refusing to build experimental Wine inside release build directory: $build_root" >&2
+            exit 1
+            ;;
+    esac
 fi
 ''' + WINE_CODESIGN_ENV + r'''
 if ! command -v bison >/dev/null 2>&1 \
@@ -788,7 +810,7 @@ if [ -n "${LLVM_MINGW:-}" ]; then
     fi
 fi
 mkdir -p "$build_root"
-work=$(mktemp -d "$build_root/wine.XXXXXX")
+work=$(mktemp -d "$build_root/${wine_work_prefix:-wine}.XXXXXX")
 printf 'Build directory: %s\n' "$work"
 # Resolve input before changing directory. Wine make rules use an unquoted
 # file name for the embedded profile, so stage a relative name without spaces.
@@ -812,8 +834,10 @@ done
 # Use Apple's /usr/bin/clang shim so the active CommandLineTools or Xcode SDK
 # sysroot is injected automatically even when Homebrew LLVM or llvm-mingw is in PATH.
 frameworks="-framework AppKit -framework CoreAudio -framework Metal -framework QuartzCore"
+wine_cflags="${WINE_CFLAGS:--Os}${wine_extra_cflags:+ $wine_extra_cflags}"
+wine_crosscflags="${WINE_CROSSCFLAGS:--Os}${wine_extra_crosscflags:+ $wine_extra_crosscflags}"
 CC="/usr/bin/clang" CXX="/usr/bin/clang++" \
-    CFLAGS="${WINE_CFLAGS:--Os}" CROSSCFLAGS="${WINE_CROSSCFLAGS:--Os}" \
+    CFLAGS="$wine_cflags" CROSSCFLAGS="$wine_crosscflags" \
     LDFLAGS="${LDFLAGS:-} $frameworks" \
     "$src/configure" --build="$target" --prefix="$prefix" --enable-archs=arm64ec,aarch64,i386 \
     --disable-tests --with-vulkan ${mingw_flag:+"$mingw_flag"} $media_flags $flags \
@@ -824,6 +848,10 @@ if [ -n "$ff_prefix" ] && ! grep -q '^#define HAVE_FFMPEG 1$' include/config.h; 
 fi
 make -j"${JOBS:-$(sysctl -n hw.ncpu)}" all
 make install-lib
+if [ -n "${wine_experimental_marker:-}" ]; then
+    mkdir -p "$prefix"
+    printf 'experimental_flags=%s\n' "${wine_extra_cflags:-}" > "$prefix/$wine_experimental_marker"
+fi
 if [ -n "$ff_prefix" ]; then
     # The codecs refer to one another by @loader_path. Keep one copy beside
     # both Wine consumers so these names also resolve after bundle relocation.
@@ -859,19 +887,53 @@ done
 
 
 def wine_plan(args):
+    guest_experimental = bool(getattr(args, "guest_experimental", False))
+    out_dir = getattr(args, "out_dir", None)
+    if out_dir is None:
+        out_dir = (
+            ROOT / "target/harness/guest-build/macos/scripts"
+            if guest_experimental
+            else ROOT / "target/macos-build/scripts"
+        )
+    if guest_experimental:
+        resolved_out = Path(out_dir).resolve()
+        for release_dir in (
+            ROOT / "target/macos-build",
+            ROOT / "target/macos-runtime",
+            BUILD,
+            RUNTIME,
+        ):
+            resolved_release = release_dir.resolve()
+            if resolved_out == resolved_release or resolved_out.is_relative_to(resolved_release):
+                raise RuntimeError(
+                    f"Refusing to write experimental Wine build script into release directory: {out_dir}"
+                )
     revision = upstream.submodule_pin("upstream/wine")
     if not revision:
         raise RuntimeError("Missing Wine submodule pin")
-    directory = output_dir(args.out_dir)
+    verify_wine_guest_header_mirror(ROOT)
+    directory = output_dir(Path(out_dir))
     plist = directory / "wine-entitlements.plist"
     plist.write_bytes(plistlib.dumps({
         "com.apple.security.cs.allow-jit": True,
         "com.apple.security.cs.allow-unsigned-executable-memory": True,
     }))
+    extra_vars = ""
+    if guest_experimental:
+        extra_vars = (
+            f"wine_extra_cflags={shlex.quote(WINE_GUEST_EXPERIMENTAL_FLAG)}\n"
+            f"wine_extra_crosscflags={shlex.quote(WINE_GUEST_EXPERIMENTAL_FLAG)}\n"
+            'wine_default_prefix="$root/target/harness/guest-build/macos-runtime/wine"\n'
+            'wine_default_build_root="$root/target/harness/guest-build/macos-build"\n'
+            "wine_work_prefix='wine-experimental'\n"
+            f"wine_experimental_marker={shlex.quote(WINE_GUEST_EXPERIMENTAL_MARKER)}\n"
+        )
     script = directory / "build_wine_macos.sh"
     script.write_text(
         "#!/bin/sh\nset -eu\n"
-        f"root={shlex.quote(str(ROOT))}\nrevision={revision}\ntarget={MACOS_TARGET}\n" + WINE_COMMANDS,
+        f"root={shlex.quote(str(ROOT))}\nrevision={revision}\ntarget={MACOS_TARGET}\n"
+        + extra_vars
+        + WINE_COMMANDS,
         encoding="utf-8",
     )
     script.chmod(0o755)
@@ -1208,6 +1270,10 @@ def bundle(args):
         for name in COMPONENTS:
             source = fex_dir if name == "fex" else runtime / name
             if source.is_dir():
+                if name == "wine" and (source / WINE_GUEST_EXPERIMENTAL_MARKER).exists():
+                    raise RuntimeError(
+                        f"Refusing to package experimental guest Wine runtime into a release bundle: {source}"
+                    )
                 if name == "fex":
                     verify_fex_pe_set(source, check_headers=True)
                 if name == "dxvk":
@@ -1285,7 +1351,17 @@ def main():
                            help="staging directory (default: target/macos-runtime)")
         build.set_defaults(run=platform_product, target=target, product=product)
     plan = commands.add_parser("wine-plan", help="generate a pinned out-of-tree Wine build and JIT entitlements")
-    plan.add_argument("--out-dir", type=Path, default=BUILD / "scripts")
+    plan.add_argument(
+        "--out-dir",
+        type=Path,
+        default=None,
+        help="script output directory (default: target/macos-build/scripts, or target/harness/guest-build/macos/scripts with --guest-experimental)",
+    )
+    plan.add_argument(
+        "--guest-experimental",
+        action="store_true",
+        help="enable -DUMESHU_GUEST_EXPERIMENTAL=1 in Wine CFLAGS/CROSSCFLAGS (development only; isolated from release paths)",
+    )
     plan.set_defaults(run=wine_plan)
     package = commands.add_parser(
         "bundle",

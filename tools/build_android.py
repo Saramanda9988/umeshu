@@ -985,11 +985,57 @@ def rust_android(args):
     return 0
 
 
+WINE_GUEST_EXPERIMENTAL_FLAG = "-DUMESHU_GUEST_EXPERIMENTAL=1"
+WINE_GUEST_EXPERIMENTAL_MARKER = ".umeshu-guest-experimental"
+WINE_GUEST_HEADER_CANONICAL = Path("crates/umeshu-guest/include/umeshu_guest.h")
+WINE_GUEST_HEADER_MIRROR = Path("upstream/wine/include/umeshu_guest.h")
+
+WINE_GUEST_HEADER_CHECK = r'''
+guest_hdr="$root/crates/umeshu-guest/include/umeshu_guest.h"
+wine_guest_hdr="$src/include/umeshu_guest.h"
+test -f "$guest_hdr" || {
+    printf 'Missing canonical guest header: %s\n' "$guest_hdr" >&2
+    exit 1
+}
+test -f "$wine_guest_hdr" || {
+    printf 'Missing Wine guest header mirror: %s\n' "$wine_guest_hdr" >&2
+    exit 1
+}
+cmp -s "$guest_hdr" "$wine_guest_hdr" || {
+    printf 'Wine guest header mirror differs from %s: %s\n' "$guest_hdr" "$wine_guest_hdr" >&2
+    exit 1
+}
+'''
+
+
+def verify_wine_guest_header_mirror(root=None, *, require_checkout=False):
+    """Verify that upstream/wine/include/umeshu_guest.h matches the canonical crate header."""
+    base = Path(root) if root is not None else ROOT
+    canonical = base / WINE_GUEST_HEADER_CANONICAL
+    if not canonical.is_file():
+        raise RuntimeError(f"Missing canonical guest header: {canonical}")
+    wine_configure_ac = base / "upstream/wine/configure.ac"
+    mirror = base / WINE_GUEST_HEADER_MIRROR
+    if not wine_configure_ac.is_file() and not mirror.is_file():
+        if require_checkout:
+            raise RuntimeError(
+                f"Missing initialized Wine checkout for guest header mirror check: {base / 'upstream/wine'}"
+            )
+        return False
+    if not mirror.is_file():
+        raise RuntimeError(f"Missing Wine guest header mirror: {mirror}")
+    if mirror.read_bytes() != canonical.read_bytes():
+        raise RuntimeError(
+            f"Wine guest header mirror differs from {canonical}: {mirror}"
+        )
+    return True
+
+
 # The scripts run against private snapshots so configure, Git submodules and
 # repository patches can only write inside the individual build directory.
 # Wine is maintained as a Git submodule at upstream/wine and built out-of-tree.
 WINE_SETUP = r'''
-root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+root="${root:-$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)}"
 src="$root/upstream/wine"
 : "${LLVM_MINGW:?Set LLVM_MINGW to the llvm-mingw installation directory}"
 mingw=$(CDPATH= cd -- "$LLVM_MINGW/bin" && pwd -P)
@@ -1005,13 +1051,26 @@ if [ -n "${revision:-}" ] && [ "${WINE_ALLOW_UNPINNED:-0}" != "1" ]; then
         exit 1
     fi
 fi
-work=$(mktemp -d "$root/target/android-build/$component.XXXXXX")
+''' + WINE_GUEST_HEADER_CHECK + r'''
+build_root="${ANDROID_WINE_BUILD_DIR:-${wine_default_build_root:-$root/target/android-build}}"
+if [ -n "${wine_experimental_marker:-}" ]; then
+    canon_build=$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$build_root")
+    canon_release=$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$root/target/android-build")
+    case "$canon_build" in
+        "$canon_release"|"$canon_release"/*)
+            printf 'ERROR: Refusing to build experimental Wine inside release directory: %s\n' "$build_root" >&2
+            exit 1
+            ;;
+    esac
+fi
+mkdir -p "$build_root"
+work=$(mktemp -d "$build_root/${wine_work_prefix:-$component}.XXXXXX")
 printf 'Build directory: %s\n' "$work"
 printf 'Wine source: %s (%s)\n' "$src" "$(git -C "$src" rev-parse --short HEAD)"
 '''
 
 PLAN_SETUP = r'''
-root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+mkdir -p "$root/target/android-build"
 checkout="$root/upstream/src/$component"
 : "${LLVM_MINGW:?Set LLVM_MINGW to the llvm-mingw installation directory}"
 mingw=$(CDPATH= cd -- "$LLVM_MINGW/bin" && pwd -P)
@@ -1158,8 +1217,11 @@ fi
 # skips missing fake DLLs.
 python3 "$root/tools/wine_prune.py" verify
 prune_flags=$(python3 "$root/tools/wine_prune.py" flags | tr '\n' ' ')
+wine_cflags="${WINE_CFLAGS:--Os}${wine_extra_cflags:+ $wine_extra_cflags}"
+wine_cxxflags="${WINE_CXXFLAGS:--Os}${wine_extra_cflags:+ $wine_extra_cflags}"
+wine_crosscflags="${WINE_CROSSCFLAGS:--Os}${wine_extra_crosscflags:+ $wine_extra_crosscflags}"
 CC="$cc" CXX="$cxx" \
-    CFLAGS="${WINE_CFLAGS:--Os}" CXXFLAGS="${WINE_CXXFLAGS:--Os}" CROSSCFLAGS="${WINE_CROSSCFLAGS:--Os}" \
+    CFLAGS="$wine_cflags" CXXFLAGS="$wine_cxxflags" CROSSCFLAGS="$wine_crosscflags" \
     FREETYPE_CFLAGS="-I$ft_prefix/include/freetype2" \
     FREETYPE_LIBS="-L$ft_prefix/lib -lfreetype" \
     FFMPEG_CFLAGS="-I$ff_prefix/include" \
@@ -1214,9 +1276,16 @@ for arch in aarch64 i386; do
     alignment=$(pe_file_alignment "$pe")
     test "$alignment" = 512 || { printf '%s FileAlignment is %s, expected 512\n' "$pe" "$alignment" >&2; exit 1; }
 done
+if [ -n "${wine_experimental_marker:-}" ]; then
+    mkdir -p "$work/install"
+    printf 'experimental_flags=%s\n' "${wine_extra_cflags:-}" > "$work/install/$wine_experimental_marker"
+fi
 '''.replace("@FFMPEG_FLAGS@", shlex.join(FFMPEG_FLAGS))
 
 FEX_COMMANDS = r'''
+# Compile the same private in-process ABI into both translators. Only write
+# to the disposable build tree, never to the pinned source checkout.
+cp "$root/crates/umeshu-guest/include/umeshu_guest.h" "$src/FEXCore/include/FEXCore/Core/"
 # Initialize the MinGW build dependencies at the gitlinks in the pinned tree.
 git -C "$src" submodule update --init --depth 1 -- \
     External/fmt External/range-v3 External/rpmalloc External/unordered_dense \
@@ -1237,24 +1306,51 @@ for dll in wow64fex arm64ecfex; do
     cmake --build "$build" --target "$dll" --parallel "${JOBS:-2}"
     "$mingw/llvm-strip" --strip-unneeded "$build/Bin/lib$dll.dll"
     test -s "$build/Bin/lib$dll.dll"
+    "$mingw/llvm-readobj" --coff-exports "$build/Bin/lib$dll.dll" > "$build/exports.txt"
+    grep -Eq '^[[:space:]]*Name: __wine_umeshu_fex_guest_abi[[:space:]]*$' "$build/exports.txt" || {
+        printf 'Missing guest ABI export in lib%s.dll\n' "$dll" >&2
+        exit 1
+    }
     printf 'Built %s\n' "$build/Bin/lib$dll.dll"
 done
 '''
 
 
 def wine_fex_plan(args):
+    guest_experimental = bool(getattr(args, "guest_experimental", False))
+    out_dir = getattr(args, "out_dir", None)
+    if out_dir is not None:
+        directory = Path(out_dir)
+    elif guest_experimental:
+        directory = ROOT / "target" / "harness" / "guest-build" / "android" / "scripts"
+    else:
+        directory = ROOT / "target" / "android-build" / "scripts"
+    if guest_experimental:
+        resolved_dir = directory.resolve()
+        for release_dir in (
+            ROOT / "target" / "android-build",
+            ROOT / "target" / "android-artifacts",
+            ROOT / "target" / "runtime-bundle",
+            TARGET / "android-build",
+            TARGET / "android-artifacts",
+            TARGET / "runtime-bundle",
+        ):
+            resolved_release = release_dir.resolve()
+            if resolved_dir == resolved_release or resolved_dir.is_relative_to(resolved_release):
+                raise RuntimeError(
+                    f"Refusing to write experimental Wine build script into release directory: {directory}"
+                )
     versions = upstream.load_versions()
-    directory = ROOT / "target" / "android-build" / "scripts"
     ft_pin = versions.get("freetype", {})
     if not ft_pin.get("version") or not ft_pin.get("rev"):
         raise RuntimeError("Missing version or revision for freetype")
     ff_pin = versions.get("ffmpeg", {})
     if not ff_pin.get("version") or not ff_pin.get("rev"):
         raise RuntimeError("Missing version or revision for ffmpeg")
-    for component, filename, setup, commands in (
-        ("wine", "build_wine_android.sh", WINE_SETUP, WINE_COMMANDS),
-        ("fex", "build_fex_pe.sh", PLAN_SETUP, FEX_COMMANDS),
-    ):
+    plans = [("wine", "build_wine_android.sh", WINE_SETUP, WINE_COMMANDS)]
+    if not guest_experimental:
+        plans.append(("fex", "build_fex_pe.sh", PLAN_SETUP, FEX_COMMANDS))
+    for component, filename, setup, commands in plans:
         pin = versions.get(component, {})
         if "submodule" in pin:
             revision = upstream.submodule_pin(pin["submodule"])
@@ -1262,8 +1358,9 @@ def wine_fex_plan(args):
             revision = pin.get("rev")
         if not pin.get("version") or not revision:
             raise RuntimeError(f"Missing version or revision for {component}")
-        extra_vars = ""
+        extra_vars = f"root={shlex.quote(str(ROOT))}\n"
         if component == "wine":
+            verify_wine_guest_header_mirror(ROOT)
             if (wine_prune.WINE_DIR / "configure.ac").is_file():
                 profile = wine_prune.resolve_profile()
                 if profile["dangling_forwarders"]:
@@ -1273,10 +1370,20 @@ def wine_fex_plan(args):
                         "I386_ONLY_MODULES missing ENABLE_ARCHS = i386: "
                         f"{profile['missing_i386_enable_archs']}"
                     )
-            extra_vars = (f"freetype_version={shlex.quote(ft_pin['version'])}\n"
-                          + f"freetype_revision={shlex.quote(ft_pin['rev'])}\n"
-                          + f"ffmpeg_version={shlex.quote(ff_pin['version'])}\n"
-                          + f"ffmpeg_revision={shlex.quote(ff_pin['rev'])}\n")
+            extra_vars += (
+                f"freetype_version={shlex.quote(ft_pin['version'])}\n"
+                + f"freetype_revision={shlex.quote(ft_pin['rev'])}\n"
+                + f"ffmpeg_version={shlex.quote(ff_pin['version'])}\n"
+                + f"ffmpeg_revision={shlex.quote(ff_pin['rev'])}\n"
+            )
+            if guest_experimental:
+                extra_vars += (
+                    f"wine_extra_cflags={shlex.quote(WINE_GUEST_EXPERIMENTAL_FLAG)}\n"
+                    + f"wine_extra_crosscflags={shlex.quote(WINE_GUEST_EXPERIMENTAL_FLAG)}\n"
+                    + 'wine_default_build_root="$root/target/harness/guest-build/android"\n'
+                    + "wine_work_prefix='wine-experimental'\n"
+                    + f"wine_experimental_marker={shlex.quote(WINE_GUEST_EXPERIMENTAL_MARKER)}\n"
+                )
         script = ("#!/bin/sh\nset -eu\n" + f"component={component}\n"
                   + f"version={shlex.quote(pin['version'])}\nrevision={shlex.quote(revision)}\n"
                   + extra_vars
@@ -1330,6 +1437,10 @@ def runtime_bundle(args):
                         rel = member.name.removeprefix("./").lstrip("/")
                         if not rel:
                             continue
+                        if rel == WINE_GUEST_EXPERIMENTAL_MARKER:
+                            raise RuntimeError(
+                                f"Refusing to package experimental guest Wine archive into a release bundle: {args.wine_tar}"
+                            )
                         extracted = tf.extractfile(member)
                         if extracted is not None:
                             add_bytes(zf, f"wine/{rel}", extracted.read(), "wine-pe")
@@ -1346,6 +1457,10 @@ def runtime_bundle(args):
                         rel = member.name.removeprefix("./").lstrip("/")
                         if not rel:
                             continue
+                        if rel == WINE_GUEST_EXPERIMENTAL_MARKER:
+                            raise RuntimeError(
+                                f"Refusing to package experimental guest Wine archive into a release bundle: {args.wine_tar}"
+                            )
                         extracted = tf.extractfile(member)
                         if extracted is not None:
                             add_bytes(zf, f"wine/prefix-template/{rel}", extracted.read(), "prefix-template")
@@ -1527,7 +1642,19 @@ def main():
     zink_cmd.add_argument("--out-dir", type=Path, default=TARGET / "zink", help="destination (default: target/zink)")
     zink_cmd.set_defaults(run=zink_android)
     commands.add_parser("rust-android", help="build and stage the Android Rust libraries").set_defaults(run=rust_android)
-    commands.add_parser("wine-fex-plan", help="write pinned out-of-tree build scripts").set_defaults(run=wine_fex_plan)
+    wine_fex = commands.add_parser("wine-fex-plan", help="write pinned out-of-tree build scripts")
+    wine_fex.add_argument(
+        "--out-dir",
+        type=Path,
+        default=None,
+        help="script output directory (default: target/android-build/scripts, or target/harness/guest-build/android/scripts with --guest-experimental)",
+    )
+    wine_fex.add_argument(
+        "--guest-experimental",
+        action="store_true",
+        help="enable -DUMESHU_GUEST_EXPERIMENTAL=1 in Wine CFLAGS/CROSSCFLAGS (development only; isolated from release paths)",
+    )
+    wine_fex.set_defaults(run=wine_fex_plan)
     bundle = commands.add_parser("runtime-bundle", help="package Wine PE, FEX, DXVK, cnc-ddraw and MIDI into one bundle archive")
     bundle.add_argument("--version", default="0.1.0", help="bundle version string (default: 0.1.0)")
     bundle.add_argument("--wine-tar", type=Path, help="path to wine-android-arm64-v8a.tar.xz")

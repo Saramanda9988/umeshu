@@ -91,7 +91,7 @@ jobs:
       - name: Validate channel, codename and SemVer
         id: meta
         env:
-          WINE_BUILD_HASH: ${{ hashFiles('upstream/versions.toml', 'upstream/freetype/patches/**', 'upstream/ffmpeg/patches/**', 'tools/wine_prune.py', 'tools/build_android.py', 'tools/ffmpeg_config.py') }}
+          WINE_BUILD_HASH: ${{ hashFiles('upstream/versions.toml', 'crates/umeshu-guest/include/umeshu_guest.h', 'upstream/freetype/patches/**', 'upstream/ffmpeg/patches/**', 'tools/wine_prune.py', 'tools/build_android.py', 'tools/ffmpeg_config.py') }}
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_CHANNEL: ${{ inputs.channel }}
@@ -338,7 +338,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: target/dxvk-native-dist
-          key: dxvk-native-v2-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.dxvk_rev }}-${{ hashFiles('upstream/dxvk/patches/**', 'crates/umeshu-dxvk/**') }}
+          key: dxvk-native-v2-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.dxvk_rev }}-${{ hashFiles('upstream/dxvk/patches/**', 'crates/umeshu-dxvk/**', 'crates/umeshu-guest/include/**', 'tools/build_android.py') }}
 
       - name: Install Meson, glslang and i686 MinGW cross compiler
         if: steps.dxvk-native-cache.outputs.cache-hit != 'true'
@@ -728,7 +728,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: target/macos-runtime/fex
-          key: macos-fex-pe-v1-${{ needs.prepare.outputs.fex_rev }}-${{ hashFiles('upstream/fex/patches/**', 'tools/build_android.py', 'tools/build_macos.py') }}-${{ steps.mingw.outputs.sha }}
+          key: macos-fex-pe-v1-${{ needs.prepare.outputs.fex_rev }}-${{ hashFiles('upstream/fex/patches/**', 'crates/umeshu-guest/include/**', 'crates/umeshu-guest/tests/vectors/**', 'tests/fex-guest/**', 'tools/build_android.py', 'tools/build_macos.py') }}-${{ steps.mingw.outputs.sha }}
 
       - name: Fetch pinned FEX source and build macOS PE DLLs
         if: ${{ needs.prepare.outputs.build_fex == 'true' && steps.macos-fex-cache.outputs.cache-hit != 'true' }}
@@ -737,6 +737,7 @@ jobs:
         run: |
           python3 tools/upstream.py fetch --component fex
           python3 tools/upstream.py verify-pins
+          python3 tests/fex-guest/run.py --fetch-fmt
           python3 tools/build_macos.py fex
           ls -lh target/macos-runtime/fex/
 
@@ -807,7 +808,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: target/android-artifacts/fex
-          key: fex-pe-v2-${{ needs.prepare.outputs.fex_rev }}-${{ hashFiles('upstream/fex/patches/**') }}
+          key: fex-pe-v2-${{ needs.prepare.outputs.fex_rev }}-${{ hashFiles('upstream/fex/patches/**', 'crates/umeshu-guest/include/**', 'tools/build_android.py') }}
 
       - name: Install build tools
         if: steps.fex-cache.outputs.cache-hit != 'true'
