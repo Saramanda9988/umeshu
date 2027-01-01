@@ -1,7 +1,7 @@
 # 跨进程协议与进程内组件规范
 
-> 最后更新：2026-12-31 16:20 +08:00
-> 覆盖范围：`crates/umeshu-protocol`、`crates/umeshu-sync`、`crates/umeshu-audio`、`crates/umeshu-midi`、`crates/umeshu-media`。
+> 最后更新：2027-01-01 11:37 +08:00
+> 覆盖范围：`crates/umeshu-guest`、`crates/umeshu-protocol`、`crates/umeshu-sync`、`crates/umeshu-audio`、`crates/umeshu-midi`、`crates/umeshu-media`。
 > 本文件只约束安全边界、ABI 同步与进程内铁律，文件落点见 [anchors.md](anchors.md)。
 
 ## 游戏进程内组件铁律（全局适用）
@@ -14,6 +14,12 @@
 - MUST 所有导出 C 接口的 crate 与其 `include/umeshu_*.h` 头文件保持严格同步，且由 `tests/` 中的 C 编译/布局校验测试覆盖。
 - MUST 不暴露或依赖宿主 JavaVM / ART 状态；进程间通信一律通过受控的 Unix socket、文件描述符或 `umeshu-protocol` 消息完成。
 
+## `umeshu-guest` 客体地址与进程内布局
+
+**MUST** 保持 `no_std`、零外部依赖和纯地址运算。进程内布局独立于跨进程协议，宿主地址仅供同一进程内的原生组件使用。Rust、C 与 Wine 镜像遵循相同版本、宽度、字段偏移和区间规则。变更时同步更新共用样本与跨架构编译测试。
+
+**MUST** 由实例所有者保证地址映射的有效期及访问权限。异步使用前核对当前实例与代次，在途访问结束后方可解除映射。指针转换须检查完整区间，句柄及偏移量保留原值。可选空指针和 CPU 零地址访问按各自契约处理。
+
 ## `umeshu-protocol`（跨进程线协议与结构化诊断通道）
 
 - MUST 跨进程控制消息与结构化诊断数据报只在 `umeshu-protocol` 中定义，不得在宿主、Wine 驱动或图形后端侧私自追加未登记的线协议结构或魔数。
@@ -21,7 +27,7 @@
 - MUST 线协议结构使用固定宽度整数与显式填充，确保 32/64 位与 C/Rust 布局完全一致，并由 `tests/c_handshake.rs` 与 `tests/handshake.c` 校验。
 - MUST 任何不兼容的线协议布局、语义或常量改动都必须递增 `UMESHU_PROTOCOL_VERSION`（当前为 `2`）或 `UMESHU_DIAGNOSTIC_VERSION`（当前为 `1`）；兼容扩展既有保留位或可选特性时须验证旧客户端行为不受影响。
 - MUST **可选逐帧释放协商（macOS v2 兼容扩展）**：仅当客户端在 `Handshake.client_role` 置位 `UMESHU_ROLE_FLAG_FRAME_RELEASE`（`0x80000000u`）且宿主在 `HandshakeAck.feature_flags` 授予 `UMESHU_FEATURE_FRAME_RELEASE`（`1u << 2`）时生效（`frame_release_negotiated`）；支持该特性的宿主须在角色分发前剥离该标志位。协商生效后，每次 `FRAME_PRESENT` 用 `frame_digest` 传递帧序号，宿主读取完成或丢弃后必回发 `UMESHU_MSG_SURFACE_ACK`（`state = UMESHU_SURFACE_ACK_FRAME_PRESENTED`，匹配 `window_id`、`surface_generation = generation`、`frame_number = frame_digest`，`status_code` 为 `0` 或负 errno）；未协商的 v2 会话保持原有摘要语义且不收额外 ack。
-- MUST **独立结构化诊断通道（`UMESHU_DIAGNOSTIC_SOCKET`）**：独立于图形控制流和 `WINEDEBUG`，每条数据报固定 256 字节小端无指针 `umeshu_diagnostic` / `diagnostic::Record`（魔数 `UMESHU_DIAGNOSTIC_MAGIC = 0x47444D55` `"UMDG"`，版本 `1`，`Kind` `1..=16`，覆盖进程启停含完整 32 位 Windows 退出码、DLL 加载/初始化失败、缺导出、未处理异常、FailFast、FEX 断言与未实现函数经 `__wine_umeshu_fex_diagnostic`、错误弹窗、AAudio/CoreAudio、媒体解码、图形/呈现失败含 `HRESULT` 或 `UMESHU_DIAGNOSTIC_VK_RESULT`、以及 `UMESHU_DIAG_GUEST_ADDRESS_SPACE_UNAVAILABLE`）。Unix 生产端（`umeshu_diagnostic_unix.h`）以单次非阻塞 `SOCK_DGRAM | SOCK_CLOEXEC` + `sendto(..., MSG_DONTWAIT)` 发送，严禁继承描述符、安装信号处理器、持锁、堆分配或写日志；D3D 生产端辅助头文件（`umeshu_diagnostic_d3d.hpp`）对连续重复的 `(opcode, hr)` 故障去重且不干扰正常成功路径。
+- MUST **独立结构化诊断通道（`UMESHU_DIAGNOSTIC_SOCKET`）**：独立于图形控制流和 `WINEDEBUG`，每条数据报固定 256 字节小端无指针 `umeshu_diagnostic` / `diagnostic::Record`（魔数 `UMESHU_DIAGNOSTIC_MAGIC = 0x47444D55` `"UMDG"`，版本 `1`，`Kind` `1..=19`，覆盖进程启停含完整 32 位 Windows 退出码、DLL 加载/初始化失败、缺导出、未处理异常、FailFast、FEX 断言与未实现函数经 `__wine_umeshu_fex_diagnostic`、错误弹窗、AAudio/CoreAudio、媒体解码、图形/呈现失败含 `HRESULT` 或 `UMESHU_DIAGNOSTIC_VK_RESULT`、窗口显示、音频统计、客体布局及地址空间故障。布局消息禁止附带宿主地址，逆向编码失败的 `guest_address_range` 事件须将地址字段置零）。Unix 生产端（`umeshu_diagnostic_unix.h`）以单次非阻塞 `SOCK_DGRAM | SOCK_CLOEXEC` + `sendto(..., MSG_DONTWAIT)` 发送，严禁继承描述符、安装信号处理器、持锁、堆分配或写日志；D3D 生产端辅助头文件（`umeshu_diagnostic_d3d.hpp`）对连续重复的 `(opcode, hr)` 故障去重且不干扰正常成功路径。
 
 ## `umeshu-sync`（用户态 `ntsync` 与共享内存定时器）
 

@@ -1,6 +1,6 @@
 # 关键文件落点（Anchors）
 
-> 最后更新：2027-01-01 10:47 +08:00
+> 最后更新：2027-01-01 11:37 +08:00
 > 路径均相对仓库根目录。先查本表定位职责，再读对应领域规范与源码。
 
 ## Rust Workspace（`crates/`）
@@ -14,6 +14,7 @@
 | 宿主会话、视口/触控几何、结构化诊断接收与归类、`PrefixStore`、离线注册表、模板/暂存、共享模块链接、受管光盘挂载与 GM.DLS | `crates/umeshu-host/src/`（`session.rs`、`geometry.rs`、`diagnostics.rs`、`diagnostic_wire.rs`、`prefix_store.rs`、`wine_registry.rs`、`prefix_ops.rs`、`prefix_links.rs`、`disc_image.rs`、`gm_dls.rs`、`transport.rs`、`paths.rs`） | [core-and-host.md](core-and-host.md) |
 | 宿主 C ABI 头文件（含 `umeshu_host_diagnostics_{open,read}`） | `crates/umeshu-host/include/umeshu_host.h` | [core-and-host.md](core-and-host.md) |
 | macOS 桌面后端 CLI 与 NDJSON 常驻服务（`umeshu-backend`，含 `--diagnostic-events` 与结构化诊断输出） | `crates/umeshu-cli/src/`（`main.rs`、`rpc.rs`、`runner.rs`、`probe.rs`、`store.rs`、`overrides.rs`、`registry.rs`） | [core-and-host.md](core-and-host.md) |
+| 客体地址转换、实例代次、共享页分类与双实例测试 | `crates/umeshu-guest/src/lib.rs`、`crates/umeshu-guest/include/umeshu_guest.h`、`upstream/wine/include/umeshu_guest.h`、`crates/umeshu-guest/tests/` | [protocol-and-inproc.md](protocol-and-inproc.md) |
 | 跨进程 v2 线协议（含 `UMESHU_FEATURE_FRAME_RELEASE`）与独立结构化诊断数据报协议（Rust + C/C++ 头文件 + 握手与 Wine 镜像同步测试） | `crates/umeshu-protocol/src/`（`lib.rs`、`diagnostic.rs`）、`crates/umeshu-protocol/include/`（`umeshu_protocol.h`、`umeshu_diagnostic.h`、`umeshu_diagnostic_unix.h`、`umeshu_diagnostic_d3d.hpp`）、`crates/umeshu-protocol/tests/c_handshake.rs` | [protocol-and-inproc.md](protocol-and-inproc.md) |
 | 零堆分配跨进程用户态 `ntsync` 与共享内存一次性等待定时器（ABI v2：`memfd` + futex） | `crates/umeshu-sync/src/`（含 `timer.rs`）、`crates/umeshu-sync/include/umeshu_sync.h`、`crates/umeshu-sync/tests/timer_abi.{c,rs}` | [protocol-and-inproc.md](protocol-and-inproc.md) |
 | 原生 DirectSound 混音、NEON 重采样与归一化 | `crates/umeshu-audio/src/`、`crates/umeshu-audio/include/umeshu_audio.h` | [protocol-and-inproc.md](protocol-and-inproc.md) |
