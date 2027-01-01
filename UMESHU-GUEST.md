@@ -1,23 +1,32 @@
 # Umeshu 客体地址空间设计与验收
 
-> 最后更新：2027-01-01 12:44 +08:00
+> 最后更新：2027-01-01 13:51 +08:00
 >
-> 当前为开发实验。原设计基于 Umeshu `a7defaa`、Wine `53cfc0c7`、FEX `4f9c1f1e`。本节记录实测范围，后文保留设计目标与验收条件。
+> 当前为开发实验。原设计基于 Umeshu `a7defaa`、Wine `53cfc0c7`、FEX `4f9c1f1e`。本节保留首轮历史记录并补充新验证结果，后文保留设计目标与验收条件。
+>
+> **macOS 实测**　Apple M2、macOS 27.2.1、16 KiB 宿主页。普通临时签名的实验版通过宿主窗口运行了 x86 D3D9 游戏。正式版仍采用原有地址布局。
 
 ## 本轮验收
 
-**正式构建维持恒等映射与固定共享页。** 开发版使用 `python3 tools/build_android.py wine-fex-plan --guest-experimental` 或 `python3 tools/build_macos.py wine-plan --guest-experimental` 生成独立构建脚本。实验版 Wine 要求配套的原生组件与 FEX。启动设置中的 `env_overrides` 可指定 `UMESHU_GUEST32_MODE=identity|window` 与 `UMESHU_SHARED_DATA_MODE=fixed|relocated`。二者分别控制 x86 窗口和原生共享页。纯 x64 实例省略窗口状态，x86 重定位共享页须配合窗口模式。
+**正式构建维持恒等映射与固定共享页。** macOS 的固定地址布局和 `UMESHU_WINE_4K_PAGES=1` 仍需 Apple 的 `com.apple.developer.cross-architecture-support` 授权。
+
+开发版使用 `python3 tools/build_android.py wine-fex-plan --guest-experimental` 或 `python3 tools/build_macos.py wine-plan --guest-experimental` 生成独立构建脚本。实验版 Wine 需要配套的原生组件与 FEX。启动设置中的 `env_overrides` 可分别指定 `UMESHU_GUEST32_MODE=identity|window` 与 `UMESHU_SHARED_DATA_MODE=fixed|relocated`。纯 x64 实例省略窗口状态，x86 重定位共享页须配合窗口模式。
+
+缺少授权文件时，macOS 实验版采用 [MetalSharp-Wine 的链接兼容设置](https://github.com/metalsharp/MetalSharp-Wine/blob/7fab485ba39bce79260ac83e6035a3bc0d9ad0c9/patches/wine/0001-configure-Support-native-aarch64-macOS-keep-4G-PAGEZ.patch)，将启动器的 `LC_BUILD_VERSION sdk` 设为 `12.0`。Wine 在实际运行时验证调度前后的线程状态。桌面后端识别带有 `.umeshu-guest-experimental` 标记的无授权文件运行包，默认启用 `window` 与 `relocated`，保留调用方的显式设置。首次初始化会静默执行 `wineboot` 并检查系统文件，随后复用 Android 的 `disable_wine_auto_update` 管理前缀。
 
 | 验收对象 | 实测结果与限制 |
 | --- | --- |
 | A1 与 D 的实例隔离 | [公共库](crates/umeshu-guest) 在 M2 上通过双窗口、参数嵌套、共享页与迟到回调检查。iOS ARM64 仅验证编译布局，未运行 iOS 应用。 |
 | A2 与 C1 的 Android 部分 | [真机执行器](tests/guest-probe/android_device.py) 在 2211133C、Android 16、ARM64、4 KiB 宿主页上通过 37 项运行和 2 项旧 FEX 拒绝测试。覆盖 x86 两种基址、共享页重定位、x64 启动 x86、25 线程、内存异常及跨进程操作。独立跟踪确认三个进程采用不同基址。 |
-| B1 | [Apple 能力测试](tests/guest-apple/README.md) 在 M2、macOS 27.2.1、16 KiB 宿主页上通过 14 项，另有 9 项缺少运行条件。普通临时签名能预留高地址窗口、映射同源只读视图并执行 MAP_JIT 代码。调度后自定义 x18 状态丢失。 |
-| B2 与 C1 的 macOS 部分 | [Wine 原生测试](tests/guest-wine/README.md) 验证了映射与保护。真实 Wine 固定布局在 K 处失败，重定位后在进入原生 PE 前报告 `guest_thread_abi`，场景为 `blocked`。尚未通过 macOS 的 Windows 程序验收。 |
-| C2 的图形部分 | M2 原生 DXMT 通过 D3D8 至 D3D11 像素测试。Android 真机验证 GDI 点击与键盘、D3D9 绘制及索引绘制、OpenGL VBO 和 WGL 前后缓冲。D3D9 的四种配置均得到像素摘要 `0x54064ac4`。 |
+| B1 | 首轮 [Apple 能力测试](tests/guest-apple/README.md) 通过 14 项，另有 9 项缺少运行条件。[线程对照实验](tests/guest-wine/darwin_abi.py) 中，默认 SDK 的 8 个线程均丢失 `x18`，兼容设置下 8 个线程均保留该值并通过线程隔离检查。 |
+| B2 与 C1 的 macOS 部分 | 首轮固定布局在 K 处失败，单独重定位时报告 `guest_thread_abi`。[当前 Wine 验证](tests/guest-wine/README.md) 通过新前缀初始化、x64、x86、x64 启动 x86 和 ARM64 写入与执行切换。 |
+| C2 的图形部分 | M2 原生 DXMT 通过 D3D8 至 D3D11 像素测试。Android 真机验证 GDI 点击与键盘、D3D9 绘制及索引绘制、OpenGL VBO 和 WGL 前后缓冲，D3D9 四种配置均得到像素摘要 `0x54064ac4`。本轮在 macOS 27.2.1、Apple M2、16 KiB 宿主页上以普通签名实验构建（`window` + `relocated`）通过 4 项场景探针（`target/harness/guest-core/mac/proof/`）：`q8-d3d9-x86`（x86 D3D9 经 `dxmt_native.dll` / Apple M2 Metal 绘制与回读，`fnv1a_32=0x6fbf6273`）、`q8-gdi-x86` 与 `q8-gdi-x64`（宿主呈现点击、按键与正常退出），以及 `q8-story-x86`（两阶段分支、存档、重启续读与正常退出）。 |
 | C2 的音频部分 | Android 的四种布局分别验证静音和非零 PCM。独立测试 8 项通过，非零样本计数分别为 0、96,000。整包复测 47 项中，39 项客体与 ABI 检查均通过，音频 7 项通过，x86 恒等模式静音组在最后一条记录出现一次欠载。该组随后独立复测三轮静音和非零 PCM，六次通过。首轮仍记为 46 项通过、1 项失败。 |
-| C2 的游戏部分 | Android 上的 `sislove` 私有副本启用 x86 窗口、固定共享页和 DXVK。进入中文剧情后新建存档，停止并重启同一前缀，读取 001 槽后恢复同一场景和对白，按 Enter 可继续。两次均主动停止，退出码 143，私有 wineserver 均结束。测试副本仅包含程序与资源包，未导入原存档，测试结束后移除副本及新存档。 |
-| 16 KiB 混合权限 | [FEX 原生测试](tests/fex-guest/run.py) 覆盖保护区、权限变化和指令寻址。当前禁止在 16 KiB 宿主页上启用 WoW64 窗口。原生拷贝试验未证明所有并发访存均能逐子页执行权限检查。 |
+| C2 的游戏部分 | Android 上的 `sislove` 私有副本启用 x86 窗口、固定共享页和 DXVK。进入中文剧情后新建存档，停止并重启同一前缀，读取 001 槽后恢复同一场景和对白，按 Enter 可继续。两次均主动停止，退出码 143，私有 wineserver 均结束。测试副本仅包含程序与资源包，未导入原存档，测试结束后移除副本及新存档。本轮 macOS 实验构建的真实游戏测试仍由其他组进行，暂不记录结果。 |
+| C2 的 macOS 游戏部分 | `sislove` 私有副本使用 DXMT 和 Metal 宿主呈现。在修正 FEX 调用栈保护区的构建上，新建 001 号存档、从菜单退出、重启读档并按 Enter 继续。最终开发包另行验证了标题、新游戏、推进对白和正常退出。读档测试期间记录到音频欠载。 |
+| 16 KiB 混合权限 | [原生测试](tests/fex-guest/README.md) 与 [Windows 场景](tests/guest-probe/macos_matrix.py) 分别验证地址转换和程序实际行为。最初 x64 读取与保护页共处一个宿主页的只读页时发生异常。FEX 现在通过 Wine 的稀疏页表检查 x64 访问，并按宿主页大小处理临时代码缓冲区末尾的保护页。两个架构的高级测试均通过。 |
+
+**macOS 整包验收**　交付目录运行的 13 项场景全部通过，覆盖 x86 和 x64 的基础内存、高级异常与线程、GDI、剧情存读档、WGL 和 D3D9，另有 x64 启动 x86。省略地址设置时的 3 项默认配置测试也全部通过。本机报告为 `target/harness/guest-core/mac/proof/q16-matrix/matrix-result.json`、`q16-default/matrix-result.json` 和同级的 `mac-final.json`。测试仅涵盖这些场景及一台 Apple Silicon 设备。
 
 [Android 图形场景生成器](tests/guest-probe/android_graphics.py) 复用公开的剧情与图形探针。Android 实机 23 项通过，包含四种配置下的存档、退出、重新启动及续读。WGL 原有前缓冲测试在四种配置下均失败，Android EGL 窗口映射修正后四组通过。同一输入的后缓冲和按键断言也通过。混合位数的窗口模式曾有一次等待超时，增加加载日志后两次通过，新包关闭日志后再次通过。首次超时的原因仍待确认。
 
@@ -55,7 +64,7 @@
 | --- | --- | --- |
 | [Madeira 的 WoW64 设计](https://github.com/willfaust/Madeira/blob/c3f132ad8121a3b01b50bddd9be21e01ddfe21cd/docs/WOW64.md#L25-L51) | 每个 32 位 Windows 实例拥有独立地址窗口。Wine 和 FEX 从同一来源获取基址 | 面向 iOS 的单宿主进程模型。其 Wine 与 FEX 分支和 Umeshu 版本不同 |
 | [Madeira 的共享数据页](https://github.com/willfaust/Madeira/blob/c3f132ad8121a3b01b50bddd9be21e01ddfe21cd/build/ntdll-unix/virtual_ios.c#L35143-L35186)及 [FEX 补丁](https://github.com/willfaust/Madeira/blob/c3f132ad8121a3b01b50bddd9be21e01ddfe21cd/build/fex-patches/0017-fexcore-kuser-rebase.patch#L52-L73) | 重定位共享页，翻译时优化可确定地址的读取 | 常量读取优化只覆盖部分指令。通用访存与原生 PE 访问仍须处理 |
-| [MetalSharp 的 macOS 记录](https://github.com/metalsharp/MetalSharp-Wine/blob/main/docs/STATUS.md#L34-L61) | 分别调查低地址、x18、宿主页和代码执行条件 | 其 32 位方案仍使用 Apple 授权，不能据此推断 Umeshu 在普通签名下可运行 |
+| [MetalSharp 的 macOS 记录](https://github.com/metalsharp/MetalSharp-Wine/blob/main/docs/STATUS.md#L34-L61) | 分别调查低地址、x18、宿主页和代码执行条件；本仓实验 Wine 复用其 `-Wl,-platform_version,macos,26.4,12.0` 链接兼容设置以在普通签名下保留 `x18` | 其 32 位方案仍使用 Apple 授权，不能据此直接推断普通签名下的全场景支持（Umeshu 实验版 32 位改由高地址窗口与重定位共享页承载） |
 | [Hitode 的寄存器和窗口约束](https://github.com/hitode-project/hitode/blob/master/docs/spec/a64.md#L246-L255) | 保留客体寄存器语义，在访存时引入基址 | 自研 JIT 的寄存器分配不能照搬到 FEX |
 
 以上属于源码依据。正式采用外部实现前应核对具体提交、许可证、作者署名与补丁依赖。优先沿用本仓的 Wine 分支和 [FEX 固定版本](upstream/versions.toml#L31-L36)。
