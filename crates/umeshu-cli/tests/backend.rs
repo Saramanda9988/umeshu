@@ -55,6 +55,7 @@ impl Game {
         for key in [
             "UMESHU_RUNTIME_DIR",
             "UMESHU_WINE",
+            "UMESHU_MACOS_OPENGL",
             "WINELOADER",
             "WINESERVER",
         ] {
@@ -502,6 +503,111 @@ fn macos_opengl_keeps_host_socket_and_respects_explicit_wine_windows() {
     let env = &g.json(&args)["env"];
     assert_eq!(env["UMESHU_MACOS_PRESENT"], "wine");
     assert!(env.get("UMESHU_HOST_SOCKET").is_none());
+}
+
+#[test]
+fn macos_winemetalgl_resolves_per_bundle_for_gdi_and_opengl_launches() {
+    for machine in [0x14c, 0x8664] {
+        let g = Game::new(machine);
+        let runtime = g.install_bundled_tools();
+        let library = runtime.join("winemetalgl/libwinemetalgl.dylib");
+        let mut args = g.bundled_args("launch");
+        args.extend(["--plan-file", "plan.json", "--dry-run"]);
+        let mut plan = g.plan();
+        plan["env"]["UMESHU_MACOS_PRESENT"] = json!("host");
+        plan["env"]["UMESHU_HOST_SOCKET"] = json!("/private/session");
+        g.save_plan(&plan);
+
+        // Legacy bundles retain Apple OpenGL. A stale parent library cannot
+        // select a module outside the active runtime.
+        let parent = |selector: &str| {
+            let mut cmd = g.cmd();
+            cmd.args(&args)
+                .env("UMESHU_WMGL_LIBRARY", "/outside/lib.dylib")
+                .env("WINEMETALGL_CRASH_HANDLER", "1")
+                .env("UMESHU_MACOS_OPENGL", selector);
+            cmd
+        };
+        let env = &g.json(&args)["env"];
+        assert_eq!(env["UMESHU_MACOS_OPENGL"], "apple");
+        assert!(env.get("UMESHU_WMGL_LIBRARY").is_none());
+        let out = parent("winemetalgl").output().unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("libwinemetalgl.dylib"));
+
+        fs::create_dir(library.parent().unwrap()).unwrap();
+        fs::write(&library, b"core").unwrap();
+        for mode in ["gdi_dirty_surface", "opengl_vulkan"] {
+            plan["graphics"] = json!(mode);
+            g.save_plan(&plan);
+            let env = &g.json(&args)["env"];
+            assert_eq!(env["UMESHU_MACOS_OPENGL"], "winemetalgl");
+            assert_eq!(env["UMESHU_WMGL_LIBRARY"], json!(library));
+            assert_eq!(env["WINEMETALGL_CRASH_HANDLER"], "0");
+        }
+        let apple = g.run_json(&mut parent("apple"));
+        assert!(apple["env"].get("UMESHU_WMGL_LIBRARY").is_none());
+        assert!(apple["env"].get("WINEMETALGL_CRASH_HANDLER").is_none());
+        plan["env"]["UMESHU_MACOS_OPENGL"] = json!("winemetalgl");
+        g.save_plan(&plan);
+        let forced = g.run_json(&mut parent("apple"));
+        assert_eq!(forced["env"]["UMESHU_WMGL_LIBRARY"], json!(library));
+        assert_eq!(forced["env"]["WINEMETALGL_CRASH_HANDLER"], "0");
+        plan["env"]["UMESHU_MACOS_OPENGL"] = json!("apple");
+        g.save_plan(&plan);
+        let apple = g.run_json(&mut parent("winemetalgl"));
+        assert!(apple["env"].get("UMESHU_WMGL_LIBRARY").is_none());
+
+        plan["env"]
+            .as_object_mut()
+            .unwrap()
+            .remove("UMESHU_MACOS_OPENGL");
+        plan["env"]["UMESHU_MACOS_PRESENT"] = json!("wine");
+        g.save_plan(&plan);
+        assert!(g.json(&args)["env"].get("UMESHU_WMGL_LIBRARY").is_none());
+        assert!(!parent("winemetalgl").output().unwrap().status.success());
+        assert!(!g.prefix().exists());
+    }
+}
+
+#[test]
+fn macos_winemetalgl_rejects_invalid_selections_and_external_modules() {
+    let g = Game::new(0x8664);
+    let runtime = g.install_bundled_tools();
+    let library = runtime.join("winemetalgl/libwinemetalgl.dylib");
+    fs::create_dir(library.parent().unwrap()).unwrap();
+    let mut args = g.bundled_args("prepare");
+    args.extend(["--plan-file", "plan.json", "--dry-run"]);
+    let mut plan = g.plan();
+    plan["env"]["UMESHU_MACOS_PRESENT"] = json!("host");
+    plan["env"]["UMESHU_HOST_SOCKET"] = json!("/private/session");
+    for section in ["env", "prefix_env_paths"] {
+        for key in ["UMESHU_WMGL_LIBRARY", "WINEMETALGL_CRASH_HANDLER"] {
+            let mut supplied = plan.clone();
+            supplied[section][key] = json!("override");
+            g.save_plan(&supplied);
+            let out = g.output(&args);
+            assert!(!out.status.success(), "{section} {key}");
+            assert!(String::from_utf8_lossy(&out.stderr).contains(key));
+        }
+    }
+    g.save_plan(&plan);
+    let out = g
+        .cmd()
+        .args(&args)
+        .env("UMESHU_MACOS_OPENGL", "unknown")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("UMESHU_MACOS_OPENGL"));
+    fs::write(&library, b"").unwrap();
+    assert!(!g.output(&args).status.success());
+    fs::remove_file(&library).unwrap();
+    symlink(g.game.join("novel.exe"), library).unwrap();
+    let out = g.output(&args);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("escapes"));
+    assert!(!g.prefix().exists());
 }
 
 #[test]

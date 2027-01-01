@@ -128,6 +128,66 @@ fn asset(id: &str, game: &Path, runtime: &Runtime) -> Result<Option<PathBuf>> {
     Ok(p.is_file().then_some(p))
 }
 
+const WMGL_LIBRARY: &str = "UMESHU_WMGL_LIBRARY";
+const WMGL_CRASH_HANDLER: &str = "WINEMETALGL_CRASH_HANDLER";
+const MACOS_OPENGL: &str = "UMESHU_MACOS_OPENGL";
+
+/// Resolve from the current bundle even for saved GDI plans. Launchers can
+/// start a GL child long after the initial executable has been classified.
+fn configure_macos_opengl(vars: &mut BTreeMap<String, String>, runtime: &Runtime) -> Result<()> {
+    let host = vars
+        .get("UMESHU_MACOS_PRESENT")
+        .is_some_and(|v| v == "host")
+        && vars
+            .get("UMESHU_HOST_SOCKET")
+            .is_some_and(|v| !v.is_empty());
+    let requested = match vars.get(MACOS_OPENGL) {
+        Some(v) => Some(v.clone()),
+        None => match env::var(MACOS_OPENGL) {
+            Ok(v) => Some(v),
+            Err(env::VarError::NotPresent) => None,
+            Err(env::VarError::NotUnicode(_)) => return Err("invalid UMESHU_MACOS_OPENGL".into()),
+        },
+    };
+    match requested.as_deref() {
+        Some("apple") => {}
+        Some("winemetalgl") if !host => {
+            return Err("WineMetalGL requires macOS host presentation and a host socket".into());
+        }
+        None | Some("winemetalgl") => {
+            if !host {
+                return Ok(());
+            }
+            let library = runtime
+                .runtime_dir
+                .as_deref()
+                .map(|root| resolve_inside_dir(root, "winemetalgl/libwinemetalgl.dylib"))
+                .transpose()?;
+            if let Some(path) = library.filter(|p| p.is_file()) {
+                if path.metadata()?.len() == 0 {
+                    return Err("WineMetalGL library is empty".into());
+                }
+                vars.insert(
+                    WMGL_LIBRARY.into(),
+                    path.to_str().ok_or("invalid WineMetalGL path")?.into(),
+                );
+                vars.insert(WMGL_CRASH_HANDLER.into(), "0".into());
+                vars.insert(MACOS_OPENGL.into(), "winemetalgl".into());
+                return Ok(());
+            }
+            if requested.is_some() {
+                return Err(
+                    "WineMetalGL requested but runtime/winemetalgl/libwinemetalgl.dylib is missing"
+                        .into(),
+                );
+            }
+        }
+        _ => return Err("UMESHU_MACOS_OPENGL must be apple or winemetalgl".into()),
+    }
+    vars.insert(MACOS_OPENGL.into(), "apple".into());
+    Ok(())
+}
+
 /// Construct the child environment from desktop session variables and the plan.
 pub fn build_desktop_env(
     prefix: &Path,
@@ -143,7 +203,13 @@ pub fn build_desktop_env(
             vars.insert(key.to_owned(), value);
         }
     }
-    for key in ["WINEPREFIX", "WINELOADER", "WINESERVER"] {
+    for key in [
+        "WINEPREFIX",
+        "WINELOADER",
+        "WINESERVER",
+        WMGL_LIBRARY,
+        WMGL_CRASH_HANDLER,
+    ] {
         if plan.env.contains_key(key) || plan.prefix_env_paths.contains_key(key) {
             return Err(format!("executor owns {key}").into());
         }
@@ -190,6 +256,7 @@ pub fn build_desktop_env(
             .or_insert_with(|| overrides.display().to_string());
     }
     vars.extend(plan.env.clone());
+    configure_macos_opengl(&mut vars, runtime)?;
     if let Some(root) = &runtime.runtime_dir {
         let root = std::path::absolute(root)?;
         let dxmt = root.join("dxmt");
