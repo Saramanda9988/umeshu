@@ -184,6 +184,17 @@ struct FramePacer {
         return next_present_ns;
     }
 
+    // Negative means the caller timed out, zero means ready. Compare the
+    // frame against the original budget even if a late wake passed both
+    // deadlines. A frame due exactly at the caller's deadline is eligible.
+    int64_t slotWaitNs(int64_t now_ns, int64_t deadline_ns) const noexcept {
+        if (deadline_ns >= 0 && now_ns >= deadline_ns)
+            return peekDeadlineNs(deadline_ns) ? -1 : 0;
+        const int64_t frame_ns = peekDeadlineNs(now_ns);
+        if (!frame_ns) return 0;
+        return (deadline_ns < 0 ? frame_ns : std::min(frame_ns, deadline_ns)) - now_ns;
+    }
+
     void commitPresent(int64_t now_ns) noexcept {
         if (frame_interval_ns <= 0LL) {
             next_present_ns = 0LL;

@@ -367,26 +367,14 @@ public:
                 continue;
             }
 
-            const int64_t pace_deadline_ns = pool.pacer.peekDeadlineNs(now_ns);
-            if (pace_deadline_ns > now_ns) {
-                if (deadline_ns >= 0 && now_ns >= deadline_ns) return -ETIMEDOUT;
-                const int64_t wake_ns =
-                    (deadline_ns >= 0 && deadline_ns < pace_deadline_ns)
-                        ? deadline_ns
-                        : pace_deadline_ns;
-                const int64_t wait_ns = wake_ns - now_ns;
+            const int64_t wait_ns = pool.pacer.slotWaitNs(now_ns, deadline_ns);
+            if (wait_ns < 0) return -ETIMEDOUT;
+            if (wait_ns > 0) {
                 const uint64_t epoch = conn_epoch_;
                 cv_.wait_for(lock, std::chrono::nanoseconds(wait_ns));
                 if (conn_epoch_ != epoch || !connected_ || fd_ < 0) return -ECONNRESET;
-                const int64_t after_ns = monotonicNowNs();
-                if (deadline_ns >= 0 && after_ns >= deadline_ns && after_ns < pace_deadline_ns) {
-                    if (surface_released_) return -EAGAIN;
-                    auto it_after = windows_.find(window_id);
-                    if (it_after != windows_.end() && !it_after->second.forgetting &&
-                        it_after->second.pacer.peekDeadlineNs(after_ns) > after_ns) {
-                        return -ETIMEDOUT;
-                    }
-                }
+                // Recheck the surface and the current window's pacing policy
+                // before deciding whether this wait exhausted the budget.
                 continue;
             }
             if (pool.slots.empty()) {
