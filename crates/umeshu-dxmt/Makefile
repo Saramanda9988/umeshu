@@ -12,7 +12,10 @@ UNIX_OBJS := $(patsubst unix/%.cpp,$(OUT_DIR)/%.o,$(filter-out %mock.cpp,$(wildc
 TEST_OBJS := $(filter-out $(OUT_DIR)/unix_dispatch.o,$(UNIX_OBJS)) $(OUT_DIR)/test_dispatch.o \
              $(patsubst unix/%.cpp,$(OUT_DIR)/%.o,$(wildcard unix/*mock.cpp))
 PE_OBJS := $(patsubst pe/%.c,$(OUT_DIR)/%.o,pe/proxy_common.c $(wildcard pe/*_proxy.c))
-HEADERS := $(wildcard include/*.h unix/*.hpp pe/*.h tests/*.h ../umeshu-guest/include/umeshu_guest.h ../umeshu-guest/include/umeshu_guest_bridge.hpp ../umeshu-display/cpp/macos_frame_sender.hpp ../umeshu-protocol/include/umeshu_protocol.h ../../upstream/dxmt/src/winemetal/umeshu_wsi.h)
+HEADERS := $(wildcard include/*.h unix/*.hpp pe/*.h tests/*.h \
+    ../umeshu-guest/include/*.h ../umeshu-guest/include/*.hpp \
+    ../umeshu-display/cpp/macos_frame_sender.hpp ../umeshu-display/cpp/frame_pacer.hpp \
+    ../umeshu-protocol/include/umeshu_protocol.h ../../upstream/dxmt/src/winemetal/umeshu_wsi.h)
 COM_TESTS := test_com_proxy_e2e test_com_d3d10_e2e test_com_d3d9_e2e test_com_d3d8_e2e
 TESTS := test_abi_layout test_native_backend test_host_present_e2e $(COM_TESTS)
 LIBS := -lpthread -ldl

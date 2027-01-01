@@ -17,6 +17,8 @@
 #include <mutex>
 #include <vector>
 
+namespace umeshu::guest::d3d10 { class Maps; }
+
 namespace umeshu::dxmt_native {
 
 struct BackendObject {
@@ -24,7 +26,10 @@ struct BackendObject {
     void*    ptr  = nullptr;
     std::function<void(void*)> deleter;
 
+    std::shared_ptr<umeshu::guest::d3d10::Maps> d3d10_maps;
+
     ~BackendObject() {
+        d3d10_maps.reset();
         if (ptr && deleter) {
             deleter(ptr);
             ptr = nullptr;

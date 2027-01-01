@@ -964,9 +964,13 @@ static HRESULT UMESHU_STDCALL dev10_create_tex2d(
     umeshu_d3d11_subresource_data_t init_stack[16];
     umeshu_d3d11_subresource_data_t* init_buf = NULL;
     if (pInit) {
-        uint32_t mips = pDesc->MipLevels ? pDesc->MipLevels : 1u;
-        uint32_t arr = pDesc->ArraySize ? pDesc->ArraySize : 1u;
-        uint32_t total = mips * arr;
+        uint32_t levels = 0;
+        for (UINT size = pDesc->Width > pDesc->Height ? pDesc->Width : pDesc->Height;
+             size; size >>= 1u) ++levels;
+        const UINT mips = pDesc->MipLevels ? pDesc->MipLevels : levels;
+        if (!pDesc->Width || !pDesc->Height || !pDesc->ArraySize || mips > levels ||
+            pDesc->ArraySize > 65536u / mips) return E_INVALIDARG;
+        const UINT total = mips * pDesc->ArraySize;
         if (total <= 16u) {
             init_buf = init_stack;
         } else {
@@ -1094,7 +1098,7 @@ static HRESULT UMESHU_STDCALL dev10_create_input_layout(
     UmeshuID3D10Device1* self, const UMESHU_D3D10_INPUT_ELEMENT_DESC* pElems, UINT numElems,
     const void* bytecode, SIZE_T len, UmeshuID3D10InputLayout** ppLayout)
 {
-    if (!pElems || numElems == 0 || !bytecode || len == 0) return E_INVALIDARG;
+    if (!pElems || numElems == 0 || numElems > 32u || !bytecode || len == 0) return E_INVALIDARG;
     if (ppLayout) *ppLayout = NULL;
     umeshu_d3d11_input_element_desc_t* arr = (umeshu_d3d11_input_element_desc_t*)calloc(numElems, sizeof(*arr));
     if (!arr) return E_OUTOFMEMORY;

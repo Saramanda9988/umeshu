@@ -1,6 +1,7 @@
 #include "backend_iface.hpp"
 #include "umeshu_dxvk_d3d10_abi.h"
 #include "umeshu_dxvk_d3d10_defs.h"
+#include "../../umeshu-guest/include/umeshu_guest_d3d10.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -40,17 +41,6 @@ uint8_t floatToUnorm8(float v) {
     if (v <= 0.0f) return 0u;
     if (v >= 1.0f) return 255u;
     return static_cast<uint8_t>(std::lround(v * 255.0f));
-}
-
-bool isReadMap10(uint32_t map_type) {
-    return map_type == UMESHU_D3D10_MAP_READ || map_type == UMESHU_D3D10_MAP_READ_WRITE;
-}
-
-bool isWriteMap10(uint32_t map_type) {
-    return map_type == UMESHU_D3D10_MAP_WRITE ||
-           map_type == UMESHU_D3D10_MAP_READ_WRITE ||
-           map_type == UMESHU_D3D10_MAP_WRITE_DISCARD ||
-           map_type == UMESHU_D3D10_MAP_WRITE_NO_OVERWRITE;
 }
 
 struct MockD3D10Buffer {
@@ -121,17 +111,8 @@ struct MockD3D10Device {
     uint32_t num_viewports = 0;
 };
 
-struct ActiveMockMap10 {
-    void*    host_ptr = nullptr;
-    uint64_t bounce_ptr = 0;
-    uint64_t byte_size = 0;
-    uint32_t map_type = 0;
-    bool     used_bounce = false;
-};
-
 struct MockD3D10Globals {
     std::mutex mutex;
-    std::unordered_map<uint64_t, ActiveMockMap10> active_maps;
     /* Weak cache so SwapChain::GetBuffer shares pixel data while alive without leaking handles. */
     std::unordered_map<umeshu_dxvk_handle_t, std::weak_ptr<MockD3D10TexData>> sc_backbuffers;
 };
@@ -139,10 +120,6 @@ struct MockD3D10Globals {
 MockD3D10Globals& mockD3D10Globals() {
     static MockD3D10Globals g;
     return g;
-}
-
-uint64_t mapKey10(umeshu_dxvk_handle_t resource, uint32_t subresource) {
-    return resource ^ (static_cast<uint64_t>(subresource) * 0x9E3779B97F4A7C15ULL);
 }
 
 float edgeFunc10(float ax, float ay, float bx, float by, float cx, float cy) {
@@ -251,66 +228,6 @@ uint32_t readIndex(const MockD3D10Buffer* ib, uint32_t format, uint32_t offset, 
     return v;
 }
 
-int32_t handleMockMap10(
-    umeshu_d3d10_map_params_t* p,
-    void* host_ptr,
-    uint64_t byte_size,
-    uint32_t row_pitch,
-    BackendCounters& counters)
-{
-    p->required_bytes = byte_size;
-    p->row_pitch = row_pitch;
-
-    const uintptr_t raw_va = reinterpret_cast<uintptr_t>(host_ptr);
-    const bool fits_32bit = umeshu::guest::fitsGuestSpanIdentity32(static_cast<uint64_t>(raw_va), byte_size) && (p->force_bounce == 0);
-    if (fits_32bit) {
-        p->direct_ptr = static_cast<uint64_t>(raw_va);
-        p->used_bounce = 0;
-        auto& g = mockD3D10Globals();
-        std::lock_guard<std::mutex> lock(g.mutex);
-        g.active_maps[mapKey10(p->resource, p->subresource)] =
-            ActiveMockMap10{host_ptr, 0, byte_size, p->map_type, false};
-        counters.map_direct.fetch_add(1, std::memory_order_relaxed);
-        return S_OK;
-    }
-
-    if (p->bounce_ptr == 0 || p->bounce_capacity < byte_size) {
-        p->direct_ptr = 0;
-        p->used_bounce = 1;
-        return E_OUTOFMEMORY;
-    }
-
-    void* guest_dst = reinterpret_cast<void*>(static_cast<uintptr_t>(p->bounce_ptr));
-    if (isReadMap10(p->map_type) && byte_size > 0 && host_ptr) {
-        std::memcpy(guest_dst, host_ptr, static_cast<size_t>(byte_size));
-    }
-    p->direct_ptr = 0;
-    p->used_bounce = 1;
-    {
-        auto& g = mockD3D10Globals();
-        std::lock_guard<std::mutex> lock(g.mutex);
-        g.active_maps[mapKey10(p->resource, p->subresource)] =
-            ActiveMockMap10{host_ptr, p->bounce_ptr, byte_size, p->map_type, true};
-    }
-    counters.map_bounce.fetch_add(1, std::memory_order_relaxed);
-    return S_OK;
-}
-
-int32_t handleMockUnmap10(umeshu_d3d10_unmap_params_t* p) {
-    auto& g = mockD3D10Globals();
-    std::lock_guard<std::mutex> lock(g.mutex);
-    auto it = g.active_maps.find(mapKey10(p->resource, p->subresource));
-    if (it != g.active_maps.end()) {
-        const ActiveMockMap10 am = it->second;
-        if (am.used_bounce && isWriteMap10(am.map_type) && am.bounce_ptr != 0 && am.host_ptr && am.byte_size > 0) {
-            const void* guest_src = reinterpret_cast<const void*>(static_cast<uintptr_t>(am.bounce_ptr));
-            std::memcpy(am.host_ptr, guest_src, static_cast<size_t>(am.byte_size));
-        }
-        g.active_maps.erase(it);
-    }
-    return S_OK;
-}
-
 } // namespace
 
 int32_t dispatchD3D10Mock(
@@ -319,7 +236,6 @@ int32_t dispatchD3D10Mock(
     HandleTable& handles,
     BackendCounters& counters,
     const umeshu::guest::BridgeContext& bridge_ctx) {
-    (void)bridge_ctx;
     switch (opcode) {
         case UMESHU_DXVK_OP_D3D10_CREATE_DEVICE: {
             auto* p = static_cast<umeshu_d3d10_create_device_params_t*>(raw_params);
@@ -407,13 +323,14 @@ int32_t dispatchD3D10Mock(
             if (!handles.lookup(p->device, UMESHU_DXVK_KIND_D3D10_DEVICE) || p->desc.byte_width == 0) {
                 return E_INVALIDARG;
             }
+            const void* src = nullptr;
+            if (p->has_initial_data &&
+                !guest::decodeGuestSpanConst(bridge_ctx, p->initial_data.sys_mem_ptr, p->desc.byte_width, &src))
+                return E_INVALIDARG;
             auto* buf = new MockD3D10Buffer();
             buf->desc = p->desc;
             buf->data.assign(p->desc.byte_width, 0u);
-            if (p->has_initial_data && p->initial_data.sys_mem_ptr != 0) {
-                const void* src = reinterpret_cast<const void*>(static_cast<uintptr_t>(p->initial_data.sys_mem_ptr));
-                std::memcpy(buf->data.data(), src, buf->data.size());
-            }
+            if (src) std::memcpy(buf->data.data(), src, buf->data.size());
             p->out_buffer = handles.insert(
                 UMESHU_DXVK_KIND_D3D10_BUFFER, buf,
                 [](void* ptr) { delete static_cast<MockD3D10Buffer*>(ptr); });
@@ -431,20 +348,19 @@ int32_t dispatchD3D10Mock(
             if (tex_data->desc.mip_levels == 0) tex_data->desc.mip_levels = 1;
             if (tex_data->desc.array_size == 0) tex_data->desc.array_size = 1;
             if (tex_data->desc.sample_desc.count == 0) tex_data->desc.sample_desc.count = 1;
-            tex_data->row_pitch = tex_data->desc.width * bytesPerPixel10(tex_data->desc.format);
+            std::vector<UMESHU_D3D10_SUBRESOURCE_DATA> init;
+            guest::DxgiFormatGeometry fmt{};
+            if (!guest::d3d10::initialData(bridge_ctx, *p, init) ||
+                !guest::queryDxgiFormatGeometry(p->desc.format, fmt) || fmt.block_dim != 1 ||
+                fmt.is_planar420 || fmt.bytes_per_unit != bytesPerPixel10(p->desc.format) ||
+                p->desc.width > UINT32_MAX / fmt.bytes_per_unit) return E_INVALIDARG;
+            tex_data->row_pitch = tex_data->desc.width * fmt.bytes_per_unit;
             tex_data->pixels.assign(static_cast<size_t>(tex_data->row_pitch) * tex_data->desc.height, 0u);
-            if (p->initial_data_count > 0 && p->initial_data_ptr != 0) {
-                const auto* init = reinterpret_cast<const umeshu_d3d11_subresource_data_t*>(
-                    static_cast<uintptr_t>(p->initial_data_ptr));
-                if (init[0].sys_mem_ptr != 0) {
-                    const auto* src = reinterpret_cast<const uint8_t*>(
-                        static_cast<uintptr_t>(init[0].sys_mem_ptr));
-                    const uint32_t src_pitch = init[0].sys_mem_pitch ? init[0].sys_mem_pitch : tex_data->row_pitch;
-                    const uint32_t copy_row = std::min(src_pitch, tex_data->row_pitch);
-                    for (uint32_t y = 0; y < tex_data->desc.height; y++) {
-                        std::memcpy(tex_data->pixels.data() + static_cast<size_t>(y) * tex_data->row_pitch,
-                                    src + static_cast<size_t>(y) * src_pitch, copy_row);
-                    }
+            if (!init.empty()) {
+                const auto* src = static_cast<const uint8_t*>(init[0].pSysMem);
+                for (uint32_t y = 0; y < tex_data->desc.height; y++) {
+                    std::memcpy(tex_data->pixels.data() + static_cast<size_t>(y) * tex_data->row_pitch,
+                                src + static_cast<size_t>(y) * init[0].SysMemPitch, tex_data->row_pitch);
                 }
             }
             auto* wrapper = new MockD3D10Texture2D{std::move(tex_data)};
@@ -508,8 +424,10 @@ int32_t dispatchD3D10Mock(
                 p->bytecode_ptr == 0 || p->bytecode_length < 4) {
                 return E_INVALIDARG;
             }
+            const uint8_t* bytes = nullptr;
+            if (!guest::decodeGuestArrayConst(bridge_ctx, p->bytecode_ptr, p->bytecode_length, &bytes))
+                return E_INVALIDARG;
             auto* sh = new MockD3D10Shader();
-            const auto* bytes = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(p->bytecode_ptr));
             sh->bytecode.assign(bytes, bytes + p->bytecode_length);
             uint32_t kind = UMESHU_DXVK_KIND_D3D10_VERTEX_SHADER;
             if (opcode == UMESHU_DXVK_OP_D3D10_DEVICE_CREATE_PS) kind = UMESHU_DXVK_KIND_D3D10_PIXEL_SHADER;
@@ -526,9 +444,10 @@ int32_t dispatchD3D10Mock(
                 p->bytecode_ptr == 0 || p->bytecode_length < 4) {
                 return E_INVALIDARG;
             }
+            const umeshu_d3d11_input_element_desc_t* elems = nullptr;
+            const void* code = nullptr;
+            if (!guest::d3d10::inputLayout(bridge_ctx, *p, &elems, &code)) return E_INVALIDARG;
             auto* layout = new MockD3D10InputLayout();
-            const auto* elems = reinterpret_cast<const umeshu_d3d11_input_element_desc_t*>(
-                static_cast<uintptr_t>(p->elements_ptr));
             layout->elements.assign(elems, elems + p->num_elements);
             p->out_layout = handles.insert(
                 UMESHU_DXVK_KIND_D3D10_INPUT_LAYOUT, layout,
@@ -826,20 +745,27 @@ int32_t dispatchD3D10Mock(
             if (!handles.lookup(p->context, UMESHU_DXVK_KIND_D3D10_DEVICE) || !r || p->src_data_ptr == 0) {
                 return E_INVALIDARG;
             }
-            const auto* src = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(p->src_data_ptr));
+            const void* src = nullptr;
             if (r->kind == UMESHU_DXVK_KIND_D3D10_BUFFER) {
                 auto* b = static_cast<MockD3D10Buffer*>(r->ptr);
-                std::memcpy(b->data.data(), src, b->data.size());
+                uint32_t start, bytes;
+                if (!guest::d3d10::bufferUpload(bridge_ctx, *p, b->desc.byte_width, &src, start, bytes))
+                    return E_INVALIDARG;
+                std::memcpy(b->data.data() + start, src, bytes);
                 return S_OK;
             }
             if (r->kind == UMESHU_DXVK_KIND_D3D10_TEXTURE2D) {
                 auto* t = static_cast<MockD3D10Texture2D*>(r->ptr)->tex.get();
-                const uint32_t sp = p->src_row_pitch ? p->src_row_pitch : t->row_pitch;
-                const uint32_t cp = std::min(sp, t->row_pitch);
-                for (uint32_t y = 0; y < t->desc.height; y++) {
-                    std::memcpy(t->pixels.data() + static_cast<size_t>(y) * t->row_pitch,
-                                src + static_cast<size_t>(y) * sp, cp);
-                }
+                uint32_t w = t->desc.width, h = t->desc.height;
+                if (p->dst_subresource ||
+                    !guest::d3d10::textureUpload(bridge_ctx, *p, t->desc.format, w, h, &src))
+                    return E_INVALIDARG;
+                const size_t bpp = bytesPerPixel10(t->desc.format);
+                auto* dst = t->pixels.data();
+                if (p->has_dst_box) dst += size_t(p->dst_box.top) * t->row_pitch + p->dst_box.left * bpp;
+                for (uint32_t y = 0; y < h; ++y)
+                    std::memcpy(dst + size_t(y) * t->row_pitch,
+                                static_cast<const uint8_t*>(src) + size_t(y) * p->src_row_pitch, w * bpp);
                 return S_OK;
             }
             return E_INVALIDARG;
@@ -919,34 +845,35 @@ int32_t dispatchD3D10Mock(
 
         /* ---------- Resource Map / Unmap ---------- */
 
-        case UMESHU_DXVK_OP_D3D10_BUFFER_MAP: {
-            auto* p = static_cast<umeshu_d3d10_map_params_t*>(raw_params);
-            auto r = handles.lookup(p->resource, UMESHU_DXVK_KIND_D3D10_BUFFER);
-            if (!r) return E_INVALIDARG;
-            auto* b = static_cast<MockD3D10Buffer*>(r->ptr);
-            p->subresource = 0;
-            return handleMockMap10(p, b->data.data(), b->data.size(), static_cast<uint32_t>(b->data.size()), counters);
-        }
-
-        case UMESHU_DXVK_OP_D3D10_BUFFER_UNMAP: {
-            auto* p = static_cast<umeshu_d3d10_unmap_params_t*>(raw_params);
-            if (!handles.lookup(p->resource, UMESHU_DXVK_KIND_D3D10_BUFFER)) return E_INVALIDARG;
-            p->subresource = 0;
-            return handleMockUnmap10(p);
-        }
-
+        case UMESHU_DXVK_OP_D3D10_BUFFER_MAP:
         case UMESHU_DXVK_OP_D3D10_TEX2D_MAP: {
             auto* p = static_cast<umeshu_d3d10_map_params_t*>(raw_params);
-            auto r = handles.lookup(p->resource, UMESHU_DXVK_KIND_D3D10_TEXTURE2D);
-            if (!r) return E_INVALIDARG;
-            auto* t = static_cast<MockD3D10Texture2D*>(r->ptr)->tex.get();
-            return handleMockMap10(p, t->pixels.data(), t->pixels.size(), t->row_pitch, counters);
+            const bool buffer = opcode == UMESHU_DXVK_OP_D3D10_BUFFER_MAP;
+            auto r = handles.lookup(p->resource, buffer ? UMESHU_DXVK_KIND_D3D10_BUFFER : UMESHU_DXVK_KIND_D3D10_TEXTURE2D);
+            if (!r || p->subresource) return E_INVALIDARG;
+            return guest::d3d10::Maps::map(*r, bridge_ctx, *p, counters,
+                [&](void*& data, uint32_t& pitch, uint64_t& bytes) {
+                    if (buffer) {
+                        auto* b = static_cast<MockD3D10Buffer*>(r->ptr);
+                        data = b->data.data();
+                        bytes = pitch = b->desc.byte_width;
+                    } else {
+                        auto* t = static_cast<MockD3D10Texture2D*>(r->ptr)->tex.get();
+                        data = t->pixels.data();
+                        bytes = t->pixels.size();
+                        pitch = t->row_pitch;
+                    }
+                    return S_OK;
+                });
         }
 
+        case UMESHU_DXVK_OP_D3D10_BUFFER_UNMAP:
         case UMESHU_DXVK_OP_D3D10_TEX2D_UNMAP: {
             auto* p = static_cast<umeshu_d3d10_unmap_params_t*>(raw_params);
-            if (!handles.lookup(p->resource, UMESHU_DXVK_KIND_D3D10_TEXTURE2D)) return E_INVALIDARG;
-            return handleMockUnmap10(p);
+            auto r = handles.lookup(p->resource, opcode == UMESHU_DXVK_OP_D3D10_BUFFER_UNMAP
+                ? UMESHU_DXVK_KIND_D3D10_BUFFER : UMESHU_DXVK_KIND_D3D10_TEXTURE2D);
+            if (!r) return E_INVALIDARG;
+            return guest::d3d10::Maps::unmap(*r, bridge_ctx, p->subresource);
         }
 
         /* ---------- Query / Asynchronous ---------- */
@@ -973,9 +900,11 @@ int32_t dispatchD3D10Mock(
             if (!q) return E_INVALIDARG;
             auto* mq = static_cast<MockD3D10Query*>(q->ptr);
             if (!mq->ended) return S_FALSE;
-            if (p->data_ptr != 0 && p->data_size >= sizeof(uint32_t)) {
+            void* dst = nullptr;
+            if (!guest::d3d10::queryOutput(bridge_ctx, *p, &dst)) return E_INVALIDARG;
+            if (dst && p->data_size >= sizeof(uint32_t)) {
                 uint32_t signaled = 1u;
-                std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(p->data_ptr)), &signaled, sizeof(signaled));
+                std::memcpy(dst, &signaled, sizeof(signaled));
             }
             return S_OK;
         }

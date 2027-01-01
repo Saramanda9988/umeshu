@@ -1,6 +1,7 @@
 #include "backend_iface.hpp"
 #include "umeshu_dxvk_d3d10_abi.h"
 #include "umeshu_dxvk_d3d10_defs.h"
+#include "../../umeshu-guest/include/umeshu_guest_d3d10.hpp"
 
 #include <dlfcn.h>
 
@@ -69,39 +70,6 @@ uint32_t formatBytesPerPixel10(uint32_t fmt) {
         default:
             return 4u;
     }
-}
-
-bool isReadMap10(uint32_t map_type) {
-    return map_type == UMESHU_D3D10_MAP_READ || map_type == UMESHU_D3D10_MAP_READ_WRITE;
-}
-
-bool isWriteMap10(uint32_t map_type) {
-    return map_type == UMESHU_D3D10_MAP_WRITE ||
-           map_type == UMESHU_D3D10_MAP_READ_WRITE ||
-           map_type == UMESHU_D3D10_MAP_WRITE_DISCARD ||
-           map_type == UMESHU_D3D10_MAP_WRITE_NO_OVERWRITE;
-}
-
-struct ActiveDxvkMap10 {
-    void*    mapped_va = nullptr;
-    uint64_t bounce_ptr = 0;
-    uint64_t byte_size = 0;
-    uint32_t map_type = 0;
-    bool     used_bounce = false;
-};
-
-struct D3D10MapTracker {
-    std::mutex mutex;
-    std::unordered_map<uint64_t, ActiveDxvkMap10> active;
-};
-
-D3D10MapTracker& d3d10MapTracker() {
-    static D3D10MapTracker tracker;
-    return tracker;
-}
-
-uint64_t mapKey10(umeshu_dxvk_handle_t res, uint32_t sub) {
-    return res ^ (static_cast<uint64_t>(sub) * 0x9E3779B97F4A7C15ULL);
 }
 
 } // namespace
@@ -201,7 +169,8 @@ int32_t dispatchD3D10Dxvk(
             UMESHU_D3D10_SUBRESOURCE_DATA init{};
             const UMESHU_D3D10_SUBRESOURCE_DATA* init_ptr = nullptr;
             if (p->has_initial_data) {
-                init.pSysMem = reinterpret_cast<const void*>(static_cast<uintptr_t>(p->initial_data.sys_mem_ptr));
+                if (!guest::decodeGuestSpanConst(bridge_ctx, p->initial_data.sys_mem_ptr, bd.ByteWidth,
+                                                 &init.pSysMem)) return E_INVALIDARG;
                 init.SysMemPitch = p->initial_data.sys_mem_pitch;
                 init.SysMemSlicePitch = p->initial_data.sys_mem_slice_pitch;
                 init_ptr = &init;
@@ -225,16 +194,7 @@ int32_t dispatchD3D10Dxvk(
                 p->desc.usage, p->desc.bind_flags, p->desc.cpu_access_flags, p->desc.misc_flags
             };
             std::vector<UMESHU_D3D10_SUBRESOURCE_DATA> init_vec;
-            if (p->initial_data_count > 0 && p->initial_data_ptr != 0) {
-                const auto* in = reinterpret_cast<const umeshu_d3d11_subresource_data_t*>(
-                    static_cast<uintptr_t>(p->initial_data_ptr));
-                init_vec.resize(p->initial_data_count);
-                for (uint32_t i = 0; i < p->initial_data_count; i++) {
-                    init_vec[i].pSysMem = reinterpret_cast<const void*>(static_cast<uintptr_t>(in[i].sys_mem_ptr));
-                    init_vec[i].SysMemPitch = in[i].sys_mem_pitch;
-                    init_vec[i].SysMemSlicePitch = in[i].sys_mem_slice_pitch;
-                }
-            }
+            if (!guest::d3d10::initialData(bridge_ctx, *p, init_vec)) return E_INVALIDARG;
             UmeshuID3D10Texture2D* tex = nullptr;
             HRESULT hr = dev->lpVtbl->CreateTexture2D(
                 dev, &td, init_vec.empty() ? nullptr : init_vec.data(), &tex);
@@ -325,11 +285,13 @@ int32_t dispatchD3D10Dxvk(
         case UMESHU_DXVK_OP_D3D10_DEVICE_CREATE_VS: {
             auto* p = static_cast<umeshu_d3d10_create_shader_params_t*>(raw_params);
             auto d = handles.lookup(p->device, UMESHU_DXVK_KIND_D3D10_DEVICE);
-            if (!d || !p->bytecode_ptr) return E_INVALIDARG;
+            const void* code = nullptr;
+            if (!d || !guest::decodeGuestSpanConst(bridge_ctx, p->bytecode_ptr, p->bytecode_length, &code))
+                return E_INVALIDARG;
             auto* dev = static_cast<UmeshuID3D10Device*>(d->ptr);
             UmeshuID3D10VertexShader* vs = nullptr;
             HRESULT hr = dev->lpVtbl->CreateVertexShader(
-                dev, reinterpret_cast<const void*>(static_cast<uintptr_t>(p->bytecode_ptr)),
+                dev, code,
                 static_cast<SIZE_T>(p->bytecode_length), &vs);
             if (FAILED(hr) || !vs) return hr;
             p->out_shader = handles.insert(UMESHU_DXVK_KIND_D3D10_VERTEX_SHADER, vs, releaseCom10);
@@ -340,11 +302,13 @@ int32_t dispatchD3D10Dxvk(
         case UMESHU_DXVK_OP_D3D10_DEVICE_CREATE_PS: {
             auto* p = static_cast<umeshu_d3d10_create_shader_params_t*>(raw_params);
             auto d = handles.lookup(p->device, UMESHU_DXVK_KIND_D3D10_DEVICE);
-            if (!d || !p->bytecode_ptr) return E_INVALIDARG;
+            const void* code = nullptr;
+            if (!d || !guest::decodeGuestSpanConst(bridge_ctx, p->bytecode_ptr, p->bytecode_length, &code))
+                return E_INVALIDARG;
             auto* dev = static_cast<UmeshuID3D10Device*>(d->ptr);
             UmeshuID3D10PixelShader* ps = nullptr;
             HRESULT hr = dev->lpVtbl->CreatePixelShader(
-                dev, reinterpret_cast<const void*>(static_cast<uintptr_t>(p->bytecode_ptr)),
+                dev, code,
                 static_cast<SIZE_T>(p->bytecode_length), &ps);
             if (FAILED(hr) || !ps) return hr;
             p->out_shader = handles.insert(UMESHU_DXVK_KIND_D3D10_PIXEL_SHADER, ps, releaseCom10);
@@ -355,11 +319,13 @@ int32_t dispatchD3D10Dxvk(
         case UMESHU_DXVK_OP_D3D10_DEVICE_CREATE_GS: {
             auto* p = static_cast<umeshu_d3d10_create_shader_params_t*>(raw_params);
             auto d = handles.lookup(p->device, UMESHU_DXVK_KIND_D3D10_DEVICE);
-            if (!d || !p->bytecode_ptr) return E_INVALIDARG;
+            const void* code = nullptr;
+            if (!d || !guest::decodeGuestSpanConst(bridge_ctx, p->bytecode_ptr, p->bytecode_length, &code))
+                return E_INVALIDARG;
             auto* dev = static_cast<UmeshuID3D10Device*>(d->ptr);
             UmeshuID3D10GeometryShader* gs = nullptr;
             HRESULT hr = dev->lpVtbl->CreateGeometryShader(
-                dev, reinterpret_cast<const void*>(static_cast<uintptr_t>(p->bytecode_ptr)),
+                dev, code,
                 static_cast<SIZE_T>(p->bytecode_length), &gs);
             if (FAILED(hr) || !gs) return hr;
             p->out_shader = handles.insert(UMESHU_DXVK_KIND_D3D10_GEOM_SHADER, gs, releaseCom10);
@@ -370,10 +336,10 @@ int32_t dispatchD3D10Dxvk(
         case UMESHU_DXVK_OP_D3D10_DEVICE_CREATE_INPUT_LAYOUT: {
             auto* p = static_cast<umeshu_d3d10_create_input_layout_params_t*>(raw_params);
             auto d = handles.lookup(p->device, UMESHU_DXVK_KIND_D3D10_DEVICE);
-            if (!d || !p->elements_ptr || !p->bytecode_ptr || p->num_elements == 0) return E_INVALIDARG;
+            const umeshu_d3d11_input_element_desc_t* in = nullptr;
+            const void* code = nullptr;
+            if (!d || !guest::d3d10::inputLayout(bridge_ctx, *p, &in, &code)) return E_INVALIDARG;
             auto* dev = static_cast<UmeshuID3D10Device*>(d->ptr);
-            const auto* in = reinterpret_cast<const umeshu_d3d11_input_element_desc_t*>(
-                static_cast<uintptr_t>(p->elements_ptr));
             std::vector<UMESHU_D3D10_INPUT_ELEMENT_DESC> elems(p->num_elements);
             for (uint32_t i = 0; i < p->num_elements; i++) {
                 elems[i].SemanticName = in[i].semantic_name;
@@ -387,7 +353,7 @@ int32_t dispatchD3D10Dxvk(
             UmeshuID3D10InputLayout* layout = nullptr;
             HRESULT hr = dev->lpVtbl->CreateInputLayout(
                 dev, elems.data(), p->num_elements,
-                reinterpret_cast<const void*>(static_cast<uintptr_t>(p->bytecode_ptr)),
+                code,
                 static_cast<SIZE_T>(p->bytecode_length), &layout);
             if (FAILED(hr) || !layout) return hr;
             p->out_layout = handles.insert(UMESHU_DXVK_KIND_D3D10_INPUT_LAYOUT, layout, releaseCom10);
@@ -816,14 +782,30 @@ int32_t dispatchD3D10Dxvk(
             auto* p = static_cast<umeshu_d3d10_update_subresource_params_t*>(raw_params);
             auto d = handles.lookup(p->context, UMESHU_DXVK_KIND_D3D10_DEVICE);
             auto r = handles.lookup(p->dst_resource);
-            if (!d || !r || !p->src_data_ptr) return E_INVALIDARG;
+            if (!d || !r) return E_INVALIDARG;
+            const void* src = nullptr;
+            if (r->kind == UMESHU_DXVK_KIND_D3D10_BUFFER) {
+                auto* buf = static_cast<UmeshuID3D10Buffer*>(r->ptr);
+                UMESHU_D3D10_BUFFER_DESC bd{};
+                buf->lpVtbl->GetDesc(buf, &bd);
+                uint32_t start, bytes;
+                if (!guest::d3d10::bufferUpload(bridge_ctx, *p, bd.ByteWidth, &src, start, bytes))
+                    return E_INVALIDARG;
+            } else if (r->kind == UMESHU_DXVK_KIND_D3D10_TEXTURE2D) {
+                auto* tex = static_cast<UmeshuID3D10Texture2D*>(r->ptr);
+                UMESHU_D3D10_TEXTURE2D_DESC td{};
+                tex->lpVtbl->GetDesc(tex, &td);
+                if (!guest::d3d10::mipSize(td.Width, td.Height, td.MipLevels, td.ArraySize, p->dst_subresource) ||
+                    !guest::d3d10::textureUpload(bridge_ctx, *p, td.Format, td.Width, td.Height, &src))
+                    return E_INVALIDARG;
+            } else return E_INVALIDARG;
             auto* dev = static_cast<UmeshuID3D10Device*>(d->ptr);
             UMESHU_D3D10_BOX box{p->dst_box.left, p->dst_box.top, p->dst_box.front,
                                  p->dst_box.right, p->dst_box.bottom, p->dst_box.back};
             dev->lpVtbl->UpdateSubresource(
                 dev, static_cast<UmeshuID3D10Resource*>(r->ptr), p->dst_subresource,
                 p->has_dst_box ? &box : nullptr,
-                reinterpret_cast<const void*>(static_cast<uintptr_t>(p->src_data_ptr)),
+                src,
                 p->src_row_pitch, p->src_depth_pitch);
             return S_OK;
         }
@@ -906,73 +888,17 @@ int32_t dispatchD3D10Dxvk(
             if (!r) return E_INVALIDARG;
             auto* buf = static_cast<UmeshuID3D10Buffer*>(r->ptr);
 
-            void* mapped_ptr = nullptr;
-            HRESULT hr = buf->lpVtbl->Map(buf, p->map_type, p->map_flags, &mapped_ptr);
-            if (FAILED(hr)) return hr;
-
-            UMESHU_D3D10_BUFFER_DESC bd{};
-            buf->lpVtbl->GetDesc(buf, &bd);
-            const uint64_t byte_size = bd.ByteWidth;
-            p->required_bytes = byte_size;
-            p->row_pitch = bd.ByteWidth;
-
-            uint64_t encoded_direct = 0;
-            const bool fits_32bit = !p->force_bounce &&
-                umeshu::guest::encodeHostSpan32(bridge_ctx, mapped_ptr, byte_size, &encoded_direct);
-            if (fits_32bit) {
-                p->direct_ptr = encoded_direct;
-                p->used_bounce = 0;
-                auto& tracker = d3d10MapTracker();
-                std::lock_guard<std::mutex> lock(tracker.mutex);
-                tracker.active[mapKey10(p->resource, 0)] =
-                    ActiveDxvkMap10{mapped_ptr, 0, byte_size, p->map_type, false};
-                counters.map_direct.fetch_add(1, std::memory_order_relaxed);
-                return S_OK;
-            }
-
-            if (p->bounce_ptr == 0 || p->bounce_capacity < byte_size) {
-                buf->lpVtbl->Unmap(buf);
-                p->direct_ptr = 0;
-                p->used_bounce = 1;
-                return E_OUTOFMEMORY;
-            }
-
-            void* guest_dst = reinterpret_cast<void*>(static_cast<uintptr_t>(p->bounce_ptr));
-            if (isReadMap10(p->map_type) && byte_size > 0 && mapped_ptr) {
-                std::memcpy(guest_dst, mapped_ptr, static_cast<size_t>(byte_size));
-            }
-            p->direct_ptr = 0;
-            p->used_bounce = 1;
-            {
-                auto& tracker = d3d10MapTracker();
-                std::lock_guard<std::mutex> lock(tracker.mutex);
-                tracker.active[mapKey10(p->resource, 0)] =
-                    ActiveDxvkMap10{mapped_ptr, p->bounce_ptr, byte_size, p->map_type, true};
-            }
-            counters.map_bounce.fetch_add(1, std::memory_order_relaxed);
-            return S_OK;
-        }
-
-        case UMESHU_DXVK_OP_D3D10_BUFFER_UNMAP: {
-            auto* p = static_cast<umeshu_d3d10_unmap_params_t*>(raw_params);
-            auto r = handles.lookup(p->resource, UMESHU_DXVK_KIND_D3D10_BUFFER);
-            if (!r) return E_INVALIDARG;
-            {
-                auto& tracker = d3d10MapTracker();
-                std::lock_guard<std::mutex> lock(tracker.mutex);
-                auto it = tracker.active.find(mapKey10(p->resource, 0));
-                if (it != tracker.active.end()) {
-                    const ActiveDxvkMap10 am = it->second;
-                    if (am.used_bounce && isWriteMap10(am.map_type) && am.bounce_ptr != 0 && am.mapped_va && am.byte_size > 0) {
-                        const void* guest_src = reinterpret_cast<const void*>(static_cast<uintptr_t>(am.bounce_ptr));
-                        std::memcpy(am.mapped_va, guest_src, static_cast<size_t>(am.byte_size));
-                    }
-                    tracker.active.erase(it);
-                }
-            }
-            auto* buf = static_cast<UmeshuID3D10Buffer*>(r->ptr);
-            buf->lpVtbl->Unmap(buf);
-            return S_OK;
+            if (p->subresource) return E_INVALIDARG;
+            return guest::d3d10::Maps::map(*r, bridge_ctx, *p, counters,
+                [&](void*& data, uint32_t& pitch, uint64_t& bytes) {
+                    UMESHU_D3D10_BUFFER_DESC bd{};
+                    buf->lpVtbl->GetDesc(buf, &bd);
+                    bytes = pitch = bd.ByteWidth;
+                    return buf->lpVtbl->Map(buf, p->map_type, p->map_flags, &data);
+                }, [](void* obj, uint32_t) {
+                    auto* b = static_cast<UmeshuID3D10Buffer*>(obj);
+                    b->lpVtbl->Unmap(b);
+                });
         }
 
         case UMESHU_DXVK_OP_D3D10_TEX2D_MAP: {
@@ -980,80 +906,35 @@ int32_t dispatchD3D10Dxvk(
             auto r = handles.lookup(p->resource, UMESHU_DXVK_KIND_D3D10_TEXTURE2D);
             if (!r) return E_INVALIDARG;
             auto* tex = static_cast<UmeshuID3D10Texture2D*>(r->ptr);
-
-            UMESHU_D3D10_MAPPED_TEXTURE2D mapped{};
-            HRESULT hr = tex->lpVtbl->Map(tex, p->subresource, p->map_type, p->map_flags, &mapped);
-            if (FAILED(hr)) return hr;
-
             UMESHU_D3D10_TEXTURE2D_DESC td{};
             tex->lpVtbl->GetDesc(tex, &td);
-            const uint32_t mip_levels = td.MipLevels ? td.MipLevels : 1u;
-            const uint32_t mip = p->subresource % mip_levels;
-            const uint32_t mip_w = std::max(1u, td.Width >> mip);
-            const uint32_t mip_h = std::max(1u, td.Height >> mip);
-            const uint32_t row_pitch = mapped.RowPitch ? mapped.RowPitch : (mip_w * formatBytesPerPixel10(td.Format));
-            const uint64_t byte_size = static_cast<uint64_t>(row_pitch) * mip_h;
-
-            p->required_bytes = byte_size;
-            p->row_pitch = row_pitch;
-
-            uint64_t encoded_direct = 0;
-            const bool fits_32bit = !p->force_bounce &&
-                umeshu::guest::encodeHostSpan32(bridge_ctx, mapped.pData, byte_size, &encoded_direct);
-            if (fits_32bit) {
-                p->direct_ptr = encoded_direct;
-                p->used_bounce = 0;
-                auto& tracker = d3d10MapTracker();
-                std::lock_guard<std::mutex> lock(tracker.mutex);
-                tracker.active[mapKey10(p->resource, p->subresource)] =
-                    ActiveDxvkMap10{mapped.pData, 0, byte_size, p->map_type, false};
-                counters.map_direct.fetch_add(1, std::memory_order_relaxed);
-                return S_OK;
-            }
-
-            if (p->bounce_ptr == 0 || p->bounce_capacity < byte_size) {
-                tex->lpVtbl->Unmap(tex, p->subresource);
-                p->direct_ptr = 0;
-                p->used_bounce = 1;
-                return E_OUTOFMEMORY;
-            }
-
-            void* guest_dst = reinterpret_cast<void*>(static_cast<uintptr_t>(p->bounce_ptr));
-            if (isReadMap10(p->map_type) && byte_size > 0 && mapped.pData) {
-                std::memcpy(guest_dst, mapped.pData, static_cast<size_t>(byte_size));
-            }
-            p->direct_ptr = 0;
-            p->used_bounce = 1;
-            {
-                auto& tracker = d3d10MapTracker();
-                std::lock_guard<std::mutex> lock(tracker.mutex);
-                tracker.active[mapKey10(p->resource, p->subresource)] =
-                    ActiveDxvkMap10{mapped.pData, p->bounce_ptr, byte_size, p->map_type, true};
-            }
-            counters.map_bounce.fetch_add(1, std::memory_order_relaxed);
-            return S_OK;
+            if (!guest::d3d10::mipSize(td.Width, td.Height, td.MipLevels, td.ArraySize, p->subresource))
+                return E_INVALIDARG;
+            return guest::d3d10::Maps::map(*r, bridge_ctx, *p, counters,
+                [&](void*& data, uint32_t& pitch, uint64_t& bytes) {
+                    UMESHU_D3D10_MAPPED_TEXTURE2D mapped{};
+                    HRESULT hr = tex->lpVtbl->Map(tex, p->subresource, p->map_type, p->map_flags, &mapped);
+                    if (SUCCEEDED(hr)) {
+                        data = mapped.pData;
+                        pitch = mapped.RowPitch;
+                        // On invalid geometry the tracker releases the successful native Map.
+                        if (!guest::computeDxgiSubresourceUploadSpan(td.Format, td.Width, td.Height,
+                                                                    1, pitch, 0, &bytes)) bytes = 0;
+                    }
+                    return hr;
+                }, [](void* obj, uint32_t sub) {
+                    auto* t = static_cast<UmeshuID3D10Texture2D*>(obj);
+                    t->lpVtbl->Unmap(t, sub);
+                });
         }
 
+        case UMESHU_DXVK_OP_D3D10_BUFFER_UNMAP:
         case UMESHU_DXVK_OP_D3D10_TEX2D_UNMAP: {
             auto* p = static_cast<umeshu_d3d10_unmap_params_t*>(raw_params);
-            auto r = handles.lookup(p->resource, UMESHU_DXVK_KIND_D3D10_TEXTURE2D);
+            auto r = handles.lookup(p->resource, opcode == UMESHU_DXVK_OP_D3D10_BUFFER_UNMAP
+                ? UMESHU_DXVK_KIND_D3D10_BUFFER : UMESHU_DXVK_KIND_D3D10_TEXTURE2D);
             if (!r) return E_INVALIDARG;
-            {
-                auto& tracker = d3d10MapTracker();
-                std::lock_guard<std::mutex> lock(tracker.mutex);
-                auto it = tracker.active.find(mapKey10(p->resource, p->subresource));
-                if (it != tracker.active.end()) {
-                    const ActiveDxvkMap10 am = it->second;
-                    if (am.used_bounce && isWriteMap10(am.map_type) && am.bounce_ptr != 0 && am.mapped_va && am.byte_size > 0) {
-                        const void* guest_src = reinterpret_cast<const void*>(static_cast<uintptr_t>(am.bounce_ptr));
-                        std::memcpy(am.mapped_va, guest_src, static_cast<size_t>(am.byte_size));
-                    }
-                    tracker.active.erase(it);
-                }
-            }
-            auto* tex = static_cast<UmeshuID3D10Texture2D*>(r->ptr);
-            tex->lpVtbl->Unmap(tex, p->subresource);
-            return S_OK;
+            return guest::d3d10::Maps::unmap(*r, bridge_ctx, p->subresource);
         }
 
         /* ---------- Query / Asynchronous ---------- */
@@ -1081,10 +962,9 @@ int32_t dispatchD3D10Dxvk(
             auto q = handles.lookup(p->query, UMESHU_DXVK_KIND_D3D10_QUERY);
             if (!q) return E_INVALIDARG;
             auto* query = static_cast<UmeshuID3D10Query*>(q->ptr);
-            return query->lpVtbl->GetData(
-                query,
-                p->data_ptr ? reinterpret_cast<void*>(static_cast<uintptr_t>(p->data_ptr)) : nullptr,
-                p->data_size, p->get_data_flags);
+            void* dst = nullptr;
+            if (!guest::d3d10::queryOutput(bridge_ctx, *p, &dst)) return E_INVALIDARG;
+            return query->lpVtbl->GetData(query, dst, p->data_size, p->get_data_flags);
         }
 
         case UMESHU_DXVK_OP_D3D10_QUERY_GET_DATA_SIZE: {

@@ -1,6 +1,15 @@
 // Exercise the actual Wine entry tables and COM implementations of both
 // bridges. The local fixture observes calls, without requiring a GPU.
 #include "d3d_test.hpp"
+#include "backend_iface.hpp"
+#ifdef TEST_DXMT
+#include "umeshu_dxmt_d3d10_defs.h"
+namespace native10 = umeshu::dxmt_native;
+#else
+#include "umeshu_dxvk_d3d10_defs.h"
+namespace native10 = umeshu::dxvk_native;
+#endif
+#include "../include/umeshu_guest_d3d10.hpp"
 #include <array>
 #include <cassert>
 #include <cstdio>
@@ -143,6 +152,144 @@ static void check_d3d9(uint8_t* host, uint64_t guest) {
     release(create.out_d3d9);
 }
 
+// Exercise the same guest translation, map cache and CPU upload code with
+// actual high addresses on both backends. No Metal or Vulkan device required.
+static void check_d3d10(uint8_t* host, uint64_t guest) {
+    using namespace umeshu::guest;
+    BridgeContext ctx{};
+    ctx.layout = layout;
+    ctx.has_live_owner = true;
+    ctx.translate_guest32 = ctx.window_mode = layout.guest_bits == 32;
+    ctx.check_guest64_shared = layout.guest_bits == 64;
+    ctx.origin = ctx.window_mode ? CallOrigin::WineWow64 : CallOrigin::WineNative;
+    const auto invalid = ctx.window_mode ? UINT32_MAX - 2 : layout.shared_data;
+    native10::HandleTable handles;
+    native10::BackendCounters counters;
+    auto run = [&](uint32_t opcode, auto& params) {
+#ifdef TEST_DXMT
+        return native10::dispatchD3D10State(opcode, &params, handles, counters, ctx);
+#else
+        return native10::dispatchD3D10Mock(opcode, &params, handles, counters, ctx);
+#endif
+    };
+
+    umeshu_d3d10_create_device_params_t device{};
+    assert(run(OP(D3D10_CREATE_DEVICE), device) == S_OK);
+    umeshu_d3d10_create_texture2d_params_t texture{};
+    texture.device = device.out_device;
+    texture.desc = {4, 4, 2, 1, UMESHU_DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, 0, 0, 0, 0};
+    texture.initial_data_count = 2;
+    texture.initial_data_ptr = guest;
+    auto* initial = reinterpret_cast<umeshu_d3d11_subresource_data_t*>(host);
+    initial[0] = {guest + 128, 16, 64};
+    initial[1] = {invalid, 8, 16};
+    assert(run(OP(D3D10_DEVICE_CREATE_TEXTURE2D), texture) == E_INVALIDARG);
+    initial[1].sys_mem_ptr = guest + 256;
+    initial[1].sys_mem_pitch = 7;
+    assert(run(OP(D3D10_DEVICE_CREATE_TEXTURE2D), texture) == E_INVALIDARG);
+    initial[1].sys_mem_pitch = 8;
+    texture.initial_data_count = 1;
+    assert(run(OP(D3D10_DEVICE_CREATE_TEXTURE2D), texture) == E_INVALIDARG);
+    texture.initial_data_count = 2;
+    std::memset(host + 128, 0x36, 64);
+    assert(run(OP(D3D10_DEVICE_CREATE_TEXTURE2D), texture) == S_OK);
+
+    umeshu_d3d10_update_subresource_params_t update{};
+    update.context = device.out_device;
+    update.dst_resource = texture.out_texture;
+    update.has_dst_box = 1;
+    update.dst_box = {1, 1, 0, 3, 3, 1};
+    update.src_row_pitch = 8;
+    update.src_data_ptr = invalid;
+    assert(run(OP(D3D10_UPDATE_SUBRESOURCE), update) == E_INVALIDARG);
+    update.src_data_ptr = guest + 256;
+    std::memset(host + 256, 0x91, 16);
+    assert(run(OP(D3D10_UPDATE_SUBRESOURCE), update) == S_OK);
+    umeshu_d3d10_map_params_t map{};
+    map.resource = texture.out_texture;
+    map.map_type = UMESHU_D3D10_MAP_READ_WRITE;
+    map.force_bounce = 1;
+    assert(run(OP(D3D10_TEX2D_MAP), map) == E_OUTOFMEMORY && map.required_bytes == 64);
+    map.bounce_capacity = 64;
+    map.bounce_ptr = UMESHU_GUEST_SHARED_ADDRESS;
+    assert(run(OP(D3D10_TEX2D_MAP), map) == E_INVALIDARG);
+    map.bounce_ptr = guest + 512;
+    umeshu_d3d10_unmap_params_t unmap{};
+    unmap.resource = texture.out_texture;
+    for (unsigned i = 0; i < 3; ++i) {
+        assert(run(OP(D3D10_TEX2D_MAP), map) == S_OK);
+        assert(map.used_bounce && !map.direct_ptr && map.row_pitch == 16);
+        assert(host[512] == (i == 2 ? 0x72 : 0x36));
+        assert(host[532] == 0x91 && host[575] == 0x36);
+        assert(run(OP(D3D10_TEX2D_MAP), map) == E_INVALIDARG);
+        host[512] = 0x72;
+        if (!i) ++ctx.layout.generation;
+        assert(run(OP(D3D10_TEX2D_UNMAP), unmap) == (i ? S_OK : E_INVALIDARG));
+        assert(run(OP(D3D10_TEX2D_UNMAP), unmap) == E_INVALIDARG);
+    }
+
+    // A boxed buffer update must preserve both neighbouring ranges. Guest
+    // writes to a read-only bounce mapping must never reach the resource.
+    umeshu_d3d10_create_buffer_params_t buffer{};
+    buffer.device = device.out_device;
+    buffer.desc.byte_width = 16;
+    buffer.has_initial_data = 1;
+    buffer.initial_data.sys_mem_ptr = invalid;
+    assert(run(OP(D3D10_DEVICE_CREATE_BUFFER), buffer) == E_INVALIDARG);
+    buffer.initial_data.sys_mem_ptr = guest + 128;
+    assert(run(OP(D3D10_DEVICE_CREATE_BUFFER), buffer) == S_OK);
+    update.dst_resource = buffer.out_buffer;
+    update.dst_box = {4, 0, 0, 17, 1, 1};
+    assert(run(OP(D3D10_UPDATE_SUBRESOURCE), update) == E_INVALIDARG);
+    update.dst_box.right = 12;
+    assert(run(OP(D3D10_UPDATE_SUBRESOURCE), update) == S_OK);
+    map.resource = unmap.resource = buffer.out_buffer;
+    map.map_type = UMESHU_D3D10_MAP_READ;
+    for (unsigned i = 0; i < 2; ++i) {
+        assert(run(OP(D3D10_BUFFER_MAP), map) == S_OK && map.required_bytes == 16);
+        for (unsigned j = 0; j < 16; ++j)
+            assert(host[512 + j] == (j >= 4 && j < 12 ? 0x91 : 0x36));
+        std::memset(host + 512, 0, 16);
+        assert(run(OP(D3D10_BUFFER_UNMAP), unmap) == S_OK);
+    }
+
+    umeshu_d3d10_create_input_layout_params_t input{};
+    input.device = device.out_device;
+    input.elements_ptr = guest + 640;
+    input.num_elements = 1;
+    input.bytecode_ptr = guest + 128;
+    input.bytecode_length = 16;
+    auto* elem = reinterpret_cast<umeshu_d3d11_input_element_desc_t*>(host + 640);
+    std::memset(elem->semantic_name, 'x', sizeof(elem->semantic_name));
+    assert(run(OP(D3D10_DEVICE_CREATE_INPUT_LAYOUT), input) == E_INVALIDARG);
+    std::strcpy(elem->semantic_name, "POSITION");
+    assert(run(OP(D3D10_DEVICE_CREATE_INPUT_LAYOUT), input) == S_OK);
+    input.bytecode_ptr = invalid;
+    assert(run(OP(D3D10_DEVICE_CREATE_INPUT_LAYOUT), input) == E_INVALIDARG);
+
+    // A failed mapping and a final release must each unmap the driver
+    // exactly once. Releasing a still-mapped object never writes guest data.
+    unsigned releases = 0;
+    {
+        native10::BackendObject obj;
+        obj.ptr = &releases;
+        obj.deleter = [](void* count) { assert(*static_cast<unsigned*>(count) == 2); };
+        auto acquire = [&](void*& data, uint32_t& pitch, uint64_t& bytes) {
+            data = host + 128;
+            bytes = pitch = 16;
+            return S_OK;
+        };
+        auto close = [](void* count, uint32_t) { ++*static_cast<unsigned*>(count); };
+        map.bounce_ptr = invalid;
+        assert(d3d10::Maps::map(obj, ctx, map, counters, acquire, close) == E_INVALIDARG);
+        assert(releases == 1);
+        map.force_bounce = 0;
+        assert(d3d10::Maps::map(obj, ctx, map, counters, acquire, close) == S_OK);
+        assert(map.direct_ptr == guest + 128 && !map.used_bounce);
+    }
+    assert(releases == 2);
+}
+
 static void check_d3d11(uint8_t* host, uint64_t guest) {
     umeshu_d3d11_create_device_params_t create{};
     create.driver_type = 1;
@@ -206,14 +353,15 @@ int main(int argc, char** argv) {
     assert(guest && guest + size <= layout.guest_end);
     Ping ping{};
     assert(invoke(OP(PING_INFO), ping) == 0 && ping.backend_type == 1);
-    umeshu_d3d8_create_params_t d8{};
     umeshu_d3d10_create_device_params_t d10{};
-    assert(invoke(OP(D3D8_CREATE), d8) == E_NOTIMPL);
-    assert(invoke(OP(D3D10_CREATE_DEVICE), d10) == E_NOTIMPL);
-    assert(!hook<uint32_t (*)()>("fixture_d3d8_create_calls")());
+    assert(invoke(OP(D3D10_CREATE_DEVICE), d10) == E_INVALIDARG);
     assert(!hook<uint32_t (*)()>("fixture_d3d10_create_calls")());
     assert(invoke(0xffffffffu, ping) == E_NOTIMPL);
+    umeshu_d3d8_create_params_t d8{};
+    assert(invoke(OP(D3D8_CREATE), d8) == E_NOTIMPL);
+    assert(!hook<uint32_t (*)()>("fixture_d3d8_create_calls")());
     check_d3d9(host, guest);
+    check_d3d10(host, guest);
     check_d3d11(host, guest);
     assert(munmap(host, size) == 0);
     dlclose(fixture);
