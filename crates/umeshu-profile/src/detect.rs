@@ -79,6 +79,7 @@ struct PeSection {
     virtual_size: u32,
     raw_pointer: u32,
     raw_size: u32,
+    executable: bool,
 }
 
 /// PE 数据目录的位置与节区表。
@@ -180,6 +181,7 @@ fn parse_pe_directory(header_bytes: &[u8], index: usize) -> Option<PeDirectoryLa
             virtual_size: u32::from_le_bytes(header_bytes[off + 8..off + 12].try_into().ok()?),
             virtual_address: u32::from_le_bytes(header_bytes[off + 12..off + 16].try_into().ok()?),
             raw_size: u32::from_le_bytes(header_bytes[off + 16..off + 20].try_into().ok()?),
+            executable: header_bytes[off + 39] & 0x20 != 0,
             raw_pointer: u32::from_le_bytes(header_bytes[off + 20..off + 24].try_into().ok()?),
         });
     }
@@ -987,6 +989,70 @@ fn read_pe_header(file: &mut fs::File) -> Option<Vec<u8>> {
     header[offset..optional].copy_from_slice(&coff);
     file.read_exact(&mut header[optional..]).ok()?;
     Some(header)
+}
+
+/// 检查 PE32+ DLL 的 CHPE 元数据及实际 ARM64EC 可执行代码范围。
+/// ARM64X 与普通 ARM64 共享 Machine，混合映像的 x64 视图也可能标记 AMD64。
+#[must_use]
+pub fn is_arm64ec_dll(path: &Path) -> bool {
+    fn check(file: &mut fs::File) -> Option<bool> {
+        const LOAD_CONFIG: usize = 10;
+        const CHPE_POINTER: u32 = 200;
+        let header = read_pe_header(file)?;
+        let layout = parse_pe_directory(&header, LOAD_CONFIG)?;
+        let pe = u32::from_le_bytes(header[60..64].try_into().ok()?) as usize;
+        let word = |at| u16::from_le_bytes([header[at], header[at + 1]]);
+        if !matches!(word(pe + 4), 0xaa64 | 0x8664 | 0xa641)
+            || word(pe + 22) & 0x2000 == 0
+            || word(pe + 24) != 0x20b
+            || layout.directory_size < CHPE_POINTER + 8
+        {
+            return None;
+        }
+        let length = file.metadata().ok()?.len();
+        let mut read = |rva: u32, bytes: &mut [u8]| -> Option<()> {
+            let offset = layout.rva_to_offset(rva)?;
+            let last = bytes.len() as u32 - 1;
+            if layout.rva_to_offset(rva.checked_add(last)?)? != offset + u64::from(last) {
+                return None;
+            }
+            file.seek(SeekFrom::Start(offset)).ok()?;
+            file.read_exact(bytes).ok()
+        };
+        // CHPEMetadataPointer is a VA; CodeMap and its entries contain RVAs.
+        let mut pointer = [0; 8];
+        read(layout.directory_rva.checked_add(CHPE_POINTER)?, &mut pointer)?;
+        let metadata = u64::from_le_bytes(pointer).checked_sub(layout.image_base)?;
+        let mut table = [0; 12];
+        read(metadata.try_into().ok()?, &mut table)?;
+        let map = u32::from_le_bytes(table[4..8].try_into().ok()?);
+        let count = u32::from_le_bytes(table[8..12].try_into().ok()?);
+        if !(1..=4096).contains(&count) || map == 0 {
+            return None;
+        }
+        let mut ranges = vec![0; count as usize * 8];
+        read(map, &mut ranges)?;
+        for entry in ranges.chunks_exact(8) {
+            let start = u32::from_le_bytes(entry[..4].try_into().ok()?);
+            let size = u32::from_le_bytes(entry[4..].try_into().ok()?);
+            // IMAGE_ARM64EC_CODE_RANGE_ENTRY: low bits 0=ARM64, 1=ARM64EC, 2=x64.
+            if start & 3 != 1 || size == 0 {
+                continue;
+            }
+            let rva = start & !3;
+            if layout.sections.iter().any(|section| {
+                section.executable && rva.checked_sub(section.virtual_address).is_some_and(|delta| {
+                    delta.checked_add(size).is_some_and(|end| {
+                        end <= section.raw_size && u64::from(section.raw_pointer) + u64::from(end) <= length
+                    })
+                })
+            }) {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+    fs::File::open(path).ok().and_then(|mut f| check(&mut f)) == Some(true)
 }
 
 fn read_pe_import_dlls(path: &Path) -> Vec<String> {

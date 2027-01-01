@@ -11,7 +11,7 @@ mod migrate;
 mod types;
 
 pub use detect::{
-    VersionInfo, build_facts_from_entries, detect_facts, parse_pe_arch, parse_pe_import_dlls,
+    VersionInfo, build_facts_from_entries, detect_facts, is_arm64ec_dll, parse_pe_arch, parse_pe_import_dlls,
     prefers_opengl_vulkan, read_pe_version_info,
 };
 pub use migrate::migrate_legacy_profile_json;
