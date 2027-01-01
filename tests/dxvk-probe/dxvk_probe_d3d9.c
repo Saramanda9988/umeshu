@@ -10,6 +10,7 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include "arm64ec.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -342,7 +343,7 @@ report:
         "  \"arch\": \"%s\",\n"
         "  \"ok\": %s,\n"
         "  \"error_stage\": \"%s\",\n"
-        "  \"dlls\": {\"d3d9\": %s, \"dxvk_native_bridge\": %s},\n"
+        "  \"dlls\": {\"d3d9\": %s, \"dxvk_native_bridge\": %s, \"d3d_arm64ec\": %s},\n"
         "  \"adapter\": {\"name\": \"%s\", \"vendor_id\": \"0x%04x\", \"device_id\": \"0x%04x\"},\n"
         "  \"hresults\": {\n"
         "    \"Direct3DCreate9\": \"0x%08x\",\n"
@@ -386,7 +387,7 @@ report:
         (exit_code == 0 ? "true" : "false"),
         error_stage,
         d3d9_mod ? "true" : "false",
-        bridge_mod ? "true" : "false",
+        bridge_mod ? "true" : "false", probe_arm64ec(d3d9_mod),
         adapter_name, vendor_id, device_id,
         (unsigned)hr_d3d9, (unsigned)hr_ident, (unsigned)hr_caps, (unsigned)hr_device,
         (unsigned)hr_vb, (unsigned)hr_lock_vb, (unsigned)hr_backbuf, (unsigned)hr_offscreen,

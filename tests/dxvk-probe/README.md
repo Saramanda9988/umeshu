@@ -1,18 +1,28 @@
-# DXVK D3D11 Probe
+# Direct3D probes for DXVK and DXMT
 
-Standalone Windows PE test program for comparing x86 DXVK against Umeshu's ARM64
-native DXVK backend in [`crates/umeshu-dxvk/`](../../crates/umeshu-dxvk/).
+> Last updated: 2027-01-01 15:06 +08:00
+
+These Windows PE programs test D3D8 through D3D11 on both host platforms.
+In a 64-bit process, `dlls.d3d_arm64ec` reports whether Wine's `RtlIsEcCode`
+identified ARM64EC code in the loaded Direct3D image. A missing query or a
+32-bit caller yields `null`. Require `true` when verifying ARM64EC together
+with successful graphics calls and a matching pixel readback.
 
 ## Build
 
-Requires an i686 (and optionally x86_64) MinGW-w64 toolchain (`i686-w64-mingw32-clang`
-or `i686-w64-mingw32-gcc`):
+The full build uses MinGW-w64 for both i686 and x86_64. Pass `x86` or `x64`
+to Make for a single target.
 
 ```sh
-make -C tests/dxvk-probe x86
+make -C tests/dxvk-probe all
 # or via the Android build tool:
 python3 tools/build_android.py dxvk-probes
 ```
+
+The separate `make -C tests/dxvk-probe d3d11-map` target exercises dynamic
+vertex data, writable staging buffers, and mapped 2D and 3D textures. The
+macOS guest matrix runs the x64 executable against ARM64EC DXMT. All four
+checks require the guest to access the returned memory and verify its contents.
 
 ## D3D9 indexed comparison
 

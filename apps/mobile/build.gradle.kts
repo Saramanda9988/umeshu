@@ -32,7 +32,7 @@ val stageProbeAssets by tasks.registering(Sync::class) {
         "dxvk_probe_d3d10.exe",
         "dxvk_probe_d3d9.exe",
         "dxvk_probe_d3d8.exe",
-    )
+    ).flatMap { listOf(it, it.removeSuffix(".exe") + "_x64.exe") }
     val bundled = file("src/main/assets")
     inputs.files(fileTree(bundled) {
         include((peProbes + gdiProbes + dxvkProbes).map { "probes/$it" })

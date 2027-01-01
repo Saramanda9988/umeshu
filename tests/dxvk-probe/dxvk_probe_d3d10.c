@@ -15,6 +15,7 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include "arm64ec.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -317,7 +318,7 @@ report:
         "  \"arch\": \"%s\",\n"
         "  \"ok\": %s,\n"
         "  \"error_stage\": \"%s\",\n"
-        "  \"dlls\": {\"dxgi\": %s, \"d3d10core\": %s, \"d3d10\": %s, \"dxvk_native_bridge\": %s},\n"
+        "  \"dlls\": {\"dxgi\": %s, \"d3d10core\": %s, \"d3d10\": %s, \"dxvk_native_bridge\": %s, \"d3d_arm64ec\": %s},\n"
         "  \"adapter\": {\"name\": \"%s\", \"vendor_id\": \"0x%04x\", \"device_id\": \"0x%04x\"},\n"
         "  \"feature_level\": \"0x%04x\",\n"
         "  \"hresults\": {\n"
@@ -351,7 +352,7 @@ report:
         dxgi_mod ? "true" : "false",
         d3d10core_mod ? "true" : "false",
         d3d10_mod ? "true" : "false",
-        bridge_mod ? "true" : "false",
+        bridge_mod ? "true" : "false", probe_arm64ec(d3d10_mod),
         adapter_name, vendor_id, device_id,
         feature_level,
         (unsigned)hr_factory, (unsigned)hr_adapter, (unsigned)hr_device,
