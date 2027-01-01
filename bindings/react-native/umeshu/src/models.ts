@@ -14,6 +14,7 @@ export type UmeshuComponentKind =
   | 'dxvk-x86'
   | 'dxvk-x86-native'
   | 'dxvk-x64'
+  | 'dxvk-arm64ec'
   | 'cnc-ddraw'
   | 'turnip'
   | 'midi-soundfont'

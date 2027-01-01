@@ -146,6 +146,7 @@ const (
 	ComponentDXVKX86       ComponentKind = "dxvk-x86"
 	ComponentDXVKX86Native ComponentKind = "dxvk-x86-native"
 	ComponentDXVKX64       ComponentKind = "dxvk-x64"
+	ComponentDXVKARM64EC   ComponentKind = "dxvk-arm64ec"
 	ComponentCncDDraw      ComponentKind = "cnc-ddraw"
 	ComponentTurnip        ComponentKind = "turnip"
 	ComponentMIDISoundFont ComponentKind = "midi-soundfont"
