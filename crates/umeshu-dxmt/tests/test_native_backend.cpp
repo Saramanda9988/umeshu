@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <thread>
+#include <dlfcn.h>
 #include <vector>
 
 using namespace umeshu::dxmt_native;
@@ -165,26 +166,27 @@ static void testBouncePool() {
     for (unsigned i = 1; i <= 80; ++i) umeshu_bounce_release_for_resource(i);
 }
 
-static void testNativeLoaderFailureCleanup() {
-    /* Missing d3d11 after dxgi succeeds must close dxgi and return nullptr cleanly. */
-    setenv("UMESHU_DXMT_NATIVE_WINEMETAL_DYLIB", "/nonexistent/winemetal.dylib", 1);
-    setenv("UMESHU_DXMT_NATIVE_DXGI_DYLIB", DXMT_FIXTURE, 1);
-    setenv("UMESHU_DXMT_NATIVE_D3D11_DYLIB", "/nonexistent/d3d11.dylib", 1);
-    assert(createDxmtNativeBackend() == nullptr);
-
-#ifdef __APPLE__
-    /* Opening a valid dylib that lacks DXGI/D3D11 symbols must fail isValid() and dlclose cleanly. */
-    setenv("UMESHU_DXMT_NATIVE_DXGI_DYLIB", "/usr/lib/libSystem.B.dylib", 1);
-    setenv("UMESHU_DXMT_NATIVE_D3D11_DYLIB", "/usr/lib/libSystem.B.dylib", 1);
-    assert(createDxmtNativeBackend() == nullptr);
-#endif
-}
-
 static void testNativeLoader() {
-    testNativeLoaderFailureCleanup();
-    for (auto key : {"UMESHU_DXMT_NATIVE_WINEMETAL_DYLIB", "UMESHU_DXMT_NATIVE_DXGI_DYLIB",
-                     "UMESHU_DXMT_NATIVE_D3D11_DYLIB", "UMESHU_DXMT_NATIVE_D3D10CORE_DYLIB"})
+    const char* keys[] = {"UMESHU_DXMT_NATIVE_WINEMETAL_DYLIB", "UMESHU_DXMT_NATIVE_DXGI_DYLIB",
+                          "UMESHU_DXMT_NATIVE_D3D11_DYLIB", "UMESHU_DXMT_NATIVE_D3D10CORE_DYLIB",
+                          "UMESHU_DXMT_NATIVE_D3D9_DYLIB", "UMESHU_DXMT_NATIVE_D3D8_DYLIB"};
+    for (auto key : keys) setenv(key, DXMT_FIXTURE, 1);
+    for (auto key : keys) {
+        setenv(key, "/nonexistent/dxmt.dylib", 1);
+        assert(!createDxmtNativeBackend());
         setenv(key, DXMT_FIXTURE, 1);
+    }
+#ifdef __APPLE__
+    // A loadable library without the expected entry point must fail, too.
+    for (auto key : keys) {
+        setenv(key, "/usr/lib/libSystem.B.dylib", 1);
+        assert(!createDxmtNativeBackend());
+        setenv(key, DXMT_FIXTURE, 1);
+    }
+#endif
+    // Simulate Wine's globally visible macdrv exports.
+    void* driver = dlopen(DXMT_FIXTURE, RTLD_NOW | RTLD_GLOBAL);
+    assert(driver);
     auto backend = createDxmtNativeBackend();
     assert(backend && backend->backendType() == UMESHU_DXMT_BACKEND_DXMT_NATIVE);
     HandleTable table;
@@ -195,6 +197,7 @@ static void testNativeLoader() {
     p.flags = 4;
     p.feature_level = 0xa100;
     assert(backend->dispatch(UMESHU_DXMT_OP_D3D10_CREATE_DEVICE, &p, table) == -1234);
+    dlclose(driver);
 }
 
 static void testTruncatedCalls() {
@@ -219,19 +222,6 @@ int main() {
     testWineUnixDispatchTable();
     testTruncatedCalls();
     testBouncePool();
-#ifdef __APPLE__
-    auto metal = createMetalBackend();
-    if (metal) {
-        assert(metal->backendType() == UMESHU_DXMT_BACKEND_METAL_DIRECT);
-        HandleTable table;
-        umeshu_dxgi_create_factory_params_t p{};
-        assert(metal->dispatch(UMESHU_DXMT_OP_DXGI_CREATE_FACTORY, &p, table) == S_OK);
-        assert(table.release(p.out_factory, nullptr));
-    } else {
-        assert(!metalDeviceFound());
-        std::puts("test_native_backend: SKIP Metal factory (No visible Metal device)");
-    }
-#endif
     testNativeLoader();
     std::printf("test_native_backend: OK\n");
     return 0;

@@ -42,28 +42,28 @@ protected:
 };
 
 std::unique_ptr<NativeBackend> createMockBackend();
-std::unique_ptr<NativeBackend> createMetalBackend();
-bool metalDeviceFound();
-uint64_t completedMetalDraws();
-uint64_t completedMetalPresents();
-uint64_t completedMetalHostPresents();
-uint64_t completedMetalHostZeroCopyPresents();
 std::unique_ptr<NativeBackend> createDxmtNativeBackend();
 
 /* Shared helpers exported by backend_dxmt.cpp for D3D10 / D3D9 / D3D8 native sub-backends. */
 void  registerWindowSizeHint(uint64_t hwnd, uint32_t width, uint32_t height);
-void  registerUmeshuWsiCallbacks(void* dxmt_lib_handle);
-void* openDxmtNativeLibrary(const char* env_var, const char* const* candidates, size_t count);
+
+// Resolved once, with lifetimes owned by the native backend. The D3D headers
+// declare incompatible COM types and stay local to their respective modules.
+struct DxmtFactories {
+    void* create8;
+    void* create9;
+    void* create9ex;
+    void* create10;
+};
 
 std::shared_ptr<ColorTexture> swapChainBuffer(HandleTable& handles, umeshu_dxmt_handle_t handle);
-std::unique_ptr<NativeBackend> createRenderBackend(std::unique_ptr<Renderer> renderer);
 
 /* Modular sub-backend dispatchers (D3D10: 0x0400..0x04FF, D3D9: 0x0500..0x05FF, D3D8: 0x0600..0x06FF). */
-int32_t dispatchD3D10Dxmt(uint32_t opcode, void* params, HandleTable& handles, BackendCounters& counters);
-int32_t dispatchD3D10State(uint32_t opcode, void* params, HandleTable& handles, BackendCounters& counters, Renderer* renderer);
-int32_t dispatchD3D9Dxmt(uint32_t opcode, void* params, HandleTable& handles, BackendCounters& counters);
-int32_t dispatchD3D9State(uint32_t opcode, void* params, HandleTable& handles, BackendCounters& counters, Renderer* renderer);
-int32_t dispatchD3D8Dxmt(uint32_t opcode, void* params, HandleTable& handles, BackendCounters& counters);
-int32_t dispatchD3D8State(uint32_t opcode, void* params, HandleTable& handles, BackendCounters& counters, Renderer* renderer);
+int32_t dispatchD3D10Dxmt(const DxmtFactories& factories, uint32_t opcode, void* params, HandleTable& handles, BackendCounters& counters);
+int32_t dispatchD3D10State(uint32_t opcode, void* params, HandleTable& handles, BackendCounters& counters);
+int32_t dispatchD3D9Dxmt(const DxmtFactories& factories, uint32_t opcode, void* params, HandleTable& handles, BackendCounters& counters);
+int32_t dispatchD3D9State(uint32_t opcode, void* params, HandleTable& handles, BackendCounters& counters);
+int32_t dispatchD3D8Dxmt(const DxmtFactories& factories, uint32_t opcode, void* params, HandleTable& handles, BackendCounters& counters);
+int32_t dispatchD3D8State(uint32_t opcode, void* params, HandleTable& handles, BackendCounters& counters);
 
 } // namespace umeshu::dxmt_native

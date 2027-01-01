@@ -3,6 +3,17 @@
 #include "metal_wsi.hpp"
 #include "umeshu_dxmt_abi.h"
 #include "umeshu_dxmt_d3d11_defs.h"
+#ifdef __APPLE__
+#include "umeshu_dxmt_d3d9_defs.h"
+// D3D8 and D3D9 define independent DebugSetMute exports and error constants.
+#undef UMESHU_D3DERR_MOREDATA
+#define DebugSetMute DebugSetMute8
+#include "umeshu_dxmt_d3d8_defs.h"
+#undef DebugSetMute
+#include "umeshu_dxmt_d3d10_defs.h"
+#include "../../../tests/dxvk-probe/triangle_dxbc.h"
+#include <type_traits>
+#endif
 #include "../../umeshu-display/cpp/macos_frame_sender.hpp"
 
 #include <atomic>
@@ -840,83 +851,280 @@ static void testWindowIdAndDxmtNativeWsiHostMode() {
 }
 
 #ifdef __APPLE__
-static void testMetalDirectHostModeE2E(bool require_gpu) {
-    char dir_tmpl[] = "/tmp/umsh_mt_XXXXXX";
-    char *dir = ::mkdtemp(dir_tmpl);
-    assert(dir != nullptr);
-    const std::string sock_path = std::string(dir) + "/host.sock";
-
-    MockProtocolHost::Config cfg{};
-    cfg.initial_generation = 11;
-    cfg.auto_ack = true;
-    MockProtocolHost host(cfg);
-    const int listen_rc = host.startListening(sock_path);
-    if (listen_rc != 0) {
-        std::fprintf(stderr, "test_host_present_e2e: SKIP Metal AF_UNIX bind (%s)\n", std::strerror(-listen_rc));
-        ::rmdir(dir);
-        assert(!require_gpu);
-        return;
+struct GpuHost {
+    char dir[32] = "/tmp/umsh_gpu_XXXXXX";
+    MockProtocolHost host;
+    GpuHost() : host(config()) {
+        assert(::mkdtemp(dir));
+        const auto socket = std::string(dir) + "/host.sock";
+        assert(host.startListening(socket) == 0);
+        setenv("UMESHU_MACOS_PRESENT", "host", 1);
+        setenv("UMESHU_HOST_SOCKET", socket.c_str(), 1);
+        g_mock_driver_main_hwnd.store(0x1010);
+        g_mock_driver_popup_hwnd.store(0x2020);
+        g_mock_driver_popup_id.store(77);
+        g_mock_driver_enabled.store(true);
     }
-
-    auto metal = createMetalBackend();
-    if (!metal) {
+    static MockProtocolHost::Config config() {
+        MockProtocolHost::Config cfg{};
+        cfg.initial_generation = 11;
+        cfg.auto_ack = true;
+        return cfg;
+    }
+    ReceivedFrame firstFrame() {
+        assert(host.waitFrames(1, 10000));
+        auto frames = host.frames();
+        const auto& frame = frames.front();
+        assert(frame.width == 64 && frame.height == 64 && frame.window_id == 1);
+        return frame;
+    }
+    ~GpuHost() {
+        unsetenv("UMESHU_MACOS_PRESENT");
+        unsetenv("UMESHU_HOST_SOCKET");
+        g_mock_driver_enabled.store(false);
         host.stop();
         ::rmdir(dir);
-        if (require_gpu) {
-            std::fprintf(stderr, "test_host_present_e2e: FAIL (--require-gpu set, no visible Metal device)\n");
-            std::exit(1);
-        }
-        std::puts("test_host_present_e2e: SKIP Metal direct GPU host E2E (No visible Metal device)");
-        return;
     }
+};
 
-    setenv("UMESHU_MACOS_PRESENT", "host", 1);
-    setenv("UMESHU_HOST_SOCKET", sock_path.c_str(), 1);
-    g_mock_driver_enabled.store(true, std::memory_order_release);
-    g_mock_driver_main_hwnd.store(0x1010, std::memory_order_release);
-    g_mock_driver_popup_hwnd.store(0x2020, std::memory_order_release);
-    g_mock_driver_popup_id.store(77, std::memory_order_release);
+struct LegacyVertex { float x, y, z, rhw; DWORD diffuse; };
+constexpr LegacyVertex greenTriangle[] = {
+    {32, 6, .5f, 1, 0xff00ff00}, {58, 58, .5f, 1, 0xff00ff00}, {6, 58, .5f, 1, 0xff00ff00}
+};
 
+static void testD3D8Present() {
+    GpuHost session;
+    auto* d3d = Direct3DCreate8(UMESHU_D3D8_SDK_VERSION);
+    assert(d3d);
+    UMESHU_D3DPRESENT_PARAMETERS8 pp{};
+    pp.BackBufferWidth = 64;
+    pp.BackBufferHeight = 64;
+    pp.BackBufferFormat = UMESHU_D3D8_FMT_A8R8G8B8;
+    pp.BackBufferCount = 1;
+    pp.SwapEffect = UMESHU_D3D8_SWAPEFFECT_DISCARD;
+    pp.hDeviceWindow = reinterpret_cast<HWND>(0x1010);
+    pp.Windowed = TRUE;
+    UmeshuIDirect3DDevice8* dev = nullptr;
+    assert(d3d->lpVtbl->CreateDevice(d3d, 0, UMESHU_D3D8_DEVTYPE_HAL, pp.hDeviceWindow,
+              UMESHU_D3D8_CREATE_HARDWARE_VERTEXPROCESSING, &pp, &dev) == S_OK);
+    const auto* api = dev->lpVtbl;
+    assert(api->SetRenderState(dev, UMESHU_D3D8_RS_CULLMODE, UMESHU_D3D8_CULL_NONE) == S_OK);
+    assert(api->SetRenderState(dev, UMESHU_D3D8_RS_LIGHTING, FALSE) == S_OK);
+    assert(api->SetVertexShader(dev, UMESHU_D3D8_FVF_XYZRHW | UMESHU_D3D8_FVF_DIFFUSE) == S_OK);
+    assert(api->BeginScene(dev) == S_OK);
+    assert(api->Clear(dev, 0, nullptr, UMESHU_D3D8_CLEAR_TARGET, 0xffff00ff, 1, 0) == S_OK);
+    assert(api->DrawPrimitiveUP(dev, UMESHU_D3D8_PT_TRIANGLELIST, 1, greenTriangle, sizeof(LegacyVertex)) == S_OK);
+    assert(api->EndScene(dev) == S_OK);
+    assert(dev->lpVtbl->Present(dev, nullptr, nullptr, nullptr, nullptr) == S_OK);
+    const auto frame = session.firstFrame();
+    assert(frame.rgba[0] == 255 && frame.rgba[1] == 0 && frame.rgba[2] == 255);
+    const auto* center = frame.rgba.data() + 4 * (32 * 64 + 32);
+    assert(center[0] == 0 && center[1] == 255 && center[2] == 0);
+    dev->lpVtbl->Release(dev);
+    d3d->lpVtbl->Release(d3d);
+    std::puts("test_host_present_e2e: DXMT D3D8 fixed-function triangle OK");
+}
+
+// The two API frontends share the same shader bytecode, vertex data and
+// observable output. Each call still goes through its own PE COM proxy.
+template<bool v11>
+static void testDxbcTriangle() {
+    using Device = std::conditional_t<v11, UmeshuID3D11Device, UmeshuID3D10Device>;
+    using Context = std::conditional_t<v11, UmeshuID3D11DeviceContext, UmeshuID3D10Device>;
+    using Texture = std::conditional_t<v11, UmeshuID3D11Texture2D, UmeshuID3D10Texture2D>;
+    using Resource = std::conditional_t<v11, UmeshuID3D11Resource, UmeshuID3D10Resource>;
+    using RTV = std::conditional_t<v11, UmeshuID3D11RenderTargetView, UmeshuID3D10RenderTargetView>;
+    using VertexShader = std::conditional_t<v11, UmeshuID3D11VertexShader, UmeshuID3D10VertexShader>;
+    using PixelShader = std::conditional_t<v11, UmeshuID3D11PixelShader, UmeshuID3D10PixelShader>;
+    using InputLayout = std::conditional_t<v11, UmeshuID3D11InputLayout, UmeshuID3D10InputLayout>;
+    using Buffer = std::conditional_t<v11, UmeshuID3D11Buffer, UmeshuID3D10Buffer>;
+    using BufferDesc = std::conditional_t<v11, UMESHU_D3D11_BUFFER_DESC, UMESHU_D3D10_BUFFER_DESC>;
+    using Viewport = std::conditional_t<v11, UMESHU_D3D11_VIEWPORT, UMESHU_D3D10_VIEWPORT>;
+
+    GpuHost session;
+    UMESHU_DXGI_SWAP_CHAIN_DESC desc{};
+    desc.BufferDesc.Width = 64;
+    desc.BufferDesc.Height = 64;
+    desc.BufferDesc.Format = UMESHU_DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.BufferUsage = UMESHU_DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    desc.BufferCount = 2;
+    desc.OutputWindow = reinterpret_cast<HWND>(0x1010);
+    desc.Windowed = TRUE;
+    UmeshuIDXGISwapChain* chain = nullptr;
+    Device* dev = nullptr;
+    Context* ctx = nullptr;
+    if constexpr (v11) {
+        assert(D3D11CreateDeviceAndSwapChain(nullptr, UMESHU_D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                  0, nullptr, 0, UMESHU_D3D11_SDK_VERSION, &desc, &chain, &dev, nullptr, &ctx) == S_OK);
+    } else {
+        assert(D3D10CreateDeviceAndSwapChain(nullptr, UMESHU_D3D10_DRIVER_TYPE_HARDWARE, nullptr,
+                  0, UMESHU_D3D10_SDK_VERSION, &desc, &chain, &dev) == S_OK);
+        ctx = dev;
+    }
+    assert(chain && ctx && dev);
+    Texture* texture = nullptr;
+    auto* iid = v11 ? &UMESHU_IID_ID3D11Texture2D : &UMESHU_IID_ID3D10Texture2D;
+    assert(chain->lpVtbl->GetBuffer(chain, 0, iid, (void**)&texture) == S_OK);
+    RTV* rtv = nullptr;
+    assert(dev->lpVtbl->CreateRenderTargetView(dev, reinterpret_cast<Resource*>(texture), nullptr, &rtv) == S_OK);
+
+    const float vertices[][8] = {
+        {0, .8f, 0, 1, 1, 0, 0, 1},
+        {.8f, -.8f, 0, 1, 0, 1, 0, 1},
+        {-.8f, -.8f, 0, 1, 0, 0, 1, 1},
+    };
+    const UMESHU_D3D11_SUBRESOURCE_DATA initial{vertices, 0, 0};
+    BufferDesc buffer_desc{};
+    buffer_desc.ByteWidth = sizeof(vertices);
+    buffer_desc.BindFlags = UMESHU_D3D11_BIND_VERTEX_BUFFER;
+    Buffer* buffer = nullptr;
+    assert(dev->lpVtbl->CreateBuffer(dev, &buffer_desc, &initial, &buffer) == S_OK);
+    const UMESHU_D3D11_INPUT_ELEMENT_DESC elements[] = {
+        {"POSITION", 0, UMESHU_DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0, 0, 0},
+        {"COLOR", 0, UMESHU_DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 16, 0, 0},
+    };
+    InputLayout* layout = nullptr;
+    assert(dev->lpVtbl->CreateInputLayout(dev, elements, 2, kProbeVertexShaderDxbc,
+                                           sizeof(kProbeVertexShaderDxbc), &layout) == S_OK);
+    VertexShader* vs = nullptr;
+    PixelShader* ps = nullptr;
+    if constexpr (v11) {
+        assert(dev->lpVtbl->CreateVertexShader(dev, kProbeVertexShaderDxbc, sizeof(kProbeVertexShaderDxbc), nullptr, &vs) == S_OK);
+        assert(dev->lpVtbl->CreatePixelShader(dev, kProbePixelShaderDxbc, sizeof(kProbePixelShaderDxbc), nullptr, &ps) == S_OK);
+        ctx->lpVtbl->VSSetShader(ctx, vs, nullptr, 0);
+        ctx->lpVtbl->PSSetShader(ctx, ps, nullptr, 0);
+    } else {
+        assert(dev->lpVtbl->CreateVertexShader(dev, kProbeVertexShaderDxbc, sizeof(kProbeVertexShaderDxbc), &vs) == S_OK);
+        assert(dev->lpVtbl->CreatePixelShader(dev, kProbePixelShaderDxbc, sizeof(kProbePixelShaderDxbc), &ps) == S_OK);
+        ctx->lpVtbl->VSSetShader(ctx, vs);
+        ctx->lpVtbl->PSSetShader(ctx, ps);
+    }
+    const FLOAT color[] = {0, 1, 1, 1};
+    ctx->lpVtbl->ClearRenderTargetView(ctx, rtv, color);
+    ctx->lpVtbl->OMSetRenderTargets(ctx, 1, &rtv, nullptr);
+    const Viewport vp{0, 0, 64, 64, 0, 1};
+    ctx->lpVtbl->RSSetViewports(ctx, 1, &vp);
+    const UINT stride = sizeof(vertices[0]), offset = 0;
+    ctx->lpVtbl->IASetVertexBuffers(ctx, 0, 1, &buffer, &stride, &offset);
+    ctx->lpVtbl->IASetInputLayout(ctx, layout);
+    ctx->lpVtbl->IASetPrimitiveTopology(ctx, UMESHU_D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ctx->lpVtbl->Draw(ctx, 3, 0);
+    assert(chain->lpVtbl->Present(chain, 0, 0) == S_OK);
+    const auto frame = session.firstFrame();
+    assert(frame.rgba[0] == 0 && frame.rgba[1] == 255 && frame.rgba[2] == 255);
+    auto* center = frame.rgba.data() + 4 * (32 * 64 + 32);
+    std::printf("DXMT D3D%d center RGBA %u,%u,%u,%u\n", v11 ? 11 : 10, center[0], center[1], center[2], center[3]);
+    assert(std::abs(int(center[0]) - 125) <= 2 && std::abs(int(center[1]) - 67) <= 2 &&
+           std::abs(int(center[2]) - 63) <= 2 && center[3] == 255);
+    ctx->lpVtbl->ClearState(ctx);
+    ps->lpVtbl->Release(ps);
+    vs->lpVtbl->Release(vs);
+    layout->lpVtbl->Release(layout);
+    buffer->lpVtbl->Release(buffer);
+    rtv->lpVtbl->Release(rtv);
+    texture->lpVtbl->Release(texture);
+    chain->lpVtbl->Release(chain);
+    if constexpr (v11) ctx->lpVtbl->Release(ctx);
+    dev->lpVtbl->Release(dev);
+    std::printf("test_host_present_e2e: DXMT D3D%d DXBC triangle OK\n", v11 ? 11 : 10);
+}
+
+// A constant pixel shader must override the green vertex colors and leave
+// the blue clear visible outside the triangle. No D3D compiler dependency.
+static void testD3D9PixelShader() {
+    GpuHost session;
+    auto* d3d = Direct3DCreate9(UMESHU_D3D_SDK_VERSION);
+    assert(d3d);
+    UMESHU_D3DPRESENT_PARAMETERS pp{};
+    pp.BackBufferWidth = 64;
+    pp.BackBufferHeight = 64;
+    pp.BackBufferFormat = UMESHU_D3DFMT_A8R8G8B8;
+    pp.BackBufferCount = 1;
+    pp.SwapEffect = UMESHU_D3DSWAPEFFECT_DISCARD;
+    pp.hDeviceWindow = reinterpret_cast<HWND>(0x1010);
+    pp.Windowed = TRUE;
+    pp.PresentationInterval = UMESHU_D3DPRESENT_INTERVAL_IMMEDIATE;
+    UmeshuIDirect3DDevice9* dev = nullptr;
+    assert(d3d->lpVtbl->CreateDevice(d3d, 0, UMESHU_D3DDEVTYPE_HAL, pp.hDeviceWindow,
+              UMESHU_D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &dev) == S_OK);
+    const auto* api = dev->lpVtbl;
+    const DWORD code[] = {
+        0xffff0200, // ps_2_0
+        0x02000001, 0x800f0800, 0xa0e40000, // mov oC0, c0
+        0x0000ffff
+    };
+    UmeshuIDirect3DPixelShader9* shader = nullptr;
+    assert(api->CreatePixelShader(dev, code, &shader) == S_OK && shader);
+    assert(api->SetPixelShader(dev, shader) == S_OK);
+    const float color[] = {1, 0, 0, 1};
+    assert(api->SetPixelShaderConstantF(dev, 0, color, 1) == S_OK);
+    assert(api->SetRenderState(dev, UMESHU_D3DRS_LIGHTING, FALSE) == S_OK);
+    assert(api->SetRenderState(dev, UMESHU_D3DRS_CULLMODE, UMESHU_D3DCULL_NONE) == S_OK);
+    assert(api->SetFVF(dev, UMESHU_D3DFVF_XYZRHW | UMESHU_D3DFVF_DIFFUSE) == S_OK);
+    assert(api->BeginScene(dev) == S_OK);
+    assert(api->Clear(dev, 0, nullptr, UMESHU_D3DCLEAR_TARGET, 0xff0000ff, 1, 0) == S_OK);
+    assert(api->DrawPrimitiveUP(dev, UMESHU_D3DPT_TRIANGLELIST, 1, greenTriangle, sizeof(LegacyVertex)) == S_OK);
+    assert(api->EndScene(dev) == S_OK);
+    assert(api->Present(dev, nullptr, nullptr, nullptr, nullptr) == S_OK);
+    const auto frame = session.firstFrame();
+    auto* corner = frame.rgba.data();
+    auto* center = corner + 4 * (32 * 64 + 32);
+    assert(corner[0] == 0 && corner[1] == 0 && corner[2] == 255);
+    assert(center[0] == 255 && center[1] == 0 && center[2] == 0);
+    api->SetPixelShader(dev, nullptr);
+    shader->lpVtbl->Release(shader);
+    api->Release(dev);
+    d3d->lpVtbl->Release(d3d);
+    std::puts("test_host_present_e2e: DXMT D3D9 ps_2_0 host E2E OK (blue corner, red center)");
+}
+
+static void testDxmtHostModeE2E() {
+    GpuHost session;
+    auto& host = session.host;
+    auto backend = createDxmtNativeBackend();
+    assert(backend && backend->backendType() == UMESHU_DXMT_BACKEND_DXMT_NATIVE);
     HandleTable table;
     umeshu_dxgi_create_factory_params_t fac{};
-    assert(metal->dispatch(UMESHU_DXMT_OP_DXGI_CREATE_FACTORY, &fac, table) == S_OK);
+    assert(backend->dispatch(UMESHU_DXMT_OP_DXGI_CREATE_FACTORY, &fac, table) == S_OK);
 
     /* Create D3D11 device + BGRA swapchain (verifies BGRA->RGBA GPU blit conversion!). */
     umeshu_d3d11_create_device_params_t cd{};
     cd.driver_type = 1; /* HARDWARE */
+    cd.sdk_version = 7;
     cd.create_swapchain = 1;
+    cd.swapchain_desc.sample_desc.count = 1;
+    cd.swapchain_desc.buffer_usage = UMESHU_DXGI_USAGE_RENDER_TARGET_OUTPUT;
     cd.swapchain_desc.buffer_desc.width = 64;
     cd.swapchain_desc.buffer_desc.height = 32;
     cd.swapchain_desc.buffer_desc.format = 87; /* DXGI_FORMAT_B8G8R8A8_UNORM */
     cd.swapchain_desc.buffer_count = 1;
     cd.swapchain_desc.output_window = 0x1010;
     cd.swapchain_desc.windowed = 1;
-    assert(metal->dispatch(UMESHU_DXMT_OP_D3D11_CREATE_DEVICE, &cd, table) == S_OK);
+    assert(backend->dispatch(UMESHU_DXMT_OP_D3D11_CREATE_DEVICE, &cd, table) == S_OK);
 
     umeshu_dxgi_swapchain_get_buffer_params_t gb{};
     gb.swapchain = cd.out_swapchain;
     gb.buffer_index = 0;
-    assert(metal->dispatch(UMESHU_DXMT_OP_DXGI_SWAPCHAIN_GET_BUFFER, &gb, table) == S_OK);
+    assert(backend->dispatch(UMESHU_DXMT_OP_DXGI_SWAPCHAIN_GET_BUFFER, &gb, table) == S_OK);
 
     umeshu_d3d11_create_rtv_params_t rtv{};
     rtv.device = cd.out_device;
     rtv.resource = gb.out_texture2d;
-    assert(metal->dispatch(UMESHU_DXMT_OP_D3D11_DEVICE_CREATE_RTV, &rtv, table) == S_OK);
+    assert(backend->dispatch(UMESHU_DXMT_OP_D3D11_DEVICE_CREATE_RTV, &rtv, table) == S_OK);
 
     auto clearAndPresent = [&](float r, float g, float b, float a) {
         umeshu_d3d11_ctx_clear_rtv_params_t clr{};
         clr.context = cd.out_context;
         clr.rtv = rtv.out_rtv;
         clr.color[0] = r; clr.color[1] = g; clr.color[2] = b; clr.color[3] = a;
-        assert(metal->dispatch(UMESHU_DXMT_OP_D3D11_CTX_CLEAR_RTV, &clr, table) == S_OK);
+        assert(backend->dispatch(UMESHU_DXMT_OP_D3D11_CTX_CLEAR_RTV, &clr, table) == S_OK);
 
         umeshu_dxgi_swapchain_present_params_t pr{};
         pr.swapchain = cd.out_swapchain;
-        assert(metal->dispatch(UMESHU_DXMT_OP_DXGI_SWAPCHAIN_PRESENT, &pr, table) == S_OK);
+        assert(backend->dispatch(UMESHU_DXMT_OP_DXGI_SWAPCHAIN_PRESENT, &pr, table) == S_OK);
     };
 
-    const uint64_t host_presents_before = completedMetalHostPresents();
-    const uint64_t zero_copy_before = completedMetalHostZeroCopyPresents();
 
     /* Frame 1: Distinct R, G, B (R=204, G=51, B=102, A=255) -> verifies exact RGBA8888 channel order! */
     clearAndPresent(0.8f, 0.2f, 0.4f, 1.0f);
@@ -929,7 +1137,6 @@ static void testMetalDirectHostModeE2E(bool require_gpu) {
     assert(std::abs(int(rx[0].rgba[1]) - 51)  <= 1);
     assert(std::abs(int(rx[0].rgba[2]) - 102) <= 1);
     assert(rx[0].rgba[3] == 255);
-    assert(completedMetalHostPresents() == host_presents_before + 1);
 
     /* Frame 2..5: Exercise multi-frame slot reuse without excessive re-registration. */
     for (int i = 0; i < 4; ++i) {
@@ -965,15 +1172,15 @@ static void testMetalDirectHostModeE2E(bool require_gpu) {
     rs.width = 96;
     rs.height = 48;
     rs.new_format = 87; /* DXGI_FORMAT_B8G8R8A8_UNORM */
-    assert(metal->dispatch(UMESHU_DXMT_OP_DXGI_SWAPCHAIN_RESIZE_BUFFERS, &rs, table) == S_OK);
+    assert(backend->dispatch(UMESHU_DXMT_OP_DXGI_SWAPCHAIN_RESIZE_BUFFERS, &rs, table) == S_OK);
     gb = {};
     gb.swapchain = cd.out_swapchain;
     gb.buffer_index = 0;
-    assert(metal->dispatch(UMESHU_DXMT_OP_DXGI_SWAPCHAIN_GET_BUFFER, &gb, table) == S_OK);
+    assert(backend->dispatch(UMESHU_DXMT_OP_DXGI_SWAPCHAIN_GET_BUFFER, &gb, table) == S_OK);
     rtv = {};
     rtv.device = cd.out_device;
     rtv.resource = gb.out_texture2d;
-    assert(metal->dispatch(UMESHU_DXMT_OP_D3D11_DEVICE_CREATE_RTV, &rtv, table) == S_OK);
+    assert(backend->dispatch(UMESHU_DXMT_OP_D3D11_DEVICE_CREATE_RTV, &rtv, table) == S_OK);
     clearAndPresent(0.4f, 0.8f, 0.2f, 1.0f);
     assert(host.waitFrames(7, 3000));
     rx = host.frames();
@@ -982,21 +1189,13 @@ static void testMetalDirectHostModeE2E(bool require_gpu) {
     assert(std::abs(int(rx[6].rgba[1]) - 204) <= 1);
     assert(std::abs(int(rx[6].rgba[2]) - 51)  <= 1);
 
-    /* Traditional mode check: unset UMESHU_MACOS_PRESENT -> must NOT send to host socket. */
-    unsetenv("UMESHU_MACOS_PRESENT");
-    clearAndPresent(0.5f, 0.5f, 0.5f, 1.0f);
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    assert(host.frames().size() == 7);
-
     assert(table.release(rtv.out_rtv, nullptr));
     assert(table.release(gb.out_texture2d, nullptr));
     assert(table.release(cd.out_swapchain, nullptr));
     assert(table.release(cd.out_context, nullptr));
     assert(table.release(cd.out_device, nullptr));
     assert(table.release(fac.out_factory, nullptr));
-    assert(completedMetalHostPresents() == host_presents_before + 7);
-    assert(completedMetalHostZeroCopyPresents() == zero_copy_before + 7);
-    metal.reset();
+    backend.reset();
     std::this_thread::sleep_for(std::chrono::milliseconds(40));
     assert(host.gdiSwitchCount() >= 1);
     {
@@ -1010,11 +1209,7 @@ static void testMetalDirectHostModeE2E(bool require_gpu) {
         assert(first_gdi_77 < ev.size() && last_frame_77 < first_gdi_77);
     }
 
-    unsetenv("UMESHU_HOST_SOCKET");
-    g_mock_driver_enabled.store(false, std::memory_order_release);
-    host.stop();
-    ::rmdir(dir);
-    std::printf("test_host_present_e2e: Metal direct GPU host E2E OK (frames=7, zero_copy=7, regs=%u, gdi_switches=%u)\n",
+    std::printf("test_host_present_e2e: DXMT D3D11 GPU host E2E OK (frames=7, regs=%u, gdi_switches=%u)\n",
                 host.registerCount(), host.gdiSwitchCount());
 }
 #endif
@@ -1028,9 +1223,16 @@ int main(int argc, char **argv) {
     testSlotReuseBackpressureResizeAndFailureRecovery();
     testWindowIdAndDxmtNativeWsiHostMode();
 #ifdef __APPLE__
-    testMetalDirectHostModeE2E(require_gpu);
+    if (require_gpu) {
+        testDxmtHostModeE2E();
+        testD3D9PixelShader();
+        testD3D8Present();
+        testDxbcTriangle<true>();
+        testDxbcTriangle<false>();
+    }
+    else std::puts("test_host_present_e2e: DXMT GPU not requested (make gpu-test)");
 #else
-    (void)require_gpu;
+    if (require_gpu) return 77;
 #endif
     std::puts("test_host_present_e2e: OK");
     return 0;

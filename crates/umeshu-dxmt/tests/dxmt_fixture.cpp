@@ -68,10 +68,12 @@ int32_t D3D11CreateDevice(void*, unsigned, void*, unsigned, const unsigned*, uns
                           void**, unsigned*, void**) { return -1; }
 int32_t D3D11CreateDeviceAndSwapChain(void*, unsigned, void*, unsigned, const unsigned*, unsigned,
                                       unsigned, const void*, void**, void**, unsigned*, void**) { return -1; }
-int32_t D3D11CoreCreateDevice(void* factory, void* adapter, unsigned flags, const unsigned* levels,
-                              unsigned count, void** device) {
-    assert(factory && adapter && factory != adapter && flags == 0x80000004u);
-    assert(count == 1 && levels && levels[0] == 0xa100 && device && !*device);
+void* Direct3DCreate8(unsigned) { return nullptr; }
+void* Direct3DCreate9(unsigned) { return nullptr; }
+int32_t Direct3DCreate9Ex(unsigned, void**) { return -1; }
+int32_t D3D10CoreCreateDevice(void* factory, void* adapter, unsigned flags, unsigned level, void** device) {
+    assert(factory && adapter && factory != adapter && flags == 4);
+    assert(level == 0xa100 && device && !*device);
     assert(table.is_window && table.is_window(42) && !table.is_window(43));
     uint32_t w = 0, h = 0, hz = 0;
     table.get_display_mode(&w, &h, &hz);

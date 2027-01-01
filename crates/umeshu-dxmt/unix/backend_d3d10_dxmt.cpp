@@ -2,8 +2,6 @@
 #include "umeshu_dxmt_d3d10_abi.h"
 #include "umeshu_dxmt_d3d10_defs.h"
 
-#include <dlfcn.h>
-
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -17,59 +15,6 @@ namespace umeshu::dxmt_native {
 namespace {
 
 using PfnD3D10CoreCreateDevice = HRESULT (*)(void*, void*, UINT, UINT, void**);
-
-// Native signature from DXMT src/d3d11/d3d11.cpp.
-struct IDXGIFactory;
-struct IDXGIAdapter;
-using D3D_FEATURE_LEVEL = UINT;
-using ID3D11Device = UmeshuID3D11Device;
-using PfnD3D11CoreCreateDevice = HRESULT (*)(
-    IDXGIFactory*, IDXGIAdapter*, UINT, const D3D_FEATURE_LEVEL*, UINT, ID3D11Device**);
-
-struct D3D10LibState {
-    PfnD3D11CoreCreateDevice core11 = nullptr;
-    std::once_flag once;
-    void* so_handle = nullptr;
-    void* d3d11_so = nullptr;
-    PfnD3D10CoreCreateDevice create_device = nullptr;
-
-    PfnD3D10CoreCreateDevice getCreateDevice() {
-        std::call_once(once, [this]() {
-            static const char* kCandidates[] = {
-                "d3d10core.dylib", "libdxmt_d3d10core.dylib",
-            };
-            so_handle = openDxmtNativeLibrary("UMESHU_DXMT_NATIVE_D3D10CORE_DYLIB", kCandidates, 2);
-            if (so_handle) {
-                create_device = reinterpret_cast<PfnD3D10CoreCreateDevice>(
-                    dlsym(so_handle, "D3D10CoreCreateDevice"));
-                if (create_device) {
-                    registerUmeshuWsiCallbacks(so_handle);
-                } else {
-                    dlclose(so_handle);
-                    so_handle = nullptr;
-                }
-            }
-            if (!create_device) {
-                static const char* libs[] = {"d3d11.dylib", "libdxmt_d3d11.dylib"};
-                void* lib = openDxmtNativeLibrary("UMESHU_DXMT_NATIVE_D3D11_DYLIB", libs, 2);
-                if (lib) {
-                    core11 = reinterpret_cast<PfnD3D11CoreCreateDevice>(dlsym(lib, "D3D11CoreCreateDevice"));
-                    if (core11) {
-                        d3d11_so = lib;
-                    } else {
-                        dlclose(lib);
-                    }
-                }
-            }
-        });
-        return create_device;
-    }
-};
-
-D3D10LibState& d3d10Lib() {
-    static D3D10LibState state;
-    return state;
-}
 
 void releaseCom10(void* ptr) {
     if (!ptr) return;
@@ -133,7 +78,7 @@ uint64_t mapKey10(umeshu_dxmt_handle_t res, uint32_t sub) {
 
 } // namespace
 
-int32_t dispatchD3D10Dxmt(uint32_t opcode, void* raw_params, HandleTable& handles, BackendCounters& counters) {
+int32_t dispatchD3D10Dxmt(const DxmtFactories& factories, uint32_t opcode, void* raw_params, HandleTable& handles, BackendCounters& counters) {
     switch (opcode) {
         case UMESHU_DXMT_OP_D3D10_CREATE_DEVICE: {
             auto* p = static_cast<umeshu_d3d10_create_device_params_t*>(raw_params);
@@ -141,28 +86,10 @@ int32_t dispatchD3D10Dxmt(uint32_t opcode, void* raw_params, HandleTable& handle
             auto a = handles.lookup(p->adapter, UMESHU_DXMT_KIND_DXGI_ADAPTER);
             if (!f || !a) return E_INVALIDARG;
 
-            PfnD3D10CoreCreateDevice fn = d3d10Lib().getCreateDevice();
-            if (!fn && !d3d10Lib().core11) return E_NOTIMPL;
-
+            auto create = reinterpret_cast<PfnD3D10CoreCreateDevice>(factories.create10);
             const UINT req_fl = p->feature_level ? p->feature_level : UMESHU_D3D10_FEATURE_LEVEL_10_0;
             void* dev = nullptr;
-            HRESULT hr;
-            if (fn) {
-                hr = fn(f->ptr, a->ptr, p->flags, req_fl, &dev);
-            } else {
-                ID3D11Device* device11 = nullptr;
-                hr = d3d10Lib().core11(static_cast<IDXGIFactory*>(f->ptr), static_cast<IDXGIAdapter*>(a->ptr),
-                                       p->flags | 0x80000000u, &req_fl, 1, &device11);
-                if (FAILED(hr) || !device11) return FAILED(hr) ? hr : E_FAIL;
-                void* mt = nullptr;
-                if (SUCCEEDED(device11->lpVtbl->QueryInterface(device11, &UMESHU_IID_ID3D10Multithread, &mt)) && mt) {
-                    auto* lock = static_cast<UmeshuID3D11Multithread*>(mt);
-                    lock->lpVtbl->SetMultithreadProtected(lock, !(p->flags & 1u));
-                    releaseCom10(mt);
-                }
-                hr = device11->lpVtbl->QueryInterface(device11, &UMESHU_IID_ID3D10Device, &dev);
-                releaseCom10(device11);
-            }
+            HRESULT hr = create(f->ptr, a->ptr, p->flags, req_fl, &dev);
             if (FAILED(hr) || !dev) return FAILED(hr) ? hr : E_FAIL;
 
             UINT actual_fl = req_fl;

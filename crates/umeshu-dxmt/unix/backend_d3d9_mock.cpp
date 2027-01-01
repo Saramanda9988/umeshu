@@ -222,7 +222,6 @@ struct MockD3D9Shader {
 
 struct MockD3D9SwapChain {
     uint64_t focus_window = 0;
-    std::shared_ptr<void> window;
     umeshu_d3d_dirty_region_t last_dirty{};
     umeshu_d3d9_present_params_t pp{};
     umeshu_d3d9_display_mode_t mode{};
@@ -543,11 +542,7 @@ uint32_t rasterizeTriangle(MockD3D9Surface* rt, const SwVertex v[3]) {
     return pixels_written;
 }
 
-RenderTarget colorTarget(MockD3D9Surface& rt) {
-    return target(rt, rt.row_pitch, !isRgbaOrderFormat(rt.desc.format));
-}
-
-void drawTrianglesFromStream(Renderer* renderer,
+void drawTrianglesFromStream(
     MockD3D9Device& dev,
     uint32_t prim_type,
     uint32_t prim_count,
@@ -603,7 +598,6 @@ void drawTrianglesFromStream(Renderer* renderer,
         }
     };
 
-    TriangleBatch batch(renderer);
     for (uint32_t p = 0; p < prim_count; p++) {
         uint32_t i0 = 0, i1 = 0, i2 = 0;
         if (prim_type == UMESHU_D3DPT_TRIANGLELIST) {
@@ -620,15 +614,9 @@ void drawTrianglesFromStream(Renderer* renderer,
         if (fetchVertex(dev, vb_data, vb_size, stride, base_offset, i0, wvp, vp, tri[0]) &&
             fetchVertex(dev, vb_data, vb_size, stride, base_offset, i1, wvp, vp, tri[1]) &&
             fetchVertex(dev, vb_data, vb_size, stride, base_offset, i2, wvp, vp, tri[2])) {
-            if (renderer) {
-                for (const auto& v : tri)
-                    batch.vertices.push_back({v.sx, v.sy, v.r, v.g, v.b, v.a});
-            } else {
-                dev.pixels_drawn_total += rasterizeTriangle(rt.get(), tri);
-            }
+            dev.pixels_drawn_total += rasterizeTriangle(rt.get(), tri);
         }
     }
-    batch.submit(colorTarget(*rt));
 }
 
 std::shared_ptr<MockD3D9SwapChain> lookupSwapChain(
@@ -698,7 +686,7 @@ void unlockMockKey(umeshu_dxmt_handle_t handle, uint32_t level) {
 
 } // namespace
 
-int32_t dispatchD3D9State(uint32_t opcode, void* raw_params, HandleTable& handles, BackendCounters& counters, Renderer* renderer) {
+int32_t dispatchD3D9State(uint32_t opcode, void* raw_params, HandleTable& handles, BackendCounters& counters) {
     switch (opcode) {
         case UMESHU_DXMT_OP_D3D9_CREATE: {
             auto* p = static_cast<umeshu_d3d9_create_params_t*>(raw_params);
@@ -726,12 +714,12 @@ int32_t dispatchD3D9State(uint32_t opcode, void* raw_params, HandleTable& handle
             if (p->adapter != 0) return UMESHU_D3DERR_INVALIDCALL;
             std::memset(&p->identifier, 0, sizeof(p->identifier));
             std::strncpy(p->identifier.driver, "umeshu_d3d9.dll", sizeof(p->identifier.driver) - 1);
-            std::strncpy(p->identifier.description, renderer ? renderer->name() : "Umeshu DXMT Mock", sizeof(p->identifier.description) - 1);
+            std::strncpy(p->identifier.description, "Umeshu DXMT Mock", sizeof(p->identifier.description) - 1);
             std::strncpy(p->identifier.device_name, "\\\\.\\DISPLAY1", sizeof(p->identifier.device_name) - 1);
             p->identifier.driver_version_low = 0x00010000u;
             p->identifier.driver_version_high = 0x00090000;
-            p->identifier.vendor_id = renderer ? 0x106bu : 0x5143u;
-            p->identifier.device_id = renderer ? 0u : 0x0740u;
+            p->identifier.vendor_id = 0x5143u;
+            p->identifier.device_id = 0x0740u;
             p->identifier.guid_data1 = 0x554D4553u;
             p->identifier.whql_level = 1u;
             return UMESHU_D3D_OK;
@@ -975,11 +963,6 @@ int32_t dispatchD3D9State(uint32_t opcode, void* raw_params, HandleTable& handle
             auto dev = lookupShared<MockD3D9Device>(handles, p->object, UMESHU_DXMT_KIND_D3D9_DEVICE);
             if (!dev || dev->swapchains.empty()) return UMESHU_D3DERR_INVALIDCALL;
             if (p->dirty.present && !validPresentRect(p->dirty.bounds)) return E_INVALIDARG;
-            const auto& sc = dev->swapchains[0];
-            if (renderer) {
-                const auto hwnd = p->dest_window_override ? p->dest_window_override : sc->pp.device_window;
-                renderer->present(colorTarget(*sc->backbuffer), hwnd ? hwnd : sc->focus_window, sc->window);
-            }
             dev->swapchains[0]->last_dirty = p->dirty;
             dev->swapchains[0]->front = dev->swapchains[0]->backbuffer->pixels;
             dev->swapchains[0]->present_count++;
@@ -1057,12 +1040,6 @@ int32_t dispatchD3D9State(uint32_t opcode, void* raw_params, HandleTable& handle
                         y1 = std::max(0, std::min(y1, static_cast<int32_t>(rt.desc.height)));
                         x2 = std::max(x1, std::min(x2, static_cast<int32_t>(rt.desc.width)));
                         y2 = std::max(y1, std::min(y2, static_cast<int32_t>(rt.desc.height)));
-                        if (renderer) {
-                            const float rgba[] = {r / 255.f, g / 255.f, b / 255.f, a / 255.f};
-                            if (x2 > x1 && y2 > y1)
-                                renderer->clear(colorTarget(rt), rgba, x1, y1, x2 - x1, y2 - y1);
-                            return;
-                        }
                         for (int32_t y = y1; y < y2; y++) {
                             uint8_t* row = rt.pixels.data() + static_cast<size_t>(y) * rt.row_pitch;
                             for (int32_t x = x1; x < x2; x++) {
@@ -1715,7 +1692,7 @@ int32_t dispatchD3D9State(uint32_t opcode, void* raw_params, HandleTable& handle
             if (!dev) return UMESHU_D3DERR_INVALIDCALL;
             auto vb = dev->state.streams[0];
             if (vb && !vb->data.empty()) {
-                drawTrianglesFromStream(renderer,
+                drawTrianglesFromStream(
                     *dev, p->primitive_type, p->primitive_count,
                     vb->data.data(), vb->data.size(),
                     dev->state.stream_stride[0], dev->state.stream_offset[0], p->start_vertex,
@@ -1732,7 +1709,7 @@ int32_t dispatchD3D9State(uint32_t opcode, void* raw_params, HandleTable& handle
             auto vb = dev->state.streams[0];
             auto ib = dev->state.ib;
             if (vb && ib && !vb->data.empty() && !ib->data.empty()) {
-                drawTrianglesFromStream(renderer,
+                drawTrianglesFromStream(
                     *dev, p->primitive_type, p->primitive_count,
                     vb->data.data(), vb->data.size(),
                     dev->state.stream_stride[0], dev->state.stream_offset[0], 0,
@@ -1749,7 +1726,7 @@ int32_t dispatchD3D9State(uint32_t opcode, void* raw_params, HandleTable& handle
             uint32_t vcount = (p->primitive_type == UMESHU_D3DPT_TRIANGLELIST)
                 ? (p->primitive_count * 3u) : (p->primitive_count + 2u);
             const auto* vb = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(p->vertex_data_ptr));
-            drawTrianglesFromStream(renderer,
+            drawTrianglesFromStream(
                 *dev, p->primitive_type, p->primitive_count,
                 vb, static_cast<size_t>(vcount) * p->vertex_stride,
                 p->vertex_stride, 0, 0,
@@ -1770,7 +1747,7 @@ int32_t dispatchD3D9State(uint32_t opcode, void* raw_params, HandleTable& handle
             const size_t vsize = static_cast<size_t>(p->min_vertex_index + p->num_vertices) * p->vertex_stride;
             const auto* vb = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(p->vertex_data_ptr));
             const auto* ib = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(p->index_data_ptr));
-            drawTrianglesFromStream(renderer,
+            drawTrianglesFromStream(
                 *dev, p->primitive_type, p->primitive_count,
                 vb, vsize, p->vertex_stride, 0, 0,
                 ib, isize, p->index_format, 0, 0);
@@ -1796,10 +1773,6 @@ int32_t dispatchD3D9State(uint32_t opcode, void* raw_params, HandleTable& handle
             auto sc = lookupShared<MockD3D9SwapChain>(handles, p->object, UMESHU_DXMT_KIND_D3D9_SWAPCHAIN);
             if (!sc) return UMESHU_D3DERR_INVALIDCALL;
             if (p->dirty.present && !validPresentRect(p->dirty.bounds)) return E_INVALIDARG;
-            if (renderer) {
-                const auto hwnd = p->dest_window_override ? p->dest_window_override : sc->pp.device_window;
-                renderer->present(colorTarget(*sc->backbuffer), hwnd ? hwnd : sc->focus_window, sc->window);
-            }
             sc->last_dirty = p->dirty;
             sc->front = sc->backbuffer->pixels;
             sc->present_count++;

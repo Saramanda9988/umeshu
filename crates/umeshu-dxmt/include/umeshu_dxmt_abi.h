@@ -282,7 +282,7 @@ enum umeshu_dxmt_opcode {
 enum umeshu_dxmt_backend_type {
     UMESHU_DXMT_BACKEND_NONE        = 0,
     UMESHU_DXMT_BACKEND_DXMT_NATIVE = 1,
-    UMESHU_DXMT_BACKEND_METAL_DIRECT = 2,
+    /* Value 2 is retired. Keep existing ABI numbers stable. */
     UMESHU_DXMT_BACKEND_MOCK        = 3,
 };
 

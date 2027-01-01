@@ -55,7 +55,7 @@ inline float edgeFunc(float ax, float ay, float bx, float by, float cx, float cy
 }
 
 template<typename Viewport>
-void colorTriangle(TriangleBatch& batch, ColorTexture* rt, const Viewport& vp,
+void colorTriangle(ColorTexture* rt, const Viewport& vp,
                    const ColorInput& input, const uint8_t* const vertices[3]) {
     struct Vert { float x, y, r, g, b, a; };
     Vert v[3]{};
@@ -82,12 +82,6 @@ void colorTriangle(TriangleBatch& batch, ColorTexture* rt, const Viewport& vp,
         sx[i] = vp_x + (v[i].x * 0.5f + 0.5f) * vp_w;
         sy[i] = vp_y + (0.5f - v[i].y * 0.5f) * vp_h;
         if (!(std::fabs(sx[i]) < 1e9f && std::fabs(sy[i]) < 1e9f)) return;
-    }
-
-    if (batch.renderer) {
-        for (int i = 0; i < 3; ++i)
-            batch.vertices.push_back({sx[i], sy[i], v[i].r, v[i].g, v[i].b, v[i].a});
-        return;
     }
 
     float area = edgeFunc(sx[0], sy[0], sx[1], sy[1], sx[2], sy[2]);
@@ -138,7 +132,7 @@ void colorTriangle(TriangleBatch& batch, ColorTexture* rt, const Viewport& vp,
 }
 
 template<typename Buffer, typename Pipeline, typename Viewport>
-HRESULT drawColors(Renderer* renderer, ColorTexture* rt, const Pipeline& state,
+HRESULT drawColors(ColorTexture* rt, const Pipeline& state,
                    const Viewport& vp, const umeshu_d3d11_ctx_draw_params_t& p, bool indexed) {
     if (!rt || rt->row_pitch != uint64_t(rt->desc.width) * 4 || rt->dc_outstanding)
         return E_INVALIDARG;
@@ -150,7 +144,6 @@ HRESULT drawColors(Renderer* renderer, ColorTexture* rt, const Pipeline& state,
     if (stride < 8 || state.vb_offset[0] > vb.size()) return E_INVALIDARG;
     const size_t available = (vb.size() - state.vb_offset[0]) / stride;
     const ColorInput input(state.input_layout ? static_cast<ColorLayout*>(state.input_layout->ptr) : nullptr, stride);
-    TriangleBatch batch(renderer);
     for (uint64_t i = 0; i + 2 < p.count; i += 3) {
         const uint8_t* vertices[3];
         for (unsigned k = 0; k < 3; ++k) {
@@ -165,9 +158,8 @@ HRESULT drawColors(Renderer* renderer, ColorTexture* rt, const Pipeline& state,
             if (index < 0 || uint64_t(index) >= available) return E_INVALIDARG;
             vertices[k] = vb.data() + state.vb_offset[0] + index * stride;
         }
-        colorTriangle(batch, rt, vp, input, vertices);
+        colorTriangle(rt, vp, input, vertices);
     }
-    batch.submit(target(*rt));
     return S_OK;
 }
 

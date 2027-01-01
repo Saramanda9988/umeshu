@@ -182,10 +182,8 @@ static void test_direct2d_interop(UmeshuID3D11Device* device, UmeshuIDXGISwapCha
     dev->lpVtbl->Release(dev);
 }
 
-#include "render_test.h"
-
-int RENDER_TEST(void) {
-    setenv("UMESHU_DXMT_NATIVE_BACKEND", TEST_BACKEND, 1);
+int main(void) {
+    setenv("UMESHU_DXMT_NATIVE_BACKEND", "mock", 1);
     setenv("UMESHU_DXMT_FORCE_BOUNCE", "1", 1);
     umeshu_dxmt_stats_params_t before = {0};
     assert(umeshu_proxy_call(UMESHU_DXMT_OP_GET_STATS, &before, sizeof(before)) == S_OK);
@@ -195,7 +193,7 @@ int RENDER_TEST(void) {
     memset(&ping, 0, sizeof(ping));
     HRESULT hr = umeshu_proxy_call(UMESHU_DXMT_OP_PING_INFO, &ping, (uint32_t)sizeof(ping));
     assert(hr == S_OK);
-    assert(ping.backend_type == TEST_BACKEND_ID);
+    assert(ping.backend_type == UMESHU_DXMT_BACKEND_MOCK);
 
     /* 2. DXGI factory + adapter + output enumeration */
     UmeshuIDXGIFactory1* factory = NULL;
@@ -219,7 +217,7 @@ int RENDER_TEST(void) {
     UMESHU_DXGI_ADAPTER_DESC1 adesc;
     memset(&adesc, 0, sizeof(adesc));
     hr = adapter->lpVtbl->GetDesc1(adapter, &adesc);
-    assert(hr == S_OK && adesc.VendorId == (TEST_BACKEND_ID == UMESHU_DXMT_BACKEND_METAL_DIRECT ? 0x106bu : 0x5143u));
+    assert(hr == S_OK && adesc.VendorId == 0x5143u);
 
     UmeshuIDXGIOutput* output = NULL;
     hr = adapter->lpVtbl->EnumOutputs(adapter, 0, &output);
@@ -376,9 +374,6 @@ int RENDER_TEST(void) {
     const uint8_t center_rgba[4] = { center[0], center[1], center[2], center[3] };
     assert(center_rgba[0] > 70 && center_rgba[1] > 40 && center_rgba[2] > 40 && center_rgba[3] == 255);
 
-#ifdef METAL_TEST
-    const uint8_t corner_rgba[] = {pixels[0], pixels[1], pixels[2], pixels[3]};
-#endif
     const uint32_t checksum = fnv1a_32(pixels, (size_t)mapped_tex.RowPitch * height);
     ctx->lpVtbl->Unmap(ctx, (UmeshuID3D11Resource*)staging, 0);
 
@@ -1002,15 +997,11 @@ int RENDER_TEST(void) {
     assert(offsetof(UmeshuID3D11DeviceContextVtbl, FinishCommandList) == 114u * sizeof(void*));
     assert(sizeof(UmeshuID3D11DeviceContextVtbl) == 115u * sizeof(void*));
 
-#ifdef METAL_TEST
-    record_metal_frame(checksum, corner_rgba, center_rgba);
-#else
     assert(checksum == 0xf3a88b69u);
     printf("test_com_proxy_e2e: OK (checksum=0x%08x, center_rgba=%u,%u,%u,%u, created=%llu, destroyed=%llu, bounce_maps=%llu)\n",
            checksum, center_rgba[0], center_rgba[1], center_rgba[2], center_rgba[3],
            (unsigned long long)stats.created_total,
            (unsigned long long)stats.destroyed_total,
            (unsigned long long)stats.map_bounce_count);
-#endif
     return 0;
 }

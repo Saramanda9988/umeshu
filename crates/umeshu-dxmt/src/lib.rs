@@ -19,8 +19,6 @@ pub const UMESHU_DXMT_UNIX_FUNC_COUNT: u32 = 1;
 pub const UMESHU_DXMT_BACKEND_NONE: u32 = 0;
 /// Native DXMT backend on ARM64.
 pub const UMESHU_DXMT_BACKEND_DXMT_NATIVE: u32 = 1;
-/// Direct Metal rendering on Apple Silicon.
-pub const UMESHU_DXMT_BACKEND_METAL_DIRECT: u32 = 2;
 /// Software backend used by host tests.
 pub const UMESHU_DXMT_BACKEND_MOCK: u32 = 3;
 
@@ -39,7 +37,6 @@ mod tests {
             format!("UMESHU_DXMT_UNIX_FUNC_COUNT = {UMESHU_DXMT_UNIX_FUNC_COUNT},"),
             format!("UMESHU_DXMT_BACKEND_NONE = {UMESHU_DXMT_BACKEND_NONE},"),
             format!("UMESHU_DXMT_BACKEND_DXMT_NATIVE = {UMESHU_DXMT_BACKEND_DXMT_NATIVE},"),
-            format!("UMESHU_DXMT_BACKEND_METAL_DIRECT = {UMESHU_DXMT_BACKEND_METAL_DIRECT},"),
             format!("UMESHU_DXMT_BACKEND_MOCK = {UMESHU_DXMT_BACKEND_MOCK},"),
         ] {
             assert!(
@@ -90,14 +87,13 @@ mod tests {
             "pe/stamp_wine_builtin.py",
             "tests/d3d_cache_test.h",
             "tests/dxmt_fixture.cpp",
-            "tests/render_test.h",
             "tests/test_abi_layout.c",
             "tests/test_com_d3d10_e2e.c",
             "tests/test_com_d3d8_e2e.c",
             "tests/test_com_d3d9_e2e.c",
             "tests/test_com_proxy_e2e.c",
+            "tests/test_dxmt_loader.cpp",
             "tests/test_host_present_e2e.cpp",
-            "tests/test_metal_e2e.cpp",
             "tests/test_native_backend.cpp",
             "unix/backend_d3d10_dxmt.cpp",
             "unix/backend_d3d10_mock.cpp",
@@ -107,7 +103,6 @@ mod tests {
             "unix/backend_d3d9_mock.cpp",
             "unix/backend_dxmt.cpp",
             "unix/backend_iface.hpp",
-            "unix/backend_metal.mm",
             "unix/backend_mock.cpp",
             "unix/call_sizes.hpp",
             "unix/color_pipeline.hpp",

@@ -195,7 +195,7 @@ int32_t handleMockUnmap10(umeshu_d3d10_unmap_params_t* p) {
 
 } // namespace
 
-int32_t dispatchD3D10State(uint32_t opcode, void* raw_params, HandleTable& handles, BackendCounters& counters, Renderer* renderer) {
+int32_t dispatchD3D10State(uint32_t opcode, void* raw_params, HandleTable& handles, BackendCounters& counters) {
     switch (opcode) {
         case UMESHU_DXMT_OP_D3D10_CREATE_DEVICE: {
             auto* p = static_cast<umeshu_d3d10_create_device_params_t*>(raw_params);
@@ -462,10 +462,6 @@ int32_t dispatchD3D10State(uint32_t opcode, void* raw_params, HandleTable& handl
             if (!d || !rtv_obj) return E_INVALIDARG;
             auto* rtv = static_cast<MockD3D10Rtv*>(rtv_obj->ptr);
             auto* tex = rtv->tex.get();
-            if (renderer) {
-                renderer->clear(target(*tex), p->color, 0, 0, tex->desc.width, tex->desc.height);
-                return S_OK;
-            }
             const uint8_t r = floatToUnorm8(p->color[0]);
             const uint8_t g = floatToUnorm8(p->color[1]);
             const uint8_t b = floatToUnorm8(p->color[2]);
@@ -618,7 +614,7 @@ int32_t dispatchD3D10State(uint32_t opcode, void* raw_params, HandleTable& handl
                 umeshu_d3d10_viewport_t vp = dev->num_viewports > 0
                     ? dev->viewports[0]
                     : umeshu_d3d10_viewport_t{0, 0, tex->desc.width, tex->desc.height, 0.0f, 1.0f};
-                return drawColors<MockD3D10Buffer>(renderer, tex, *dev, vp, *p,
+                return drawColors<MockD3D10Buffer>(tex, *dev, vp, *p,
                                                     opcode == UMESHU_DXMT_OP_D3D10_DRAW_INDEXED);
             }
             return S_OK;
@@ -667,11 +663,6 @@ int32_t dispatchD3D10State(uint32_t opcode, void* raw_params, HandleTable& handl
             if (dst->kind == UMESHU_DXMT_KIND_D3D10_TEXTURE2D) {
                 auto* dt = static_cast<MockD3D10Texture2D*>(dst->ptr)->tex.get();
                 auto* st = static_cast<MockD3D10Texture2D*>(src->ptr)->tex.get();
-                if (renderer && dt->desc.width == st->desc.width && dt->desc.height == st->desc.height &&
-                    dt->row_pitch == dt->desc.width * 4 && dt->row_pitch == st->row_pitch) {
-                    renderer->copy(target(*dt), target(*st));
-                    return S_OK;
-                }
                 const uint32_t h = std::min(dt->desc.height, st->desc.height);
                 const uint32_t row = std::min(dt->row_pitch, st->row_pitch);
                 for (uint32_t y = 0; y < h; y++) {

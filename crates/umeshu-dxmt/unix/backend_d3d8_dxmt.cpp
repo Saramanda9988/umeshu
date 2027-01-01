@@ -4,8 +4,6 @@
 #include "umeshu_dxmt_d3d8_defs.h"
 #include "d3d_raster.hpp"
 
-#include <dlfcn.h>
-
 #include "d3d_fixed_function.hpp"
 
 #include <algorithm>
@@ -20,45 +18,6 @@ namespace umeshu::dxmt_native {
 namespace {
 
 using PfnDirect3DCreate8 = UmeshuIDirect3D8* (*)(UINT);
-
-struct D3D8NativeLoader {
-    std::once_flag once;
-    void* d3d9_so = nullptr;
-    void* d3d8_so = nullptr;
-    PfnDirect3DCreate8 create_d3d8 = nullptr;
-
-    bool ensureLoaded() {
-        std::call_once(once, [this]() {
-            static const char* kD3d9Candidates[] = { "d3d9.dylib", "libdxmt_d3d9.dylib" };
-            static const char* kD3d8Candidates[] = { "d3d8.dylib", "libdxmt_d3d8.dylib" };
-
-            d3d9_so = openDxmtNativeLibrary("UMESHU_DXMT_NATIVE_D3D9_DYLIB", kD3d9Candidates, 2);
-            d3d8_so = openDxmtNativeLibrary("UMESHU_DXMT_NATIVE_D3D8_DYLIB", kD3d8Candidates, 2);
-            if (d3d8_so) {
-                create_d3d8 = reinterpret_cast<PfnDirect3DCreate8>(dlsym(d3d8_so, "Direct3DCreate8"));
-            }
-            if (create_d3d8) {
-                if (d3d9_so) registerUmeshuWsiCallbacks(d3d9_so);
-                registerUmeshuWsiCallbacks(d3d8_so);
-            } else {
-                if (d3d8_so) {
-                    dlclose(d3d8_so);
-                    d3d8_so = nullptr;
-                }
-                if (d3d9_so) {
-                    dlclose(d3d9_so);
-                    d3d9_so = nullptr;
-                }
-            }
-        });
-        return create_d3d8 != nullptr;
-    }
-};
-
-D3D8NativeLoader& d3d8Loader() {
-    static D3D8NativeLoader loader;
-    return loader;
-}
 
 void releaseD3D8ComObject(void* ptr) {
     if (!ptr) return;
@@ -267,6 +226,7 @@ HRESULT finishRectLock(
 } // namespace
 
 int32_t dispatchD3D8Dxmt(
+    const DxmtFactories& factories,
     uint32_t opcode,
     void* raw_params,
     HandleTable& handles,
@@ -276,10 +236,8 @@ int32_t dispatchD3D8Dxmt(
         /* ---------- Direct3DCreate8 & IDirect3D8 ---------- */
         case UMESHU_DXMT_OP_D3D8_CREATE: {
             auto* p = static_cast<umeshu_d3d8_create_params_t*>(raw_params);
-            if (!d3d8Loader().ensureLoaded()) {
-                return UMESHU_D3DERR_NOTAVAILABLE;
-            }
-            UmeshuIDirect3D8* d3d = d3d8Loader().create_d3d8(p->sdk_version);
+            auto create = reinterpret_cast<PfnDirect3DCreate8>(factories.create8);
+            UmeshuIDirect3D8* d3d = create(p->sdk_version);
             if (!d3d) return UMESHU_D3DERR_NOTAVAILABLE;
             p->out_d3d8 = handles.insert(UMESHU_DXMT_KIND_D3D8_INTERFACE, d3d, releaseD3D8ComObject);
             return p->out_d3d8 ? S_OK : E_OUTOFMEMORY;

@@ -429,10 +429,8 @@ static void test_fixed_function(UmeshuIDirect3DDevice9* dev) {
     assert(!memcmp(&result, &ramp, sizeof(ramp)));
 }
 
-#include "render_test.h"
-
-int RENDER_TEST(void) {
-    setenv("UMESHU_DXMT_NATIVE_BACKEND", TEST_BACKEND, 1);
+int main(void) {
+    setenv("UMESHU_DXMT_NATIVE_BACKEND", "mock", 1);
     setenv("UMESHU_DXMT_FORCE_BOUNCE", "1", 1);
     umeshu_dxmt_stats_params_t before = {0};
     assert(umeshu_proxy_call(UMESHU_DXMT_OP_GET_STATS, &before, sizeof(before)) == S_OK);
@@ -445,8 +443,8 @@ int RENDER_TEST(void) {
     UMESHU_D3DADAPTER_IDENTIFIER9 ident;
     memset(&ident, 0, sizeof(ident));
     assert(d3d9->lpVtbl->GetAdapterIdentifier(d3d9, UMESHU_D3DADAPTER_DEFAULT, 0, &ident) == UMESHU_D3D_OK);
-    assert(ident.VendorId == (TEST_BACKEND_ID == UMESHU_DXMT_BACKEND_METAL_DIRECT ? 0x106bu : 0x5143u));
-    assert(ident.DeviceId == (TEST_BACKEND_ID == UMESHU_DXMT_BACKEND_METAL_DIRECT ? 0u : 0x0740u));
+    assert(ident.VendorId == 0x5143u);
+    assert(ident.DeviceId == 0x0740u);
     assert(ident.Description[0] != '\0');
 
     UMESHU_D3DCAPS9 caps;
@@ -615,9 +613,6 @@ int RENDER_TEST(void) {
     const uint8_t center_rgba[4] = { center[2], center[1], center[0], center[3] };
     assert(center_rgba[0] > 70u && center_rgba[1] > 40u && center_rgba[2] > 40u && center_rgba[3] == 255u);
 
-#ifdef METAL_TEST
-    const uint8_t corner_rgba[] = {pixels[2], pixels[1], pixels[0], pixels[3]};
-#endif
     const uint32_t checksum = fnv1a_32(pixels, (size_t)lr.Pitch * height);
     assert(sys_surf->lpVtbl->UnlockRect(sys_surf) == UMESHU_D3D_OK);
 
@@ -830,15 +825,11 @@ int RENDER_TEST(void) {
     assert(stats.present_count == 4);
     assert(stats.draw_count == 3);
 
-#ifdef METAL_TEST
-    record_metal_frame(checksum, corner_rgba, center_rgba);
-#else
     assert(checksum == 0xa728d155u);
     printf("test_com_d3d9_e2e: OK (checksum=0x%08x, center_rgba=%u,%u,%u,%u, created=%llu, destroyed=%llu, bounce_maps=%llu)\n",
            checksum, center_rgba[0], center_rgba[1], center_rgba[2], center_rgba[3],
            (unsigned long long)stats.created_total,
            (unsigned long long)stats.destroyed_total,
            (unsigned long long)stats.map_bounce_count);
-#endif
     return 0;
 }

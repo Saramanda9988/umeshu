@@ -6,6 +6,7 @@
 #include "umeshu_dxmt_d3d11_defs.h"
 #include "../../umeshu-display/cpp/macos_frame_sender.hpp"
 
+#include "../../umeshu-protocol/include/umeshu_diagnostic_unix.h"
 #include <dlfcn.h>
 
 #include <algorithm>
@@ -13,6 +14,7 @@
 #include <cstdarg>
 #include <cstdint>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -1115,16 +1117,19 @@ struct DlCloser {
 };
 using DlHandle = std::unique_ptr<void, DlCloser>;
 
+struct DxmtModules {
+    DlHandle winemetal, dxgi, d3d11, d3d10, d3d9, d3d8;
+};
+
 class DxmtNativeBackend final : public NativeBackend {
 public:
-    DxmtNativeBackend(DlHandle dxgi_so, DlHandle d3d11_so)
-        : m_dxgi_so(std::move(dxgi_so)), m_d3d11_so(std::move(d3d11_so))
+    explicit DxmtNativeBackend(DxmtModules modules) : m_modules(std::move(modules))
     {
-        m_create_factory  = reinterpret_cast<PfnCreateDXGIFactory>(dlsym(m_dxgi_so.get(), "CreateDXGIFactory"));
-        m_create_factory1 = reinterpret_cast<PfnCreateDXGIFactory1>(dlsym(m_dxgi_so.get(), "CreateDXGIFactory1"));
-        m_create_factory2 = reinterpret_cast<PfnCreateDXGIFactory2>(dlsym(m_dxgi_so.get(), "CreateDXGIFactory2"));
-        m_create_device   = reinterpret_cast<PfnD3D11CreateDevice>(dlsym(m_d3d11_so.get(), "D3D11CreateDevice"));
-        m_create_dev_sc   = reinterpret_cast<PfnD3D11CreateDeviceAndSwapChain>(dlsym(m_d3d11_so.get(), "D3D11CreateDeviceAndSwapChain"));
+        m_create_factory  = reinterpret_cast<PfnCreateDXGIFactory>(dlsym(m_modules.dxgi.get(), "CreateDXGIFactory"));
+        m_create_factory1 = reinterpret_cast<PfnCreateDXGIFactory1>(dlsym(m_modules.dxgi.get(), "CreateDXGIFactory1"));
+        m_create_factory2 = reinterpret_cast<PfnCreateDXGIFactory2>(dlsym(m_modules.dxgi.get(), "CreateDXGIFactory2"));
+        m_create_device   = reinterpret_cast<PfnD3D11CreateDevice>(dlsym(m_modules.d3d11.get(), "D3D11CreateDevice"));
+        m_create_dev_sc   = reinterpret_cast<PfnD3D11CreateDeviceAndSwapChain>(dlsym(m_modules.d3d11.get(), "D3D11CreateDeviceAndSwapChain"));
     }
 
     ~DxmtNativeBackend() override {
@@ -1132,18 +1137,11 @@ public:
         if (m_shared) m_shared->clearAll();
         m_bounce_shadows.reset();
         m_shared.reset();
-        m_d3d11_so.reset();
-        m_dxgi_so.reset();
-    }
-
-    void registerCallbacks(void* winemetal) const {
-        registerUmeshuWsiCallbacks(winemetal);
-        registerUmeshuWsiCallbacks(m_dxgi_so.get());
-        registerUmeshuWsiCallbacks(m_d3d11_so.get());
     }
 
     bool isValid() const {
-        return m_create_factory1 && m_create_device && m_create_dev_sc;
+        return m_create_factory1 && m_create_device && m_create_dev_sc &&
+               m_factories.create8 && m_factories.create9 && m_factories.create9ex && m_factories.create10;
     }
 
     uint32_t backendType() const override { return UMESHU_DXMT_BACKEND_DXMT_NATIVE; }
@@ -1151,11 +1149,11 @@ public:
 
     int32_t dispatch(uint32_t opcode, void* raw_params, HandleTable& handles) override {
         if (opcode >= UMESHU_DXMT_OP_D3D10_BASE && opcode <= UMESHU_DXMT_OP_D3D10_MAX)
-            return dispatchD3D10Dxmt(opcode, raw_params, handles, m_counters);
+            return dispatchD3D10Dxmt(m_factories, opcode, raw_params, handles, m_counters);
         if (opcode >= UMESHU_DXMT_OP_D3D9_BASE && opcode <= UMESHU_DXMT_OP_D3D9_MAX)
-            return dispatchD3D9Dxmt(opcode, raw_params, handles, m_counters);
+            return dispatchD3D9Dxmt(m_factories, opcode, raw_params, handles, m_counters);
         if (opcode >= UMESHU_DXMT_OP_D3D8_BASE && opcode <= UMESHU_DXMT_OP_D3D8_MAX)
-            return dispatchD3D8Dxmt(opcode, raw_params, handles, m_counters);
+            return dispatchD3D8Dxmt(m_factories, opcode, raw_params, handles, m_counters);
         switch (opcode) {
             case UMESHU_DXMT_OP_DXGI_CREATE_FACTORY: {
                 auto* p = static_cast<umeshu_dxgi_create_factory_params_t*>(raw_params);
@@ -3643,8 +3641,13 @@ private:
         }
     }
 
-    DlHandle m_dxgi_so;
-    DlHandle m_d3d11_so;
+    DxmtModules m_modules;
+    DxmtFactories m_factories{
+        dlsym(m_modules.d3d8.get(), "Direct3DCreate8"),
+        dlsym(m_modules.d3d9.get(), "Direct3DCreate9"),
+        dlsym(m_modules.d3d9.get(), "Direct3DCreate9Ex"),
+        dlsym(m_modules.d3d10.get(), "D3D10CoreCreateDevice")
+    };
     PfnCreateDXGIFactory m_create_factory = nullptr;
     PfnCreateDXGIFactory1 m_create_factory1 = nullptr;
     PfnCreateDXGIFactory2 m_create_factory2 = nullptr;
@@ -3657,35 +3660,22 @@ private:
     DiagCounters m_diag;
 };
 
-void* tryOpenLib(const char* env_var, const char* const* candidates, size_t count) {
-    if (env_var) {
-        if (const char* override_path = std::getenv(env_var)) {
-            if (override_path[0] != '\0') {
-                if (void* h = dlopen(override_path, RTLD_NOW | RTLD_GLOBAL)) {
-                    return h;
-                }
-            }
-        }
-    }
+// If the caller selects a runtime, never fill its gaps from an unrelated
+// installation. The filenames in diagnostics are fixed, never user paths.
+DlHandle openModule(const char* key, const char* name) {
+    const char* override_path = std::getenv(key);
     const char* dir = std::getenv("UMESHU_DXMT_NATIVE_DIR");
-    if (dir && *dir) {
-        for (size_t i = 0; i < count; ++i) {
-            auto path = std::string(dir) + "/" + candidates[i];
-            if (void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_GLOBAL)) return h;
-        }
+    std::string path;
+    if (override_path && *override_path) path = override_path;
+    else if (dir && *dir) path = std::string(dir) + "/" + name;
+    else path = std::string("@loader_path/") + name;
+    DlHandle image(dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL));
+    if (!image) {
+        const char* error = dlerror();
+        std::fprintf(stderr, "DXMT: cannot load %s: %s\n", name, error ? error : "unknown loader error");
+        umeshu_diagnostic_send(UMESHU_DIAG_GRAPHICS_FAILED, uint32_t(E_FAIL), 0, "dxmt.loader", name);
     }
-#ifdef __APPLE__
-    for (size_t i = 0; i < count; ++i) {
-        const auto path = std::string("@loader_path/") + candidates[i];
-        if (void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_GLOBAL)) return h;
-    }
-#endif
-    for (size_t i = 0; i < count; i++) {
-        if (void* h = dlopen(candidates[i], RTLD_NOW | RTLD_GLOBAL)) {
-            return h;
-        }
-    }
-    return nullptr;
+    return image;
 }
 
 } // namespace
@@ -3724,52 +3714,39 @@ const umeshu_macdrv_metal_api_v1* macdrvMetal() {
            api->acquire_surface && api->release_surface ? api : nullptr;
 }
 
-void registerUmeshuWsiCallbacks(void* lib) {
-    if (!lib) return;
+static bool registerUmeshuWsiCallbacks(void* lib) {
     using Setter = void (*)(const DxmtUmeshuWsiCallbacks*);
     auto set = reinterpret_cast<Setter>(dlsym(lib, "dxmt_umeshu_wsi_set_callbacks"));
     static const DxmtUmeshuWsiCallbacks callbacks{
         sizeof(DxmtUmeshuWsiCallbacks), 1, wsiGetDisplayMode, wsiGetWindowSize,
         wsiIsWindow, createMetalSurface, destroyMetalSurface, resizeWindow
     };
-    if (set) set(&callbacks);
+    if (!set) return false;
+    set(&callbacks);
+    return true;
 }
 
 void registerWindowSizeHint(uint64_t hwnd, uint32_t width, uint32_t height) {
     recordWindowSize(hwnd, width, height);
 }
 
-void* openDxmtNativeLibrary(const char* env_var, const char* const* candidates, size_t count) {
-    return tryOpenLib(env_var, candidates, count);
-}
-
 std::unique_ptr<NativeBackend> createDxmtNativeBackend() {
-    static const char* kDxgiCandidates[]  = { "dxgi.dylib", "libdxmt_dxgi.dylib" };
-    static const char* kD3d11Candidates[] = { "d3d11.dylib", "libdxmt_d3d11.dylib" };
-    static const char* const metal[] = { "winemetal.dylib", "libwinemetal.dylib" };
+    DxmtModules modules;
+    if (!(modules.winemetal = openModule("UMESHU_DXMT_NATIVE_WINEMETAL_DYLIB", "winemetal.dylib")) ||
+        !(modules.dxgi = openModule("UMESHU_DXMT_NATIVE_DXGI_DYLIB", "dxgi.dylib")) ||
+        !(modules.d3d11 = openModule("UMESHU_DXMT_NATIVE_D3D11_DYLIB", "d3d11.dylib")) ||
+        !(modules.d3d10 = openModule("UMESHU_DXMT_NATIVE_D3D10CORE_DYLIB", "d3d10core.dylib")) ||
+        !(modules.d3d9 = openModule("UMESHU_DXMT_NATIVE_D3D9_DYLIB", "d3d9.dylib")) ||
+        !(modules.d3d8 = openModule("UMESHU_DXMT_NATIVE_D3D8_DYLIB", "d3d8.dylib")))
+        return nullptr;
 
-    // Keep winemetal loaded for later optional D3D modules; retry if an earlier lookup missed.
-    static std::mutex winemetal_mutex;
-    static void* winemetal = nullptr;
-    void* metal_handle = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(winemetal_mutex);
-        if (!winemetal) {
-            winemetal = tryOpenLib("UMESHU_DXMT_NATIVE_WINEMETAL_DYLIB", metal, 2);
-        }
-        metal_handle = winemetal;
-    }
-
-    DlHandle dxgi_so(tryOpenLib("UMESHU_DXMT_NATIVE_DXGI_DYLIB", kDxgiCandidates, 2));
-    if (!dxgi_so) return nullptr;
-    DlHandle d3d11_so(tryOpenLib("UMESHU_DXMT_NATIVE_D3D11_DYLIB", kD3d11Candidates, 2));
-    if (!d3d11_so) return nullptr;
-
-    auto backend = std::make_unique<DxmtNativeBackend>(std::move(dxgi_so), std::move(d3d11_so));
-    if (!backend->isValid()) {
+    void* winemetal = modules.winemetal.get();
+    auto backend = std::make_unique<DxmtNativeBackend>(std::move(modules));
+    if (!backend->isValid() || !registerUmeshuWsiCallbacks(winemetal)) {
+        umeshu_diagnostic_send(UMESHU_DIAG_GRAPHICS_FAILED, uint32_t(E_FAIL), 0,
+                               "dxmt.loader", "missing required DXMT export");
         return nullptr;
     }
-    backend->registerCallbacks(metal_handle);
     return backend;
 }
 

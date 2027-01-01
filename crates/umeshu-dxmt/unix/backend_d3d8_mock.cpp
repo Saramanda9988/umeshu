@@ -166,7 +166,6 @@ struct MockD3D8Buffer {
 
 struct MockD3D8SwapChain {
     uint64_t h_focus_window = 0;
-    std::shared_ptr<void> window;
     umeshu_d3d_dirty_region_t last_dirty{};
     umeshu_d3d8_present_params_t pp{};
     std::shared_ptr<MockD3D8Surface> backbuffer;
@@ -186,7 +185,6 @@ struct MockD3D8StateBlock {
 };
 
 struct MockD3D8Device {
-    std::shared_ptr<void> window;
     umeshu_d3d_dirty_region_t last_dirty{};
     std::vector<uint8_t> front;
     MockColorState color;
@@ -544,11 +542,7 @@ void rasterizeOneTriangle(MockD3D8Surface* rt, const FfVertex& v0, const FfVerte
     }
 }
 
-RenderTarget colorTarget(MockD3D8Surface& rt) {
-    return target(rt, rt.pitch, true);
-}
-
-void rasterizePrimitives(Renderer* renderer,
+void rasterizePrimitives(
     const MockD3D8Device& dev,
     uint32_t prim_type,
     uint32_t prim_count,
@@ -592,7 +586,6 @@ void rasterizePrimitives(Renderer* renderer,
         return true;
     };
 
-    TriangleBatch batch(renderer);
     for (uint32_t p = 0; p < prim_count; p++) {
         uint32_t s0 = 0, s1 = 0, s2 = 0;
         if (prim_type == UMESHU_D3D8_PT_TRIANGLELIST) {
@@ -610,17 +603,9 @@ void rasterizePrimitives(Renderer* renderer,
         if (decodeVertex(dev, vdata, vbytes, stride, i0, mvp, v0) &&
             decodeVertex(dev, vdata, vbytes, stride, i1, mvp, v1) &&
             decodeVertex(dev, vdata, vbytes, stride, i2, mvp, v2)) {
-            if (renderer) {
-                for (const auto& v : {v0, v1, v2}) {
-                    const float a = dev.current_rt->desc.format == UMESHU_D3D8_FMT_X8R8G8B8 ? 1.f : v.a / 255.f;
-                    batch.vertices.push_back({v.sx, v.sy, v.r / 255.f, v.g / 255.f, v.b / 255.f, a});
-                }
-            } else {
-                rasterizeOneTriangle(dev.current_rt.get(), v0, v1, v2);
-            }
+            rasterizeOneTriangle(dev.current_rt.get(), v0, v1, v2);
         }
     }
-    batch.submit(colorTarget(*dev.current_rt));
 }
 
 } // namespace
@@ -629,7 +614,7 @@ int32_t dispatchD3D8State(
     uint32_t opcode,
     void* raw_params,
     HandleTable& handles,
-    BackendCounters& counters, Renderer* renderer)
+    BackendCounters& counters)
 {
     switch (opcode) {
         /* ---------- Direct3DCreate8 & IDirect3D8 ---------- */
@@ -654,10 +639,10 @@ int32_t dispatchD3D8State(
             if (p->adapter != 0) return UMESHU_D3DERR_INVALIDCALL;
             std::memset(&p->identifier, 0, sizeof(p->identifier));
             std::strncpy(p->identifier.driver, "umeshu_dxmt_mock.dll", sizeof(p->identifier.driver) - 1);
-            std::strncpy(p->identifier.description, renderer ? renderer->name() : "Umeshu DXMT Mock", sizeof(p->identifier.description) - 1);
+            std::strncpy(p->identifier.description, "Umeshu DXMT Mock", sizeof(p->identifier.description) - 1);
             p->identifier.driver_version = 0x0001000000000001LL;
-            p->identifier.vendor_id = renderer ? 0x106bu : 0x5143u;
-            p->identifier.device_id = renderer ? 0u : 0x0740u;
+            p->identifier.vendor_id = 0x5143u;
+            p->identifier.device_id = 0x0740u;
             p->identifier.sub_sys_id = 0x0001u;
             p->identifier.revision = 1u;
             p->identifier.whql_level = (p->flags & UMESHU_D3DENUM_NO_WHQL_LEVEL) ? 0u : 1u;
@@ -834,10 +819,6 @@ int32_t dispatchD3D8State(
             auto dev = lookupShared<MockD3D8Device>(handles, p->target, UMESHU_DXMT_KIND_D3D8_DEVICE);
             if (!dev) return E_INVALIDARG;
             if (p->dirty.present && !validPresentRect(p->dirty.bounds)) return E_INVALIDARG;
-            if (renderer) {
-                const auto hwnd = p->h_dest_window_override ? p->h_dest_window_override : dev->pp.h_device_window;
-                renderer->present(colorTarget(*dev->backbuffer), hwnd ? hwnd : dev->h_focus_window, dev->window);
-            }
             dev->last_dirty = p->dirty;
             dev->front = dev->backbuffer->pixels;
             counters.present.fetch_add(1, std::memory_order_relaxed);
@@ -909,12 +890,6 @@ int32_t dispatchD3D8State(
                     y1 = std::max<int32_t>(0, std::min<int32_t>(y1, static_cast<int32_t>(rt->desc.height)));
                     x2 = std::max<int32_t>(x1, std::min<int32_t>(x2, static_cast<int32_t>(rt->desc.width)));
                     y2 = std::max<int32_t>(y1, std::min<int32_t>(y2, static_cast<int32_t>(rt->desc.height)));
-                    if (renderer) {
-                        const float rgba[] = {r / 255.f, g / 255.f, b / 255.f, a / 255.f};
-                        if (x2 > x1 && y2 > y1)
-                            renderer->clear(colorTarget(*rt), rgba, x1, y1, x2 - x1, y2 - y1);
-                        return;
-                    }
                     for (int32_t y = y1; y < y2; y++) {
                         uint8_t* row = rt->pixels.data() + static_cast<size_t>(y) * rt->pitch;
                         for (int32_t x = x1; x < x2; x++) {
@@ -1505,7 +1480,7 @@ int32_t dispatchD3D8State(
             auto dev = lookupShared<MockD3D8Device>(handles, p->device, UMESHU_DXMT_KIND_D3D8_DEVICE);
             if (!dev) return E_INVALIDARG;
             if (dev->streams[0].vb) {
-                rasterizePrimitives(renderer,
+                rasterizePrimitives(
                     *dev, p->primitive_type, p->primitive_count,
                     dev->streams[0].vb->data.data(), dev->streams[0].vb->data.size(),
                     dev->streams[0].stride, p->start_vertex_or_index,
@@ -1520,7 +1495,7 @@ int32_t dispatchD3D8State(
             auto dev = lookupShared<MockD3D8Device>(handles, p->device, UMESHU_DXMT_KIND_D3D8_DEVICE);
             if (!dev) return E_INVALIDARG;
             if (dev->streams[0].vb && dev->bound_ib) {
-                rasterizePrimitives(renderer,
+                rasterizePrimitives(
                     *dev, p->primitive_type, p->primitive_count,
                     dev->streams[0].vb->data.data(), dev->streams[0].vb->data.size(),
                     dev->streams[0].stride, 0,
@@ -1538,7 +1513,7 @@ int32_t dispatchD3D8State(
             const uint32_t max_verts = (p->primitive_type == UMESHU_D3D8_PT_TRIANGLELIST)
                 ? (p->primitive_count * 3u) : (p->primitive_count + 2u);
             const auto* vdata = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(p->vertex_data_ptr));
-            rasterizePrimitives(renderer,
+            rasterizePrimitives(
                 *dev, p->primitive_type, p->primitive_count,
                 vdata, static_cast<size_t>(max_verts) * p->vertex_stride,
                 p->vertex_stride, 0, nullptr, 0, 0, 0, 0);
@@ -1557,7 +1532,7 @@ int32_t dispatchD3D8State(
             const uint32_t idx_bytes = (p->index_format == UMESHU_D3D8_FMT_INDEX32) ? 4u : 2u;
             const auto* vdata = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(p->vertex_data_ptr));
             const auto* idata = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(p->index_data_ptr));
-            rasterizePrimitives(renderer,
+            rasterizePrimitives(
                 *dev, p->primitive_type, p->primitive_count,
                 vdata, static_cast<size_t>(p->min_vertex_index + p->num_vertices) * p->vertex_stride,
                 p->vertex_stride, 0,
@@ -1575,10 +1550,6 @@ int32_t dispatchD3D8State(
             auto sc = lookupShared<MockD3D8SwapChain>(handles, p->target, UMESHU_DXMT_KIND_D3D8_SWAPCHAIN);
             if (!sc) return E_INVALIDARG;
             if (p->dirty.present && !validPresentRect(p->dirty.bounds)) return E_INVALIDARG;
-            if (renderer) {
-                const auto hwnd = p->h_dest_window_override ? p->h_dest_window_override : sc->pp.h_device_window;
-                renderer->present(colorTarget(*sc->backbuffer), hwnd ? hwnd : sc->h_focus_window, sc->window);
-            }
             sc->last_dirty = p->dirty;
             counters.present.fetch_add(1, std::memory_order_relaxed);
             return S_OK;

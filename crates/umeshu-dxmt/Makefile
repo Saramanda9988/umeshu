@@ -3,10 +3,14 @@ CXX      ?= c++
 CC_X86   ?= $(or $(shell command -v i686-w64-mingw32-clang),i686-w64-mingw32-gcc)
 OUT_DIR  ?= ../../target/dxmt-native
 
+DXMT_DIR ?= ../../target/macos-runtime/dxmt
+
 COMMON_CFLAGS   := -std=c11 -O2 -Wall -Wextra -Werror -Wno-cast-function-type -Iinclude -Ipe
 COMMON_CXXFLAGS := -std=c++17 -O2 -Wall -Wextra -Werror -Iinclude -Iunix
 
-UNIX_OBJS := $(patsubst unix/%.cpp,$(OUT_DIR)/%.o,$(wildcard unix/*.cpp))
+UNIX_OBJS := $(patsubst unix/%.cpp,$(OUT_DIR)/%.o,$(filter-out %mock.cpp,$(wildcard unix/*.cpp)))
+TEST_OBJS := $(filter-out $(OUT_DIR)/unix_dispatch.o,$(UNIX_OBJS)) $(OUT_DIR)/test_dispatch.o \
+             $(patsubst unix/%.cpp,$(OUT_DIR)/%.o,$(wildcard unix/*mock.cpp))
 PE_OBJS := $(patsubst pe/%.c,$(OUT_DIR)/%.o,pe/proxy_common.c $(wildcard pe/*_proxy.c))
 HEADERS := $(wildcard include/*.h unix/*.hpp pe/*.h tests/*.h ../umeshu-display/cpp/macos_frame_sender.hpp ../umeshu-protocol/include/umeshu_protocol.h ../../upstream/dxmt/src/winemetal/umeshu_wsi.h)
 COM_TESTS := test_com_proxy_e2e test_com_d3d10_e2e test_com_d3d9_e2e test_com_d3d8_e2e
@@ -16,14 +20,11 @@ COMMON_CXXFLAGS += -fPIC -fvisibility=hidden
 # The host presentation test resolves its mock Wine driver via dlsym(RTLD_DEFAULT, ...).
 ifeq ($(shell uname -s),Darwin)
 HOST_PRESENT_EXPORTS := -Wl,-export_dynamic
-UNIX_OBJS += $(OUT_DIR)/backend_metal.o
-LIBS += -framework Metal -framework Foundation -framework IOSurface -framework QuartzCore -framework CoreFoundation
-TESTS += test_metal_e2e
 else
 HOST_PRESENT_EXPORTS := -Wl,--export-dynamic
 endif
 
-.PHONY: all host-test unix-dylib pe-x86 clean
+.PHONY: all host-test native-test gpu-test unix-dylib pe-x86 clean
 all: host-test
 
 $(OUT_DIR):
@@ -32,8 +33,8 @@ $(OUT_DIR):
 $(OUT_DIR)/%.o: unix/%.cpp $(HEADERS) | $(OUT_DIR)
 	$(CXX) $(COMMON_CXXFLAGS) -c "$<" -o "$@"
 
-$(OUT_DIR)/backend_metal.o: unix/backend_metal.mm $(HEADERS) | $(OUT_DIR)
-	$(CXX) $(COMMON_CXXFLAGS) -fobjc-arc -c "$<" -o "$@"
+$(OUT_DIR)/test_dispatch.o: unix/unix_dispatch.cpp $(HEADERS) | $(OUT_DIR)
+	$(CXX) $(COMMON_CXXFLAGS) -DUMESHU_DXMT_HOST_TEST -c "$<" -o "$@"
 
 # d3d8.dll and d3d9.dll independently export DebugSetMute on Windows.
 $(OUT_DIR)/d3d8_proxy.o: COMMON_CFLAGS += -DDebugSetMute=DebugSetMute8
@@ -49,29 +50,35 @@ endif
 $(OUT_DIR)/dxmt_fixture.dylib: tests/dxmt_fixture.cpp $(HEADERS) $(wildcard ../../upstream/wine/dlls/winemac.drv/umeshu_macdrv_metal.h) | $(OUT_DIR)
 	$(CXX) $(COMMON_CXXFLAGS) -fvisibility=default -shared "$<" -o "$@"
 
-$(OUT_DIR)/test_native_backend: tests/test_native_backend.cpp $(UNIX_OBJS) $(OUT_DIR)/proxy_common.o $(OUT_DIR)/dxmt_fixture.dylib
+$(OUT_DIR)/test_native_backend: tests/test_native_backend.cpp $(TEST_OBJS) $(OUT_DIR)/proxy_common.o $(OUT_DIR)/dxmt_fixture.dylib
 	$(CXX) $(COMMON_CXXFLAGS) -Ipe -DDXMT_FIXTURE='"$(abspath $(OUT_DIR))/dxmt_fixture.dylib"' \
 		$< $(filter %.o,$^) $(LIBS) -o "$@"
 
-$(OUT_DIR)/test_host_present_e2e: tests/test_host_present_e2e.cpp $(UNIX_OBJS) $(OUT_DIR)/proxy_common.o
+$(OUT_DIR)/test_host_present_e2e: tests/test_host_present_e2e.cpp $(UNIX_OBJS) $(PE_OBJS) $(wildcard ../../tests/dxvk-probe/triangle_dxbc.h)
 	$(CXX) $(COMMON_CXXFLAGS) -Ipe $(HOST_PRESENT_EXPORTS) $< $(filter %.o,$^) $(LIBS) -o "$@"
 
 $(OUT_DIR)/test_com_%.o: tests/test_com_%.c $(HEADERS) | $(OUT_DIR)
 	$(CC) $(COMMON_CFLAGS) -DUMESHU_DXMT_HOST_TEST -c "$<" -o "$@"
 
-$(addprefix $(OUT_DIR)/,$(COM_TESTS)): $(OUT_DIR)/%: $(OUT_DIR)/%.o $(UNIX_OBJS) $(PE_OBJS)
+$(addprefix $(OUT_DIR)/,$(COM_TESTS)): $(OUT_DIR)/%: $(OUT_DIR)/%.o $(TEST_OBJS) $(PE_OBJS)
 	$(CXX) $^ $(LIBS) -o "$@"
 
-$(OUT_DIR)/metal_%.o: tests/test_com_%.c $(HEADERS) | $(OUT_DIR)
-	$(CC) $(COMMON_CFLAGS) -DUMESHU_DXMT_HOST_TEST -DMETAL_TEST=metal_$* -c "$<" -o "$@"
-
-$(OUT_DIR)/test_metal_e2e: tests/test_metal_e2e.cpp $(patsubst test_com_%,$(OUT_DIR)/metal_%.o,$(COM_TESTS)) $(UNIX_OBJS) $(PE_OBJS)
-	$(CXX) $(COMMON_CXXFLAGS) -Itests $^ $(LIBS) -o "$@"
+$(OUT_DIR)/test_dxmt_loader: tests/test_dxmt_loader.cpp $(HEADERS) | $(OUT_DIR)
+	$(CXX) $(COMMON_CXXFLAGS) "$<" $(LIBS) -o "$@"
 
 host-test: $(addprefix $(OUT_DIR)/,$(TESTS))
-	@set -e; for test in $(TESTS); do \
-		"$(OUT_DIR)/$$test" || { status=$$?; [ "$$test" = test_metal_e2e ] && [ $$status -eq 77 ] || exit $$status; }; \
-	done
+	@set -e; for test in $(TESTS); do "$(OUT_DIR)/$$test"; done
+
+# Exercise the installed Wine Unix module, never the mock-enabled test binary.
+native-test: $(OUT_DIR)/test_dxmt_loader
+	"$<" "$(DXMT_DIR)" dxmt
+	"$<" "$(DXMT_DIR)" auto
+	"$<" "$(DXMT_DIR)" missing-library
+	"$<" "$(DXMT_DIR)" mock
+	"$<" "$(DXMT_DIR)" metal
+
+gpu-test: native-test $(OUT_DIR)/test_host_present_e2e
+	DXMT_LOG_PATH=none UMESHU_DXMT_NATIVE_BACKEND=dxmt UMESHU_DXMT_NATIVE_DIR="$(DXMT_DIR)" "$(OUT_DIR)/test_host_present_e2e" --require-gpu
 
 unix-dylib: $(UNIX_OBJS)
 	$(CXX) -dynamiclib $^ $(LIBS) -Wl,-install_name,@loader_path/libwine_dxmt_native.dylib -o "$(OUT_DIR)/libwine_dxmt_native.dylib"

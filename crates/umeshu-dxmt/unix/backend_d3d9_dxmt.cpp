@@ -5,8 +5,6 @@
 #include "umeshu_dxmt_d3d9_abi.h"
 #include "umeshu_dxmt_d3d9_defs.h"
 
-#include <dlfcn.h>
-
 #include "d3d_fixed_function.hpp"
 
 #include <algorithm>
@@ -25,35 +23,8 @@ using PfnDirect3DCreate9   = UmeshuIDirect3D9* (*)(UINT);
 using PfnDirect3DCreate9Ex = HRESULT (*)(UINT, UmeshuIDirect3D9Ex**);
 
 struct D3D9DxmtRuntime {
-    std::once_flag       load_once;
-    void*                d3d9_so = nullptr;
-    PfnDirect3DCreate9   create9 = nullptr;
-    PfnDirect3DCreate9Ex create9ex = nullptr;
-
     std::mutex mutex;
     std::unordered_map<uint64_t, ActiveD3D9Lock> active_locks;
-
-    bool ensureLoaded() {
-        std::call_once(load_once, [this]() {
-            static const char* kCandidates[] = {
-                "d3d9.dylib", "libdxmt_d3d9.dylib",
-            };
-            d3d9_so = openDxmtNativeLibrary("UMESHU_DXMT_NATIVE_D3D9_DYLIB", kCandidates, 2);
-            if (!d3d9_so) {
-                return;
-            }
-            create9 = reinterpret_cast<PfnDirect3DCreate9>(dlsym(d3d9_so, "Direct3DCreate9"));
-            create9ex = reinterpret_cast<PfnDirect3DCreate9Ex>(dlsym(d3d9_so, "Direct3DCreate9Ex"));
-            if (!create9) {
-                create9ex = nullptr;
-                dlclose(d3d9_so);
-                d3d9_so = nullptr;
-                return;
-            }
-            registerUmeshuWsiCallbacks(d3d9_so);
-        });
-        return create9 != nullptr;
-    }
 };
 
 D3D9DxmtRuntime& d3d9Runtime() {
@@ -149,23 +120,20 @@ void hintPresentWindowSize(uint64_t focus_window, const umeshu_d3d9_present_para
 
 } // namespace
 
-int32_t dispatchD3D9Dxmt(uint32_t opcode, void* raw_params, HandleTable& handles, BackendCounters& counters) {
+int32_t dispatchD3D9Dxmt(const DxmtFactories& factories, uint32_t opcode, void* raw_params, HandleTable& handles, BackendCounters& counters) {
     D3D9DxmtRuntime& rt = d3d9Runtime();
-    if (!rt.ensureLoaded()) {
-        return E_FAIL;
-    }
 
     switch (opcode) {
         case UMESHU_DXMT_OP_D3D9_CREATE: {
             auto* p = static_cast<umeshu_d3d9_create_params_t*>(raw_params);
             void* obj = nullptr;
-            if (p->is_ex && rt.create9ex) {
+            if (p->is_ex) {
                 UmeshuIDirect3D9Ex* ex = nullptr;
-                HRESULT hr = rt.create9ex(p->sdk_version, &ex);
+                HRESULT hr = reinterpret_cast<PfnDirect3DCreate9Ex>(factories.create9ex)(p->sdk_version, &ex);
                 if (FAILED(hr) || !ex) return FAILED(hr) ? hr : E_FAIL;
                 obj = ex;
             } else {
-                UmeshuIDirect3D9* d3d = rt.create9(p->sdk_version);
+                UmeshuIDirect3D9* d3d = reinterpret_cast<PfnDirect3DCreate9>(factories.create9)(p->sdk_version);
                 if (!d3d) return E_FAIL;
                 obj = d3d;
             }

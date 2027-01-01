@@ -214,10 +214,8 @@ static void test_fixed_function(UmeshuIDirect3DDevice8* dev) {
     assert(!memcmp(&result, &ramp, sizeof(ramp)));
 }
 
-#include "render_test.h"
-
-int RENDER_TEST(void) {
-    setenv("UMESHU_DXMT_NATIVE_BACKEND", TEST_BACKEND, 1);
+int main(void) {
+    setenv("UMESHU_DXMT_NATIVE_BACKEND", "mock", 1);
     setenv("UMESHU_DXMT_FORCE_BOUNCE", "1", 1);
     umeshu_dxmt_stats_params_t before = {0};
     assert(umeshu_proxy_call(UMESHU_DXMT_OP_GET_STATS, &before, sizeof(before)) == S_OK);
@@ -230,7 +228,7 @@ int RENDER_TEST(void) {
     UMESHU_D3DADAPTER_IDENTIFIER8 ident;
     memset(&ident, 0, sizeof(ident));
     assert(d3d8->lpVtbl->GetAdapterIdentifier(d3d8, UMESHU_D3DADAPTER_DEFAULT, 0, &ident) == S_OK);
-    assert(ident.VendorId == (TEST_BACKEND_ID == UMESHU_DXMT_BACKEND_METAL_DIRECT ? 0x106bu : 0x5143u));
+    assert(ident.VendorId == 0x5143u);
     assert(ident.Description[0] != '\0');
 
     UMESHU_D3DCAPS8 caps;
@@ -503,9 +501,6 @@ int RENDER_TEST(void) {
     assert(stats.present_count == 3);
     assert(stats.draw_count == 1);
 
-#ifdef METAL_TEST
-    record_metal_frame(checksum, corner_rgba, center_rgba);
-#else
     assert(checksum == 0xa728d155u);
     printf("test_com_d3d8_e2e: OK (checksum=0x%08x, corner_rgba=%u,%u,%u,%u, center_rgba=%u,%u,%u,%u, created=%llu, destroyed=%llu, live=%llu, bounce_maps=%llu)\n",
            checksum,
@@ -515,6 +510,6 @@ int RENDER_TEST(void) {
            (unsigned long long)stats.destroyed_total,
            (unsigned long long)stats.live_handles,
            (unsigned long long)stats.map_bounce_count);
-#endif
+
     return 0;
 }

@@ -110,7 +110,6 @@ struct MockQuery {
 };
 
 struct MockSwapChain {
-    std::shared_ptr<void> window;
     umeshu_dxgi_swapchain_present_params_t last_present{};
     umeshu_dxgi_swapchain_desc_t desc{};
     uint32_t fullscreen = 0;
@@ -229,22 +228,20 @@ umeshu_dxmt_handle_t createMockSwapChainHandle(
         });
 }
 
-class RenderBackend final : public NativeBackend {
-    std::unique_ptr<Renderer> gpu;
+class MockBackend final : public NativeBackend {
 public:
-    explicit RenderBackend(std::unique_ptr<Renderer> renderer) : gpu(std::move(renderer)) {}
     uint32_t backendType() const override {
-        return gpu ? UMESHU_DXMT_BACKEND_METAL_DIRECT : UMESHU_DXMT_BACKEND_MOCK;
+        return UMESHU_DXMT_BACKEND_MOCK;
     }
-    const char* backendName() const override { return gpu ? gpu->name() : "umeshu-dxmt-mock"; }
+    const char* backendName() const override { return "umeshu-dxmt-mock"; }
 
     int32_t dispatch(uint32_t opcode, void* raw_params, HandleTable& handles) override {
         if (opcode >= UMESHU_DXMT_OP_D3D10_BASE && opcode <= UMESHU_DXMT_OP_D3D10_MAX)
-            return dispatchD3D10State(opcode, raw_params, handles, m_counters, gpu.get());
+            return dispatchD3D10State(opcode, raw_params, handles, m_counters);
         if (opcode >= UMESHU_DXMT_OP_D3D9_BASE && opcode <= UMESHU_DXMT_OP_D3D9_MAX)
-            return dispatchD3D9State(opcode, raw_params, handles, m_counters, gpu.get());
+            return dispatchD3D9State(opcode, raw_params, handles, m_counters);
         if (opcode >= UMESHU_DXMT_OP_D3D8_BASE && opcode <= UMESHU_DXMT_OP_D3D8_MAX)
-            return dispatchD3D8State(opcode, raw_params, handles, m_counters, gpu.get());
+            return dispatchD3D8State(opcode, raw_params, handles, m_counters);
         switch (opcode) {
             case UMESHU_DXMT_OP_DXGI_CREATE_FACTORY: {
                 auto* p = static_cast<umeshu_dxgi_create_factory_params_t*>(raw_params);
@@ -304,8 +301,8 @@ public:
                 for (size_t i = 0; i < 127 && kName[i]; i++) {
                     p->desc.description[i] = static_cast<uint16_t>(kName[i]);
                 }
-                p->desc.vendor_id = gpu ? 0x106bu : 0x5143u;
-                p->desc.device_id = gpu ? 0u : 0x0740u;
+                p->desc.vendor_id = 0x5143u;
+                p->desc.device_id = 0x0740u;
                 p->desc.dedicated_video_memory = 2ULL * 1024ULL * 1024ULL * 1024ULL;
                 p->desc.shared_system_memory   = 4ULL * 1024ULL * 1024ULL * 1024ULL;
                 p->desc.adapter_luid_low = 1u;
@@ -409,7 +406,6 @@ public:
                 auto* sc = static_cast<MockSwapChain*>(obj->ptr);
                 auto* buffer = static_cast<ColorTexture*>(sc->backbuffer_obj->ptr);
                 if (buffer->dc_outstanding) return DXGI_ERROR_INVALID_CALL;
-                if (gpu && !(p->flags & 1u)) gpu->present(target(*buffer), sc->desc.output_window, sc->window);
                 sc->last_present = *p;
                 sc->present_count++;
                 m_counters.present.fetch_add(1, std::memory_order_relaxed);
@@ -1035,10 +1031,6 @@ public:
                 if (!ctx_obj || !rtv_obj) return E_INVALIDARG;
                 auto* rtv = static_cast<MockRtv*>(rtv_obj->ptr);
                 auto* tex = static_cast<MockTexture2D*>(rtv->resource_obj->ptr);
-                if (gpu) {
-                    gpu->clear(target(*tex), p->color, 0, 0, tex->desc.width, tex->desc.height);
-                    return S_OK;
-                }
                 const uint8_t r = floatToUnorm8(p->color[0]);
                 const uint8_t g = floatToUnorm8(p->color[1]);
                 const uint8_t b = floatToUnorm8(p->color[2]);
@@ -1183,7 +1175,7 @@ public:
                     umeshu_d3d11_viewport_t vp = ctx->num_viewports > 0
                         ? ctx->viewports[0]
                         : umeshu_d3d11_viewport_t{0.0f, 0.0f, static_cast<float>(tex->desc.width), static_cast<float>(tex->desc.height), 0.0f, 1.0f};
-                    return drawColors<MockBuffer>(gpu.get(), tex, *ctx, vp, *p,
+                    return drawColors<MockBuffer>(tex, *ctx, vp, *p,
                                                   opcode == UMESHU_DXMT_OP_D3D11_CTX_DRAW_INDEXED);
                 }
                 return S_OK;
@@ -1318,12 +1310,7 @@ public:
                 if (dst->kind == UMESHU_DXMT_KIND_D3D11_TEXTURE2D) {
                     auto* dt = static_cast<MockTexture2D*>(dst->ptr);
                     auto* st = static_cast<MockTexture2D*>(src->ptr);
-                    if (gpu && dt->desc.width == st->desc.width && dt->desc.height == st->desc.height &&
-                    dt->row_pitch == dt->desc.width * 4 && dt->row_pitch == st->row_pitch) {
-                    gpu->copy(target(*dt), target(*st));
-                    return S_OK;
-                }
-                const uint32_t h = std::min(dt->desc.height, st->desc.height);
+                    const uint32_t h = std::min(dt->desc.height, st->desc.height);
                     const uint32_t row = std::min(dt->row_pitch, st->row_pitch);
                     for (uint32_t y = 0; y < h; y++) {
                         std::memcpy(dt->pixels.data() + static_cast<size_t>(y) * dt->row_pitch,
@@ -1504,12 +1491,8 @@ std::shared_ptr<ColorTexture> swapChainBuffer(HandleTable& handles, umeshu_dxmt_
     return {buffer, static_cast<ColorTexture*>(buffer->ptr)};
 }
 
-std::unique_ptr<NativeBackend> createRenderBackend(std::unique_ptr<Renderer> renderer) {
-    return std::make_unique<RenderBackend>(std::move(renderer));
-}
-
 std::unique_ptr<NativeBackend> createMockBackend() {
-    return createRenderBackend(nullptr);
+    return std::make_unique<MockBackend>();
 }
 
 } // namespace umeshu::dxmt_native

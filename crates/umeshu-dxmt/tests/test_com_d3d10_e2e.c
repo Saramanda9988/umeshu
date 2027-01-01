@@ -46,10 +46,8 @@ static uint32_t fnv1a_32(const uint8_t* data, size_t len) {
     return h;
 }
 
-#include "render_test.h"
-
-int RENDER_TEST(void) {
-    setenv("UMESHU_DXMT_NATIVE_BACKEND", TEST_BACKEND, 1);
+int main(void) {
+    setenv("UMESHU_DXMT_NATIVE_BACKEND", "mock", 1);
     setenv("UMESHU_DXMT_FORCE_BOUNCE", "1", 1);
     umeshu_dxmt_stats_params_t before = {0};
     assert(umeshu_proxy_call(UMESHU_DXMT_OP_GET_STATS, &before, sizeof(before)) == S_OK);
@@ -59,7 +57,7 @@ int RENDER_TEST(void) {
     memset(&ping, 0, sizeof(ping));
     HRESULT hr = umeshu_proxy_call(UMESHU_DXMT_OP_PING_INFO, &ping, (uint32_t)sizeof(ping));
     assert(hr == S_OK);
-    assert(ping.backend_type == TEST_BACKEND_ID);
+    assert(ping.backend_type == UMESHU_DXMT_BACKEND_MOCK);
     assert(D3D10CoreGetVersion() == 0xa000100041770ull);
 
     /* 2. Create D3D10 device + swapchain via d3d10.dll -> dxgi.dll + d3d10core.dll */
@@ -260,9 +258,6 @@ int RENDER_TEST(void) {
     const uint8_t center_rgba[4] = { center[0], center[1], center[2], center[3] };
     assert(center_rgba[0] > 70 && center_rgba[1] > 40 && center_rgba[2] > 40 && center_rgba[3] == 255);
 
-#ifdef METAL_TEST
-    const uint8_t corner_rgba[] = {pixels[0], pixels[1], pixels[2], pixels[3]};
-#endif
     const uint32_t checksum = fnv1a_32(pixels, (size_t)mapped_tex.RowPitch * height);
     staging->lpVtbl->Unmap(staging, 0);
 
@@ -332,15 +327,11 @@ int RENDER_TEST(void) {
     assert(stats.present_count == 2);
     assert(stats.draw_count == 1);
 
-#ifdef METAL_TEST
-    record_metal_frame(checksum, corner_rgba, center_rgba);
-#else
     assert(checksum == 0xf3a88b69u);
     printf("test_com_d3d10_e2e: OK (checksum=0x%08x, center_rgba=%u,%u,%u,%u, created=%llu, destroyed=%llu, bounce_maps=%llu)\n",
            checksum, center_rgba[0], center_rgba[1], center_rgba[2], center_rgba[3],
            (unsigned long long)stats.created_total,
            (unsigned long long)stats.destroyed_total,
            (unsigned long long)stats.map_bounce_count);
-#endif
     return 0;
 }

@@ -26,23 +26,14 @@ struct RuntimeState {
     NativeBackend* ensureBackend() {
         std::call_once(init_once, [this]() {
             const char* mode = std::getenv("UMESHU_DXMT_NATIVE_BACKEND");
-            if (mode && std::strcmp(mode, "mock") == 0) {
+#ifdef UMESHU_DXMT_HOST_TEST
+            if (mode && !std::strcmp(mode, "mock")) {
                 backend = createMockBackend();
                 return;
             }
-            const bool automatic = !mode || !*mode || !std::strcmp(mode, "auto");
-            if (automatic || !std::strcmp(mode, "dxmt"))
-                backend = createDxmtNativeBackend();
-#ifdef __APPLE__
-            if (!backend && (automatic || !std::strcmp(mode, "metal")))
-                backend = createMetalBackend();
 #endif
-            if (automatic && !backend) {
-                const char* allow_mock = std::getenv("UMESHU_DXMT_NATIVE_ALLOW_MOCK");
-                if (allow_mock && std::strcmp(allow_mock, "1") == 0) {
-                    backend = createMockBackend();
-                }
-            }
+            if (!mode || !*mode || !std::strcmp(mode, "auto") || !std::strcmp(mode, "dxmt"))
+                backend = createDxmtNativeBackend();
         });
         return backend.get();
     }
