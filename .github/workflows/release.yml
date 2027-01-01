@@ -737,7 +737,7 @@ jobs:
 
       - name: Cache macOS Wine runtime
         id: macos-wine-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: target/macos-runtime/wine
           key: macos-wine-v2-${{ needs.prepare.outputs.wine_rev }}-${{ needs.prepare.outputs.wine_build_hash }}-${{ hashFiles('tools/build_macos.py') }}-${{ steps.mingw.outputs.sha }}
@@ -753,10 +753,17 @@ jobs:
           export LDFLAGS="-L$(brew --prefix vulkan-loader)/lib"
           sh target/macos-build/scripts/build_wine_macos.sh
 
+      - name: Save compiled macOS Wine before desktop validation
+        if: steps.macos-wine-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: target/macos-runtime/wine
+          key: ${{ steps.macos-wine-cache.outputs.cache-primary-key }}
+
       - name: Cache macOS FEX PE DLLs
         if: ${{ needs.prepare.outputs.build_fex == 'true' }}
         id: macos-fex-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: target/macos-runtime/fex
           key: macos-fex-pe-v1-${{ needs.prepare.outputs.fex_rev }}-${{ hashFiles('upstream/fex/patches/**', 'crates/umeshu-guest/include/**', 'crates/umeshu-guest/tests/vectors/**', 'tests/fex-guest/**', 'tools/build_android.py', 'tools/build_macos.py') }}-${{ steps.mingw.outputs.sha }}
@@ -772,12 +779,34 @@ jobs:
           python3 tools/build_macos.py fex
           ls -lh target/macos-runtime/fex/
 
+      - name: Save compiled macOS FEX before desktop validation
+        if: needs.prepare.outputs.build_fex == 'true' && steps.macos-fex-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: target/macos-runtime/fex
+          key: ${{ steps.macos-fex-cache.outputs.cache-primary-key }}
+
+      - name: Restore compiled DXMT components
+        id: macos-dxmt-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: target/macos-runtime/dxmt
+          key: macos-dxmt-v1-${{ needs.prepare.outputs.dxmt_rev }}-${{ needs.prepare.outputs.wine_rev }}-${{ steps.mingw.outputs.sha }}-${{ hashFiles('crates/umeshu-dxmt/**', 'crates/umeshu-guest/include/**', 'crates/umeshu-display/cpp/*.hpp', 'crates/umeshu-protocol/include/**', 'tools/build_macos.py', 'upstream/versions.toml') }}
+
       - name: Build native DXMT, x86 proxies, x32, ARM64EC and x64 DXMT with WineMetal
+        if: steps.macos-dxmt-cache.outputs.cache-hit != 'true'
         env:
           LLVM_MINGW: ${{ runner.temp }}/llvm-mingw
         run: |
           python3 tools/build_macos.py dxmt-native --strict
           python3 tools/build_macos.py dxmt --arch all
+
+      - name: Save compiled DXMT before desktop validation
+        if: steps.macos-dxmt-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: target/macos-runtime/dxmt
+          key: ${{ steps.macos-dxmt-cache.outputs.cache-primary-key }}
 
       - name: Restore prebuilt Wine prefix template from run handoff cache
         uses: actions/cache/restore@v4
