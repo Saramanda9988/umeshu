@@ -7,6 +7,8 @@
 #include <GL/gl.h>
 #include <stdio.h>
 
+extern BOOL check_winemetalgl(HDC dc, HGLRC *context);
+
 static HDC dc;
 static HGLRC context;
 static BOOL swapped, single;
@@ -69,6 +71,7 @@ int main(int argc, char **argv)
     if (!window || !(dc = GetDC(window))) return 2;
     if (!(format = ChoosePixelFormat(dc, &fmt)) || !SetPixelFormat(dc, format, &fmt)) return 3;
     if (!(context = wglCreateContext(dc)) || !wglMakeCurrent(dc, context)) return 4;
+    if (argc > 1 && !lstrcmpA(argv[1], "wmgl") && !check_winemetalgl(dc, &context)) return 8;
     glViewport(0, 0, 320, 240);
     glDrawBuffer(single ? GL_FRONT : GL_BACK);
     if (!draw()) return 5;
