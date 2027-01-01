@@ -4,6 +4,10 @@
  */
 #include "mock_windows.h"
 
+extern int cgl_available(void);
+extern void cgl_draw(void *, int, int, int, int);
+extern void cgl_end(void);
+
 static DWORD pixels[640 * 480];
 
 static void await_release(void)
@@ -30,6 +34,8 @@ int main( int argc, char **argv )
     BITMAPINFO info = {.bmiHeader = {.biWidth = 640, .biHeight = -480}};
     int selected = -1;
 
+    BOOL mixed = getenv( "UMESHU_TEST_CGL" ) != NULL;
+    if (argc == 2 && !strcmp( argv[1], "--probe-gl" )) return cgl_available() ? 0 : 77;
     assert(argc == 2);
     alarm( 40 );
     setenv( "UMESHU_MACOS_PRESENT", "host", 1 );
@@ -40,6 +46,7 @@ int main( int argc, char **argv )
     umeshu_bridge_window_changed( main_window, &rects, WS_VISIBLE | WS_POPUP );
     drain_input();
 
+    if (mixed) assert(driver->pCreateWindow( panel ));
     for (unsigned int sequence = 1; sequence <= 7; ++sequence)
     {
         RECT dirty = {0,48,320,156};
@@ -47,9 +54,13 @@ int main( int argc, char **argv )
             for (int x = 0; x < 320; ++x)
                 pixels[y * 640 + x] = x < 160 ? (selected == 0 ? 0xca9599 : 0x962b33)
                                                : (selected == 1 ? 0xcca38c : 0x9a481a);
-        assert(umeshu_bridge_flush_surface( &surf, &rect, &dirty, &info, pixels, NULL, 0 ));
+        BOOL resized = mixed && sequence == 7;
+        if (mixed && sequence != 3 && sequence != 6)
+            cgl_draw( panel, selected, sequence & 1, resized ? 633 : 640, resized ? 471 : 480 );
+        else
+            assert(umeshu_bridge_flush_surface( &surf, &rect, &dirty, &info, pixels, NULL, 0 ));
         await_release();
-        assert(frame_number == sequence && buffer.slot == (sequence - 1) % UMESHU_RING_SLOTS);
+        assert(frame_number == sequence && buffer.slot == (resized ? 0 : (sequence - 1) % UMESHU_RING_SLOTS));
         printf( "driver release frame=%u slot=%u\n", sequence, buffer.slot );
         if (sequence == 7) break;
         while (input_count < sequence * 2) drain_input();
@@ -69,6 +80,11 @@ int main( int argc, char **argv )
     }
     drain_input();
     assert(closed == main_window);
+    if (mixed)
+    {
+        cgl_end();
+        driver->pDestroyWindow( panel );
+    }
     driver->pDestroyWindow( main_window );
     driver->pThreadDetach();
     return 0;

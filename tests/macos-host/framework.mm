@@ -11,6 +11,7 @@
 int main(int argc, char **argv) {
     @autoreleasepool {
         assert(argc == 2);
+        bool mixed = getenv("UMESHU_TEST_CGL") != nullptr;
         alarm(45);
         auto host = umeshu_macos_host_new(640, 480);
         assert(host);
@@ -29,11 +30,11 @@ int main(int argc, char **argv) {
         }
 
         std::vector<uint8_t> rgba(640 * 480 * 4);
+        umeshu_macos_capture_info frame{};
         auto rgb = [&](unsigned x, unsigned y) {
-            const auto p = &rgba[(640 * y + x) * 4];
+            const auto p = &rgba[(frame.width * y + x) * 4];
             return (p[0] << 16) | (p[1] << 8) | p[2];
         };
-        umeshu_macos_capture_info frame{};
         for (unsigned i = 1; i <= 7; ++i) {
             auto deadline = NSProcessInfo.processInfo.systemUptime + 5;
             while (NSProcessInfo.processInfo.systemUptime < deadline) {
@@ -42,12 +43,15 @@ int main(int argc, char **argv) {
                 assert(!rc || rc == -ENOENT);
                 [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
             }
-            assert(frame.frame == i && frame.generation && frame.width == 640 && frame.height == 480);
+            bool resized = mixed && i == 7;
+            assert(frame.frame == i && frame.generation);
+            assert(frame.width == (resized ? 633 : 640) && frame.height == (resized ? 471 : 480));
             printf("framework generation=%u frame=%u RGB=%06x %06x\n",
                    frame.generation, i, rgb(40, 80), rgb(200, 80));
             assert(rgb(40, 80) == ((i & 1) ? 0x962b33 : 0xca9599));
             assert(rgb(200, 80) == ((i & 1) && i > 1 ? 0xcca38c : 0x9a481a));
-            NSString *name = [NSString stringWithFormat:@"frame-%u.png", i];
+            assert(rgb(40, frame.height - 80) == 0);
+            NSString *name = [NSString stringWithFormat:@"%@frame-%u.png", mixed ? @"gl-" : @"", i];
             assert(!umeshu_macos_host_capture_png(host, name.fileSystemRepresentation, &frame));
             assert(frame.frame == i);
             if (i == 7) break;

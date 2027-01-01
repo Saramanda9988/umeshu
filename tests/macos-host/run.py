@@ -1,6 +1,7 @@
 """Exercise the Wine macdrv transport and the framework in separate native processes."""
 
 import argparse
+import os
 from pathlib import Path
 import socket
 import subprocess
@@ -40,8 +41,8 @@ def main():
     work = Path(tempfile.mkdtemp(dir=output, prefix="macos-host-"))
     print(f"macOS host test evidence in {work}", flush=True)
 
-    def run(*cmd):
-        subprocess.run(cmd, cwd=work, check=True, timeout=300)
+    def run(*cmd, env=None):
+        subprocess.run(cmd, cwd=work, check=True, timeout=300, env=env)
 
     if args.framework_dir:
         framework = args.framework_dir.resolve()
@@ -53,13 +54,21 @@ def main():
     (work / "config.h").touch()  # Wine is not configured for this native test.
     run("clang", "-std=gnu11", "-Os", "-Wall", "-Werror", "-fvisibility=hidden",
         "-Wl,-dead_strip", "-DWINE_UNIX_LIB", "-D__WINESRC__", "-I.", "-I", DRIVER,
-        "-I", WINE / "include", HERE / "producer.c", "-o", "producer")
+        "-I", DRIVER.parent, "-I", WINE / "include", HERE / "producer.c", HERE / "cgl.c",
+        DRIVER.parent / "umeshu_opengl.c", DRIVER.parent / "io_surface.c",
+        "-framework", "OpenGL", "-framework", "CoreFoundation", "-framework", "IOSurface", "-o", "producer")
     run("clang++", "-std=c++17", "-fobjc-arc", "-Wall", "-Werror", "-O2", "-F", framework,
         "-framework", "UmeshuRuntime", "-framework", "QuartzCore", "-framework", "AppKit",
         "-framework", "Foundation", f"-Wl,-rpath,{framework}", HERE / "framework.mm", "-o", "host")
     # Keep the socket short regardless of the repository checkout location.
     with tempfile.TemporaryDirectory(prefix="macdrv-", dir="/tmp") as tmp:
         run(work / "host", Path(tmp) / "host.sock")
+        probe = subprocess.run([work / "producer", "--probe-gl"], cwd=work, timeout=30)
+        if probe.returncode == 77 and args.skip_if_restricted:
+            print("SKIP CGL cross-process test: no accelerated Apple OpenGL device")
+        else:
+            probe.check_returncode()
+            run(work / "host", Path(tmp) / "gl.sock", env={**os.environ, "UMESHU_TEST_CGL": "1"})
 
 
 if __name__ == "__main__":
