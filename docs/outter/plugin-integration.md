@@ -1,6 +1,6 @@
 # 游戏管理器接入 Umeshu
 
-> 最后更新：2026-12-31 16:43 +08:00
+> 最后更新：2027-01-01 10:57 +08:00
 
 游戏管理器保存游戏库、用户设置和所选后端。Umeshu 识别 Windows 主程序，依据游戏特征与设备能力生成 `LaunchPlan`，为每款游戏准备 Wine prefix，并报告会话状态。管理器应分别记录后端标识、协议版本和游戏位数。协议版本相同的后端仍可能具备不同的组件。
 
@@ -238,7 +238,7 @@ Activity 完成时，结果 Intent 同时带有 `io.umeshu.extra.SESSION_ID` 与
 
 **嵌入模式。** 将 `frameworks/UmeshuRuntime.framework` 连同同目录的 `libumeshu_host.dylib` 和 `libumeshu_display.dylib` 嵌入管理器的 `Contents/Frameworks/`，保留框架内部的符号链接。通过 `umeshu_macos.h` 的 C ABI 调用 `umeshu_macos_host_new` 创建宿主，在主线程调用 `umeshu_macos_host_create_view` 创建 `UmeshuMetalView` 并加入窗口。支持运行期调节去抖动（`umeshu_macos_host_set_dedither_enabled`）、复古显示风格（`umeshu_macos_host_set_display_style`）、跨线程同步释放按住按键与快进（`umeshu_macos_host_release_held_inputs`）、查询当前代号（`umeshu_macos_host_get_generation`）、按需零常驻开销截取合成画面含弹窗（`umeshu_macos_host_capture_rgba` / `umeshu_macos_host_capture_png`）以及可选人工输入观测（`umeshu_macos_host_set_input_callback`）。通过 `umeshu_macos_host_start_socket` 在私有目录监听并通过后端 `env_overrides` 传入 `UMESHU_MACOS_PRESENT=host` 与 `UMESHU_HOST_SOCKET` 即可将 Wine 画面与输入接入宿主视图（协商可选 `UMESHU_FEATURE_FRAME_RELEASE` 逐帧释放确认）；不设或设为 `UMESHU_MACOS_PRESENT=wine` 时回退传统 Wine 自管窗口。结束会话时先停止外部调用，再在主线程调用 `umeshu_macos_host_free`。
 
-**独立播放器。** 用户可从 Finder 打开 `UmeshuPlayer.app`。管理器可启动 `UmeshuPlayer.app/Contents/MacOS/umeshu-player`，通过 `--help` 查看参数。播放器默认采用 `--presentation host`，通过 `--presentation wine` 启用原生 Wine 窗口。计划指定 OpenGL 或 cnc-ddraw 的 OpenGL 渲染器时，后端切换为原生窗口，`preparing.presentation_reason` 为 `host.presentation.opengl_fallback`。此时宿主截图和输入控制报告 `blocked`。运行中才请求 WGL 的游戏可能需要以 `--presentation wine` 重新启动。
+**独立播放器。** 用户可从 Finder 打开 `UmeshuPlayer.app`。管理器可启动 `UmeshuPlayer.app/Contents/MacOS/umeshu-player`，通过 `--help` 查看参数。播放器默认采用 `--presentation host`，通过 `--presentation wine` 启用原生 Wine 窗口。宿主模式支持原生 Apple OpenGL 离屏呈现，适用于启动后才请求 WGL 的游戏和 cnc-ddraw 的 OpenGL 渲染器。宿主截图和输入控制保持可用。显式启用 Wine 窗口时，这两项操作报告 `blocked`。
 
 使用 `--automation DIR` 启用文件控制。取得参与者授权后，另传 `--record-inputs DIR/inputs.ndjson` 录制人工输入。参见[播放器说明](../../platforms/macos/README.md)与[场景验证](../../tools/scenarios/README.md)。
 
@@ -248,10 +248,14 @@ Activity 完成时，结果 Intent 同时带有 `io.umeshu.extra.SESSION_ID` 与
 
 在 Apple Silicon Mac 上使用 `brew install vulkan-headers` 安装 Vulkan 头文件（如需本地编译 FEX 另需 `cmake`、`ninja` 与 `LLVM_MINGW`），然后从仓库根目录执行以下命令。打包前将表中的其余运行时组件放入 `target/macos-runtime/`。
 
+构建 DXMT 需要 Meson、Ninja、Apple Metal 编译工具、Bison 3、LLVM 15 静态库及支持 ARM64EC 的 LLVM-MinGW。设置 `LLVM_MINGW` 和 `DXMT_LLVM_PATH` 指向相应工具的安装目录。使用解压到自定义目录的 Homebrew LLVM 15 时，还需将 `DXMT_ZSTD_STATIC` 设为 `libzstd.a` 的完整文件名。请先构建 macOS Wine。构建程序会从相同的 Wine 源码编译 WineMetal 所需的导入库。
+
 ```sh
 cargo build --release --locked -p umeshu-cli --bin umeshu-backend
 python3 tools/build_macos.py display-layer
 python3 tools/build_macos.py fex        # 可选：交叉构建 FEX WoW64 / ARM64EC PE DLL
+python3 tools/build_macos.py dxmt-native
+python3 tools/build_macos.py dxmt --arch all
 python3 tools/build_macos.py framework
 python3 tools/build_macos.py player-app
 python3 tools/build_macos.py bundle \
@@ -259,7 +263,7 @@ python3 tools/build_macos.py bundle \
   --player-app target/macos-runtime/UmeshuPlayer.app
 ```
 
-`framework` 和 `player-app` 默认将构建结果复制到 `target/macos-runtime/`，可通过 `--out-dir` 指定其他目录。`bundle` 默认要求 `wine`（含 FFmpeg）与 `fex` 齐全（开发期可设 `REQUIRE_FFMPEG=0` / `REQUIRE_FEX=0`），并输出到 `target/macos-build/umeshu-desktop-macos-arm64/`。省略任一产品参数时，打包程序在 `target/macos-platform/` 中查找相应产品，找到后才添加对应的清单字段。发布 CI 显式指定两项，并将后端与 `runtime/display/` 一同打包。
+`framework` 和 `player-app` 默认将构建结果复制到 `target/macos-runtime/`，可通过 `--out-dir` 指定其他目录。`bundle` 默认要求包含 FFmpeg 的 Wine、FEX 和完整 DXMT。开发期间可分别用 `REQUIRE_FFMPEG=0`、`REQUIRE_FEX=0`、`REQUIRE_DXMT=0` 放宽对应组件的检查。打包结果位于 `target/macos-build/umeshu-desktop-macos-arm64/`。省略任一产品参数时，打包程序在 `target/macos-platform/` 中查找相应产品，找到后才添加对应的清单字段。发布 CI 显式指定两项，并将后端与 `runtime/display/` 一同打包。
 
 > **Apple Silicon 真实 Wine 授权限制**：正式分发签发 Wine ARM64 可执行文件时，须设置正式 `CODESIGN_IDENTITY` 与 `PROVISIONING_PROFILE`，由构建脚本合并 `upstream/wine/loader/wine_arm64_entitlements.plist`（含 Apple 受限授权 `com.apple.developer.cross-architecture-support`）与 JIT 授权并统一签名全部 Wine Unix 动态库与加载器。本地 ad-hoc（`CODESIGN_IDENTITY="-"`）构建默认关闭 `--options runtime` 以避免 dyld Team ID 校验冲突，但因缺少 `cross-architecture-support` 授权无法在 Apple Silicon 上映射 `KUSER_SHARED_DATA`（`0x7FFE0000`），真实 Wine 启动会于早期报错 `guest_address_space_unavailable`（`0xC0000017`）。
 
@@ -273,13 +277,13 @@ python3 tools/build_macos.py bundle \
 | --- | --- |
 | `wine/` | 原生 ARM64 Wine 的 `bin/wine`、`bin/wineserver` 和配套库，支持 `UMESHU_MACOS_PRESENT=host` 宿主呈现与传统 `winemac.drv` 窗口，使用 `winecoreaudio.drv` 输出音频 |
 | `fex/` | WoW64 使用 `libwow64fex.dll` 执行 x86 代码，ARM64EC 使用 `libarm64ecfex.dll` 执行 x64 代码 |
-| `dxmt/` | 原生 Metal D3D8–D3D11/DXGI 后端（`libwine_dxmt_native.dylib`、`dxmt_native.so`、x32/ARM64EC PE DLL 与 `winemetal` 离屏宿主呈现） |
+| `dxmt/` | x86 优先使用 `x32-native/` 代理、`dxmt_native.so` 和六个 ARM64 动态库，另有 `x32/` 作为备选。x64 优先使用 `arm64ec/`，其次使用 `x64/`。三个 PE 目录的内置 `winemetal.dll` 共用 `winemetal.so` |
 | `dxvk/` | `x32/` 供 x86 游戏使用，`arm64ec/` 供 x64 游戏使用。核心包含 `d3d9.dll`、`d3d11.dll` 和 `dxgi.dll`，并按需探测可选 `d3d8.dll`、`d3d10.dll`、`d3d10_1.dll`、`d3d10core.dll` |
 | `cnc-ddraw/` | `ddraw.dll` 为旧版 DirectDraw 游戏提供兼容支持 |
 | `moltenvk/` | `MoltenVK_icd.json` 与 `libMoltenVK.dylib` 将 Vulkan 调用映射到 Metal |
 | `display/` | `libumeshu_display.dylib` 提供帧规划。清单 `umeshu_display_layer.json` 指向 Vulkan Present Layer `libumeshu_display_vk_layer.dylib` |
 
-**启动前检查。** 后端默认从 `wine/bin/` 查找 `wine` 或 `wine64` 以及 `wineserver`。管理器也可通过 `--wine` 和 `--wineserver` 指定包内的可执行文件。自包含运行时无需系统预装 Wine 或 Rosetta。先调用 `info` 核对 `backend_id`、`protocol_version`、`wine_binary` 和 `wineserver_binary`。`ready` 和 `missing_components` 仅反映 Wine 与 wineserver 的可用性。再查看 `caps` 的 `available_components` 字段，核对游戏位数对应的 FEX 和 DXVK 组件。使用 Vulkan 时，还应确认 `moltenvk` 和 `display_vk_layer` 均为 `true`。
+**启动前检查。** 后端默认从 `wine/bin/` 查找 `wine` 或 `wine64` 以及 `wineserver`。管理器也可通过 `--wine` 和 `--wineserver` 指定包内的可执行文件。自包含运行时无需系统预装 Wine 或 Rosetta。先调用 `info` 核对 `backend_id`、`protocol_version`、`wine_binary` 和 `wineserver_binary`。`ready` 和 `missing_components` 仅反映 Wine 与 wineserver 的可用性。再查看 `caps` 的 `available_components` 字段，核对游戏位数对应的 FEX 和图形组件。DXMT 模式下，x86 应检查 `dxmt_x86_native` 或 `dxmt_x86`，x64 应检查 `dxmt_arm64ec` 或 `dxmt_x64`。用 `launch --dry-run` 检查 `stage_actions` 中实际选用的 DLL。使用 Vulkan 时，还应确认 `moltenvk` 和 `display_vk_layer` 均为 `true`。
 
 检查 DXVK 启动计划的 `prepare --dry-run` 报告，确认 `VK_ICD_FILENAMES` 和 `VK_DRIVER_FILES` 指向包内的 `moltenvk/MoltenVK_icd.json`。启用静止帧跳过或 2 倍增量超分辨率处理时，`VK_LAYER_PATH` 应指向 `display/`，`VK_INSTANCE_LAYERS` 应包含 `VK_LAYER_UMESHU_display`。
 

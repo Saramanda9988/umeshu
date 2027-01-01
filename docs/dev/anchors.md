@@ -1,6 +1,6 @@
 # 关键文件落点（Anchors）
 
-> 最后更新：2026-12-31 16:20 +08:00
+> 最后更新：2027-01-01 10:47 +08:00
 > 路径均相对仓库根目录。先查本表定位职责，再读对应领域规范与源码。
 
 ## Rust Workspace（`crates/`）
@@ -20,9 +20,10 @@
 | 原生 SoundFont MIDI 合成（OxiSynth + 有界队列） | `crates/umeshu-midi/src/`、`crates/umeshu-midi/include/umeshu_midi.h` | [protocol-and-inproc.md](protocol-and-inproc.md) |
 | 原生 ARM64 视频解码（`AMediaCodec`/AHB）与 NEON 色彩转换 | `crates/umeshu-media/src/`（含 `color.rs`）、`crates/umeshu-media/include/umeshu_media.h` | [protocol-and-inproc.md](protocol-and-inproc.md) |
 | 8×8 分块变化跟踪、多区域脏区债务、去抖动/复古风格着色器、Vulkan 显示核心、Present Layer 与 macOS 宿主呈现共享发送器/离屏交换链 | `crates/umeshu-display/src/`、`crates/umeshu-display/shaders/`、`crates/umeshu-display/cpp/`（含 `damage_regions.hpp`、`macos_frame_sender.hpp`、`macos_host_present.hpp`、`umeshu_vk_layer.cpp`）、`crates/umeshu-display/include/umeshu_display.h` | [graphics-and-display.md](graphics-and-display.md) |
-| 原生 ARM64 OpenGL（EGL/Zink）桥接、WGL 状态机与帧率控制 | `crates/umeshu-gl/src/`、`crates/umeshu-gl/include/umeshu_gl.h` | [graphics-and-display.md](graphics-and-display.md) |
+| Android 原生 ARM64 OpenGL（EGL/Zink）桥接、WGL 状态机与帧率控制 | `crates/umeshu-gl/src/`、`crates/umeshu-gl/include/umeshu_gl.h` | [graphics-and-display.md](graphics-and-display.md) |
+| macOS Apple OpenGL 离屏呈现、WGL 测试 | `upstream/wine/dlls/win32u/opengl.c`、`upstream/wine/dlls/winemac.drv/`（`opengl.c`、`umeshu_opengl.c`、`umeshu_host.c`）、`tests/macos-host/cgl.c`、`tests/wgl-probe/build.sh`、`tests/scenarios/wgl_swap_*.json` | [platforms-and-bindings.md](platforms-and-bindings.md) |
 | 32 位 x86 D3D8–D3D11/DXGI/Direct2D 互操作 COM 代理、Wine builtin PE 桥接与 ARM64 原生 DXVK Unix 后端 | `crates/umeshu-dxvk/`（`src/lib.rs`、`include/`、`pe/`、`unix/`、`tests/`） | [graphics-and-display.md](graphics-and-display.md) |
-| macOS ARM64 原生 DXMT 绑定（32 位 x86 D3D8–D3D11/DXGI/Direct2D COM 代理、`dxmt_native.dll`、原生 DXMT/Metal/Mock 三后端、宿主呈现与 `test_host_present_e2e`） | `crates/umeshu-dxmt/`（`src/lib.rs`、`include/`、`pe/`、`unix/`、`tests/`） | [graphics-and-display.md](graphics-and-display.md) |
+| macOS ARM64 原生 DXMT 绑定（32 位 x86 D3D8–D3D11/DXGI/Direct2D COM 代理、`dxmt_native.dll`、原生 DXMT 动态库与独立测试后端、宿主呈现与 `test_host_present_e2e`） | `crates/umeshu-dxmt/`（`src/lib.rs`、`include/`、`pe/`、`unix/`、`tests/`） | [graphics-and-display.md](graphics-and-display.md) |
 
 ## 平台宿主
 

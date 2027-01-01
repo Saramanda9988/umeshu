@@ -1,6 +1,6 @@
 # Umeshu 运行时设计
 
-> 最后更新：2026-12-31 16:43 +08:00
+> 最后更新：2027-01-01 10:43 +08:00
 
 Umeshu 面向 Android ARM64 和 macOS Apple Silicon ARM64，目标是从游戏目录启动带汉化 DLL 的 32 位视觉小说和使用 D3D11 的 64 位轻量 Unity 游戏。游戏管理器（如 LunaBox）负责游戏库、界面与元数据，Umeshu 负责识别游戏、生成启动方案、管理 prefix、监管会话并呈现画面。
 
@@ -103,7 +103,7 @@ flowchart LR
 
 `umeshu-host` 根据进程创建序号、父子关系、窗口和退出次序归类故障。可选辅助程序的非零返回值保留为观测事实。启动器退出后，实际游戏子进程的致命异常仍可成为会话主因。用户请求停止时单独记录清理错误。非阻塞数据报和有界事件缓存意味着诊断覆盖有限。[接入指南](plugin-integration.md#会话故障与停止)说明了上层字段及用户界面处理。
 
-macOS 宿主呈现会为可能随后使用 Vulkan 的 GDI、Metal 计划准备随包显示层与 MoltenVK。WGL 需要 Wine 原生窗口。启动计划明确使用 OpenGL 时，桌面执行器切换到原生窗口并报告原因。Android 的原生 DXVK 桥保留 Unix 端的 `DXVK_WSI_DRIVER=Umeshu`。Windows 侧使用自身的窗口系统接口，支持 x64 启动器运行 x86 游戏。
+macOS 宿主模式保留随包 Vulkan 组件，支持启动后切换图形接口。WGL 使用 Apple CGL 和 Wine 的离屏帧缓冲。交换缓冲区或刷新前缓冲区时，驱动通过 GPU 将图像翻转到进程私有的 IOSurface，再将 BGRA 转换为共享内存中的 RGBA。驱动与 GDI 共用窗口编号、输入和缓冲区释放机制。显式选择 Wine 窗口时，WGL 使用 Cocoa 视图。Android 的原生 DXVK 桥保留 Unix 端的 `DXVK_WSI_DRIVER=Umeshu`。Windows 侧使用自身的窗口系统接口，支持 x64 启动器运行 x86 游戏。
 
 [场景控制器](../../tools/scenarios/README.md)提供 Python 模拟测试和实际播放器控制。[Android 真机验收](../../tests/diagnostic-probe/README.md)包含 27 项自制程序测试。录制人工输入需要显式启用。音频检查按需读取非静音样本计数，测量结果与故障事件分别汇总。
 

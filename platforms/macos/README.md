@@ -1,6 +1,6 @@
 # Umeshu for macOS
 
-> Last updated: 2026-12-31 16:43 +08:00
+> Last updated: 2027-01-01 10:43 +08:00
 
 Build on Apple Silicon with macOS 14 or later, Apple Clang, Rust and Make. The player also needs Vulkan headers from `brew install vulkan-headers` or `VULKAN_SDK/include`. Run these commands from the repository root.
 
@@ -60,7 +60,9 @@ By default `umeshu-player` uses host presentation (`--presentation host`), setti
 
 `--width` and `--height` control the initial AppKit window size in points. The guest desktop defaults to 1920 × 1080 pixels. In automation, use `{"virtual_desktop":{"width":2560,"height":1440}}` in the settings file to choose another resolution.
 
-When the launch plan requires native OpenGL, the backend selects Wine windows and reports `presentation: "wine"` with `presentation_reason: "host.presentation.opengl_fallback"` in `preparing`. The player hides its host window. Capture and input commands report `blocked: true` for native windows. If a game first requests OpenGL after host presentation starts, the driver reports a graphics diagnostic. Restart with `--presentation wine` in that case.
+In host mode, WGL uses native Apple OpenGL with Wine's offscreen framebuffer, including games that open a GL context after a GDI launcher. On swaps and front-buffer flushes, the driver blits into a private IOSurface, waits for GPU completion, and converts BGRA to RGBA in a shared slot. The compositor provides the same capture and input controls as for GDI. Apple OpenGL profile limits still apply (4.1 Core, 2.1 Legacy). Explicit `--presentation wine` keeps Cocoa windows and marks host capture and input as blocked.
+
+Run `python3 tests/macos-host/run.py` on an Apple GPU to verify the driver’s CGL presentation code across processes. The test uses native OpenGL with simulated Win32 callbacks. For the Windows test, set `LLVM_MINGW`, run `sh tests/wgl-probe/build.sh` from the repository root and run the `tests/scenarios/wgl_swap_x86.json` and `wgl_swap_x64.json` scenarios with a working Wine environment. They check back-buffer swaps, front-buffer flushes and keyboard input.
 
 The player launches `umeshu-backend launch ... --diagnostic-events`, forwarding raw NDJSON events (`preparing`, `launched`, `diagnostic`, `exited`) on stdout. On early backend failures before an `exited` event is emitted, stderr JSON `error.diagnostics` is parsed for structured error reporting.
 
