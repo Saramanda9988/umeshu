@@ -2002,14 +2002,314 @@ static void playerAutomationTest() {
         assert([sendAutoRequest(autoDir, @{@"id": @24, @"cmd": @"stop"})[@"ok"] isEqual:@YES]);
         [task waitUntilExit];
         assert(task.terminationStatus == 0);
+
+        // Case 4: CLI --virtual-desktop, --fast-forward-mode hold and --no-dedup override settings.json.
+        autoDir = [rootDir stringByAppendingPathComponent:@"auto-cli-override"];
+        assert([fm createDirectoryAtPath:autoDir withIntermediateDirectories:YES attributes:nil error:nil]);
+        NSDictionary *overrideBase = @{
+            @"virtual_desktop" : @{@"width" : @2560, @"height" : @1440},
+            @"fast_forward_mode" : @"toggle"
+        };
+        json = [NSJSONSerialization dataWithJSONObject:overrideBase options:0 error:nil];
+        assert([json writeToFile:[autoDir stringByAppendingPathComponent:@"settings.json"] atomically:YES]);
+        NSString *overrideDump = [autoDir stringByAppendingPathComponent:@"dump.json"];
+        NSString *displayConfDump = [autoDir stringByAppendingPathComponent:@"display.conf.txt"];
+        script = [NSString stringWithFormat:
+            @"#!/bin/sh\n"
+             "set -e\n"
+             "cp \"$UMESHU_DISPLAY_CONFIG_FILE\" '%@'\n"
+             "while [ \"$1\" != --settings-file ]; do shift; done\n"
+             "cat \"$2\" > '%@'\n"
+             "printf '{\"event\":\"preparing\",\"presentation\":\"host\"}\\n'\n"
+             "read line || true\n"
+             "printf '{\"event\":\"exited\",\"exit_code\":0,\"stopped\":true,\"abnormal\":false,\"diagnostics\":{\"schema_version\":1,\"primary_id\":null,\"events\":[]}}\\n'\n",
+            displayConfDump, overrideDump];
+        assert([script writeToFile:mock atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+        assert(!chmod(mock.fileSystemRepresentation, 0700));
+        task = [NSTask new];
+        task.executableURL = [NSURL fileURLWithPath:playerBin];
+        task.arguments = @[
+            @"--automation", autoDir, @"--headless", @"--game-dir", gameDir, @"--exe", @"game.exe",
+            @"--runtime-dir", runtimeDir, @"--prefix-root", prefixRoot, @"--backend", mock,
+            @"--virtual-desktop", @"1600x900", @"--fast-forward-mode", @"hold", @"--no-dedup"
+        ];
+        task.standardOutput = [NSPipe pipe];
+        assert([task launchAndReturnError:nil]);
+        deadline = umeshu_sock_deadline(5000);
+        while (![fm fileExistsAtPath:overrideDump] && umeshu_sock_now_ms() < deadline) usleep(10000);
+        assert([fm fileExistsAtPath:overrideDump]);
+        NSDictionary *overridden = [NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:overrideDump]
+                                                                   options:0
+                                                                     error:nil];
+        assert(([overridden[@"virtual_desktop"] isEqual:@{@"width" : @1600, @"height" : @900}]));
+        assert([overridden[@"fast_forward_mode"] isEqual:@"hold"]);
+        NSString *confText = [NSString stringWithContentsOfFile:displayConfDump encoding:NSUTF8StringEncoding error:nil];
+        assert([confText containsString:@"dedup=0\n"]);
+        sock = overridden[@"env_overrides"][@"UMESHU_HOST_SOCKET"];
+        prod = umeshu_sock_connect(sock.fileSystemRepresentation);
+        assert(prod >= 0);
+        sendPacket(prod, UMESHU_MSG_HANDSHAKE,
+                   umeshu_handshake_payload{uint32_t(getpid()),
+                                            UMESHU_ROLE_WINEANDROID_DRV | UMESHU_ROLE_FLAG_FRAME_RELEASE});
+        ack = receive<umeshu_handshake_ack_payload>(prod, UMESHU_MSG_HANDSHAKE_ACK);
+        assert(ack.display_width == 1600 && ack.display_height == 900 && ack.max_refresh_mhz == 60000);
+        gen = receive<umeshu_surface_delivered_payload>(prod, UMESHU_MSG_SURFACE_DELIVERED).surface_generation;
+        sendPacket(prod, UMESHU_MSG_WINDOW_GEOMETRY,
+                   umeshu_window_geometry_payload{7, 0, 0, 16, 16, UMESHU_WINDOW_VISIBLE_PRIMARY, 0});
+        char noDedupBufPath[] = "/tmp/umeshu-nodedup.XXXXXX";
+        int noDedupFd = mkstemp(noDedupBufPath);
+        assert(noDedupFd >= 0 && !unlink(noDedupBufPath));
+        std::vector<uint32_t> sameFrame(16 * 16, 0xff224466);
+        assert(write(noDedupFd, sameFrame.data(), sameFrame.size() * 4) == ssize_t(sameFrame.size() * 4));
+        registerFd(prod, noDedupFd, {7, 0, gen, 16, 16, 16, 1});
+        close(noDedupFd);
+        for (uint64_t seq = 1; seq <= 2; ++seq) {
+            sendPacket(prod, UMESHU_MSG_FRAME_PRESENT,
+                       umeshu_frame_present_payload{7, seq, 0, gen, 16, 16, UMESHU_BACKEND_GDI_SURFACE, 0, {}});
+            auto ackRel = receive<umeshu_surface_ack_payload>(prod, UMESHU_MSG_SURFACE_ACK);
+            assert(ackRel.status_code == 0 && ackRel.frame_number == seq);
+        }
+        st = sendAutoRequest(autoDir, @{@"id" : @25, @"cmd" : @"stats"});
+        assert([st[@"presented_frames"] isEqual:@2] && [st[@"deduplicated_frames"] isEqual:@0]);
+        assert([sendAutoRequest(autoDir, @{@"id" : @26, @"cmd" : @"stop"})[@"ok"] isEqual:@YES]);
+        close(prod);
+        [task waitUntilExit];
+        assert(task.terminationStatus == 0);
+
+        // Case 5: settings.json env_overrides for dedup and damage overlay are honored when CLI omits them.
+        autoDir = [rootDir stringByAppendingPathComponent:@"auto-env-display"];
+        assert([fm createDirectoryAtPath:autoDir withIntermediateDirectories:YES attributes:nil error:nil]);
+        NSDictionary *envDisplay = @{
+            @"env_overrides" : @{@"UMESHU_DISPLAY_DEDUP" : @"0", @"UMESHU_DAMAGE_OVERLAY" : @"1"}
+        };
+        json = [NSJSONSerialization dataWithJSONObject:envDisplay options:0 error:nil];
+        assert([json writeToFile:[autoDir stringByAppendingPathComponent:@"settings.json"] atomically:YES]);
+        NSString *envConfDump = [autoDir stringByAppendingPathComponent:@"env-display.conf"];
+        script = [NSString stringWithFormat:
+            @"#!/bin/sh\n"
+             "set -e\n"
+             "cp \"$UMESHU_DISPLAY_CONFIG_FILE\" '%@'\n"
+             "printf '{\"event\":\"exited\",\"exit_code\":0,\"stopped\":false,\"abnormal\":false,\"diagnostics\":{\"schema_version\":1,\"primary_id\":null,\"events\":[]}}\\n'\n",
+            envConfDump];
+        assert([script writeToFile:mock atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+        assert(!chmod(mock.fileSystemRepresentation, 0700));
+        task = [NSTask new];
+        task.executableURL = [NSURL fileURLWithPath:playerBin];
+        task.arguments = @[
+            @"--automation", autoDir, @"--headless", @"--game-dir", gameDir, @"--exe", @"game.exe",
+            @"--runtime-dir", runtimeDir, @"--prefix-root", prefixRoot, @"--backend", mock
+        ];
+        task.standardOutput = [NSPipe pipe];
+        assert([task launchAndReturnError:nil]);
+        [task waitUntilExit];
+        assert(task.terminationStatus == 0);
+        confText = [NSString stringWithContentsOfFile:envConfDump encoding:NSUTF8StringEncoding error:nil];
+        assert([confText containsString:@"dedup=0\n"] && [confText containsString:@"damage_overlay=1\n"]);
+    }
+
+    // Case 6: Real umeshu-backend plan matches umeshu_macos_resolve_display_plan bit-for-bit.
+    NSString *backendBin = [[playerBin stringByDeletingLastPathComponent]
+        stringByAppendingPathComponent:@"umeshu-backend"];
+    assert([fm isExecutableFileAtPath:backendBin]);
+    NSString *factsPath = [rootDir stringByAppendingPathComponent:@"facts.json"];
+    NSString *capsPath = [rootDir stringByAppendingPathComponent:@"caps.json"];
+    assert([@"{\"primary_executable\":\"game.exe\",\"arch\":\"x86\",\"engine\":\"generic_windows\",\"detected_locale\":\"utf8\",\"recommended_graphics\":\"gdi_dirty_surface\"}"
+        writeToFile:factsPath atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    assert([@"{}" writeToFile:capsPath atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    auto runBackendPlan = [&](NSArray<NSString *> *extraArgs) -> NSDictionary * {
+        NSTask *t = [NSTask new];
+        t.executableURL = [NSURL fileURLWithPath:backendBin];
+        NSMutableArray<NSString *> *args = [@[
+            @"plan", @"--game-dir", gameDir, @"--facts-file", factsPath, @"--caps-file", capsPath
+        ] mutableCopy];
+        [args addObjectsFromArray:extraArgs];
+        t.arguments = args;
+        NSPipe *pipe = [NSPipe pipe];
+        t.standardOutput = pipe;
+        assert([t launchAndReturnError:nil]);
+        NSData *out = [pipe.fileHandleForReading readDataToEndOfFile];
+        [t waitUntilExit];
+        assert(t.terminationStatus == 0);
+        NSDictionary *plan = [NSJSONSerialization JSONObjectWithData:out options:0 error:nil];
+        assert([plan isKindOfClass:NSDictionary.class]);
+        return plan[@"display"];
+    };
+    struct PlanCase {
+        uint32_t sw, sh, smhz, vw, vh;
+    };
+    for (PlanCase tc : {
+             PlanCase{0, 0, 0, 0, 0},
+             PlanCase{3024, 1964, 120000, 0, 0},
+             PlanCase{1440, 2560, 144000, 0, 0},
+             PlanCase{1440, 900, 75000, 0, 0},
+             PlanCase{3024, 1964, 120000, 1280, 720},
+         }) {
+        uint32_t ew = 0, eh = 0, emhz = 0;
+        assert(umeshu_macos_resolve_display_plan(tc.sw, tc.sh, tc.smhz, tc.vw, tc.vh, &ew, &eh, &emhz) == 0);
+        NSMutableArray<NSString *> *extra = [NSMutableArray array];
+        if (tc.sw && tc.sh) {
+            [extra addObjectsFromArray:@[
+                @"--display-width", [NSString stringWithFormat:@"%u", tc.sw],
+                @"--display-height", [NSString stringWithFormat:@"%u", tc.sh]
+            ]];
+        }
+        if (tc.smhz) {
+            [extra addObjectsFromArray:@[
+                @"--display-refresh-mhz", [NSString stringWithFormat:@"%u", tc.smhz]
+            ]];
+        }
+        if (tc.vw && tc.vh) {
+            [extra addObjectsFromArray:@[
+                @"--settings-json",
+                [NSString stringWithFormat:@"{\"virtual_desktop\":{\"width\":%u,\"height\":%u}}", tc.vw, tc.vh]
+            ]];
+        }
+        NSDictionary *disp = runBackendPlan(extra);
+        assert([disp[@"virtual_width"] unsignedIntValue] == ew);
+        assert([disp[@"virtual_height"] unsignedIntValue] == eh);
+        assert([disp[@"max_refresh_mhz"] unsignedIntValue] == emhz);
+    }
+
+    // Case 7: GUI player reads its NSScreen backing pixels + max refresh and keeps host socket and backend aligned.
+    CFDictionaryRef guiSession = CGSessionCopyCurrentDictionary();
+    uint32_t displayCount = 0;
+    bool hasGuiDisplay = guiSession &&
+                         CGGetActiveDisplayList(0, nullptr, &displayCount) == kCGErrorSuccess &&
+                         displayCount > 0 && namedUnixSocketAvailable();
+    if (guiSession) CFRelease(guiSession);
+    if (!hasGuiDisplay) {
+        puts("SKIP GUI player NSScreen display consistency test: no active GUI display or named socket");
+    } else {
+        for (NSString *explicitDesktop in @[ @"", @"1280x720" ]) {
+            NSString *tag = explicitDesktop.length ? @"explicit" : @"auto";
+            NSString *infoFile = [rootDir stringByAppendingPathComponent:[NSString stringWithFormat:@"gui-%@.json", tag]];
+            NSString *doneFile = [rootDir stringByAppendingPathComponent:[NSString stringWithFormat:@"gui-%@.done", tag]];
+            NSString *mockGui = [rootDir stringByAppendingPathComponent:[NSString stringWithFormat:@"mock-gui-%@.py", tag]];
+            NSString *pyScript = [NSString stringWithFormat:
+                @"#!/usr/bin/env python3\n"
+                 "import json, os, sys, time\n"
+                 "info = {'socket': os.environ.get('UMESHU_HOST_SOCKET', ''), 'argv': sys.argv[1:]}\n"
+                 "tmp = '%@.tmp'\n"
+                 "with open(tmp, 'w') as f: json.dump(info, f)\n"
+                 "os.replace(tmp, '%@')\n"
+                 "deadline = time.monotonic() + 5.0\n"
+                 "while not os.path.exists('%@') and time.monotonic() < deadline:\n"
+                 "    time.sleep(0.01)\n"
+                 "print(json.dumps({'event':'exited','exit_code':0,'stopped':False,'abnormal':False,'diagnostics':{'schema_version':1,'primary_id':None,'events':[]}}), flush=True)\n",
+                infoFile, infoFile, doneFile];
+            assert([pyScript writeToFile:mockGui atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+            assert(!chmod(mockGui.fileSystemRepresentation, 0700));
+            NSTask *guiTask = [NSTask new];
+            guiTask.executableURL = [NSURL fileURLWithPath:playerBin];
+            NSMutableArray<NSString *> *guiArgs = [@[
+                @"--game-dir", gameDir, @"--exe", @"game.exe", @"--runtime-dir", runtimeDir,
+                @"--prefix-root", prefixRoot, @"--backend", mockGui, @"--width", @"640", @"--height", @"400"
+            ] mutableCopy];
+            if (explicitDesktop.length) [guiArgs addObjectsFromArray:@[ @"--virtual-desktop", explicitDesktop ]];
+            guiTask.arguments = guiArgs;
+            guiTask.standardOutput = [NSPipe pipe];
+            assert([guiTask launchAndReturnError:nil]);
+            auto deadline = umeshu_sock_deadline(5000);
+            while (![fm fileExistsAtPath:infoFile] && umeshu_sock_now_ms() < deadline) usleep(10000);
+            assert([fm fileExistsAtPath:infoFile]);
+            NSDictionary *info = [NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:infoFile]
+                                                                 options:0
+                                                                   error:nil];
+            NSString *sockPath = info[@"socket"];
+            NSArray<NSString *> *backendArgv = info[@"argv"];
+            assert(sockPath.length > 0 && [backendArgv isKindOfClass:NSArray.class]);
+            int prod = umeshu_sock_connect(sockPath.fileSystemRepresentation);
+            assert(prod >= 0);
+            sendPacket(prod, UMESHU_MSG_HANDSHAKE,
+                       umeshu_handshake_payload{uint32_t(getpid()), UMESHU_ROLE_WINEANDROID_DRV});
+            auto ack = receive<umeshu_handshake_ack_payload>(prod, UMESHU_MSG_HANDSHAKE_ACK);
+            close(prod);
+            // Forward the exact display + settings flags emitted by GUI player to real umeshu-backend plan.
+            NSMutableArray<NSString *> *planExtra = [NSMutableArray array];
+            BOOL sawDisplayWidth = NO;
+            for (NSUInteger i = 0; i + 1 < backendArgv.count; ++i) {
+                NSString *flag = backendArgv[i];
+                if ([@[ @"--display-width", @"--display-height", @"--display-refresh-mhz",
+                        @"--display-density-dpi", @"--settings-json" ] containsObject:flag]) {
+                    if ([flag isEqual:@"--display-width"]) sawDisplayWidth = YES;
+                    [planExtra addObject:flag];
+                    [planExtra addObject:backendArgv[++i]];
+                }
+            }
+            assert(sawDisplayWidth);
+            NSDictionary *planned = runBackendPlan(planExtra);
+            assert(ack.display_width == [planned[@"virtual_width"] unsignedIntValue]);
+            assert(ack.display_height == [planned[@"virtual_height"] unsignedIntValue]);
+            assert(ack.max_refresh_mhz == [planned[@"max_refresh_mhz"] unsignedIntValue]);
+            if (explicitDesktop.length) {
+                assert(ack.display_width == 1280 && ack.display_height == 720);
+            } else {
+                assert(ack.display_width >= 1920 && ack.display_height >= 1080);
+            }
+            assert([@"ok" writeToFile:doneFile atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+            [guiTask waitUntilExit];
+            assert(guiTask.terminationStatus == 0);
+        }
+        puts("GUI player NSScreen host-socket and backend plan consistency passed");
     }
 
     [fm removeItemAtPath:rootDir error:nil];
     puts("player presentation modes, diagnostics and automation protocol passed");
 }
 
+static void displayPolicyTest() {
+    uint32_t w = 0, h = 0, mhz = 0;
+    assert(umeshu_macos_resolve_display_plan(0, 0, 0, 0, 0, nullptr, &h, &mhz) == -1);
+    assert(umeshu_macos_resolve_display_plan(0, 0, 0, 0, 0, &w, nullptr, &mhz) == -1);
+    assert(umeshu_macos_resolve_display_plan(0, 0, 0, 0, 0, &w, &h, nullptr) == -1);
+    assert(umeshu_macos_resolve_display_plan(3024, 1964, 120000, 1280, 0, &w, &h, &mhz) == -1);
+    assert(umeshu_macos_resolve_display_plan(3024, 1964, 120000, 0, 720, &w, &h, &mhz) == -1);
+
+    assert(umeshu_macos_resolve_display_plan(0, 0, 0, 0, 0, &w, &h, &mhz) == 0);
+    assert(w == 1920 && h == 1080 && mhz == 60000);
+    assert(umeshu_macos_resolve_display_plan(3024, 1964, 120000, 0, 0, &w, &h, &mhz) == 0);
+    assert(w == 3024 && h == 1964 && mhz == 120000);
+    assert(umeshu_macos_resolve_display_plan(1440, 2560, 144000, 0, 0, &w, &h, &mhz) == 0);
+    assert(w == 2560 && h == 1440 && mhz == 144000);
+    assert(umeshu_macos_resolve_display_plan(1440, 900, 60000, 0, 0, &w, &h, &mhz) == 0);
+    assert(w == 1920 && h == 1080 && mhz == 60000);
+    assert(umeshu_macos_resolve_display_plan(3024, 1964, 120000, 1280, 720, &w, &h, &mhz) == 0);
+    assert(w == 1280 && h == 720 && mhz == 120000);
+
+    // Separate spaces: 960x600 window points on a 2x Retina display (1920x1200 view backing pixels),
+    // 3024x1964@120Hz guest virtual desktop, and an 800x600 game frame across scaling modes.
+    auto host = umeshu_macos_host_new(800, 600);
+    assert(host);
+    CALayer *container = [CALayer layer], *layer = [CALayer layer];
+    container.frame = CGRectMake(0, 0, 960, 600);
+    container.geometryFlipped = YES;
+    [container addSublayer:layer];
+    assert(umeshu_macos_host_attach_layer(host, (__bridge void *)layer));
+    int32_t rect[4]{}, cx = -1, cy = -1;
+    // Fit: 800x600 -> 1600x1200 centered at x=160 in 1920x1200 backing pixels (x=80, 800x600 pt).
+    assert(umeshu_macos_host_set_view_size(host, 1920, 1200, 2.0, rect));
+    assert(rect[0] == 160 && rect[1] == 0 && rect[2] == 1600 && rect[3] == 1200);
+    assert(CGRectEqualToRect(layer.frame, CGRectMake(80, 0, 800, 600)));
+    assert(umeshu_macos_host_map_pointer(host, 960.0f, 600.0f, &cx, &cy) && cx == 400 && cy == 300);
+    // Integer: 2x exact (1600x1200 backing px).
+    assert(umeshu_macos_host_set_scaling_mode(host, 1, rect));
+    assert(rect[0] == 160 && rect[1] == 0 && rect[2] == 1600 && rect[3] == 1200);
+    // Stretch: full 1920x1200 backing px.
+    assert(umeshu_macos_host_set_scaling_mode(host, 2, rect));
+    assert(rect[0] == 0 && rect[1] == 0 && rect[2] == 1920 && rect[3] == 1200);
+    assert(umeshu_macos_host_map_pointer(host, 960.0f, 600.0f, &cx, &cy) && cx == 400 && cy == 300);
+    // Fill: 2.4x -> 1920x1440 centered at y=-120 backing px (y=-60 pt), clipped to container.
+    assert(umeshu_macos_host_set_scaling_mode(host, 3, rect));
+    assert(rect[0] == 0 && rect[1] == -120 && rect[2] == 1920 && rect[3] == 1440);
+    assert(container.masksToBounds && CGRectEqualToRect(layer.frame, CGRectMake(0, -60, 960, 720)));
+    assert(umeshu_macos_host_map_pointer(host, 0.0f, 0.0f, &cx, &cy) && cx == 0 && cy == 50);
+    umeshu_macos_host_free(host);
+    puts("display policy resolution and coordinate space separation passed");
+}
+
 int main() {
     @autoreleasepool {
+        displayPolicyTest();
         framePolicyTest();
         frameReleaseTest();
         captureAndRecordingTest(false);
