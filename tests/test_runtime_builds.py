@@ -96,7 +96,10 @@ class RuntimeBuildTest(unittest.TestCase):
             mock.patch.object(build_macos, "apple_silicon", return_value=True),
             mock.patch.object(build_macos, "vulkan_include", return_value=tmp),
             mock.patch.object(build_macos.shutil, "which", return_value="/bin/tool"),
-            mock.patch.dict(os.environ, REQUIRE_FFMPEG="1"),
+            mock.patch.dict(os.environ, REQUIRE_FFMPEG="1", REQUIRE_DXMT="1"),
+            mock.patch.object(build_macos, "dxmt_tools", return_value={
+                "meson": "meson", "ninja": "ninja", "xcrun metal": None,
+            }) as dxmt_tools,
             mock.patch("builtins.print"),
         ):
             wine = Path(tmp) / "upstream/wine"
@@ -109,14 +112,17 @@ class RuntimeBuildTest(unittest.TestCase):
             dxmt = Path(tmp) / "upstream/dxmt"
             dxmt.mkdir()
             (dxmt / "meson.build").touch()
+            self.assertEqual(build_macos.check_env(argparse.Namespace(strict=True)), 2)
+            dxmt_tools.return_value["xcrun metal"] = "metal"
             self.assertEqual(build_macos.check_env(argparse.Namespace(strict=True)), 0)
             report = json.loads((Path(tmp) / "harness/macos-env.json").read_text())
             checks = {row["name"]: row for row in report["checks"]}
-            for name in ("cmake", "meson", "ninja", "xcrun metal"):
-                self.assertTrue(checks[name]["optional"])
+            self.assertTrue(checks["cmake"]["optional"])
+            for name in ("meson", "ninja", "xcrun metal"):
+                self.assertFalse(checks[name]["optional"])
 
     def test_macos_bundle_checks_wine_ffmpeg_links_before_replacing_archive(self):
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"REQUIRE_FEX": "0"}, clear=True):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"REQUIRE_FEX": "0", "REQUIRE_DXMT": "0"}, clear=True):
             root = Path(tmp)
             runtime = root / "runtime"
             display = runtime / "display"
@@ -131,6 +137,9 @@ class RuntimeBuildTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "Missing Wine runtime"):
                     build_macos.bundle(args)
                 self.assertFalse(manifest.exists())
+                with mock.patch.dict(os.environ, REQUIRE_FFMPEG="0", REQUIRE_DXMT="1"):
+                    with self.assertRaisesRegex(RuntimeError, "Missing or invalid DXMT"):
+                        build_macos.bundle(args)
                 with mock.patch.dict(os.environ, REQUIRE_FFMPEG="0"):
                     build_macos.bundle(args)
                 self.assertEqual(json.loads(manifest.read_text())["components"], ["display"])
@@ -204,6 +213,8 @@ class RuntimeBuildTest(unittest.TestCase):
             mock.patch.object(build_macos, "apple_silicon", return_value=True),
             mock.patch.object(build_macos, "dxmt_tools", return_value={"meson": "meson"}),
             mock.patch.object(build_macos, "mingw", return_value="clang"),
+            mock.patch.object(build_macos, "dxmt_wine_sdk", return_value="-Dwine_build_path=/sdk"),
+            mock.patch.object(build_macos, "check_wine_builtin_stamp"),
             mock.patch.object(build_macos, "check_pe_any"),
             mock.patch.object(build_macos, "ROOT", Path(tmp)),
             mock.patch("builtins.print"),
@@ -228,6 +239,12 @@ class RuntimeBuildTest(unittest.TestCase):
             setups = [call.args[0] for call in runner.call_args_list if call.args[0][0] == "meson"]
             self.assertEqual([cmd[cmd.index("--cross-file") + 1].name for cmd in setups],
                              ["build-win32.txt", "build-win64.txt", "build-arm64ec.txt"])
+            stamps = [call.args[0] for call in runner.call_args_list
+                      if call.args[0][0] == "ninja" and call.args[0][-1].endswith(".postproc")]
+            self.assertEqual(len(stamps), 3)
+            self.assertTrue(all(cmd[3:] == ["src/winemetal/winemetal.dll.postproc"] for cmd in stamps))
+            self.assertTrue(any(call.args[0][0] == "install_name_tool"
+                                and "@executable_path/../../.." in call.args[0] for call in runner.call_args_list))
             self.assertTrue((out / "winemetal.so").is_file())
             for arch in ("x32", "x64", "arm64ec"):
                 directory = out / arch
@@ -250,8 +267,8 @@ class RuntimeBuildTest(unittest.TestCase):
             mock.patch.object(build_macos, "check_pe_any"),
             mock.patch.object(build_macos, "check_wine_builtin_stamp"),
             mock.patch.object(build_macos, "PLATFORM", Path(tmp) / "platform"),
-            mock.patch.dict(os.environ, REQUIRE_FFMPEG="0", REQUIRE_FEX="0"),
-            mock.patch("builtins.print") as output,
+            mock.patch.dict(os.environ, REQUIRE_FFMPEG="0", REQUIRE_FEX="0", REQUIRE_DXMT="0"),
+            mock.patch("builtins.print"),
         ):
             root = Path(tmp)
             runtime = root / "runtime"
@@ -279,9 +296,8 @@ class RuntimeBuildTest(unittest.TestCase):
                 with mock.patch.object(sys, "argv", argv + ["--unix-only"]):
                     self.assertEqual(build_macos.main(), 0)
                 tools.assert_not_called()
-                with mock.patch.object(sys, "argv", argv):
-                    self.assertEqual(build_macos.main(), 0)
-                self.assertIn("i686-w64-mingw32-clang", str(output.call_args_list))
+                with self.assertRaisesRegex(RuntimeError, "i686-w64-mingw32-clang"):
+                    build_macos.dxmt_native(argparse.Namespace(out_dir=out, unix_only=False, strict=False))
                 self.assertTrue((out / "dxmt_native.so").is_file())
                 args = argparse.Namespace(out_dir=out, unix_only=False, strict=True)
                 with self.assertRaisesRegex(RuntimeError, "meson"):
@@ -313,6 +329,84 @@ class RuntimeBuildTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "arm64ec"):
                 build_macos.bundle(args)
 
+    def test_macos_dxmt_requires_native_libraries_and_all_four_pe_sets(self):
+        with (tempfile.TemporaryDirectory() as tmp,
+              mock.patch.object(subprocess, "run") as run,
+              mock.patch.object(subprocess, "check_output") as output):
+            root = Path(tmp)
+            def query(cmd, **kwargs):
+                if cmd[:2] == ["otool", "-l"]:
+                    return "path @executable_path/../../.. (offset 12)"
+                if cmd[0] == "otool":
+                    return "test:\n\t@rpath/winemetal.dylib (compatibility version 0.0.0)\n"
+                return "CHPEMetadata [\n    0x1000 - 0x2000  ARM64EC\n]"
+            output.side_effect = query
+            with self.assertRaisesRegex(RuntimeError, "Missing or invalid DXMT"):
+                build_macos.verify_dxmt_runtime(root / "missing")
+            for name in (build_macos.DXMT_BRIDGE, "dxmt_native.so", "winemetal.so"):
+                (root / name).write_bytes(b"ARM64")
+            for arch, machine in (("x32-native", 0x14C), ("x32", 0x14C), ("arm64ec", 0xAA64), ("x64", 0x8664)):
+                (root / arch).mkdir()
+                bridge = "dxmt_native.dll" if arch == "x32-native" else "winemetal.dll"
+                for name in (*build_macos.DXMT_PE_DLLS, bridge):
+                    (root / arch / name).write_bytes(make_pe_fixture(machine))
+            with self.assertRaisesRegex(RuntimeError, "winemetal.dylib"):
+                build_macos.verify_dxmt_runtime(root)
+            for name in build_macos.DXMT_NATIVE_LIBS:
+                (root / f"{name}.dylib").write_bytes(b"ARM64")
+            build_macos.verify_dxmt_runtime(root)
+            self.assertEqual(run.call_count, len(build_macos.DXMT_NATIVE_LIBS) + 3)
+            output.side_effect = None
+            output.return_value = "Format: COFF-ARM64"
+            with self.assertRaisesRegex(RuntimeError, "CHPE metadata"):
+                build_macos.verify_dxmt_runtime(root)
+            output.side_effect = lambda cmd, **kw: (
+                "test:\n\t/opt/homebrew/lib/foo.dylib" if cmd[0] == "otool" else query(cmd))
+            with self.assertRaisesRegex(RuntimeError, "Non-relocatable"):
+                build_macos.verify_dxmt_runtime(root)
+            output.side_effect = lambda cmd, **kw: (
+                "path @loader_path/../../ (offset 12)" if cmd[:2] == ["otool", "-l"] else query(cmd))
+            with self.assertRaisesRegex(RuntimeError, "isolated prefix"):
+                build_macos.verify_dxmt_runtime(root)
+            output.side_effect = query
+            for arch in ("x32-native", "x32", "arm64ec", "x64"):
+                (root / arch).rename(root / "missing")
+                with self.assertRaisesRegex(RuntimeError, arch):
+                    build_macos.verify_dxmt_runtime(root)
+                (root / "missing").rename(root / arch)
+            dll = root / "arm64ec/winemetal.dll"
+            dll.write_bytes(make_pe_fixture(0x8664))
+            with self.assertRaisesRegex(RuntimeError, "Expected PE machine"):
+                build_macos.verify_dxmt_runtime(root)
+            dll.write_bytes(make_pe_fixture(0xAA64, wine_builtin=False))
+            with self.assertRaisesRegex(RuntimeError, "Wine builtin DLL"):
+                build_macos.verify_dxmt_runtime(root)
+
+    def test_macos_dxmt_builds_wine_imports_without_packaging_the_sdk(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(subprocess, "run") as run:
+            root = Path(tmp)
+            unix = root / "wine/lib/wine/aarch64-unix"
+            unix.mkdir(parents=True)
+            build = root / "sdk"
+            with mock.patch.object(build_macos, "RUNTIME", root):
+                with self.assertRaisesRegex(RuntimeError, "ntdll.so"):
+                    build_macos.dxmt_wine_sdk(build, ["x64"])
+                for name in ("ntdll.so", "winemac.so"):
+                    (unix / name).touch()
+
+                def command(cmd, **kwargs):
+                    if cmd[0] == "make":
+                        for module in ("ntdll", "winemac.drv"):
+                            (build / "dlls" / module).mkdir(parents=True)
+                run.side_effect = command
+                self.assertEqual(build_macos.dxmt_wine_sdk(build, ["x64"]), f"-Dwine_build_path={build}")
+                targets = run.call_args.args[0]
+                for cpu in ("aarch64", "x86_64"):
+                    self.assertIn(f"libs/winecrt0/{cpu}-windows/libwinecrt0.a", targets)
+                    self.assertIn(f"dlls/ntdll/{cpu}-windows/libntdll.a", targets)
+                    self.assertIn(f"dlls/dbghelp/{cpu}-windows/libdbghelp.a", targets)
+                self.assertEqual((build / "dlls/winemac.drv/winemac.so").resolve(), (unix / "winemac.so").resolve())
+
     def test_release_builds_dxmt_before_desktop_bundle(self):
         release = (ROOT / ".github/workflows/release.yml").read_text()
         desktop = release.split("\n  desktop-backend:", 1)[1].split("\n  fex-pe-arm64:", 1)[0]
@@ -321,6 +415,13 @@ class RuntimeBuildTest(unittest.TestCase):
                         desktop.index("python3 tools/build_macos.py bundle"))
         self.assertIn("runtime/dxmt/libwine_dxmt_native.dylib", desktop)
         self.assertIn("runtime/dxmt/x32-native/d3d11.dll", desktop)
+        self.assertIn('REQUIRE_DXMT: "1"', desktop)
+        self.assertIn("xcodebuild -downloadComponent MetalToolchain", desktop)
+        self.assertIn("DXMT_LLVM_PATH=", desktop)
+        self.assertLess(desktop.index("python3 tools/build_macos.py dxmt --arch all"),
+                        desktop.index("python3 tools/build_macos.py bundle"))
+        self.assertLess(desktop.index("python3 tools/build_macos.py bundle"),
+                        desktop.index("make -C crates/umeshu-dxmt native-test"))
 
     def test_release_supports_selecting_android_and_macos_platforms(self):
         release = (ROOT / ".github/workflows/release.yml").read_text()
@@ -787,7 +888,7 @@ otool() {
                 signed_state.update(wine_formal_state)
                 sign_calls.clear()
                 with mock.patch.dict(os.environ, {
-                    "REQUIRE_FFMPEG": "0", "REQUIRE_FEX": "0", "CODESIGN_IDENTITY": formal_id,
+                    "REQUIRE_FFMPEG": "0", "REQUIRE_FEX": "0", "REQUIRE_DXMT": "0", "CODESIGN_IDENTITY": formal_id,
                 }, clear=True):
                     build_macos.bundle(args)
                 signed_rels = [row[0] for row in sign_calls]
@@ -822,7 +923,7 @@ otool() {
                 # Negative 1: formal Wine + ad-hoc moltenvk when CODESIGN_IDENTITY is unset fails verification.
                 signed_state.clear()
                 signed_state.update(wine_formal_state)
-                with mock.patch.dict(os.environ, {"REQUIRE_FFMPEG": "0", "REQUIRE_FEX": "0"}, clear=True):
+                with mock.patch.dict(os.environ, {"REQUIRE_FFMPEG": "0", "REQUIRE_FEX": "0", "REQUIRE_DXMT": "0"}, clear=True):
                     with self.assertRaisesRegex(RuntimeError, "libMoltenVK.dylib|libvulkan.1.4.363.dylib"):
                         build_macos.bundle(args)
 
@@ -868,7 +969,7 @@ otool() {
                 # Negative 4: formal CODESIGN_IDENTITY rejects ad-hoc Wine (never weakens formal requirement).
                 signed_state.clear()
                 with mock.patch.dict(os.environ, {
-                    "REQUIRE_FFMPEG": "0", "REQUIRE_FEX": "0", "CODESIGN_IDENTITY": formal_id,
+                    "REQUIRE_FFMPEG": "0", "REQUIRE_FEX": "0", "REQUIRE_DXMT": "0", "CODESIGN_IDENTITY": formal_id,
                 }, clear=True):
                     with self.assertRaisesRegex(RuntimeError, "ad-hoc signed.*formal CODESIGN_IDENTITY"):
                         build_macos.bundle(args)
@@ -928,7 +1029,7 @@ otool() {
                     build_macos.fex(argparse.Namespace(out_dir=out))
 
     def test_macos_bundle_requires_and_verifies_fex_pe_set(self):
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"REQUIRE_FFMPEG": "0"}, clear=True):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"REQUIRE_FFMPEG": "0", "REQUIRE_DXMT": "0"}, clear=True):
             root = Path(tmp)
             runtime = root / "runtime"
             display = runtime / "display"
