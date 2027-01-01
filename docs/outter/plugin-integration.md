@@ -1,6 +1,6 @@
 # 游戏管理器接入 Umeshu
 
-> 最后更新：2027-01-01 15:06 +08:00
+> 最后更新：2027-01-01 18:44 +08:00
 
 游戏管理器保存游戏库、用户设置和所选后端。Umeshu 识别 Windows 主程序，依据游戏特征与设备能力生成 `LaunchPlan`，为每款游戏准备 Wine prefix，并报告会话状态。管理器应分别记录后端标识、协议版本和游戏位数。协议版本相同的后端仍可能具备不同的组件。
 
@@ -238,7 +238,7 @@ Activity 完成时，结果 Intent 同时带有 `io.umeshu.extra.SESSION_ID` 与
 
 **嵌入模式。** 将 `frameworks/UmeshuRuntime.framework` 连同同目录的 `libumeshu_host.dylib` 和 `libumeshu_display.dylib` 嵌入管理器的 `Contents/Frameworks/`，保留框架内部的符号链接。通过 `umeshu_macos.h` 的 C ABI 调用 `umeshu_macos_host_new` 创建宿主，在主线程调用 `umeshu_macos_host_create_view` 创建 `UmeshuMetalView` 并加入窗口。支持运行期调节去抖动（`umeshu_macos_host_set_dedither_enabled`）、复古显示风格（`umeshu_macos_host_set_display_style`）、跨线程同步释放按住按键与快进（`umeshu_macos_host_release_held_inputs`）、查询当前代号（`umeshu_macos_host_get_generation`）、按需零常驻开销截取合成画面含弹窗（`umeshu_macos_host_capture_rgba` / `umeshu_macos_host_capture_png`）以及可选人工输入观测（`umeshu_macos_host_set_input_callback`）。通过 `umeshu_macos_host_start_socket` 在私有目录监听并通过后端 `env_overrides` 传入 `UMESHU_MACOS_PRESENT=host` 与 `UMESHU_HOST_SOCKET` 即可将 Wine 画面与输入接入宿主视图（协商可选 `UMESHU_FEATURE_FRAME_RELEASE` 逐帧释放确认）；不设或设为 `UMESHU_MACOS_PRESENT=wine` 时回退传统 Wine 自管窗口。结束会话时先停止外部调用，再在主线程调用 `umeshu_macos_host_free`。
 
-**独立播放器。** 用户可从 Finder 打开 `UmeshuPlayer.app`。管理器可启动 `UmeshuPlayer.app/Contents/MacOS/umeshu-player`，通过 `--help` 查看参数。播放器默认采用 `--presentation host`，通过 `--presentation wine` 启用原生 Wine 窗口。宿主模式支持原生 Apple OpenGL 离屏呈现，适用于启动后才请求 WGL 的游戏和 cnc-ddraw 的 OpenGL 渲染器。宿主截图和输入控制保持可用。显式启用 Wine 窗口时，这两项操作报告 `blocked`。
+**独立播放器。** 用户可从 Finder 打开 `UmeshuPlayer.app`。管理器可启动 `UmeshuPlayer.app/Contents/MacOS/umeshu-player`，通过 `--help` 查看参数。播放器默认采用 `--presentation host`，通过 `--presentation wine` 启用原生 Wine 窗口。宿主模式优先采用随包 WineMetalGL，支持运行期间首次请求 WGL 的游戏。管理器可在游戏的 `env_overrides` 中设置 `UMESHU_MACOS_OPENGL` 为 `apple` 或 `winemetalgl` 选择实现。宿主截图和输入控制保持可用。显式启用 Wine 窗口时，这两项操作报告 `blocked`。
 
 使用 `--automation DIR` 启用文件控制。取得参与者授权后，另传 `--record-inputs DIR/inputs.ndjson` 录制人工输入。参见[播放器说明](../../platforms/macos/README.md)与[场景验证](../../tools/scenarios/README.md)。
 

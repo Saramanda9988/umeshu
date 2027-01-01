@@ -1,6 +1,6 @@
 # Umeshu for macOS
 
-> Last updated: 2027-01-01 15:06 +08:00
+> Last updated: 2027-01-01 18:53 +08:00
 
 Build on Apple Silicon with macOS 14 or later, Apple Clang, Rust and Make. The player also needs Vulkan headers from `brew install vulkan-headers` or `VULKAN_SDK/include`. Run these commands from the repository root.
 
@@ -70,15 +70,32 @@ Use `--no-dedup` to display each frame and `--fast-forward-mode hold` or `--fast
 
 In a DXMT host session, `--fps` sets the initial limit. The **Frame Rate Limit** submenu sends `set_fps` to the backend and updates the selection on `fps_updated`. The presets are 30, 45, 60, 90, 120 and unlimited. This setting controls the production of frames. The virtual desktop refresh rate still describes the screen.
 
-In host mode, WGL uses native Apple OpenGL with Wine's offscreen framebuffer, including games that open a GL context after a GDI launcher. On swaps and front-buffer flushes, the driver blits into a private IOSurface, waits for GPU completion, and converts BGRA to RGBA in a shared slot. The compositor provides the same capture and input controls as for GDI. Apple OpenGL profile limits still apply (4.1 Core, 2.1 Legacy). Explicit `--presentation wine` keeps Cocoa windows and marks host capture and input as blocked.
-
-Run `python3 tests/macos-host/run.py` on an Apple GPU to verify the driver’s CGL presentation code across processes. The test uses native OpenGL with simulated Win32 callbacks. For the Windows test, set `LLVM_MINGW`, run `sh tests/wgl-probe/build.sh` from the repository root and run the `tests/scenarios/wgl_swap_x86.json` and `wgl_swap_x64.json` scenarios with a working Wine environment. They check back-buffer swaps, front-buffer flushes and keyboard input.
-
 The player launches `umeshu-backend launch ... --diagnostic-events`, forwarding raw NDJSON events (`preparing`, `launched`, `diagnostic`, `exited`) on stdout. On early backend failures before an `exited` event is emitted, stderr JSON `error.diagnostics` is parsed for structured error reporting.
 
-The build packages the backend and display layer. The standard desktop bundle includes ARM64 Wine, FEX and DXMT. The Vulkan fallback also requires DXVK, MoltenVK and a Vulkan loader. An explicit runtime takes precedence over `UMESHU_RUNTIME_DIR`. The player also searches bundle resources and a `runtime/` beside the binary or app. With `--game-dir`, relative executables resolve inside that directory.
+The build packages the backend and display layer. The standard desktop bundle includes ARM64 Wine, FEX, DXMT and WineMetalGL. The Vulkan fallback also requires DXVK, MoltenVK and a Vulkan loader. An explicit runtime takes precedence over `UMESHU_RUNTIME_DIR`. The player also searches bundle resources and a `runtime/` beside the binary or app. With `--game-dir`, relative executables resolve inside that directory.
 
 The Game menu and floating controls update a per-session file (`umeshu_macos_write_display_config_ex`: `upscaler`, `dedup`, `damage_overlay`, `dedither`, `style`) for `VK_LAYER_UMESHU_display`. That layer performs 2× upscaling and effects, checking settings at most once per second. The host displays the received resolution. Quitting requests a backend stop and waits for Wine cleanup.
+
+## OpenGL
+
+For host presentation, a package with `runtime/winemetalgl/libwinemetalgl.dylib` uses WineMetalGL by default. This applies to x86 and x64 games and to launchers that create an OpenGL context after showing a GDI window. Set `UMESHU_MACOS_OPENGL` to `apple` or `winemetalgl` in the game's `env_overrides` to select a backend. A per-game setting takes precedence over a process environment setting. Explicit WineMetalGL selection requires host presentation and a packaged core. An older runtime without the core defaults to Apple OpenGL. Apple OpenGL offers 2.1 Legacy and up to 4.1 Core. Use `--presentation wine` for a Cocoa window with Apple OpenGL. In this mode host capture and automated input report `blocked`.
+
+Wine supplies its built-in `opengl32` and translates 32-bit addresses. The ARM64 driver uses Wine-managed pages for buffers mapped by the game. Remove any old per-game override that forces a third-party `opengl32.dll` before testing, or select a fresh prefix. The WineMetalGL backend requires neither MoltenVK nor a Windows OpenGL replacement.
+
+WineMetalGL renders into a private Metal surface. On a back-buffer swap or a front-buffer flush the GPU finishes a BGRA frame in page-aligned memory. The driver copies and converts it to RGBA in a host slot. This synchronizes the CPU and GPU and copies one frame per submission. The Apple backend uses a CGL framebuffer and a private IOSurface. Both use the same host input and capture controls. Check the `umeshu-wgl: WineMetalGL renderer` startup line in the game session's `stderr.log` for the device and context version. A Metal compositor alone does not identify the game's renderer. Initialization failures produce `graphics_failed`. Presentation errors produce `present_failed`.
+
+Build the ARM64 core with `python3 tools/build_macos.py winemetalgl` before packaging. On Apple Silicon, set `LLVM_MINGW` to the LLVM-MinGW installation and `BUNDLE` to the absolute directory of a built desktop package. From the repository root, run
+
+```sh
+sh tests/guest-probe/build.sh
+sh tests/wgl-probe/build.sh
+python3 tests/guest-probe/macos_matrix.py --defaults --groups wgl wmgl
+python3 -m tools.scenarios matrix target/harness/guest-macos/matrix.json \
+  --driver macos --player-bin "$BUNDLE/UmeshuPlayer.app/Contents/MacOS/umeshu-player" \
+  --runtime-dir "$BUNDLE/runtime" --manifest target/harness/guest-macos/manifest.json
+```
+
+The matrix checks rendering, input, and process exit on both architectures, including a 3.1 compatibility request, immediate mode, GLSL, client arrays, buffer offsets and persistent mapping. These tests cover selected OpenGL features. They do not certify the complete OpenGL specification. Run `python3 tests/macos-host/run.py` to exercise CGL independently with simulated Win32 callbacks.
 
 ## Producer contract and frame release
 
