@@ -129,7 +129,7 @@ def check_abi_and_exports():
     }
 
 
-def check_pixel_and_metal_parity(skip_rebuild=False):
+def check_pixel_and_metal_parity(skip_rebuild=False, gpu_dir=None):
     if not skip_rebuild:
         rc_vk, out_vk, err_vk = run_cmd(["make", "-C", "crates/umeshu-dxvk", "host-test"])
         rc_mt, out_mt, err_mt = run_cmd(["make", "-C", "crates/umeshu-dxmt", "host-test"])
@@ -172,56 +172,25 @@ def check_pixel_and_metal_parity(skip_rebuild=False):
             "center_rgba_match": center_match,
         }
 
-    metal_result = {"available": False, "ok": True, "skipped_reason": "non-macOS host"}
-    if sys.platform == "darwin":
-        metal_bin = ROOT / "target/dxmt-native/test_metal_e2e"
-        if metal_bin.is_file():
-            rc_m, out_m, err_m = run_cmd([str(metal_bin), "--json"])
-            if rc_m == 77:
-                metal_result = {
-                    "available": False,
-                    "ok": True,
-                    "skipped_reason": "no visible Metal device on runner (exit 77)",
-                }
-            elif rc_m == 0:
-                payload = json.loads(out_m)
-                frame_checks = {}
-                metal_ok = bool(payload.get("ok"))
-                by_api = {f["api"]: f for f in payload.get("frames", [])}
-                for api in ("d3d11", "d3d10", "d3d9", "d3d8"):
-                    frame = by_api.get(api)
-                    vk_info = mock_comparisons[api]["dxvk"] or {}
-                    expected_center = [int(x) for x in vk_info.get("center_rgba", "0,0,0,0").split(",")]
-                    center_ok = bool(frame and frame.get("center_rgba") == expected_center)
-                    corner_ok = bool(frame and frame.get("corner_rgba") == [26, 51, 77, 255])
-                    draws_ok = bool(frame and frame.get("gpu_draws", 0) > 0 and frame.get("gpu_presents", 0) > 0)
-                    exact_checksum = bool(frame and frame.get("fnv1a32") == vk_info.get("checksum"))
-                    f_ok = center_ok and corner_ok and draws_ok
-                    if not f_ok:
-                        metal_ok = False
-                    frame_checks[api] = {
-                        "ok": f_ok,
-                        "fnv1a32": frame.get("fnv1a32") if frame else None,
-                        "checksum_exact_match_with_dxvk_mock": exact_checksum,
-                        "corner_rgba": frame.get("corner_rgba") if frame else None,
-                        "center_rgba": frame.get("center_rgba") if frame else None,
-                        "gpu_draws": frame.get("gpu_draws") if frame else 0,
-                        "gpu_presents": frame.get("gpu_presents") if frame else 0,
-                    }
-                metal_result = {
-                    "available": True,
-                    "ok": metal_ok,
-                    "device": payload.get("device"),
-                    "backend": payload.get("backend"),
-                    "frames": frame_checks,
-                }
-            else:
-                metal_result = {"available": True, "ok": False, "exit_code": rc_m, "stderr": err_m.strip()}
-        else:
-            metal_result = {"available": False, "ok": False, "error": f"missing {metal_bin}"}
+    metal_result = {"available": False, "ok": None, "skipped": True, "skipped_reason": "native GPU test not requested"}
+    if gpu_dir is not None:
+        status, output, errors = run_cmd([
+            "make", "-C", "crates/umeshu-dxmt", "gpu-test", f"DXMT_DIR={gpu_dir.resolve()}",
+        ])
+        metal_result = {
+            "available": True,
+            "ok": status == 0 and all(check in output for check in (
+                "D3D8 fixed-function triangle OK", "D3D9 ps_2_0 host E2E OK",
+                "D3D10 DXBC triangle OK", "D3D11 DXBC triangle OK", "D3D11 GPU host E2E OK",
+            )),
+            "exit_code": status,
+            "stdout": output,
+            "stderr": errors,
+        }
 
     return {
-        "ok": all_mock_match and metal_result["ok"],
+        "ok": all_mock_match and (gpu_dir is None or metal_result["ok"]),
+        "mock_ok": all_mock_match,
         "dxvk_host_test_rc": rc_vk,
         "dxmt_host_test_rc": rc_mt,
         "mock_pixel_parity": mock_comparisons,
@@ -229,10 +198,16 @@ def check_pixel_and_metal_parity(skip_rebuild=False):
     }
 
 
+def has_checkout(path):
+    # A checkout without submodules leaves empty directories. Once populated,
+    # a missing source file must fail its check, even if it is the build file.
+    return path.is_dir() and any(path.iterdir())
+
+
 def check_upstream_and_wine12():
     dxmt = ROOT / "upstream/dxmt"
     wine_mac = ROOT / "upstream/wine/dlls/winemac.drv"
-    checks = {}
+    checks = {"dxmt_missing_files": None}
 
     versions_text = (ROOT / "upstream/versions.toml").read_text(encoding="utf-8", errors="replace")
     gitmodules_text = (ROOT / ".gitmodules").read_text(encoding="utf-8", errors="replace")
@@ -245,7 +220,7 @@ def check_upstream_and_wine12():
         and "160000 " in out_pin
     )
 
-    dxmt_checked_out = (dxmt / "meson.build").is_file()
+    dxmt_checked_out = has_checkout(dxmt)
     checks["dxmt_submodule_checked_out"] = dxmt_checked_out
     if dxmt_checked_out:
         required_dxmt_files = [
@@ -255,6 +230,7 @@ def check_upstream_and_wine12():
             "src/d3d9/meson.build",
             "src/d3d10/meson.build",
             "src/d3d11/meson.build",
+            "src/d3d11/d3d11_swapchain.cpp",
             "src/dxgi/meson.build",
             "src/nativemetal/meson.build",
             "src/airconv/dxso_compile.cpp",
@@ -272,21 +248,13 @@ def check_upstream_and_wine12():
 
         swapchain_cpp = dxmt / "src/d3d11/d3d11_swapchain.cpp"
         swapchain_text = swapchain_cpp.read_text(encoding="utf-8", errors="replace") if swapchain_cpp.is_file() else ""
-        checks["dxmt_swapchain_no_abort"] = "abort();" not in swapchain_text
+        checks["dxmt_swapchain_no_abort"] = bool(swapchain_text) and "abort();" not in swapchain_text
 
         winemetal_unix = dxmt / "src/winemetal/unix/winemetal_unix.c"
         wm_text = winemetal_unix.read_text(encoding="utf-8", errors="replace") if winemetal_unix.is_file() else ""
         checks["dxmt_uses_wine12_narrow_metal_api"] = "umeshu_macdrv_metal_v1" in wm_text
         checks["dxmt_exports_umeshu_wsi_hook"] = "dxmt_umeshu_wsi_set_callbacks" in wm_text
-    else:
-        checks["dxmt_required_files_present"] = True
-        checks["dxmt_missing_files"] = []
-        checks["dxmt_d3d11_getdc_implemented"] = True
-        checks["dxmt_swapchain_no_abort"] = True
-        checks["dxmt_uses_wine12_narrow_metal_api"] = True
-        checks["dxmt_exports_umeshu_wsi_hook"] = True
-
-    wine_checked_out = (wine_mac / "window.c").is_file()
+    wine_checked_out = has_checkout(ROOT / "upstream/wine")
     checks["wine_submodule_checked_out"] = wine_checked_out
     if wine_checked_out:
         wine_metal_hdr = wine_mac / "umeshu_macdrv_metal.h"
@@ -294,27 +262,31 @@ def check_upstream_and_wine12():
         wine_surface_c = wine_mac / "surface.c"
         checks["wine12_exports_narrow_metal_api"] = (
             wine_metal_hdr.is_file()
+            and wine_window_c.is_file()
             and "umeshu_macdrv_metal_v1" in wine_window_c.read_text(encoding="utf-8", errors="replace")
         )
         checks["wine12_gdi_incremental_dirty_rect"] = (
             wine_surface_c.is_file()
             and "prev_dirty" in wine_surface_c.read_text(encoding="utf-8", errors="replace")
         )
-    else:
-        checks["wine12_exports_narrow_metal_api"] = True
-        checks["wine12_gdi_incremental_dirty_rect"] = True
-
-    info_only = {"dxmt_missing_files", "dxmt_submodule_checked_out", "wine_submodule_checked_out"}
-    ok = all(v is True for k, v in checks.items() if k not in info_only)
+    for name, present, keys in (
+        ("dxmt", dxmt_checked_out, ("dxmt_required_files_present", "dxmt_d3d11_getdc_implemented",
+                                    "dxmt_swapchain_no_abort", "dxmt_uses_wine12_narrow_metal_api",
+                                    "dxmt_exports_umeshu_wsi_hook")),
+        ("wine", wine_checked_out, ("wine12_exports_narrow_metal_api", "wine12_gdi_incremental_dirty_rect")),
+    ):
+        if not present:
+            checks.update(dict.fromkeys(keys))
+        checks[f"{name}_source_ok"] = all(checks[key] for key in keys) if present else None
+    ok = (checks["dxmt_registered_as_submodule"] and checks["dxmt_source_ok"] is not False
+          and checks["wine_source_ok"] is not False)
     return {"ok": ok, **checks}
 
 
 def check_macos_native_artifact():
     if sys.platform != "darwin":
         return {"ok": True, "skipped": True, "reason": "non-macOS host"}
-    dylib = ROOT / "target/macos-runtime/dxmt/libwine_dxmt_native.dylib"
-    if not dylib.is_file():
-        dylib = ROOT / "target/dxmt-native/libwine_dxmt_native.dylib"
+    dylib = ROOT / "target/dxmt-native/libwine_dxmt_native.dylib"
     if not dylib.is_file():
         return {"ok": False, "error": "libwine_dxmt_native.dylib not built"}
 
@@ -363,13 +335,17 @@ def check_planner_and_cli_parity():
     }
 
 
+def status(ok):
+    return "SKIP" if ok is None else "PASS" if ok else "FAIL"
+
+
 def render_markdown(report):
     lines = [
         "# DXVK ↔ DXMT Parity Evaluation Report",
         "",
         f"- **Generated (UTC)**: `{report['generated_utc']}`",
         f"- **Host**: `{report['host']}` (`{report['arch']}`)",
-        f"- **Overall Verdict**: **{'PASS' if report['ok'] else 'FAIL'}**",
+        f"- **Requested checks**: **{'PASS' if report['ok'] else 'FAIL'}**",
         "",
         "| Gate | Status | Key Metrics |",
         "| --- | --- | --- |",
@@ -383,46 +359,33 @@ def render_markdown(report):
     )
     pix = report["gates"]["pixel_and_metal_parity"]
     metal = pix["apple_metal_gpu"]
-    metal_desc = (
-        f"Apple GPU `{metal.get('device')}`: D3D8–D3D11 {'PASS' if metal['ok'] else 'FAIL'}"
-        if metal.get("available")
-        else metal.get("skipped_reason", "unavailable")
-    )
     lines.append(
-        f"| 2. Pixel & Metal GPU Parity (D3D8/9/10/11) | {'PASS' if pix['ok'] else 'FAIL'} | "
-        f"Mock checksum match: {sum(1 for v in pix['mock_pixel_parity'].values() if v['checksum_exact_match'])}/4; {metal_desc} |"
+        f"| 2a. Mock pixels (D3D8/9/10/11) | {status(pix['mock_ok'])} | "
+        f"Mock checksum match: {sum(1 for v in pix['mock_pixel_parity'].values() if v['checksum_exact_match'])}/4 |"
     )
+    gpu_detail = metal.get("skipped_reason", "D3D8–11 drawing and host presentation")
+    lines.append(f"| 2b. Native DXMT GPU | {status(metal['ok'])} | {gpu_detail} |")
     up = report["gates"]["upstream_and_wine12"]
-    lines.append(
-        f"| 3. Upstream DXMT & Wine 12 Bridge | {'PASS' if up['ok'] else 'FAIL'} | "
-        f"D3D8+D3D9 present: `{up['dxmt_required_files_present']}`, D3D11 GetDC: `{up['dxmt_d3d11_getdc_implemented']}`, "
-        f"Wine12 narrow API: `{up['wine12_exports_narrow_metal_api']}`, GDI dirty-rect: `{up['wine12_gdi_incremental_dirty_rect']}` |"
-    )
+    lines.append(f"| 3a. DXMT submodule registration | {status(up['dxmt_registered_as_submodule'])} | Git and version metadata |")
+    for number, name, label, detail in (
+        ("3b", "dxmt", "DXMT source", "D3D8–11, GetDC, swapchain and WSI callbacks"),
+        ("3c", "wine", "Wine source", "Wine 12 Metal API and GDI dirty rectangles"),
+    ):
+        result = up[f"{name}_source_ok"]
+        if result is None:
+            detail = f"upstream/{name} not checked out"
+        lines.append(f"| {number}. {label} | {status(result)} | {detail} |")
     art = report["gates"]["macos_native_artifact"]
     lines.append(
-        f"| 4. macOS ARM64 Native Artifact | {'PASS' if art['ok'] else 'FAIL'} | "
+        f"| 4. macOS ARM64 bridge exports | {'SKIP' if art.get('skipped') else 'PASS' if art['ok'] else 'FAIL'} | "
         f"`{art.get('path', '-')}` (`{art.get('install_name', '-')}`, exports missing: {len(art.get('missing_exports', []))}) |"
     )
     pln = report["gates"]["planner_and_cli_parity"]
     lines.append(
-        f"| 5. Planner, CLI & Rust ABI Tests | {'PASS' if pln['ok'] else 'FAIL'} | "
+        f"| 5. Planner, CLI & Rust ABI Tests | {'SKIP' if pln.get('skipped') else 'PASS' if pln['ok'] else 'FAIL'} | "
         f"{pln['total_rust_tests_passed']} Rust tests passed |"
     )
     lines.append("")
-    if metal.get("available") and metal.get("frames"):
-        lines.extend([
-            "## Apple Silicon Metal GPU E2E Breakdown",
-            "",
-            "| API | Status | FNV-1a | Corner RGBA | Center RGBA | GPU Draws | GPU Presents |",
-            "| --- | --- | --- | --- | --- | --- | --- |",
-        ])
-        for api in ("d3d11", "d3d10", "d3d9", "d3d8"):
-            f = metal["frames"][api]
-            lines.append(
-                f"| `{api}` | {'PASS' if f['ok'] else 'FAIL'} | `{f['fnv1a32']}` | "
-                f"`{f['corner_rgba']}` | `{f['center_rgba']}` | {f['gpu_draws']} | {f['gpu_presents']} |"
-            )
-        lines.append("")
     return "\n".join(lines)
 
 
@@ -431,11 +394,12 @@ def main():
     parser.add_argument("--skip-rebuild", action="store_true", help="reuse existing host-test binaries")
     parser.add_argument("--skip-rust", action="store_true", help="skip cargo test gate (useful when verify.py already runs cargo test)")
     parser.add_argument("--out-dir", type=Path, default=HARNESS)
+    parser.add_argument("--gpu-dir", type=Path, help="require real DXMT loading and GPU presentation from this directory")
     args = parser.parse_args()
 
     gates = {
         "abi_and_exports": check_abi_and_exports(),
-        "pixel_and_metal_parity": check_pixel_and_metal_parity(skip_rebuild=args.skip_rebuild),
+        "pixel_and_metal_parity": check_pixel_and_metal_parity(skip_rebuild=args.skip_rebuild, gpu_dir=args.gpu_dir),
         "upstream_and_wine12": check_upstream_and_wine12(),
         "macos_native_artifact": check_macos_native_artifact(),
     }
