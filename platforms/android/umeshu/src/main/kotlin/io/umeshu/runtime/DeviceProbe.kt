@@ -96,7 +96,7 @@ internal class StagedRuntime(
         val dir = when (arch) {
             "x86", "x32" -> "x32"
             "x86-native", "x32-native" -> "x32-native"
-            "x64" -> "x64"
+            "x64", "arm64ec" -> arch
             else -> throw IllegalArgumentException("Unsupported DXVK architecture $arch")
         }
         val target = File(runtimeDir, "dxvk/$dir/$name")
@@ -112,6 +112,11 @@ internal class StagedRuntime(
         val DXVK_DLLS = DXVK_CORE_DLLS + DXVK_OPTIONAL_DLLS
         val DXVK_NATIVE_REQUIRED_DLLS = listOf("dxgi.dll", "d3d11.dll")
         val DXVK_NATIVE_PROXY_DLLS = DXVK_DLLS
+
+        fun validDxvkArm64ec(root: File): Boolean = DXVK_DLLS.all { name ->
+            val dll = File(root, name)
+            dll.isFile && UmeshuHostBridge.nativeIsArm64ecDll(dll.path)
+        }
     }
 
     val files by lazy {
@@ -128,6 +133,8 @@ internal class StagedRuntime(
     val wine = launcher("wine", "libwine_unix.so", "libwine.so")
     val wineserver = launcher("wineserver", "libwineserver.so")
     val wineVulkanUnix = File(nativeDir, "libwine_winevulkan.so").takeIf { it.isFile }
+    val dxvkArm64ecReady get() = hasDxvk("arm64ec", DXVK_DLLS) &&
+        validDxvkArm64ec(File(runtimeDir, "dxvk/arm64ec"))
     val dxvkNativeUnix = File(nativeDir, "libwine_dxvk_native.so").takeIf { it.isFile }
     val dxvkNativeCorePresent get() =
         File(nativeDir, "libdxvk_dxgi.so").isFile && File(nativeDir, "libdxvk_d3d11.so").isFile
@@ -223,6 +230,7 @@ object DeviceProbe {
             put("dxvkX86NativeD3d9Staged", staged.dxvkX86NativeD3d9Ready)
             put("dxvkX86NativeD3d8Staged", staged.dxvkX86NativeD3d8Ready)
             put("dxvkX64Staged", staged.hasDxvk("x64"))
+            put("dxvkArm64ecStaged", staged.dxvkArm64ecReady)
             put("turnipStaged", staged.turnip != null)
             put("vkLoaderStaged", staged.vkLoader != null)
             put("wineVulkanUnixStaged", staged.wineVulkanUnix != null)
@@ -267,6 +275,7 @@ object DeviceProbe {
             dxvkX86NativeD3d8 = staged.dxvkX86NativeD3d8Ready,
             dxvkX86NativeD3d9 = staged.dxvkX86NativeD3d9Ready,
             dxvkX64 = staged.hasDxvk("x64"),
+            dxvkArm64ec = staged.dxvkArm64ecReady,
             turnip = staged.turnip != null,
             wineVulkan = staged.wineVulkanUnix != null,
             vkLoader = staged.vkLoader != null,

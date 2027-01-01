@@ -385,6 +385,7 @@ data class AvailableComponents(
     val dxmtX64: Boolean = false,
     val dxmtArm64ec: Boolean = false,
     val dxmtWinemetal: Boolean = false,
+    val dxvkArm64ec: Boolean = false,
 ) {
     companion object {
         fun fromJson(obj: JSONObject): AvailableComponents = AvailableComponents(
@@ -394,6 +395,7 @@ data class AvailableComponents(
             dxvkX86 = obj.optBoolean("dxvk_x86", false),
             dxvkX86Native = obj.optBoolean("dxvk_x86_native", false),
             dxvkX64 = obj.optBoolean("dxvk_x64", false),
+            dxvkArm64ec = obj.optBoolean("dxvk_arm64ec", false),
             turnip = obj.optBoolean("turnip", false),
             wineVulkan = obj.optBoolean("wine_vulkan", false),
             vkLoader = obj.optBoolean("vk_loader", false),
@@ -422,6 +424,7 @@ data class AvailableComponents(
         .put("dxvk_x86", dxvkX86)
         .put("dxvk_x86_native", dxvkX86Native)
         .put("dxvk_x64", dxvkX64)
+        .put("dxvk_arm64ec", dxvkArm64ec)
         .put("turnip", turnip)
         .put("wine_vulkan", wineVulkan)
         .put("vk_loader", vkLoader)
@@ -690,6 +693,11 @@ data class LiveControlsPlan(
         .put("supports_live_fps", supportsLiveFps)
 
     companion object {
+        /** Presets offered by the Android game drawer and mobile launcher. Zero means uncapped. */
+        val fpsPresets = listOf(0, 30, 45, 60, 90, 120)
+
+        fun nextFpsPreset(current: Int): Int = fpsPresets.firstOrNull { it > current } ?: fpsPresets.first()
+
         fun fromJson(obj: JSONObject): LiveControlsPlan = LiveControlsPlan(
             targetFpsFile = obj.optNullableString("target_fps_file"),
             initialTargetFps = obj.optNullableInt("initial_target_fps"),

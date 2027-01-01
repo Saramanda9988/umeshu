@@ -2654,45 +2654,42 @@ extern "C" JNIEXPORT jstring JNICALL HOST(nativeUnmountPrefixDiscs)(JNIEnv *env,
 #endif
 }
 
-extern "C" JNIEXPORT jstring JNICALL HOST(nativePrefixCloneTemplate)(JNIEnv *env, jobject,
-        jstring template_dir, jstring prefix, jstring wine_dir) {
+extern "C" JNIEXPORT jboolean JNICALL HOST(nativePrefixValidTemplate)(JNIEnv *env, jobject,
+        jstring directory, jboolean bundled) {
 #ifdef UMESHU_HAS_RUST_HOST
-    std::string tpl, pfx, wine;
-    if (!jstring_to_utf8(env, template_dir, tpl) ||
-        !jstring_to_utf8(env, prefix, pfx) ||
-        !jstring_to_utf8(env, wine_dir, wine)) {
+    std::string path;
+    if (!jstring_to_utf8(env, directory, path)) return JNI_FALSE;
+    return umeshu_host_prefix_valid_template(path.c_str(), bundled ? "android" : nullptr) == 1
+        ? JNI_TRUE : JNI_FALSE;
+#else
+    (void)env;
+    (void)directory;
+    (void)bundled;
+    return JNI_FALSE;
+#endif
+}
+
+extern "C" JNIEXPORT jstring JNICALL HOST(nativePrefixInstallRuntime)(JNIEnv *env, jobject,
+        jstring template_dir, jstring prefix, jstring wine_dir, jstring wineserver) {
+#ifdef UMESHU_HAS_RUST_HOST
+    std::string tpl, pfx, wine, server;
+    if ((template_dir && !jstring_to_utf8(env, template_dir, tpl)) ||
+        !jstring_to_utf8(env, prefix, pfx) || !jstring_to_utf8(env, wine_dir, wine) ||
+        !jstring_to_utf8(env, wineserver, server)) {
         if (env->ExceptionCheck()) return nullptr;
-        return utf8_to_jstring(env, "template_dir, prefix, and wine_dir must be non-null valid UTF-8 without NUL bytes");
+        return utf8_to_jstring(env, "Invalid prefix installation paths");
     }
     char *err = nullptr;
-    int32_t rc = umeshu_host_prefix_clone_template(tpl.c_str(), pfx.c_str(), wine.c_str(), &err);
+    int32_t rc = umeshu_host_prefix_install_runtime(template_dir ? tpl.c_str() : nullptr, pfx.c_str(),
+                                                   wine.c_str(), server.c_str(), &err);
     std::unique_ptr<char, decltype(&umeshu_host_free_string)> owned(err, umeshu_host_free_string);
     if (rc == 0) return nullptr;
-    return utf8_to_jstring(env, err ? err : "Failed to clone prefix template");
+    return utf8_to_jstring(env, err ? err : "Failed to install prefix runtime");
 #else
     (void)template_dir;
     (void)prefix;
     (void)wine_dir;
-    return utf8_to_jstring(env, "Rust host library unavailable");
-#endif
-}
-
-extern "C" JNIEXPORT jstring JNICALL HOST(nativePrefixSyncRuntimeLinks)(JNIEnv *env, jobject,
-        jstring prefix, jstring wine_dir) {
-#ifdef UMESHU_HAS_RUST_HOST
-    std::string pfx, wine;
-    if (!jstring_to_utf8(env, prefix, pfx) || !jstring_to_utf8(env, wine_dir, wine)) {
-        if (env->ExceptionCheck()) return nullptr;
-        return utf8_to_jstring(env, "prefix and wine_dir must be non-null valid UTF-8 without NUL bytes");
-    }
-    char *err = nullptr;
-    int32_t rc = umeshu_host_prefix_sync_runtime_links(pfx.c_str(), wine.c_str(), &err);
-    std::unique_ptr<char, decltype(&umeshu_host_free_string)> owned(err, umeshu_host_free_string);
-    if (rc == 0) return nullptr;
-    return utf8_to_jstring(env, err ? err : "Failed to sync runtime links");
-#else
-    (void)prefix;
-    (void)wine_dir;
+    (void)wineserver;
     return utf8_to_jstring(env, "Rust host library unavailable");
 #endif
 }
@@ -2834,6 +2831,17 @@ extern "C" JNIEXPORT jstring JNICALL HOST(nativeSettingsSchema)(JNIEnv *env, job
 #else
     (void)env;
     return nullptr;
+#endif
+}
+
+extern "C" JNIEXPORT jboolean JNICALL HOST(nativeIsArm64ecDll)(JNIEnv *env, jobject, jstring file) {
+#ifdef UMESHU_HAS_RUST_HOST
+    std::string path;
+    return jstring_to_utf8(env, file, path) && umeshu_profile_is_arm64ec_dll(path.c_str()) == 1;
+#else
+    (void)env;
+    (void)file;
+    return JNI_FALSE;
 #endif
 }
 

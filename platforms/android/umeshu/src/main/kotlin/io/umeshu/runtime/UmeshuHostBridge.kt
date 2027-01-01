@@ -63,8 +63,8 @@ object UmeshuHostBridge {
     ): String
     external fun nativeMountDiscImage(prefix: String, source: String): String
     external fun nativeUnmountPrefixDiscs(prefix: String): String?
-    external fun nativePrefixCloneTemplate(templateDir: String, prefix: String, wineDir: String): String?
-    external fun nativePrefixSyncRuntimeLinks(prefix: String, wineDir: String): String?
+    external fun nativePrefixValidTemplate(directory: String, bundled: Boolean): Boolean
+    external fun nativePrefixInstallRuntime(templateDir: String?, prefix: String, wineDir: String, wineserver: String): String?
     external fun nativePrefixDisableAutoUpdate(prefix: String): String?
     external fun nativePrefixStripTemplateBinaries(dir: String): String?
     external fun nativePrefixPreparePlannedFiles(prefix: String, planJson: String): String?
@@ -72,6 +72,7 @@ object UmeshuHostBridge {
     external fun nativePrefixUpdateLiveFps(prefix: String, planJson: String, fps: Int): String?
     external fun nativeFontFamiliesJson(fontPath: String): String?
     external fun nativeSettingsSchema(): String?
+    external fun nativeIsArm64ecDll(path: String): Boolean
     external fun nativeParsePeArch(header: ByteArray): Int
     external fun nativeGetPageSize(): Long
 }

@@ -34,6 +34,7 @@ import io.umeshu.runtime.GameHandle
 import io.umeshu.runtime.GameSettings
 import io.umeshu.runtime.GameState
 import io.umeshu.runtime.LaunchPlan
+import io.umeshu.runtime.LiveControlsPlan
 import io.umeshu.runtime.LiveSettingsPatch
 import io.umeshu.runtime.Resolution
 import io.umeshu.runtime.RuntimeProbeRunner
@@ -119,6 +120,7 @@ class MainActivity : Activity() {
                 currentFastForwardMode = plan.presentation.fastForwardMode
                 ffModeButton.text = ffModeButtonLabel()
                 updateFfOverlayLabel()
+                fpsButton.visibility = if (plan.liveControls.supportsLiveFps) View.VISIBLE else View.GONE
                 val initialFps = plan.liveControls.initialTargetFps
                 if (initialFps != null) {
                     targetFps = initialFps
@@ -153,7 +155,7 @@ class MainActivity : Activity() {
         surfaceView = UmeshuSurfaceView(this)
         val prefs = getSharedPreferences("umeshu_prefs", MODE_PRIVATE)
         targetFps = prefs.getInt("target_fps", 60)
-            .takeIf { it in FPS_PRESETS } ?: 60
+            .takeIf { it in LiveControlsPlan.fpsPresets } ?: 60
         currentScaling = ScalingMode.fromWire(prefs.getString("scaling_mode", ScalingMode.FIT.wire))
         currentTouchMode = TouchMode.fromWire(prefs.getString("touch_mode", TouchMode.DIRECT.wire))
         currentFastForwardMode = FastForwardMode.fromWire(prefs.getString("fast_forward_mode", FastForwardMode.HOLD.wire))
@@ -464,6 +466,7 @@ class MainActivity : Activity() {
             }
         }
         val active = state is GameState.Preparing || state is GameState.Running
+        if (!active) fpsButton.visibility = View.VISIBLE
         stopButton.isEnabled = active
         x86Button.isEnabled = !active
         x64Button.isEnabled = !active
@@ -628,7 +631,8 @@ class MainActivity : Activity() {
             "FEX x64 ${staged(paths.any { it.name == "libarm64ecfex.dll" })}\n" +
             "wineandroid ${staged(device.optBoolean("wineAndroidPresent"))} · " +
             "wineaaudio ${staged(device.optBoolean("wineAAudioPresent"))} · cnc-ddraw ${staged(device.optBoolean("cncDdrawStaged"))}\n" +
-            "DXVK x86 ${staged(device.optBoolean("dxvkX86Staged"))} · DXVK x64 ${staged(device.optBoolean("dxvkX64Staged"))} · " +
+            "DXVK x86 ${staged(device.optBoolean("dxvkX86Staged"))} · " +
+            "DXVK ARM64EC ${staged(device.optBoolean("dxvkArm64ecStaged"))} · DXVK x64 ${staged(device.optBoolean("dxvkX64Staged"))} · " +
             "Turnip ${staged(device.optBoolean("turnipStaged") && device.optBoolean("vkLoaderStaged"))}\n" +
             "Native audio ${staged(device.optBoolean("umeshuAudioStaged"))} · " +
             "Native media ${staged(device.optBoolean("umeshuMediaStaged"))} · " +
@@ -781,11 +785,9 @@ class MainActivity : Activity() {
             "FPS Cap: ${formatFpsSetting(s.frameRateCap)}" to {
                 val options = listOf<Pair<String, Int?>>(
                     "Auto (Global: ${formatFpsValue(targetFps)})" to null,
-                    "60" to 60,
-                    "45" to 45,
-                    "30" to 30,
-                    "Unlimited" to 0,
-                )
+                ) + LiveControlsPlan.fpsPresets.map { fps ->
+                    (if (fps == 0) "Unlimited" else fps.toString()) to fps
+                }
                 pickOption("FPS Cap", options, s.frameRateCap) { value ->
                     saveGameSettings(entry, s.copy(frameRateCap = value)) { showGameSettings(it) }
                 }
@@ -1023,8 +1025,7 @@ class MainActivity : Activity() {
     }
 
     private fun cycleTargetFps() {
-        val nextIndex = (FPS_PRESETS.indexOf(targetFps).takeIf { it >= 0 } ?: 0) + 1
-        targetFps = FPS_PRESETS[nextIndex % FPS_PRESETS.size]
+        targetFps = LiveControlsPlan.nextFpsPreset(targetFps)
         fpsButton.text = fpsButtonLabel()
         getSharedPreferences("umeshu_prefs", MODE_PRIVATE).edit().putInt("target_fps", targetFps).apply()
         val handle = activeHandle
@@ -1180,6 +1181,5 @@ class MainActivity : Activity() {
         const val PICK_GAME = 1001
         const val POWER_POLL_INTERVAL_MS = 1000L
         const val POWER_AVG_WINDOW = 5
-        val FPS_PRESETS = intArrayOf(60, 45, 30, 0)
     }
 }

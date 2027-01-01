@@ -6,6 +6,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
+import java.io.RandomAccessFile
 import java.nio.file.Files
 import java.util.concurrent.TimeUnit
 
@@ -25,6 +26,10 @@ internal class PrefixManager(
 ) {
     constructor(context: Context, checkCancelled: () -> Unit) :
         this(context, UmeshuRuntimeConfig.default(context), checkCancelled)
+
+    private companion object {
+        val templateLock = Any()
+    }
 
     var diagnosticSocket: String? = null
     private var mountedDisc = false
@@ -129,7 +134,9 @@ internal class PrefixManager(
                 val unixPath = resolveTargetInPrefix(prefix, relPath).path
                 val dxvkPath = key == "DXVK_CONFIG_FILE" ||
                     key == "DXVK_STATE_CACHE_PATH" || key == "DXVK_SHADER_CACHE_PATH"
-                val value = if (dxvkPath && !nativeDxvk) {
+                // The Unix WSI selector is inherited by WoW64 children. The x64
+                // main process consumes its DXVK settings through Windows APIs.
+                val value = if (dxvkPath && (!nativeDxvk || plan.arch == "x64")) {
                     "Z:" + unixPath.replace('/', '\\')
                 } else {
                     unixPath
@@ -184,13 +191,12 @@ internal class PrefixManager(
         val fontStamp = File(prefix, ".umeshu-fonts-v3")
         val servicesStamp = File(prefix, ".umeshu-services-pruned-v2")
         val runtimeSyncStamp = File(prefix, ".umeshu-runtime-sync-v1")
-        val wineInf = File(runtime.wineDir, "share/wine/wine.inf")
-        val expectedRuntimeSync = if (wineInf.isFile) "${wineInf.lastModified() / 1000L}\n" else "v1\n"
+        val expectedRuntimeSync = runtimeKey(runtime)
         val expectedFontStamp = "${plan.fontStampKey}\n"
         val systemReg = File(prefix, "system.reg")
         val syswow64Kernel32 = File(prefix, "drive_c/windows/syswow64/kernel32.dll")
         val initialize = !stamp.isFile ||
-            !systemReg.isFile ||
+            !isValidTemplateDir(prefix) ||
             !syswow64Kernel32.isFile
 
         if (initialize) {
@@ -198,72 +204,23 @@ internal class PrefixManager(
             Files.deleteIfExists(fontStamp.toPath())
             Files.deleteIfExists(servicesStamp.toPath())
             Files.deleteIfExists(runtimeSyncStamp.toPath())
-            Files.deleteIfExists(File(prefix, ".update-timestamp").toPath())
             hooks.beforePrefixInit(prefix, plan)
             checkCancelled()
 
-            val templateDir = resolveOrBuildTemplate(runtime, gameDir, plan, logDir, onProgress)
-            if (templateDir != null) {
-                onProgress("Creating Wine prefix")
-                cloneFromTemplate(templateDir, prefix, runtime)
-                stageEntries(prefix, gameDir, runtime, fexStages, forceCopy = true)
-                hooks.afterPrefixInit(prefix, plan)
-                checkCancelled()
-                stageEntries(prefix, gameDir, runtime, otherStages, forceCopy = false)
-                onProgress("Configuring fonts and drivers")
-                pruneDesktopServices(prefix)
-                if (plan.registry.isNotEmpty()) {
-                    applyRegistryEntries(prefix, plan.registry)
-                }
-                check(systemReg.isFile) { "Template clone did not create $systemReg" }
-                disableWineAutoUpdate(prefix)
-                stamp.writeText("2\n")
-                servicesStamp.writeText("2\n")
-                fontStamp.writeText(expectedFontStamp)
-                writeTextAtomically(runtimeSyncStamp, expectedRuntimeSync)
-            } else {
-                val env = buildWineEnv(prefix, plan)
-                onProgress("Initializing Wine prefix")
-                try {
-                    runCommand(
-                        listOf(env.getValue("WINESERVER"), "-p60"),
-                        env,
-                        prefix,
-                        File(logDir, "wineserver-init.log"),
-                        10,
-                    )
-                    // Stage FEX translators before wineboot so Wow64Install (syswow64\rundll32.exe)
-                    // can load xtajit.dll and populate drive_c/windows/syswow64.
-                    stageEntries(prefix, gameDir, runtime, fexStages, forceCopy = true)
-                    Files.createDirectories(File(prefix, "drive_c/windows/syswow64").toPath())
-                    runCommand(
-                        listOf(env.getValue("WINELOADER"), "wineboot", "--init"),
-                        env,
-                        prefix,
-                        File(logDir, "wineboot.log"),
-                        90,
-                    )
-                    // Wine 11 installs its own xtajit64.dll during wineboot; re-stage FEX translators.
-                    stageEntries(prefix, gameDir, runtime, fexStages, forceCopy = true)
-                    hooks.afterPrefixInit(prefix, plan)
-                    checkCancelled()
-                    stageEntries(prefix, gameDir, runtime, otherStages, forceCopy = false)
-                } finally {
-                    killWineServer(prefix, env)
-                }
-                check(systemReg.isFile) { "Wine did not create $systemReg. See $logDir/wineboot.log" }
-                onProgress("Configuring fonts and drivers")
-                pruneDesktopServices(prefix)
-                if (plan.registry.isNotEmpty()) {
-                    applyRegistryEntries(prefix, plan.registry)
-                }
-                linkBuiltinModules(prefix, runtime, logDir, onProgress)
-                disableWineAutoUpdate(prefix)
-                stamp.writeText("2\n")
-                servicesStamp.writeText("2\n")
-                fontStamp.writeText(expectedFontStamp)
-                writeTextAtomically(runtimeSyncStamp, expectedRuntimeSync)
-            }
+            initializeFromTemplate(prefix, runtime, gameDir, plan, logDir, onProgress)
+            stageEntries(prefix, gameDir, runtime, fexStages, forceCopy = true)
+            hooks.afterPrefixInit(prefix, plan)
+            checkCancelled()
+            stageEntries(prefix, gameDir, runtime, otherStages, forceCopy = false)
+            onProgress("Configuring fonts and drivers")
+            pruneDesktopServices(prefix)
+            applyRegistryEntries(prefix, plan.registry)
+            check(systemReg.isFile && syswow64Kernel32.isFile) { "Incomplete Wine template or runtime" }
+            disableWineAutoUpdate(prefix)
+            writeTextAtomically(stamp, "2\n")
+            writeTextAtomically(servicesStamp, "2\n")
+            writeTextAtomically(fontStamp, expectedFontStamp)
+            writeTextAtomically(runtimeSyncStamp, expectedRuntimeSync)
         } else {
             onProgress("Checking Wine prefix")
             disableWineAutoUpdate(prefix)
@@ -271,7 +228,7 @@ internal class PrefixManager(
             val runtimeChanged = currentRuntimeSync != expectedRuntimeSync
             if (runtimeChanged) {
                 onProgress("Updating Wine module links")
-                syncRuntimeLinks(prefix, runtime)
+                installPrefixRuntime(null, prefix, runtime)
                 writeTextAtomically(runtimeSyncStamp, expectedRuntimeSync)
             }
             stageEntries(prefix, gameDir, runtime, fexStages, forceCopy = runtimeChanged)
@@ -331,26 +288,43 @@ internal class PrefixManager(
         }
     }
 
-    /**
-     * Resolves a ready-to-clone Wine prefix template:
-     * 1. Prebuilt template bundled with the Wine runtime (`wine/prefix-template`), or
-     * 2. On-device cached template (`runtimeDir/prefix-template-cache`), built once via
-     *    `wineboot --init` and reused for every subsequent game.
-     */
+    private fun initializeFromTemplate(
+        prefix: File,
+        runtime: StagedRuntime,
+        gameDir: File,
+        plan: LaunchPlan,
+        logDir: File,
+        onProgress: (String) -> Unit,
+    ) {
+        val bundled = File(runtime.wineDir, "prefix-template")
+        onProgress("Creating Wine prefix")
+        if (UmeshuHostBridge.nativePrefixValidTemplate(bundled.path, true)) {
+            installPrefixRuntime(bundled, prefix, runtime)
+            return
+        }
+
+        // Sessions can run in separate processes. Keep the lock through the
+        // clone so another session cannot replace its source during a rebuild.
+        synchronized(templateLock) {
+            val lock = File(config.runtimeDir, ".umeshu-template.lock")
+            RandomAccessFile(lock, "rw").use { file ->
+                file.channel.lock().use {
+                    checkCancelled()
+                    val cached = resolveOrBuildTemplate(runtime, gameDir, plan, logDir, onProgress)
+                    installPrefixRuntime(cached, prefix, runtime)
+                }
+            }
+        }
+    }
+
     private fun resolveOrBuildTemplate(
         runtime: StagedRuntime,
         gameDir: File,
         plan: LaunchPlan,
         logDir: File,
         onProgress: (String) -> Unit,
-    ): File? {
-        val bundled = File(runtime.wineDir, "prefix-template")
-        if (isValidTemplateDir(bundled)) {
-            return bundled
-        }
-
-        val wineInf = File(runtime.wineDir, "share/wine/wine.inf")
-        val expectedKey = if (wineInf.isFile) "${wineInf.lastModified() / 1000L}\n" else "v1\n"
+    ): File {
+        val expectedKey = runtimeKey(runtime)
         val cached = File(config.runtimeDir, "prefix-template-cache")
         val cachedStamp = File(cached, ".umeshu-template-v1")
         if (isValidTemplateDir(cached) && runCatching { cachedStamp.readText() }.getOrNull() == expectedKey) {
@@ -359,7 +333,7 @@ internal class PrefixManager(
 
         // No bundled template available: initialize the shared on-device template once.
         val staging = File(config.runtimeDir, "prefix-template-staging")
-        return runCatching {
+        try {
             deleteTree(staging)
             Files.createDirectories(staging.toPath())
             val env = buildWineEnv(staging, plan)
@@ -377,7 +351,7 @@ internal class PrefixManager(
                 Files.createDirectories(File(staging, "drive_c/windows/syswow64").toPath())
                 runCommand(
                     listOf(env.getValue("WINELOADER"), "wineboot", "--init"),
-                    env,
+                    env + ("UMESHU_WINEBOOT_QUIET" to "1"),
                     staging,
                     File(logDir, "wineboot-template.log"),
                     90,
@@ -385,27 +359,38 @@ internal class PrefixManager(
             } finally {
                 killWineServer(staging, env)
             }
-            check(isValidTemplateDir(staging)) { "Template wineboot did not produce system.reg" }
+            check(isValidTemplateDir(staging) && File(staging, "drive_c/windows/syswow64/kernel32.dll").isFile) {
+                "Wine produced an incomplete WoW64 prefix template"
+            }
             pruneDesktopServices(staging)
             deleteTree(File(staging, ".wineserver"))
             deleteTree(File(staging, "dosdevices"))
+            deleteTree(File(staging, "drive_c/users"))
             stripTemplateBinaries(File(staging, "drive_c/windows/system32"))
             stripTemplateBinaries(File(staging, "drive_c/windows/syswow64"))
             writeTextAtomically(File(staging, ".umeshu-template-v1"), expectedKey)
             deleteTree(cached)
             Os.rename(staging.path, cached.path)
-            cached
-        }.getOrElse {
+            return cached
+        } finally {
             runCatching { deleteTree(staging) }
-            null
+        }
+    }
+
+    private fun runtimeKey(runtime: StagedRuntime): String = buildString {
+        appendLine("v2")
+        appendLine(runtime.wineDir.absolutePath)
+        // Component updates can add code pages independently of wine.inf.
+        appendLine(File(runtime.wineDir, "share/wine/nls").list().orEmpty().sorted().joinToString(","))
+        for (rel in listOf("share/wine/wine.inf", "lib/wine/i386-windows/ntdll.dll",
+            "lib/wine/aarch64-windows/ntdll.dll", "prefix-template/template.json")) {
+            val file = File(runtime.wineDir, rel)
+            appendLine("${file.lastModified()}:${file.length()}")
         }
     }
 
     private fun isValidTemplateDir(dir: File): Boolean =
-        dir.isDirectory &&
-            File(dir, "system.reg").isFile &&
-            File(dir, "user.reg").isFile &&
-            File(dir, "userdef.reg").isFile
+        UmeshuHostBridge.nativePrefixValidTemplate(dir.path, false)
 
     private fun pruneDesktopServices(prefix: File) {
         UmeshuHostBridge.nativePruneDesktopServices(prefix.path)?.let { throw IOException(it) }
@@ -421,18 +406,14 @@ internal class PrefixManager(
         UmeshuHostBridge.nativePrefixStripTemplateBinaries(dir.path)?.let { throw IOException(it) }
     }
 
-    private fun cloneFromTemplate(templateDir: File, prefix: File, runtime: StagedRuntime) {
-        UmeshuHostBridge.nativePrefixCloneTemplate(templateDir.path, prefix.path, runtime.wineDir.path)
+    private fun installPrefixRuntime(template: File?, prefix: File, runtime: StagedRuntime) {
+        val server = checkNotNull(runtime.wineserver) { "Missing Wine server" }
+        UmeshuHostBridge.nativePrefixInstallRuntime(template?.path, prefix.path, runtime.wineDir.path, server.path)
             ?.let { throw IOException(it) }
     }
 
     private fun disableWineAutoUpdate(prefix: File) {
         UmeshuHostBridge.nativePrefixDisableAutoUpdate(prefix.path)?.let { throw IOException(it) }
-    }
-
-    private fun syncRuntimeLinks(prefix: File, runtime: StagedRuntime) {
-        UmeshuHostBridge.nativePrefixSyncRuntimeLinks(prefix.path, runtime.wineDir.path)
-            ?.let { throw IOException(it) }
     }
 
     private fun preparePlannedFiles(prefix: File, plan: LaunchPlan) {
@@ -481,39 +462,12 @@ internal class PrefixManager(
         )?.let { throw IOException(it) }
     }
 
-    /**
-     * Replaces the prefix's copies of builtin Wine modules with links to the shared runtime
-     * files. Runs again whenever Wine updates the prefix, which rewrites `.update-timestamp`.
-     * The native side refuses unless the staged wineserver copies such links before writes.
-     * Failures leave the copies in place and never block a launch.
-     */
-    private fun linkBuiltinModules(prefix: File, runtime: StagedRuntime, logDir: File, onProgress: (String) -> Unit) {
-        val updateStamp = File(prefix, ".update-timestamp")
-        val linkStamp = File(prefix, ".umeshu-module-links-v1")
-        val key = runCatching { updateStamp.readText() }.getOrNull()?.takeIf { it.isNotBlank() } ?: return
-        if (runCatching { linkStamp.readText() }.getOrNull() == key) return
-        val server = runtime.wineserver ?: return
-        checkCancelled()
-        onProgress("Sharing Wine modules")
-        val log = File(logDir, "module-links.log")
-        val result = runCatching {
-            JSONObject(UmeshuHostBridge.nativeLinkPrefixModules(prefix.path, File(runtime.wineDir, "lib/wine").path, server.path))
-        }
-        result.onSuccess { json ->
-            runCatching { log.writeText(json.toString() + "\n") }
-            if (json.optInt("status", -1) == 0) {
-                runCatching { writeTextAtomically(linkStamp, key) }
-            }
-        }.onFailure { error ->
-            runCatching { log.writeText(error.toString() + "\n") }
-        }
-    }
-
     private fun resolveAsset(assetId: String, runtime: StagedRuntime, gameDir: File): File? = when {
         assetId.startsWith("fex/") -> runtime.find(assetId.removePrefix("fex/"))
         assetId == "cnc-ddraw/ddraw.dll" -> runtime.ensureCncDdraw()
         assetId.startsWith("dxvk/x32/") -> runtime.ensureDxvkDll("x32", assetId.removePrefix("dxvk/x32/"))
         assetId.startsWith("dxvk/x32-native/") -> runtime.ensureDxvkDll("x32-native", assetId.removePrefix("dxvk/x32-native/"))
+        assetId.startsWith("dxvk/arm64ec/") -> runtime.ensureDxvkDll("arm64ec", assetId.removePrefix("dxvk/arm64ec/"))
         assetId.startsWith("dxvk/x64/") -> runtime.ensureDxvkDll("x64", assetId.removePrefix("dxvk/x64/"))
         assetId.startsWith("system_font:") -> {
             File(assetId.removePrefix("system_font:")).takeIf { it.isFile && it.canRead() }
