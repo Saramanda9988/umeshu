@@ -13,3 +13,8 @@
 	url = https://github.com/Saramanda9988/dxmt.git
 	branch = umeshu-0.81
 	shallow = true
+[submodule "upstream/winemetalgl"]
+	path = upstream/winemetalgl
+	url = https://github.com/Saramanda9988/WineMetalGL.git
+	branch = main
+	shallow = true
