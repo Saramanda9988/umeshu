@@ -620,6 +620,7 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: "26.4"
       REQUIRE_FFMPEG: "1"
       REQUIRE_DXMT: "1"
+      REQUIRE_WINEMETALGL: "1"
       REQUIRE_FEX: ${{ needs.prepare.outputs.build_fex == 'true' && '1' || '0' }}
     strategy:
       fail-fast: true
@@ -652,7 +653,8 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install macOS Wine, FEX and DXMT build dependencies
+      - name: Install macOS Wine, FEX, DXMT and WineMetalGL build dependencies
+        id: macos-tools
         run: |
           if [ ! -f "$(xcrun --show-sdk-path)/usr/include/os/arch/arm64.h" ]; then
             for app in $(ls -d /Applications/Xcode_26.*.app /Applications/Xcode.app 2>/dev/null | sort -Vr); do
@@ -664,8 +666,11 @@ jobs:
           fi
           xcodebuild -version 2>/dev/null || /usr/bin/clang --version
           test -f "$(xcrun --show-sdk-path)/usr/include/os/arch/arm64.h"
+          echo "sdk=$(xcrun --sdk macosx --show-sdk-build-version)" >> "$GITHUB_OUTPUT"
           git submodule update --init --depth 1 upstream/wine
           git submodule update --init --recursive --depth 1 upstream/dxmt
+          git submodule update --init --depth 1 upstream/winemetalgl
+          echo "winemetalgl_rev=$(git -C upstream/winemetalgl rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           brew install vulkan-headers vulkan-loader pkg-config bison cmake ninja zstd
           python3 -m pip install meson==1.13.1
           if ! xcrun -sdk macosx metal --version; then
@@ -735,12 +740,23 @@ jobs:
           echo "$SHA  $RUNNER_TEMP/llvm-mingw.tar.xz" | shasum -a 256 -c -
           tar -xJf "$RUNNER_TEMP/llvm-mingw.tar.xz" --strip-components=1 -C "$RUNNER_TEMP/llvm-mingw"
 
+      - name: Cache the native WineMetalGL core
+        id: macos-wmgl-cache
+        uses: actions/cache@v4
+        with:
+          path: target/macos-runtime/winemetalgl
+          key: macos-wmgl-v1-${{ steps.macos-tools.outputs.winemetalgl_rev }}-${{ steps.macos-tools.outputs.sdk }}-${{ hashFiles('tools/build_macos.py', 'upstream/versions.toml', 'upstream/winemetalgl/include/winemetalgl/driver.h') }}
+
+      - name: Build the ARM64 WineMetalGL core and stage license files
+        if: steps.macos-wmgl-cache.outputs.cache-hit != 'true'
+        run: python3 tools/build_macos.py winemetalgl
+
       - name: Cache macOS Wine runtime
         id: macos-wine-cache
         uses: actions/cache/restore@v4
         with:
           path: target/macos-runtime/wine
-          key: macos-wine-v2-${{ needs.prepare.outputs.wine_rev }}-${{ needs.prepare.outputs.wine_build_hash }}-${{ hashFiles('tools/build_macos.py') }}-${{ steps.mingw.outputs.sha }}
+          key: macos-wine-v3-${{ needs.prepare.outputs.wine_rev }}-${{ steps.macos-tools.outputs.winemetalgl_rev }}-${{ needs.prepare.outputs.wine_build_hash }}-${{ hashFiles('tools/build_macos.py') }}-${{ steps.mingw.outputs.sha }}
 
       - name: Build pinned FFmpeg and macOS Wine
         if: steps.macos-wine-cache.outputs.cache-hit != 'true'
@@ -839,6 +855,7 @@ jobs:
           for file in template.json system.reg user.reg userdef.reg; do
             test -s "target/macos-build/${BUNDLE}/runtime/wine/prefix-template/${file}"
           done
+          test -s "target/macos-build/${BUNDLE}/runtime/winemetalgl/libwinemetalgl.dylib"
           test -s "target/macos-build/${BUNDLE}/runtime/dxmt/libwine_dxmt_native.dylib"
           test -s "target/macos-build/${BUNDLE}/runtime/dxmt/x32-native/d3d11.dll"
           make -C crates/umeshu-dxmt native-test DXMT_DIR="$PWD/target/macos-build/${BUNDLE}/runtime/dxmt"
@@ -850,7 +867,24 @@ jobs:
             sh tests/guest-probe/build.sh
             make -C tests/gdi-probe OUT_DIR="$PWD/target/gdi-probe" CC_X86="$LLVM_MINGW/bin/i686-w64-mingw32-clang" \
               CC_X64="$LLVM_MINGW/bin/x86_64-w64-mingw32-clang"
-            python3 tests/guest-probe/macos_matrix.py --defaults --groups basic mixed gdi
+            # Hosted macOS VMs may have no Metal device. The ARM64 core ABI
+            # is checked by bundle even when GPU probes cannot run.
+            wmgl_groups=()
+            metal=$(python3 - <<'PY'
+          import ctypes
+          metal = ctypes.CDLL("/System/Library/Frameworks/Metal.framework/Metal")
+          metal.MTLCreateSystemDefaultDevice.restype = ctypes.c_void_p
+          print(int(bool(metal.MTLCreateSystemDefaultDevice())))
+          PY
+            )
+            if [ "$metal" = 1 ]; then
+              sh tests/wgl-probe/build.sh
+              wmgl_groups=(wgl wmgl)
+            else
+              echo "::notice::No Metal device on runner. WineMetalGL GPU tests were not run."
+              echo "WineMetalGL GPU testing unavailable on this runner (no Metal device)." >> "$GITHUB_STEP_SUMMARY"
+            fi
+            python3 tests/guest-probe/macos_matrix.py --defaults --groups basic mixed gdi "${wmgl_groups[@]}"
             python3 -m tools.scenarios matrix target/harness/guest-macos/matrix.json \
               --driver macos --player-bin "$PWD/target/macos-build/${BUNDLE}/UmeshuPlayer.app/Contents/MacOS/umeshu-player" \
               --runtime-dir "$PWD/target/macos-build/${BUNDLE}/runtime" \

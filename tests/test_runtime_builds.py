@@ -94,6 +94,22 @@ class RuntimeBuildTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "upstream checkout"):
                 build_macos.output_dir(fork / "out")
 
+    def test_release_stages_winemetalgl_and_checks_both_guest_architectures(self):
+        release = (ROOT / ".github/workflows/release.yml").read_text()
+        desktop = release.split("\n  desktop-backend:", 1)[1].split("\n  fex-pe-arm64:", 1)[0]
+        steps = ["git submodule update --init --depth 1 upstream/winemetalgl", "python3 tools/build_macos.py winemetalgl",
+                 "python3 tools/build_macos.py bundle", "runtime/winemetalgl/libwinemetalgl.dylib",
+                 "sh tests/wgl-probe/build.sh", "wmgl_groups=(wgl wmgl)", "python3 -m tools.scenarios matrix"]
+        positions = [desktop.index(step) for step in steps]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn('REQUIRE_WINEMETALGL: "1"', desktop)
+        self.assertIn("MTLCreateSystemDefaultDevice", desktop)
+        self.assertIn("WineMetalGL GPU tests were not run", desktop)
+        self.assertIn("git -C upstream/winemetalgl rev-parse HEAD", desktop)
+        self.assertIn("steps.macos-tools.outputs.winemetalgl_rev", desktop)
+        self.assertIn("upstream/winemetalgl/include/winemetalgl/driver.h", desktop)
+        self.assertIn('"${wmgl_groups[@]}"', desktop)
+
     def test_macos_ffmpeg_build_uses_pin_and_shared_profile(self):
         with tempfile.TemporaryDirectory() as tmp:
             prefix = Path(tmp) / "ffmpeg"
