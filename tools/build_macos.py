@@ -683,6 +683,11 @@ if [ "$CODESIGN_IDENTITY" = "-" ] && [ -n "${PROVISIONING_PROFILE:-}" ]; then
     echo "WARNING: Ignoring PROVISIONING_PROFILE with ad-hoc signing; set CODESIGN_IDENTITY for formal signing." >&2
     unset PROVISIONING_PROFILE
 fi
+if [ -n "${wine_experimental_marker:-}" ] && [ -z "${PROVISIONING_PROFILE:-}" ]; then
+    export WINE_MACOS_LEGACY_X18=1
+else
+    unset WINE_MACOS_LEGACY_X18
+fi
 '''
 
 WINE_SIGN_INSTALLED = r'''
@@ -707,7 +712,11 @@ with open(sys.argv[-1], "wb") as fh:
 ' "$src/loader/wine_arm64_entitlements.plist" "$jit" "$entitlements"
 else
     rm -f "$profile"
-    echo "WARNING: Development build without a Wine provisioning profile. Windows guest launch requires Apple cross-architecture-support." >&2
+    if [ -n "${wine_experimental_marker:-}" ]; then
+        echo "WARNING: Experimental development build without a Wine provisioning profile; using legacy macOS 12.0 SDK x18 loader ABI (isolated from release builds)." >&2
+    else
+        echo "WARNING: Development build without a Wine provisioning profile. Windows guest launch requires Apple cross-architecture-support." >&2
+    fi
 fi
 
 # Sign libraries before loaders. Library validation requires matching teams.
@@ -745,18 +754,35 @@ WINE_CODESIGN_SETUP = WINE_CODESIGN_ENV + WINE_SIGN_INSTALLED
 
 # The ARM64 dyld shared region starts at 6 GiB. An 8 GiB __PAGEZERO is
 # appropriate only for Wine's provisioned cross-architecture layout.
+# Unprovisioned experimental development builds also link wine.app with
+# LC_BUILD_VERSION sdk=12.0 to opt into Darwin's legacy x18 ABI.
 WINE_VERIFY_LOADER_LAYOUT = r'''
 expected_pagezero=100000000
-if [ "$CODESIGN_IDENTITY" != "-" ] && [ -n "${PROVISIONING_PROFILE:-}" ]; then
+expected_sdk=""
+if [ "${CODESIGN_IDENTITY:--}" != "-" ] && [ -n "${PROVISIONING_PROFILE:-}" ]; then
     expected_pagezero=200000000
+elif [ -n "${wine_experimental_marker:-}" ]; then
+    expected_sdk=12.0
 fi
-pagezero=$(otool -l "$arm64_loader" | awk '
+loader_cmds=$(otool -l "$arm64_loader")
+pagezero=$(printf '%s\n' "$loader_cmds" | awk '
     $1 == "segname" { zero = ($2 == "__PAGEZERO") }
     zero && $1 == "vmsize" { sub(/^0x0*/, "", $2); print $2; exit }
 ')
 if [ "$pagezero" != "$expected_pagezero" ]; then
     echo "ERROR: Unexpected __PAGEZERO in $arm64_loader: 0x$pagezero, expected 0x$expected_pagezero. Check the Wine revision and provisioning profile." >&2
     exit 1
+fi
+if [ -n "$expected_sdk" ]; then
+    build_sdk=$(printf '%s\n' "$loader_cmds" | awk '
+        /^Load command / { build_ver = 0 }
+        $1 == "cmd" { build_ver = ($2 == "LC_BUILD_VERSION") }
+        build_ver && $1 == "sdk" { print $2; exit }
+    ')
+    if [ "$build_sdk" != "$expected_sdk" ]; then
+        echo "ERROR: Unexpected LC_BUILD_VERSION sdk in $arm64_loader: ${build_sdk:-missing}, expected $expected_sdk. Check WINE_MACOS_LEGACY_X18 and the Wine revision." >&2
+        exit 1
+    fi
 fi
 '''
 
@@ -918,7 +944,6 @@ def wine_plan(args):
         "com.apple.security.cs.allow-jit": True,
         "com.apple.security.cs.allow-unsigned-executable-memory": True,
     }))
-    extra_vars = ""
     if guest_experimental:
         extra_vars = (
             f"wine_extra_cflags={shlex.quote(WINE_GUEST_EXPERIMENTAL_FLAG)}\n"
@@ -928,6 +953,8 @@ def wine_plan(args):
             "wine_work_prefix='wine-experimental'\n"
             f"wine_experimental_marker={shlex.quote(WINE_GUEST_EXPERIMENTAL_MARKER)}\n"
         )
+    else:
+        extra_vars = "wine_experimental_marker=\n"
     script = directory / "build_wine_macos.sh"
     script.write_text(
         "#!/bin/sh\nset -eu\n"
@@ -1360,7 +1387,7 @@ def main():
     plan.add_argument(
         "--guest-experimental",
         action="store_true",
-        help="enable -DUMESHU_GUEST_EXPERIMENTAL=1 in Wine CFLAGS/CROSSCFLAGS (development only; isolated from release paths)",
+        help="enable -DUMESHU_GUEST_EXPERIMENTAL=1 (and WINE_MACOS_LEGACY_X18=1 without a provisioning profile; development only, isolated from release paths)",
     )
     plan.set_defaults(run=wine_plan)
     package = commands.add_parser(

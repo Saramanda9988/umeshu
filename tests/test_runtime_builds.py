@@ -483,33 +483,68 @@ class RuntimeBuildTest(unittest.TestCase):
         check = build_macos.WINE_VERIFY_LOADER_LAYOUT
         commands = build_macos.WINE_COMMANDS
         self.assertLess(commands.index("make install-lib"), commands.index(check))
+        self.assertLess(commands.index(check), commands.index(build_macos.WINE_SIGN_INSTALLED))
         self.assertLess(commands.index(check), commands.index('"$arm64_loader" --version'))
         script = r'''
 set -eu
 arm64_loader="wine.app/Contents/MacOS/wine"
 otool() {
-    test "$1" = -l && test "$2" = "$arm64_loader" || return 1
+    test "$1" = -l && test "$2" = "$arm64_loader" && test "${OTOOL_FAIL:-0}" = 0 || return 1
     printf '  segname __PAGEZERO\n   vmaddr 0x0000000000000000\n   vmsize %s\n' "$SIZE"
     printf '  segname __TEXT\n   vmsize 0x0000000000004000\n'
+    printf '%s' "${EXTRA_CMDS:-}"
 }
-''' + build_macos.WINE_CODESIGN_ENV + check
-        for identity, profile, provisioned in (
-            ("-", "", False),
-            ("-", "ignored.provisionprofile", False),
-            ("Developer ID", "", False),
-            ("Developer ID", "wine.provisionprofile", True),
-        ):
+''' + build_macos.WINE_CODESIGN_ENV + 'sh -c \'printf "%s\\n" "${WINE_MACOS_LEGACY_X18-<unset>}"\'\n' + check
+
+        def build_ver(sdk):
+            return ("Load command 8\n      cmd LC_BUILD_VERSION\n    minos 26.4\n"
+                    + (f"      sdk {sdk}\n" if sdk else "") + "   ntools 1\n")
+
+        min_12 = "Load command 7\n      cmd LC_VERSION_MIN_MACOSX\n      sdk 12.0\n"
+
+        def run_check(experimental, identity, profile, size, extra_cmds="", leak_x18=None, otool_fail=False):
+            env = {k: v for k, v in os.environ.items() if k not in ("CODESIGN_IDENTITY", "WINE_MACOS_LEGACY_X18")}
+            env.update(PROVISIONING_PROFILE=profile, SIZE=size, EXTRA_CMDS=extra_cmds, OTOOL_FAIL=str(int(otool_fail)),
+                       wine_experimental_marker=build_android.WINE_GUEST_EXPERIMENTAL_MARKER if experimental else "",
+                       **({} if identity is None else {"CODESIGN_IDENTITY": identity}),
+                       **({} if leak_x18 is None else {"WINE_MACOS_LEGACY_X18": leak_x18}))
+            return subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True)
+
+        bad_sdks = (
+            ("", "missing"), (build_ver("26.4"), "26.4"), (build_ver("12.1"), "12.1"), (build_ver("n/a"), "n/a"),
+            (min_12 + build_ver("26.4"), "26.4"), (build_ver(None) + min_12, "missing"),
+        )
+        cases = (
+            (None, "", False), (" - ", "", False), ("-", "", False), ("-", "ignored.provisionprofile", False),
+            ("Developer ID", "", False), ("Developer ID", "wine.provisionprofile", True),
+        )
+        for experimental, (identity, profile, provisioned) in ((e, c) for e in (False, True) for c in cases):
+            expect_x18 = experimental and not provisioned
+            expected = "0x0000000200000000" if provisioned else "0x0000000100000000"
+            valid_cmds = build_ver("12.0") if expect_x18 else ""
             for size in ("0x0000000100000000", "0x0000000200000000", ""):
-                with self.subTest(identity=identity, profile=profile, size=size):
-                    env = dict(os.environ, CODESIGN_IDENTITY=identity,
-                               PROVISIONING_PROFILE=profile, SIZE=size)
-                    proc = subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True)
-                    expected = "0x0000000200000000" if provisioned else "0x0000000100000000"
+                with self.subTest(experimental=experimental, identity=identity, profile=profile, size=size):
+                    proc = run_check(experimental, identity, profile, size, valid_cmds, None if expect_x18 else "1")
+                    self.assertEqual(proc.stdout.strip(), "1" if expect_x18 else "<unset>")
+                    if (identity or "-").strip() in ("", "-") and profile:
+                        self.assertIn("Ignoring PROVISIONING_PROFILE", proc.stderr)
                     if size == expected:
                         self.assertEqual(proc.returncode, 0, proc.stderr)
                     else:
                         self.assertNotEqual(proc.returncode, 0, proc.stderr)
                         self.assertIn("Unexpected __PAGEZERO", proc.stderr)
+            if expect_x18:
+                for extra_cmds, seen in bad_sdks:
+                    with self.subTest(identity=identity, profile=profile, bad_sdk=seen, spoof=min_12 in extra_cmds):
+                        proc = run_check(True, identity, profile, expected, extra_cmds, "0")
+                        self.assertEqual(proc.stdout.strip(), "1")
+                        self.assertNotEqual(proc.returncode, 0)
+                        self.assertRegex(proc.stderr, rf"Unexpected LC_BUILD_VERSION sdk .*: {re.escape(seen)}, expected 12\.0")
+            else:
+                proc = run_check(experimental, identity, profile, expected, build_ver("26.4"), "1")
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stdout.strip(), "<unset>")
+        self.assertNotEqual(run_check(True, "-", "", "0x100000000", build_ver("12.0"), otool_fail=True).returncode, 0)
 
     def test_macos_codesign_distinguishes_adhoc_and_formal_signing(self):
         import plistlib
@@ -545,8 +580,13 @@ otool() {
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             scripts = root / "scripts"
-            with mock.patch.object(build_macos.upstream, "submodule_pin", return_value="a" * 40):
+            with mock.patch.object(build_macos.upstream, "submodule_pin", return_value="a" * 40), mock.patch("builtins.print"):
                 build_macos.wine_plan(argparse.Namespace(out_dir=scripts))
+                build_macos.wine_plan(argparse.Namespace(guest_experimental=True, out_dir=root / "exp-scripts"))
+            for path, marker in ((scripts, ""), (root / "exp-scripts", build_android.WINE_GUEST_EXPERIMENTAL_MARKER)):
+                plan_text = (path / "build_wine_macos.sh").read_text(encoding="utf-8")
+                self.assertLess(plan_text.index(f"\nwine_experimental_marker={marker}\n"),
+                                plan_text.index(build_macos.WINE_CODESIGN_ENV))
             ent = plistlib.loads((scripts / "wine-entitlements.plist").read_bytes())
             self.assertTrue(ent["com.apple.security.cs.allow-jit"])
             self.assertTrue(ent["com.apple.security.cs.allow-unsigned-executable-memory"])
@@ -593,7 +633,7 @@ otool() {
             work = root / "work"
             work.mkdir()
 
-            def run_sign(extra_env):
+            def run_sign(extra_env, *, experimental=False):
                 if log_file.exists():
                     log_file.unlink()
                 env = {
@@ -606,6 +646,7 @@ otool() {
                     f"scripts={scripts}\n"
                     f"src={src}\n"
                     f"work={work}\n"
+                    f"wine_experimental_marker={build_android.WINE_GUEST_EXPERIMENTAL_MARKER if experimental else ''}\n"
                 )
                 return subprocess.run(
                     ["sh", "-eu", "-c", preamble + build_macos.WINE_CODESIGN_SETUP],
@@ -614,7 +655,8 @@ otool() {
 
             # Ad-hoc (unset / blank / "-") never passes --options runtime and keeps JIT entitlements.
             for extra in ({}, {"CODESIGN_IDENTITY": ""}, {"CODESIGN_IDENTITY": " - "}):
-                _, calls = run_sign(extra)
+                res, calls = run_sign(extra)
+                self.assertIn("cross-architecture-support", res.stderr)
                 self.assertTrue(calls)
                 self.assertFalse(any("--options runtime" in line for line in calls), calls)
                 loader_calls = [line for line in calls if line.endswith("/bin/wine") or line.endswith("/wine.app")]
@@ -635,7 +677,8 @@ otool() {
             self.assertFalse(any("wine-merged-entitlements.plist" in line for line in calls))
 
             # Formal identity preserves Hardened Runtime on executables and signs all Unix libs with same identity.
-            _, calls = run_sign({"CODESIGN_IDENTITY": formal, "PROVISIONING_PROFILE": str(profile)})
+            res, calls = run_sign({"CODESIGN_IDENTITY": formal, "PROVISIONING_PROFILE": str(profile)})
+            self.assertEqual(res.stderr, "")
             loader_calls = [line for line in calls if line.endswith("/bin/wine") or line.endswith("/wine.app")]
             self.assertEqual(len(loader_calls), 2, calls)
             for line in loader_calls:
@@ -664,8 +707,29 @@ otool() {
             # Reusing the installation with no profile must clear old authorization.
             res, calls = run_sign({"CODESIGN_IDENTITY": formal})
             self.assertIn("Development build", res.stderr)
+            self.assertIn("cross-architecture-support", res.stderr)
             self.assertFalse(embedded.exists())
             self.assertFalse(any("wine-merged-entitlements.plist" in line for line in calls))
+
+            # Experimental unprovisioned signing uses the legacy 12.0 SDK x18 warning unless formally provisioned.
+            exp_warn = ("Experimental development build without a Wine provisioning profile; "
+                        "using legacy macOS 12.0 SDK x18 loader ABI (isolated from release builds).")
+            for extra, expect_runtime in (({}, False), ({"CODESIGN_IDENTITY": "-", "PROVISIONING_PROFILE": str(profile)}, False),
+                                          ({"CODESIGN_IDENTITY": formal}, True)):
+                with self.subTest(experimental=True, extra=extra):
+                    embedded.write_bytes(b"stale-profile")
+                    res, calls = run_sign(extra, experimental=True)
+                    self.assertNotIn("cross-architecture-support", res.stderr)
+                    self.assertIn(exp_warn, res.stderr)
+                    self.assertFalse(embedded.exists())
+                    self.assertFalse(any("wine-merged-entitlements.plist" in line for line in calls))
+                    self.assertEqual(any("--options runtime" in line for line in calls), expect_runtime)
+                    if extra.get("PROVISIONING_PROFILE"):
+                        self.assertIn("Ignoring PROVISIONING_PROFILE", res.stderr)
+            res, calls = run_sign({"CODESIGN_IDENTITY": formal, "PROVISIONING_PROFILE": str(profile)}, experimental=True)
+            self.assertEqual(res.stderr, "")
+            self.assertEqual(embedded.read_bytes(), profile.read_bytes())
+            self.assertTrue(any("wine-merged-entitlements.plist" in line for line in calls))
 
     def test_macos_verify_wine_codesign_rejects_adhoc_runtime_and_team_mismatch(self):
         with tempfile.TemporaryDirectory() as tmp:
