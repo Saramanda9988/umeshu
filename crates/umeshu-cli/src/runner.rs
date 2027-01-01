@@ -192,14 +192,6 @@ pub fn build_desktop_env(
             .or_insert_with(|| overrides.display().to_string());
     }
     vars.extend(plan.env.clone());
-    if vars
-        .get("UMESHU_MACOS_PRESENT")
-        .is_some_and(|v| v == "host")
-        && umeshu_launch::graphics::requires_cocoa_opengl(plan.graphics, &plan.write_files)
-    {
-        vars.insert("UMESHU_MACOS_PRESENT".into(), "wine".into());
-        vars.remove("UMESHU_HOST_SOCKET");
-    }
     if let Some(root) = &runtime.runtime_dir {
         let root = std::path::absolute(root)?;
         let dxmt = root.join("dxmt");
@@ -961,18 +953,6 @@ pub fn launch_with_diagnostics(
     let mut issues = Vec::new();
     if let Some(mode) = report.env.get("UMESHU_MACOS_PRESENT") {
         preparing["presentation"] = json!(mode);
-        if mode == "wine"
-            && plan
-                .env
-                .get("UMESHU_MACOS_PRESENT")
-                .is_some_and(|v| v == "host")
-        {
-            let code = "host.presentation.opengl_fallback";
-            preparing["presentation_reason"] = json!(code);
-            issues.push(json!({"code":code,"phase":"prepare","source":"host.presentation",
-                "severity":"warning","recovered":true,"details":{"presentation":mode},
-                "message":"OpenGL requires Wine presentation on macOS. Host capture and input are unavailable."}));
-        }
     }
     report.env.remove("UMESHU_DIAGNOSTIC_SOCKET");
     let receiver = match DiagnosticReceiver::bind(&env::temp_dir()) {

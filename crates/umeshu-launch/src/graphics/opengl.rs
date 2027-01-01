@@ -83,7 +83,7 @@ pub(crate) fn plan_opengl(
         }
         Platform::Macos => {
             warnings.push(
-                "Bundled Wine on macOS uses Apple OpenGL, limited to OpenGL 4.1 Core and 2.1 Compatibility. Games requiring newer features may need Zink with MoltenVK."
+                "Bundled Wine on macOS uses Apple OpenGL, limited to OpenGL 4.1 Core and 2.1 Compatibility."
                     .to_string(),
             );
             SurfaceBackendKind::Cpu

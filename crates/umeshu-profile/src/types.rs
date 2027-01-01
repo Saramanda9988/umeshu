@@ -196,7 +196,7 @@ pub enum GraphicsPath {
     DxvkVulkan,
     /// macOS 上通过 DXMT 将 Direct3D 转换为 Metal。
     DxmtMetal,
-    /// 桌面 OpenGL 通过 `umeshu-gl` + Mesa Zink 转译到 Vulkan。
+    /// 桌面 OpenGL。Android 使用 Mesa Zink，macOS 使用 Apple CGL。
     #[serde(rename = "opengl_vulkan", alias = "open_gl_vulkan")]
     OpenGlVulkan,
 }
@@ -216,7 +216,7 @@ pub enum GraphicsOverride {
     Dxvk,
     /// 强制使用 DXMT Metal。
     Dxmt,
-    /// 强制使用原生 OpenGL（Zink -> Vulkan）通路。
+    /// 强制使用平台 OpenGL 实现。
     #[serde(rename = "opengl", alias = "open_gl")]
     OpenGl,
 }

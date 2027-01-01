@@ -594,11 +594,7 @@ pub fn plan_with_overrides(
     // A GDI launcher may create a Vulkan child or load Vulkan after its first frame.
     let macos_host = caps.platform == Platform::Macos
         && settings.env_overrides.get("UMESHU_MACOS_PRESENT").is_some_and(|v| v == "host");
-    let needs_cocoa = macos_host && graphics::requires_cocoa_opengl(graphics_path, &write_files);
-    if needs_cocoa {
-        warnings.push("OpenGL requires Wine presentation on macOS. Host capture and input are unavailable.".into());
-    }
-    if caps.platform == Platform::Macos && !needs_cocoa
+    if caps.platform == Platform::Macos
         && (gfx.surface_backend == SurfaceBackendKind::Vulkan
             || (macos_host && components.moltenvk && components.display_vk_layer))
     {
@@ -2064,7 +2060,7 @@ mod tests {
     }
 
     #[test]
-    fn macos_host_supports_late_vulkan_and_identifies_cocoa_only_renderers() {
+    fn macos_host_preserves_late_vulkan_and_opengl_presenters() {
         let mut facts = base_facts(
             EngineKind::GenericWindows,
             ExecutableArch::X86,
@@ -2080,8 +2076,9 @@ mod tests {
         for graphics in [GraphicsPath::CncDdraw, GraphicsPath::OpenGlVulkan] {
             facts.recommended_graphics = graphics;
             let p = plan(&facts, &settings, &caps).unwrap();
-            assert!(!p.env.contains_key("VK_INSTANCE_LAYERS"));
-            assert!(p.warnings.iter().any(|s| s.contains("Wine presentation")));
+            assert_eq!(p.env["UMESHU_MACOS_PRESENT"], "host");
+            assert_eq!(p.env["VK_INSTANCE_LAYERS"], "VK_LAYER_UMESHU_display");
+            assert!(!p.warnings.iter().any(|s| s.contains("Wine presentation")));
         }
     }
 

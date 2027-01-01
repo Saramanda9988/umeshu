@@ -1882,8 +1882,8 @@ static void playerAutomationTest() {
         assert([res[@"event"] isEqual:@"exited"] && [res[@"exit_code"] isEqual:@0] && [res[@"abnormal"] isEqual:@NO]);
 
         // Without CLI overrides, retain the file's exe, arguments, prefix
-        // and virtual desktop. The backend can select native Wine for GL.
-        autoDir = [rootDir stringByAppendingPathComponent:@"auto-gl"];
+        // and virtual desktop. Honor native window events from older backends.
+        autoDir = [rootDir stringByAppendingPathComponent:@"auto-legacy"];
         assert([fm createDirectoryAtPath:autoDir withIntermediateDirectories:YES attributes:nil error:nil]);
         NSDictionary *custom = @{
             @"prefix_id": @"file-prefix", @"extra_args": @[@"file-arg"], @"executable": @"game.exe",
@@ -1897,7 +1897,7 @@ static void playerAutomationTest() {
              "set -e\n"
              "while [ \"$1\" != --settings-file ]; do shift; done\n"
              "cat \"$2\" > '%@'\n"
-             "printf '{\"event\":\"preparing\",\"presentation\":\"wine\",\"presentation_reason\":\"host.presentation.opengl_fallback\"}\\n'\n"
+             "printf '{\"event\":\"preparing\",\"presentation\":\"wine\"}\\n'\n"
              "printf '{\"event\":\"audio_metrics\",\"audio_samples\":2400}\\n'\n"
              "read line || true\n", dump];
         assert([script writeToFile:mock atomically:YES encoding:NSUTF8StringEncoding error:nil]);

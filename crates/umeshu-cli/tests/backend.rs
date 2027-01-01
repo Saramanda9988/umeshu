@@ -448,7 +448,7 @@ fn macos_host_prepares_vulkan_for_saved_cpu_and_metal_plans_without_losing_user_
 }
 
 #[test]
-fn macos_opengl_falls_back_before_wine_launch_and_reports_the_reason() {
+fn macos_opengl_keeps_host_socket_and_respects_explicit_wine_windows() {
     let g = Game::new(0x8664);
     g.install_tools();
     let mut plan = g.plan();
@@ -459,21 +459,26 @@ fn macos_opengl_falls_back_before_wine_launch_and_reports_the_reason() {
     let mut args = g.run_args("launch");
     args.push("--dry-run");
     let env = &g.json(&args)["env"];
-    assert_eq!(env["UMESHU_MACOS_PRESENT"], "wine");
-    assert!(env.get("UMESHU_HOST_SOCKET").is_none());
+    assert_eq!(env["UMESHU_MACOS_PRESENT"], "host");
+    assert_eq!(env["UMESHU_HOST_SOCKET"], "/private/session");
     args.pop();
     args.extend(["--diagnostic-events", "--log-dir", "logs"]);
     let out = g.output(&args);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let events: Vec<Value> = serde_json::Deserializer::from_slice(&out.stdout)
         .into_iter().map(Result::unwrap).collect();
-    let code = "host.presentation.opengl_fallback";
-    assert_eq!(events[0]["presentation_reason"], code);
-    assert_eq!(events[0]["presentation"], "wine");
-    let diag = &events.last().unwrap()["diagnostics"];
-    assert_eq!(diag["events"][0]["code"], code);
-    assert_eq!(diag["events"][0]["recovered"], true);
-    assert!(diag["primary_id"].is_null());
+    assert_eq!(events[0]["presentation"], "host");
+    assert!(events[0].get("presentation_reason").is_none());
+    assert!(events.last().unwrap()["diagnostics"]["primary_id"].is_null());
+
+    plan["env"]["UMESHU_MACOS_PRESENT"] = json!("wine");
+    plan["env"].as_object_mut().unwrap().remove("UMESHU_HOST_SOCKET");
+    g.save_plan(&plan);
+    let mut args = g.run_args("launch");
+    args.push("--dry-run");
+    let env = &g.json(&args)["env"];
+    assert_eq!(env["UMESHU_MACOS_PRESENT"], "wine");
+    assert!(env.get("UMESHU_HOST_SOCKET").is_none());
 }
 
 #[test]
