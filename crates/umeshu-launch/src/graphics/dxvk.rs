@@ -163,12 +163,9 @@ fn select_x86_native(caps: &DeviceCaps) -> bool {
         && caps.available_components.dxvk_x86_native
 }
 
-/// Apple Silicon prefers ARM64EC DXVK and can run x64 DLLs through FEX.
+/// Both ARM64 hosts prefer native ARM64EC and retain the x64 FEX fallback.
 fn select_x64_variant(caps: &DeviceCaps) -> (&'static str, bool) {
-    if caps.platform == Platform::Macos
-        && caps.host_arch == HostArch::Aarch64
-        && caps.available_components.dxvk_arm64ec
-    {
+    if caps.host_arch == HostArch::Aarch64 && caps.available_components.dxvk_arm64ec {
         return ("arm64ec", true);
     }
     ("x64", caps.available_components.dxvk_x64)
@@ -450,6 +447,49 @@ mod tests {
         caps.platform = Platform::Macos;
         let plan = plan_dxvk(ExecutableArch::X64, &GameSettings::default(), &caps);
         assert!(!plan.env.contains_key("DXVK_WSI_DRIVER"));
+    }
+
+    #[test]
+    fn arm64_hosts_prefer_hybrid_dlls_for_main_and_child_x64_processes() {
+        for platform in [Platform::Android, Platform::Macos] {
+            let mut caps = DeviceCaps {
+                platform,
+                host_arch: HostArch::Aarch64,
+                ..DeviceCaps::default()
+            };
+            caps.available_components.dxvk_arm64ec = true;
+            caps.available_components.dxvk_x86_native = true;
+            for has_fallback in [true, false] {
+                caps.available_components.dxvk_x64 = has_fallback;
+                for arch in [ExecutableArch::X64, ExecutableArch::X86] {
+                    let plan = plan_dxvk(arch, &GameSettings::default(), &caps);
+                    assert!(
+                        !plan
+                            .stage_files
+                            .iter()
+                            .any(|file| file.asset_id.starts_with("dxvk/x64/"))
+                    );
+                    for dll in D3D_CORE_DLLS.iter().chain(D3D_OPTIONAL_DLLS) {
+                        assert!(plan.stage_files.iter().any(|file| {
+                            file.asset_id == format!("dxvk/arm64ec/{dll}")
+                                && file.target_in_prefix
+                                    == format!("drive_c/windows/system32/{dll}")
+                        }));
+                    }
+                    assert_eq!(
+                        plan.stage_files
+                            .iter()
+                            .any(|file| file.asset_id == "dxvk/arm64ec/dxgi.dll"
+                                && file.target_in_prefix == "umeshu-overrides/dxgi.dll"),
+                        arch == ExecutableArch::X64
+                    );
+                }
+            }
+            caps.host_arch = HostArch::X86_64;
+            assert_eq!(select_x64_variant(&caps), ("x64", false));
+            caps.available_components.dxvk_x64 = true;
+            assert_eq!(select_x64_variant(&caps), ("x64", true));
+        }
     }
 
     #[test]

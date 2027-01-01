@@ -88,6 +88,11 @@ pub(crate) fn plan_graphics(
     }
 }
 
+/// Complete Direct3D and DXGI frontend set shared by DXMT and ARM64EC DXVK.
+pub fn required_pe_dlls() -> impl Iterator<Item = &'static str> {
+    D3D_CORE_DLLS.iter().chain(D3D_OPTIONAL_DLLS).copied()
+}
+
 pub(super) const D3D_CORE_DLLS: &[&str] = &["d3d9.dll", "d3d11.dll", "dxgi.dll"];
 pub(super) const D3D_NATIVE_REQUIRED_DLLS: &[&str] = &["dxgi.dll", "d3d11.dll"];
 pub(super) const D3D_OPTIONAL_DLLS: &[&str] =

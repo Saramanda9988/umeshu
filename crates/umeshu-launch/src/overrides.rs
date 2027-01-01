@@ -247,7 +247,7 @@ pub fn apply_overrides(
     if !overrides.dxmt_conf_overrides.is_empty() || overrides.frame_rate_cap.is_some() {
         for file in &mut plan.write_files {
             if file.target_in_prefix == "dxmt.conf" {
-                crate::graphics::dxmt::patch_config(file, overrides);
+                crate::graphics::dxmt::patch_config(file, overrides, plan.live_controls.supports_live_fps);
             }
         }
     }

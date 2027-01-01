@@ -1,16 +1,25 @@
 //! macOS DXMT Metal 组件选择与受管配置。
 
-use super::{
-    D3D_CORE_DLLS, D3D_OPTIONAL_DLLS, GraphicsPlanOutput, effective_fps_cap, stage_d3d_set,
-};
+use super::dxvk::apply_live_fps_control;
+use super::{GraphicsPlanOutput, effective_fps_cap, stage_d3d_set};
 use crate::{DeviceCaps, HostArch, Platform, StageFile, StageMode, SurfaceBackendKind, WriteFile};
 use std::collections::BTreeMap;
 use umeshu_profile::{ExecutableArch, GameSettings};
 
-/// Every DXMT variant implements the same PE interfaces. The paired Wine bridge
-/// is specific to that variant and is checked separately.
-pub fn required_pe_dlls() -> impl Iterator<Item = &'static str> {
-    D3D_CORE_DLLS.iter().chain(D3D_OPTIONAL_DLLS).copied()
+pub use super::required_pe_dlls;
+
+const DXMT_CONF_HEADER: &str = "# umeshu-managed-v1\n";
+
+fn uses_live_fps_control(settings: &GameSettings, caps: &DeviceCaps) -> bool {
+    caps.platform == Platform::Macos
+        && settings
+            .env_overrides
+            .get("UMESHU_MACOS_PRESENT")
+            .is_some_and(|v| v == "host")
+        && settings
+            .env_overrides
+            .get("UMESHU_HOST_SOCKET")
+            .is_some_and(|v| !v.is_empty())
 }
 
 pub(crate) fn variant(arch: ExecutableArch, caps: &DeviceCaps) -> Option<&'static str> {
@@ -102,31 +111,52 @@ pub(crate) fn plan_dxmt(
     for dll in required_pe_dlls() {
         backend_dll_overrides.push((dll.trim_end_matches(".dll").into(), "n".into()));
     }
+    let mut prefix_env_paths = BTreeMap::from([
+        ("DXMT_CONFIG_FILE".into(), "dxmt.conf".into()),
+        ("DXMT_SHADER_CACHE_PATH".into(), "dxmt-cache".into()),
+    ]);
+    let live_fps = uses_live_fps_control(settings, caps);
+    let mut write_files = vec![WriteFile {
+        target_in_prefix: "dxmt.conf".into(),
+        contents: if live_fps {
+            build_live_dxmt_conf(&settings.dxmt_conf_overrides)
+        } else {
+            build_dxmt_conf(
+                &settings.dxmt_conf_overrides,
+                effective_fps_cap(settings.frame_rate_cap),
+            )
+        },
+        overwrite: true,
+    }];
+    let live_controls = if live_fps {
+        apply_live_fps_control(settings, &mut env, &mut prefix_env_paths, &mut write_files)
+    } else {
+        Default::default()
+    };
     GraphicsPlanOutput {
         surface_backend: SurfaceBackendKind::Metal,
         use_turnip: false,
         backend_dll_overrides,
         env,
-        prefix_env_paths: BTreeMap::from([
-            ("DXMT_CONFIG_FILE".into(), "dxmt.conf".into()),
-            ("DXMT_SHADER_CACHE_PATH".into(), "dxmt-cache".into()),
-        ]),
+        prefix_env_paths,
         stage_files,
-        write_files: vec![WriteFile {
-            target_in_prefix: "dxmt.conf".into(),
-            contents: build_dxmt_conf(
-                &settings.dxmt_conf_overrides,
-                effective_fps_cap(settings.frame_rate_cap),
-            ),
-            overwrite: true,
-        }],
-        live_controls: Default::default(),
+        write_files,
+        live_controls,
         warnings: Vec::new(),
     }
 }
 
-pub(crate) fn patch_config(file: &mut WriteFile, overrides: &crate::LaunchOverrides) {
-    let mut pending = config_options(&overrides.dxmt_conf_overrides, overrides.frame_rate_cap);
+pub(crate) fn patch_config(
+    file: &mut WriteFile,
+    overrides: &crate::LaunchOverrides,
+    live_fps: bool,
+) {
+    let fps = if live_fps {
+        None
+    } else {
+        overrides.frame_rate_cap
+    };
+    let mut pending = config_options(&overrides.dxmt_conf_overrides, fps);
     let mut output = String::new();
     for line in file.contents.split_inclusive('\n') {
         if let Some((key, _)) = line.split_once('=')
@@ -164,12 +194,27 @@ fn config_options(
     options
 }
 
-/// 生成按键名排序的受管配置，同时兼容上游 D3D11 的 MetalFX 键名。
-#[must_use]
-pub fn build_dxmt_conf(overrides: &BTreeMap<String, String>, fps: u32) -> String {
-    let mut text = String::from("# umeshu-managed-v1\n");
-    for (key, value) in config_options(overrides, Some(fps)) {
+fn build_live_dxmt_conf(overrides: &BTreeMap<String, String>) -> String {
+    let mut options = config_options(overrides, None);
+    // Keep upstream D3D11 uncapped when MacosFrameSender enforces live FPS via
+    // UMESHU_TARGET_FPS_FILE so users can raise FPS dynamically without a static
+    // D3D11 ceiling, while still honoring explicit dxmt_conf_overrides.
+    options
+        .entry("d3d11.preferredMaxFrameRate".into())
+        .or_insert_with(|| "0".into());
+    render_config(options)
+}
+
+fn render_config(options: BTreeMap<String, String>) -> String {
+    let mut text = String::from(DXMT_CONF_HEADER);
+    for (key, value) in options {
         text.push_str(&format!("{key} = {value}\n"));
     }
     text
+}
+
+/// 生成按键名排序的受管配置，同时兼容上游 D3D11 的 MetalFX 键名。
+#[must_use]
+pub fn build_dxmt_conf(overrides: &BTreeMap<String, String>, fps: u32) -> String {
+    render_config(config_options(overrides, Some(fps)))
 }

@@ -90,7 +90,7 @@ pub struct AvailableComponents {
     pub dxvk_x86_native_d3d9: Option<bool>,
     /// 是否已暂存 64 位 DXVK 核心 DLL。
     pub dxvk_x64: bool,
-    /// 是否已暂存桌面 ARM64EC DXVK 核心 DLL。
+    /// 是否已暂存 ARM64EC DXVK 组件。
     pub dxvk_arm64ec: bool,
     /// 32 位 DXMT PE 组件与 WineMetal 是否齐备。
     #[serde(default)]
@@ -874,7 +874,15 @@ fn build_args(facts: &GameFacts, settings: &GameSettings) -> Vec<String> {
     args
 }
 
-fn resolve_display_plan(settings: &GameSettings, caps: &DeviceCaps) -> DisplayPlan {
+/// 按用户 `virtual_desktop` 设置与宿主屏幕能力解析虚拟桌面尺寸及最大刷新率。
+///
+/// 规则在 Android 与 macOS 间完全一致：
+/// - 显式指定 `settings.virtual_desktop` 时直接使用其宽高；
+/// - 否则若 `caps.display` 具有非零像素尺寸，则按横屏归一化并钳位至不小于 `1920x1080`；
+/// - 无显示器或尺寸为零时采用确定性的 `1920x1080`；
+/// - 刷新率取 `caps.display.refresh_mhz`，为零时默认 `60_000` mHz。
+#[must_use]
+pub fn resolve_display_plan(settings: &GameSettings, caps: &DeviceCaps) -> DisplayPlan {
     let (virtual_width, virtual_height) = if let Some(res) = settings.virtual_desktop {
         (res.width, res.height)
     } else if caps.display.width_px > 0 && caps.display.height_px > 0 {
@@ -1419,6 +1427,79 @@ mod tests {
         .unwrap();
         assert_eq!(fixed_plan.display.virtual_width, 1280);
         assert_eq!(fixed_plan.display.virtual_height, 720);
+        assert_eq!(fixed_plan.display.max_refresh_mhz, 120_000);
+    }
+
+    #[test]
+    fn resolve_display_plan_unifies_macos_retina_portrait_small_and_headless() {
+        let make_caps = |width_px, height_px, refresh_mhz| DeviceCaps {
+            platform: Platform::Macos,
+            host_arch: HostArch::Aarch64,
+            display: DisplayCaps {
+                width_px,
+                height_px,
+                refresh_mhz,
+                density_dpi: 144,
+            },
+            ..DeviceCaps::default()
+        };
+
+        // Retina ProMotion (e.g. 14" MacBook Pro backing pixels @ 120 Hz)
+        assert_eq!(
+            resolve_display_plan(&GameSettings::default(), &make_caps(3024, 1964, 120_000)),
+            DisplayPlan {
+                virtual_width: 3024,
+                virtual_height: 1964,
+                max_refresh_mhz: 120_000,
+            }
+        );
+
+        // Portrait external monitor normalizes to landscape
+        assert_eq!(
+            resolve_display_plan(&GameSettings::default(), &make_caps(1440, 2560, 144_000)),
+            DisplayPlan {
+                virtual_width: 2560,
+                virtual_height: 1440,
+                max_refresh_mhz: 144_000,
+            }
+        );
+
+        // Small screen floors to 1920x1080 while keeping screen refresh
+        assert_eq!(
+            resolve_display_plan(&GameSettings::default(), &make_caps(1440, 900, 75_000)),
+            DisplayPlan {
+                virtual_width: 1920,
+                virtual_height: 1080,
+                max_refresh_mhz: 75_000,
+            }
+        );
+
+        // Headless / automation zero caps are deterministic 1920x1080 @ 60 Hz
+        assert_eq!(
+            resolve_display_plan(&GameSettings::default(), &make_caps(0, 0, 0)),
+            DisplayPlan {
+                virtual_width: 1920,
+                virtual_height: 1080,
+                max_refresh_mhz: 60_000,
+            }
+        );
+
+        // Explicit virtual_desktop overrides size while retaining screen refresh rate
+        let explicit = GameSettings {
+            virtual_desktop: Some(Resolution {
+                width: 1280,
+                height: 720,
+            }),
+            ..GameSettings::default()
+        };
+        assert_eq!(
+            resolve_display_plan(&explicit, &make_caps(3024, 1964, 120_000)),
+            DisplayPlan {
+                virtual_width: 1280,
+                virtual_height: 720,
+                max_refresh_mhz: 120_000,
+            }
+        );
     }
 
     #[test]
@@ -2009,6 +2090,151 @@ mod tests {
             .dxmt_conf_overrides
             .insert("bad".into(), "1\nother = 2".into());
         assert!(apply_overrides(base, &overrides).is_err());
+    }
+
+    #[test]
+    fn dxmt_host_present_enables_live_fps_and_avoids_d3d11_double_cap() {
+        let facts = base_facts(
+            EngineKind::GenericWindows,
+            ExecutableArch::X86,
+            GraphicsPath::DxvkVulkan,
+        );
+        let mut caps = macos_caps();
+        caps.available_components.dxmt_x86_native = true;
+        caps.available_components.dxmt_x86_native_d3d8 = Some(true);
+        caps.available_components.dxmt_x86_native_d3d9 = Some(true);
+
+        // Host presentation: MacosFrameSender consumes UMESHU_TARGET_FPS_FILE,
+        // and dxmt.conf leaves d3d11.preferredMaxFrameRate = 0 so live FPS can be raised.
+        let mut host_settings = GameSettings {
+            frame_rate_cap: Some(30),
+            ..Default::default()
+        };
+        host_settings
+            .env_overrides
+            .insert("UMESHU_MACOS_PRESENT".into(), "host".into());
+        host_settings
+            .env_overrides
+            .insert("UMESHU_HOST_SOCKET".into(), "/tmp/umeshu-host.sock".into());
+        let host_base = plan(&facts, &host_settings, &caps).unwrap();
+        assert_eq!(host_base.graphics, GraphicsPath::DxmtMetal);
+        assert!(host_base.live_controls.supports_live_fps);
+        assert_eq!(
+            host_base.live_controls.target_fps_file.as_deref(),
+            Some("umeshu-target-fps")
+        );
+        assert_eq!(host_base.live_controls.initial_target_fps, Some(30));
+        assert_eq!(
+            host_base.prefix_env_paths.get("UMESHU_TARGET_FPS_FILE").map(String::as_str),
+            Some("umeshu-target-fps")
+        );
+        assert_eq!(
+            host_base.env.get("UMESHU_TARGET_FPS").map(String::as_str),
+            Some("30")
+        );
+        let fps_file = host_base
+            .write_files
+            .iter()
+            .find(|f| f.target_in_prefix == "umeshu-target-fps")
+            .expect("umeshu-target-fps emitted for host DXMT");
+        assert_eq!(fps_file.contents, "30\n");
+        let conf = &host_base
+            .write_files
+            .iter()
+            .find(|f| f.target_in_prefix == "dxmt.conf")
+            .unwrap()
+            .contents;
+        assert!(conf.starts_with("# umeshu-managed-v1\n"));
+        assert!(conf.lines().any(|l| l == "d3d11.preferredMaxFrameRate = 0"));
+        assert!(!conf.lines().any(|l| l.starts_with("d3d9.maxFrameRate")));
+
+        // Updating frame_rate_cap via overrides updates live controls without
+        // writing a static D3D11 cap into dxmt.conf, while explicit dxmt_conf_overrides still apply.
+        let overrides: LaunchOverrides = serde_json::from_str(
+            r#"{"frame_rate_cap":45,"dxmt_conf_overrides":{"dxmt.test":"yes"}}"#,
+        )
+        .unwrap();
+        for p in [
+            plan_with_overrides(&facts, &host_settings, Some(&overrides), &caps).unwrap(),
+            apply_overrides(host_base.clone(), &overrides).unwrap(),
+        ] {
+            assert!(p.live_controls.supports_live_fps);
+            assert_eq!(p.live_controls.initial_target_fps, Some(45));
+            assert_eq!(p.env.get("UMESHU_TARGET_FPS").map(String::as_str), Some("45"));
+            let fps_file = p
+                .write_files
+                .iter()
+                .find(|f| f.target_in_prefix == "umeshu-target-fps")
+                .unwrap();
+            assert_eq!(fps_file.contents, "45\n");
+            let conf = &p
+                .write_files
+                .iter()
+                .find(|f| f.target_in_prefix == "dxmt.conf")
+                .unwrap()
+                .contents;
+            assert!(conf.lines().any(|l| l == "d3d11.preferredMaxFrameRate = 0"));
+            assert!(conf.lines().any(|l| l == "dxmt.test = yes"));
+            assert!(!conf.lines().any(|l| l.starts_with("d3d9.maxFrameRate")));
+        }
+
+        // Explicit d3d11.preferredMaxFrameRate override still wins in host mode.
+        let explicit_d3d11: LaunchOverrides = serde_json::from_str(
+            r#"{"frame_rate_cap":0,"dxmt_conf_overrides":{"d3d11.preferredMaxFrameRate":"50"}}"#,
+        )
+        .unwrap();
+        for p in [
+            plan_with_overrides(&facts, &host_settings, Some(&explicit_d3d11), &caps).unwrap(),
+            apply_overrides(host_base, &explicit_d3d11).unwrap(),
+        ] {
+            assert_eq!(p.live_controls.initial_target_fps, Some(0));
+            assert_eq!(p.env.get("UMESHU_TARGET_FPS").map(String::as_str), Some("0"));
+            let conf = &p
+                .write_files
+                .iter()
+                .find(|f| f.target_in_prefix == "dxmt.conf")
+                .unwrap()
+                .contents;
+            assert!(conf.lines().any(|l| l == "d3d11.preferredMaxFrameRate = 50"));
+        }
+
+        // Traditional Wine window mode (UMESHU_MACOS_PRESENT=wine, unset, or empty host socket)
+        // has no MacosFrameSender consumer: keep live_controls off and retain static dxmt.conf.
+        for env_overrides in [
+            BTreeMap::new(),
+            BTreeMap::from([("UMESHU_MACOS_PRESENT".into(), "wine".into())]),
+            BTreeMap::from([("UMESHU_MACOS_PRESENT".into(), "host".into())]),
+            BTreeMap::from([
+                ("UMESHU_MACOS_PRESENT".into(), "host".into()),
+                ("UMESHU_HOST_SOCKET".into(), "".into()),
+            ]),
+        ] {
+            let wine_settings = GameSettings {
+                frame_rate_cap: Some(45),
+                env_overrides,
+                ..Default::default()
+            };
+            let wine_plan = plan(&facts, &wine_settings, &caps).unwrap();
+            assert_eq!(wine_plan.graphics, GraphicsPath::DxmtMetal);
+            assert!(!wine_plan.live_controls.supports_live_fps);
+            assert!(wine_plan.live_controls.target_fps_file.is_none());
+            assert!(!wine_plan.env.contains_key("UMESHU_TARGET_FPS"));
+            assert!(!wine_plan.prefix_env_paths.contains_key("UMESHU_TARGET_FPS_FILE"));
+            assert!(
+                !wine_plan
+                    .write_files
+                    .iter()
+                    .any(|f| f.target_in_prefix == "umeshu-target-fps")
+            );
+            let conf = &wine_plan
+                .write_files
+                .iter()
+                .find(|f| f.target_in_prefix == "dxmt.conf")
+                .unwrap()
+                .contents;
+            assert!(conf.lines().any(|l| l == "d3d11.preferredMaxFrameRate = 45"));
+            assert!(conf.lines().any(|l| l == "d3d9.maxFrameRate = 45"));
+        }
     }
 
     #[test]
