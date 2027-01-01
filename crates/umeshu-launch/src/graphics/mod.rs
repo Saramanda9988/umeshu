@@ -120,7 +120,7 @@ fn stage_d3d_set(
         if unavailable(dll) {
             continue;
         }
-        let optional = bridge != Some(dll) && !required.contains(&dll);
+        let optional = backend != "dxmt" && !required.contains(&dll);
         let asset_id = format!("{backend}/{arch_dir}/{dll}");
         out.push(StageFile {
             asset_id: asset_id.clone(),

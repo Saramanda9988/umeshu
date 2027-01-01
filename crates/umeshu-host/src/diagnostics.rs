@@ -24,6 +24,10 @@ pub fn failure(phase: &str, code: &str, error: &(dyn Error + 'static)) -> Value 
                 details = json!({"width":width,"height":height});
                 "plan.invalid_display_size"
             }
+            LaunchError::DxmtUnavailable(arch) => {
+                details = json!({"backend":"dxmt", "arch":arch});
+                "plan.dxmt_unavailable"
+            }
             LaunchError::InvalidDllOverrides(_) => "plan.invalid_dll_overrides",
             LaunchError::InvalidEnvEntry { key, reason } => {
                 details = json!({"key":key, "reason":reason});

@@ -95,7 +95,7 @@ pub struct AvailableComponents {
     /// 32 位 DXMT PE 组件与 WineMetal 是否齐备。
     #[serde(default)]
     pub dxmt_x86: bool,
-    /// ARM64 DXMT 桥与核心 x86 代理是否齐备。
+    /// ARM64 DXMT 桥、六个原生动态库与 x86 代理是否齐备。
     #[serde(default)]
     pub dxmt_x86_native: bool,
     /// x86 D3D8 代理及原生实现是否齐备，旧探针省略此项。
@@ -389,6 +389,8 @@ pub enum LaunchError {
         /// 高度。
         height: u32,
     },
+    /// 所选游戏架构缺少完整的 DXMT 组件。
+    DxmtUnavailable(ExecutableArch),
     /// `WINEDLLOVERRIDES` 语法非法。
     InvalidDllOverrides(String),
     /// 环境变量键或值非法。
@@ -418,6 +420,7 @@ impl fmt::Display for LaunchError {
             Self::InvalidDisplaySize { width, height } => {
                 write!(f, "invalid virtual display size {width}x{height}")
             }
+            Self::DxmtUnavailable(arch) => write!(f, "DXMT runtime unavailable for {arch:?}"),
             Self::InvalidDllOverrides(msg) => write!(f, "invalid WINEDLLOVERRIDES: {msg}"),
             Self::InvalidEnvEntry { key, reason } => {
                 write!(f, "invalid environment entry '{key}': {reason}")
@@ -564,20 +567,21 @@ pub fn plan_with_overrides(
     // 4. 按宿主能力选择 Direct3D 实现，保留跨位数启动器所需的组件。
     let mut graphics_path = graphics::resolve_graphics_path(facts, settings);
     let components = &caps.available_components;
+    let has_dxmt = graphics::dxmt::variant(arch, caps).is_some();
     if settings.graphics_override == umeshu_profile::GraphicsOverride::Auto
         && graphics_path == GraphicsPath::DxvkVulkan
         && caps.platform == Platform::Macos
         && caps.host_arch == HostArch::Aarch64
-        && (components.dxmt_x86_native
-            || components.dxmt_x86
-            || components.dxmt_arm64ec
-            || components.dxmt_x64)
+        && has_dxmt
     {
         graphics_path = GraphicsPath::DxmtMetal;
     }
     if graphics_path == GraphicsPath::DxmtMetal && caps.platform == Platform::Android {
         warnings.push("DXMT requires macOS Metal; using DXVK on Android".into());
         graphics_path = GraphicsPath::DxvkVulkan;
+    }
+    if graphics_path == GraphicsPath::DxmtMetal && !has_dxmt {
+        return Err(LaunchError::DxmtUnavailable(arch));
     }
     let gfx = graphics::plan_graphics(graphics_path, arch, facts, settings, caps);
     let mut live_controls = gfx.live_controls;
@@ -1877,7 +1881,7 @@ mod tests {
             ] {
                 assert!(p.stage_files.iter().any(|f| f.asset_id
                     == format!("dxmt/{variant}/{dll}.dll")
-                    && f.optional == matches!(dll, "d3d10core" | "d3d10" | "d3d10_1" | "d3d8")));
+                    && !f.optional));
             }
         }
         let explicit = GameSettings {
@@ -1912,39 +1916,40 @@ mod tests {
     }
 
     #[test]
-    fn dxmt_native_skips_unavailable_optional_proxies_and_supports_mixed_launchers() {
+    fn dxmt_requires_matching_arch_and_all_native_proxies() {
         let mut facts = base_facts(
             EngineKind::GenericWindows,
             ExecutableArch::X86,
             GraphicsPath::DxvkVulkan,
         );
         let mut caps = macos_caps();
+        let explicit = GameSettings { graphics_override: GraphicsOverride::Dxmt, ..Default::default() };
         caps.available_components.dxmt_x86_native = true;
         for d3d8 in [false, true] {
             caps.available_components.dxmt_x86_native_d3d8 = Some(d3d8);
             caps.available_components.dxmt_x86_native_d3d9 = Some(!d3d8);
             let p = plan(&facts, &GameSettings::default(), &caps).unwrap();
-            let dlls = &p.env["WINEDLLOVERRIDES"];
-            for (name, available) in [("d3d8", d3d8), ("d3d9", !d3d8)] {
-                let mode = if available { "n,b" } else { "b" };
-                assert!(dlls.split(';').any(|rule| rule == format!("{name}={mode}")));
-                assert_eq!(
-                    p.stage_files
-                        .iter()
-                        .any(|f| f.asset_id == format!("dxmt/x32-native/{name}.dll")),
-                    available
-                );
-            }
+            assert_eq!(p.graphics, GraphicsPath::DxvkVulkan);
+            assert!(matches!(plan(&facts, &explicit, &caps), Err(LaunchError::DxmtUnavailable(ExecutableArch::X86))));
         }
-        facts.arch = ExecutableArch::X64;
+        caps.available_components.dxmt_x86_native_d3d9 = Some(true);
         let p = plan(&facts, &GameSettings::default(), &caps).unwrap();
         assert_eq!(p.graphics, GraphicsPath::DxmtMetal);
-        assert!(p.warnings.iter().any(|w| w.contains("DXMT X64")));
-        assert!(
-            p.stage_files
-                .iter()
-                .any(|f| f.asset_id == "dxmt/x32-native/dxgi.dll")
-        );
+        assert_eq!(p.env["UMESHU_DXMT_NATIVE_BACKEND"], "dxmt");
+        assert!(p.env["WINEDLLOVERRIDES"].split(';').any(|d| d == "d3d9=n"));
+        facts.arch = ExecutableArch::X64;
+        let p = plan(&facts, &GameSettings::default(), &caps).unwrap();
+        assert_eq!(p.graphics, GraphicsPath::DxvkVulkan);
+        assert!(matches!(plan(&facts, &explicit, &caps), Err(LaunchError::DxmtUnavailable(ExecutableArch::X64))));
+        caps.available_components.dxmt_x64 = true;
+        let p = plan(&facts, &GameSettings::default(), &caps).unwrap();
+        assert_eq!(p.graphics, GraphicsPath::DxmtMetal);
+        for dir in ["x32-native", "x64"] {
+            assert!(p.stage_files.iter().any(|f| f.asset_id == format!("dxmt/{dir}/d3d9.dll") && !f.optional));
+        }
+        caps.available_components.dxmt_x86_native = false;
+        facts.arch = ExecutableArch::X86;
+        assert_eq!(plan(&facts, &GameSettings::default(), &caps).unwrap().graphics, GraphicsPath::DxvkVulkan);
     }
 
     #[test]

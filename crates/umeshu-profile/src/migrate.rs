@@ -265,10 +265,7 @@ fn is_backend_dll(graphics: GraphicsPath, name: &str, mode: &str) -> bool {
     if graphics == GraphicsPath::DxmtMetal && mode == "b" {
         return matches!(name, "dxmt_native" | "winemetal");
     }
-    if graphics == GraphicsPath::DxmtMetal && mode == "n" {
-        return matches!(name, "dxgi" | "d3d11" | "dxmt_native" | "winemetal");
-    }
-    if mode != "n,b" {
+    if mode != "n,b" && !(graphics == GraphicsPath::DxmtMetal && mode == "n") {
         return false;
     }
     match graphics {

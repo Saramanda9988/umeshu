@@ -625,42 +625,47 @@ fn probe_respects_overrides_and_complete_component_sets() {
 }
 
 #[test]
-fn dxmt_probe_distinguishes_wine_unix_module_from_embedded_metal() {
+fn dxmt_probe_rejects_bridge_only_and_incomplete_native_sets() {
     let g = Game::new(0x14c);
     let stage = |name: &str| {
         let path = g.root.join("runtime").join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, name).unwrap();
     };
-    for dll in ["dxgi", "d3d11", "d3d8", "d3d9"] {
-        stage(&format!("dxmt/x32-native/{dll}.dll"));
+    for dll in umeshu_launch::graphics::dxmt::required_pe_dlls() {
+        stage(&format!("dxmt/x32-native/{dll}"));
     }
     stage("wine/lib/wine/i386-windows/dxmt_native.dll");
     stage("wine/lib/wine/aarch64-unix/dxmt_native.so");
-    stage("dxmt/libdxmt_d3d8.dylib");
-    let probe = || g.json(&["caps", "--runtime-dir", "runtime"]);
-    let caps = probe();
-    assert_eq!(caps["available_components"]["dxmt_x86_native"], true);
-    assert_eq!(caps["available_components"]["dxmt_x86_native_d3d8"], true);
-    assert_eq!(caps["available_components"]["dxmt_x86_native_d3d9"], false);
-    stage("dxmt/d3d9.dylib");
-    assert_eq!(
-        probe()["available_components"]["dxmt_x86_native_d3d9"],
-        true
-    );
-    fs::remove_file(g.root.join("runtime/dxmt/d3d9.dylib")).unwrap();
-    stage("libwine_dxmt_native.dylib");
-    assert_eq!(
-        probe()["available_components"]["dxmt_x86_native_d3d9"],
-        true
-    );
+    stage("dxmt/libwine_dxmt_native.dylib");
+    let check = |expected: bool| {
+        let caps = g.json(&["caps", "--runtime-dir", "runtime"]);
+        for key in ["dxmt_x86_native", "dxmt_x86_native_d3d8", "dxmt_x86_native_d3d9"] {
+            assert_eq!(caps["available_components"][key], expected, "{key}");
+        }
+    };
+    check(false);
+    let modules = ["winemetal", "dxgi", "d3d11", "d3d10core", "d3d8", "d3d9"];
+    for dll in modules {
+        stage(&format!("dxmt/{dll}.dylib"));
+    }
+    check(true);
+    for dll in modules {
+        let name = format!("dxmt/{dll}.dylib");
+        fs::write(g.root.join("runtime").join(&name), []).unwrap();
+        check(false);
+        stage(&name);
+    }
+    fs::remove_file(g.root.join("runtime/dxmt/x32-native/d3d8.dll")).unwrap();
+    check(false);
 }
 
 #[test]
-fn macos_dxmt_probe_plan_and_prepare_native_and_arm64ec() {
+fn macos_dxmt_probe_plan_and_prepare_native_arm64ec_and_x64() {
     for (machine, variant, bridge) in [
         (0x14c, "x32-native", "dxmt_native"),
         (0x8664, "arm64ec", "winemetal"),
+        (0x8664, "x64", "winemetal"),
     ] {
         let g = Game::new(machine);
         g.install_tools();
@@ -702,6 +707,14 @@ fn macos_dxmt_probe_plan_and_prepare_native_and_arm64ec() {
         assert_eq!(before["available_components"]["dxmt_x64"], false);
         stage("dxmt/libwine_dxmt_native.dylib");
         stage("dxmt/winemetal.so");
+        for dll in ["winemetal", "dxgi", "d3d11", "d3d10core", "d3d8", "d3d9"] {
+            stage(&format!("dxmt/{dll}.dylib"));
+        }
+        if variant == "x64" {
+            for dir in ["arm64ec", "x32", "x32-native"] {
+                fs::remove_dir_all(root.join("dxmt").join(dir)).unwrap();
+            }
+        }
         let mut caps = probe();
         for key in [
             "dxmt_x86",
@@ -712,7 +725,8 @@ fn macos_dxmt_probe_plan_and_prepare_native_and_arm64ec() {
             "dxmt_arm64ec",
             "dxmt_winemetal",
         ] {
-            assert_eq!(caps["available_components"][key], true, "{key}");
+            let available = variant != "x64" || matches!(key, "dxmt_x64" | "dxmt_winemetal");
+            assert_eq!(caps["available_components"][key], available, "{key}");
         }
         caps["system_fonts"] = json!([]);
         caps["host_arch"] = json!("aarch64");
@@ -740,6 +754,13 @@ fn macos_dxmt_probe_plan_and_prepare_native_and_arm64ec() {
         let env = &report["env"];
         let native = machine == 0x14c;
         assert_eq!(env["UMESHU_DXMT_NATIVE"] == "1", native);
+        assert_eq!(env["UMESHU_DXMT_NATIVE_BACKEND"] == "dxmt", variant != "x64");
+        assert_eq!(env["WINEDLLPATH"], json!(g.prefix().join("umeshu-overrides")));
+        let pe_dir = if native { "i386-windows" } else { "aarch64-windows" };
+        assert_eq!(
+            fs::read_to_string(g.prefix().join(format!("umeshu-overrides/{pe_dir}/{bridge}.dll"))).unwrap(),
+            format!("dxmt/{variant}/{bridge}.dll")
+        );
         assert_eq!(env["UMESHU_DXMT_NATIVE_DIR"], json!(root.join("dxmt")));
         assert!(
             std::env::split_paths(env["DYLD_FALLBACK_LIBRARY_PATH"].as_str().unwrap())

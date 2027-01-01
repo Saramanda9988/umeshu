@@ -1,42 +1,45 @@
 //! macOS DXMT Metal 组件选择与受管配置。
 
 use super::{
-    D3D_CORE_DLLS, D3D_NATIVE_REQUIRED_DLLS, D3D_OPTIONAL_DLLS, GraphicsPlanOutput,
-    effective_fps_cap, stage_d3d_set,
+    D3D_CORE_DLLS, D3D_OPTIONAL_DLLS, GraphicsPlanOutput, effective_fps_cap, stage_d3d_set,
 };
 use crate::{DeviceCaps, HostArch, Platform, StageFile, StageMode, SurfaceBackendKind, WriteFile};
 use std::collections::BTreeMap;
 use umeshu_profile::{ExecutableArch, GameSettings};
+
+/// Every DXMT variant implements the same PE interfaces. The paired Wine bridge
+/// is specific to that variant and is checked separately.
+pub fn required_pe_dlls() -> impl Iterator<Item = &'static str> {
+    D3D_CORE_DLLS.iter().chain(D3D_OPTIONAL_DLLS).copied()
+}
+
+pub(crate) fn variant(arch: ExecutableArch, caps: &DeviceCaps) -> Option<&'static str> {
+    let c = &caps.available_components;
+    let arm = caps.platform == Platform::Macos && caps.host_arch == HostArch::Aarch64;
+    match arch {
+        ExecutableArch::X86
+            if arm
+                && c.dxmt_x86_native
+                && c.dxmt_x86_native_d3d8 != Some(false)
+                && c.dxmt_x86_native_d3d9 != Some(false) =>
+        {
+            Some("x32-native")
+        }
+        ExecutableArch::X86 => c.dxmt_x86.then_some("x32"),
+        ExecutableArch::X64 if arm && c.dxmt_arm64ec => Some("arm64ec"),
+        ExecutableArch::X64 => c.dxmt_x64.then_some("x64"),
+    }
+}
 
 pub(crate) fn plan_dxmt(
     arch: ExecutableArch,
     settings: &GameSettings,
     caps: &DeviceCaps,
 ) -> GraphicsPlanOutput {
-    let c = &caps.available_components;
-    let apple_silicon = caps.platform == Platform::Macos && caps.host_arch == HostArch::Aarch64;
-    let native = apple_silicon && c.dxmt_x86_native;
-    let x86 = if native {
-        Some("x32-native")
-    } else {
-        c.dxmt_x86.then_some("x32")
-    };
-    let x64 = if apple_silicon && c.dxmt_arm64ec {
-        Some("arm64ec")
-    } else {
-        c.dxmt_x64.then_some("x64")
-    };
-    let unavailable = |dll: &str| {
-        native
-            && match dll {
-                "d3d8.dll" => c.dxmt_x86_native_d3d8 == Some(false),
-                "d3d9.dll" => c.dxmt_x86_native_d3d9 == Some(false),
-                _ => false,
-            }
-    };
+    let x86 = variant(ExecutableArch::X86, caps);
+    let x64 = variant(ExecutableArch::X64, caps);
     let mut stage_files = Vec::new();
     let mut backend_dll_overrides = Vec::new();
-    let mut warnings = Vec::new();
     let mut env = BTreeMap::from([
         ("DXMT_LOG_PATH".into(), "none".into()),
         ("DXMT_LOG_LEVEL".into(), "warn".into()),
@@ -48,7 +51,7 @@ pub(crate) fn plan_dxmt(
             variant,
             "drive_c/windows/syswow64",
             is_x86,
-            unavailable,
+            |_| false,
             &mut stage_files,
         );
     }
@@ -63,6 +66,8 @@ pub(crate) fn plan_dxmt(
         );
     }
     // Wine pairs each builtin PE bridge with the Unix module under the same WINEDLLPATH.
+    // Wine's ARM64 loader redirects even non-hybrid AMD64 builtin searches
+    // to aarch64-windows and selects the machine type separately.
     for (variant, pe_dir) in [(x86, "i386-windows"), (x64, "aarch64-windows")] {
         let Some(variant) = variant else { continue };
         let bridge = if variant == "x32-native" {
@@ -86,27 +91,16 @@ pub(crate) fn plan_dxmt(
             });
         }
     }
-    let target = if is_x86 { x86 } else { x64 };
-    if target.is_none() {
-        warnings.push(format!(
-            "DXMT {arch:?} DLLs are not staged; Wine builtin Direct3D will be used"
-        ));
-    }
-    // The primary executable determines how the config and cache paths are encoded.
-    if native && (is_x86 || x64.is_none()) {
-        env.insert("UMESHU_DXMT_NATIVE".into(), "1".into());
-    }
-    if x86.is_some() || x64.is_some() {
-        for dll in D3D_CORE_DLLS.iter().chain(D3D_OPTIONAL_DLLS) {
-            let mode = if is_x86 && unavailable(dll) {
-                "b"
-            } else if is_x86 && native && D3D_NATIVE_REQUIRED_DLLS.contains(dll) {
-                "n"
-            } else {
-                "n,b"
-            };
-            backend_dll_overrides.push((dll.trim_end_matches(".dll").into(), mode.into()));
+    // Win32 and WoW64 children inherit the same backend policy. The primary
+    // executable determines the config and cache path encoding.
+    if x86 == Some("x32-native") {
+        env.insert("UMESHU_DXMT_NATIVE_BACKEND".into(), "dxmt".into());
+        if is_x86 {
+            env.insert("UMESHU_DXMT_NATIVE".into(), "1".into());
         }
+    }
+    for dll in required_pe_dlls() {
+        backend_dll_overrides.push((dll.trim_end_matches(".dll").into(), "n".into()));
     }
     GraphicsPlanOutput {
         surface_backend: SurfaceBackendKind::Metal,
@@ -127,7 +121,7 @@ pub(crate) fn plan_dxmt(
             overwrite: true,
         }],
         live_controls: Default::default(),
-        warnings,
+        warnings: Vec::new(),
     }
 }
 
