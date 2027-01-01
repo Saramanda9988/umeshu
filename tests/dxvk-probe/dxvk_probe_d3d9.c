@@ -91,6 +91,10 @@ int main(void) {
     UmeshuIDirect3D9* d3d9 = NULL;
     UmeshuIDirect3DDevice9* device = NULL;
     UmeshuIDirect3DVertexBuffer9* vb = NULL;
+#ifdef PROBE_D3D9_INDEXED
+    UmeshuIDirect3DIndexBuffer9* ib = NULL;
+    HRESULT hr_ib = E_FAIL, hr_lock_ib = E_FAIL, hr_set_ib = E_FAIL;
+#endif
     UmeshuIDirect3DSurface9* backbuffer = NULL;
     UmeshuIDirect3DSurface9* offscreen = NULL;
 
@@ -230,7 +234,23 @@ int main(void) {
         };
         memcpy(vb_data, verts, sizeof(verts));
     }
-    vb->lpVtbl->Unlock(vb);
+    if (FAILED(vb->lpVtbl->Unlock(vb))) { error_stage = "Unlock(VB)"; goto report; }
+
+#ifdef PROBE_D3D9_INDEXED
+    /* Skip an unused element so Lock's byte offset and DrawIndexedPrimitive's
+     * element offset are both nonzero. The same triangle must be read back. */
+    const uint16_t indices[] = {0, 1, 2};
+    void* ib_data = NULL;
+    hr_ib = device->lpVtbl->CreateIndexBuffer(
+        device, sizeof(indices) + sizeof(uint16_t), UMESHU_D3DUSAGE_WRITEONLY,
+        UMESHU_D3DFMT_INDEX16, UMESHU_D3DPOOL_MANAGED, &ib, NULL);
+    if (FAILED(hr_ib) || !ib) { error_stage = "CreateIndexBuffer"; goto report; }
+    created++;
+    hr_lock_ib = ib->lpVtbl->Lock(ib, sizeof(uint16_t), sizeof(indices), &ib_data, 0);
+    if (FAILED(hr_lock_ib) || !ib_data) { error_stage = "Lock(IB)"; goto report; }
+    memcpy(ib_data, indices, sizeof(indices));
+    if (FAILED(ib->lpVtbl->Unlock(ib))) { error_stage = "Unlock(IB)"; goto report; }
+#endif
 
     hr_backbuf = device->lpVtbl->GetBackBuffer(device, 0, 0, UMESHU_D3DBACKBUFFER_TYPE_MONO, &backbuffer);
     if (FAILED(hr_backbuf) || !backbuffer) { error_stage = "GetBackBuffer"; goto report; }
@@ -252,9 +272,20 @@ int main(void) {
     if (FAILED(hr_clear)) { error_stage = "Clear"; goto report; }
 
     device->lpVtbl->SetFVF(device, fvf);
-    device->lpVtbl->SetStreamSource(device, 0, vb, 0, sizeof(ProbeD3D9Vertex));
+    if (FAILED(device->lpVtbl->SetStreamSource(device, 0, vb, 0, sizeof(ProbeD3D9Vertex)))) {
+        error_stage = "SetStreamSource";
+        goto report;
+    }
+#ifdef PROBE_D3D9_INDEXED
+    hr_set_ib = device->lpVtbl->SetIndices(device, ib);
+    if (FAILED(hr_set_ib)) { error_stage = "SetIndices"; goto report; }
+    hr_draw = device->lpVtbl->DrawIndexedPrimitive(device, UMESHU_D3DPT_TRIANGLELIST, 0, 0, 3, 1, 1);
+    if (FAILED(hr_draw)) { error_stage = "DrawIndexedPrimitive"; goto report; }
+    if (FAILED(device->lpVtbl->SetIndices(device, NULL))) { error_stage = "UnbindIndices"; goto report; }
+#else
     hr_draw = device->lpVtbl->DrawPrimitive(device, UMESHU_D3DPT_TRIANGLELIST, 0, 1);
     if (FAILED(hr_draw)) { error_stage = "DrawPrimitive"; goto report; }
+#endif
 
     hr_end = device->lpVtbl->EndScene(device);
     if (FAILED(hr_end)) { error_stage = "EndScene"; goto report; }
@@ -297,6 +328,9 @@ report:
     if (!bridge_mod) bridge_mod = GetModuleHandleA("dxvk_native.dll");
     if (offscreen)  { offscreen->lpVtbl->Release(offscreen); released++; }
     if (backbuffer) { backbuffer->lpVtbl->Release(backbuffer); released++; }
+#ifdef PROBE_D3D9_INDEXED
+    if (ib)         { ib->lpVtbl->Release(ib); released++; }
+#endif
     if (vb)         { vb->lpVtbl->Release(vb); released++; }
     if (device)     { device->lpVtbl->Release(device); released++; }
     if (d3d9)       { d3d9->lpVtbl->Release(d3d9); released++; }
@@ -321,7 +355,14 @@ report:
         "    \"CreateOffscreenPlainSurface\": \"0x%08x\",\n"
         "    \"BeginScene\": \"0x%08x\",\n"
         "    \"Clear\": \"0x%08x\",\n"
+#ifdef PROBE_D3D9_INDEXED
+        "    \"CreateIndexBuffer\": \"0x%08x\",\n"
+        "    \"LockIB\": \"0x%08x\",\n"
+        "    \"SetIndices\": \"0x%08x\",\n"
+        "    \"DrawIndexedPrimitive\": \"0x%08x\",\n"
+#else
         "    \"DrawPrimitive\": \"0x%08x\",\n"
+#endif
         "    \"EndScene\": \"0x%08x\",\n"
         "    \"GetRenderTargetData\": \"0x%08x\",\n"
         "    \"LockRead\": \"0x%08x\",\n"
@@ -349,7 +390,11 @@ report:
         adapter_name, vendor_id, device_id,
         (unsigned)hr_d3d9, (unsigned)hr_ident, (unsigned)hr_caps, (unsigned)hr_device,
         (unsigned)hr_vb, (unsigned)hr_lock_vb, (unsigned)hr_backbuf, (unsigned)hr_offscreen,
-        (unsigned)hr_begin, (unsigned)hr_clear, (unsigned)hr_draw, (unsigned)hr_end,
+        (unsigned)hr_begin, (unsigned)hr_clear,
+#ifdef PROBE_D3D9_INDEXED
+        (unsigned)hr_ib, (unsigned)hr_lock_ib, (unsigned)hr_set_ib,
+#endif
+        (unsigned)hr_draw, (unsigned)hr_end,
         (unsigned)hr_rtdata, (unsigned)hr_lock_read,
         (unsigned)hr_tss, (unsigned)hr_sampler, (unsigned)hr_hidden,
         (unsigned)hr_present1, (unsigned)hr_reset, (unsigned)hr_present2,

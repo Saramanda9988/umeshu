@@ -14,7 +14,16 @@ make -C tests/dxvk-probe x86
 python3 tools/build_android.py dxvk-probes
 ```
 
-## Scenario
+## D3D9 indexed comparison
+
+Run `make -C tests/dxvk-probe indexed` to build the additional x86 and x64
+indexed draws. Compare each `dxvk_probe_d3d9_indexed` executable with the
+ordinary D3D9 probe on the same device and backend. Both draw the same
+triangle. The indexed variant locks a 16-bit index buffer at byte offset 2,
+binds it, draws from element 1 and unbinds the buffer. Check the reported
+HRESULTs and require identical FNV-1a readbacks and balanced object counts.
+
+## D3D11 scenario
 
 1. Dynamically loads `dxgi.dll` and `d3d11.dll` (and detects whether `dxvk_native.dll` is loaded).
 2. Calls `CreateDXGIFactory1`, `EnumAdapters1`, and `GetDesc1`.
