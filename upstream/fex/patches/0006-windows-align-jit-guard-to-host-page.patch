@@ -1,0 +1,20 @@
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 435afed..bdafd13 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -888,9 +888,12 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+
+   CodeData.EntryPoints.clear();
+
+-  // Fairly excessive buffer range to make sure we don't overflow
+-  // One page baseline, plus SSANodeMultipler bytes, plus another page for guard page.
+-  const uint32_t DesiredBufferRange = AlignUp(FEXCore::Utils::FEX_PAGE_SIZE * 2 + SSACount * SSANodeMultiplier, FEXCore::Utils::FEX_PAGE_SIZE);
++  // Wine on Apple Silicon can commit 16 KiB at once. The allocator
++  // protects the last 4 KiB guest page. Start it on a host page boundary
++  // so no writable sibling can conceal an overflow from the restart logic.
++  const uint32_t HostPage = CTX->GuestLayout.host_page_size == 16384 ? 16384 : FEXCore::Utils::FEX_PAGE_SIZE;
++  const uint32_t DesiredBufferRange = AlignUp(FEXCore::Utils::FEX_PAGE_SIZE + SSACount * SSANodeMultiplier, HostPage) +
++                                      FEXCore::Utils::FEX_PAGE_SIZE;
+
+   // JIT output is first written to a temporary buffer and later relocated to the CodeBuffer.
+   // This minimizes lock contention of CodeBufferWriteMutex.

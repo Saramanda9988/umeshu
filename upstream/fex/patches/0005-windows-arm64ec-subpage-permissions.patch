@@ -1,0 +1,130 @@
+diff --git a/FEXCore/Source/Interface/Core/JIT/UmeshuAddress.h b/FEXCore/Source/Interface/Core/JIT/UmeshuAddress.h
+index 5aaca1f..08a9550 100644
+--- a/FEXCore/Source/Interface/Core/JIT/UmeshuAddress.h
++++ b/FEXCore/Source/Interface/Core/JIT/UmeshuAddress.h
+@@ -113,7 +113,7 @@ inline void EmitUmeshuAddress(ARMEmitter::Emitter& E, const umeshu_guest_layout_
+   if (Bytes > 1) {
+     E.sub(X, Scratch, Scratch, Bytes - 1);
+   }
+-  (void)E.tbz(Scratch, 63, &Done);
++  (void)E.tbz(Scratch, 63, Subpages ? &Ordinary : &Done);
+   (void)E.Bind(&Invalid);
+   E.mov(W, Dst, 0);
+   (void)E.b(&Done);
+@@ -138,6 +138,53 @@ inline void EmitUmeshuAddress(ARMEmitter::Emitter& E, const umeshu_guest_layout_
+   (void)E.b(&Done);
+
+   (void)E.Bind(&Other);
++  if (Subpages) {
++    // Wine owns a two-level table: a pointer for every 4 GiB interval,
++    // then one permissions byte for every 4 KiB in that interval.
++    ARMEmitter::BiDirectionalLabel Retry {};
++    (void)E.Bind(&Retry);
++    const auto Check64 = [&](bool Tail) {
++      ARMEmitter::ForwardLabel Missing {}, Allowed {}, Fault {};
++      if (Tail) E.add(X, Dst, Dst, Bytes - 1);
++      Load(Scratch, reinterpret_cast<uintptr_t>(Subpages));
++      E.add(X, Scratch, Scratch, Dst, ARMEmitter::ShiftType::LSR, 29);
++      E.and_(X, Scratch, Scratch, ~uint64_t{7});
++      E.ldar(Scratch.X(), Scratch);
++      (void)E.cbz(X, Scratch, &Missing);
++      // Rotate the source back before any fault or branch. Neither the
++      // guest effective address nor NZCV is clobbered by this lookup.
++      E.ror(X, Dst, Dst, 32);
++      E.add(X, Scratch, Scratch, Dst, ARMEmitter::ShiftType::LSR, 44);
++      E.ror(X, Dst, Dst, 32);
++      E.ldarb(Scratch, Scratch);
++      (void)E.Bind(&Missing);
++      if (Tail) E.sub(X, Dst, Dst, Bytes - 1);
++      (void)E.tbz(Scratch, std::countr_zero(UMESHU_GUEST_V_COMMIT), &Fault);
++      (void)E.tbnz(Scratch, std::countr_zero(UMESHU_GUEST_V_GUARD), &Fault);
++      if (Write) {
++        (void)E.tbnz(Scratch, std::countr_zero(UMESHU_GUEST_V_WRITE), &Allowed);
++        (void)E.tbnz(Scratch, std::countr_zero(UMESHU_GUEST_V_WRITECOPY), &Allowed);
++      } else {
++        E.and_(W, Scratch, Scratch, 15);
++        (void)E.cbnz(W, Scratch, &Allowed);
++      }
++      (void)E.Bind(&Fault);
++      // Fault on the dedicated inaccessible page, preserving the operand
++      // register for Wine, even when this access spans two guest pages.
++      Load(Scratch, Layout.shared_data + Layout.host_page_size);
++      const auto Offset = Dst.Idx() * 8 + (Write ? UMESHU_GUEST_SUBPAGE64_WRITE : 0) + (Tail ? UMESHU_GUEST_SUBPAGE64_TAIL : 0);
++      E.ldr(ARMEmitter::XReg::zr, ARMEmitter::ExtendedMemOperand(Scratch.X(), ARMEmitter::IndexType::OFFSET, Offset));
++      (void)E.b(&Retry);
++      (void)E.Bind(&Allowed);
++    };
++    Check64(false);
++    if (Bytes > 1) {
++      E.add(X, Scratch, Dst, Bytes - 1);
++      E.eor(X, Scratch, Scratch, Dst);
++      (void)E.tbz(Scratch, 12, &Done);
++      Check64(true);
++    }
++  }
+   if (Bytes > 1) {
+     // A single host operation cannot combine an independent preceding page
+     // with S. Fail closed until split access is supported for this case.
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 69680f2..adb502e 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -760,7 +760,8 @@ extern "C" void SyncThreadContext(CONTEXT* Context) {
+
+ NTSTATUS ProcessInit() {
+   umeshu_guest_layout_v1 Layout {};
+-  if (!InitSyscalls() || !FEX::Windows::QueryGuestLayout(Layout, 64)) {
++  umeshu_guest_subpages_v1 Pages {};
++  if (!InitSyscalls() || !FEX::Windows::QueryGuestLayout(Layout, 64, &Pages)) {
+     return STATUS_NOT_SUPPORTED;
+   }
+
+@@ -812,6 +813,7 @@ NTSTATUS ProcessInit() {
+   }
+
+   CTX->GuestLayout = Layout;
++  CTX->GuestSubpages = reinterpret_cast<const uint8_t*>(Pages.protections);
+   CTX->SetSignalDelegator(SignalDelegator.get());
+   CTX->SetSyscallHandler(SyscallHandler.get());
+   CTX->InitCore();
+diff --git a/Source/Windows/Common/UmeshuGuest.h b/Source/Windows/Common/UmeshuGuest.h
+index bf89273..b592f55 100644
+--- a/Source/Windows/Common/UmeshuGuest.h
++++ b/Source/Windows/Common/UmeshuGuest.h
+@@ -20,6 +20,17 @@ inline bool QueryGuestLayout(umeshu_guest_layout_v1& Layout, UINT Bits, umeshu_g
+       (!Pages || Query(reinterpret_cast<umeshu_guest_layout_v1*>(Pages), sizeof(*Pages), UMESHU_GUEST_SUBPAGE_ABI))) {
+     return false;
+   }
++  if (Bits == 64 && Layout.host_page_size == 16384 && Layout.shared_data_mode == UMESHU_GUEST_RELOCATED) {
++    if (!Pages) return false;
++    auto Status = Query(reinterpret_cast<umeshu_guest_layout_v1*>(Pages), sizeof(*Pages), UMESHU_GUEST_SUBPAGE64_ABI);
++    // Non-Apple hosts and pre-extension Wine builds retain the original
++    // hardware page protections. No guard policy changes in that case.
++    if (Status == STATUS_NOT_SUPPORTED || Status == STATUS_REVISION_MISMATCH) {
++      *Pages = {};
++      return SupportsGuestLayout(Layout, Bits);
++    }
++    if (Status || !Pages->abi_version) return false;
++  }
+   return SupportsGuestLayout(Layout, Bits, Pages);
+ }
+ } // namespace FEX::Windows
+diff --git a/Source/Windows/Common/UmeshuLayout.h b/Source/Windows/Common/UmeshuLayout.h
+index 17c05b3..8e338a9 100644
+--- a/Source/Windows/Common/UmeshuLayout.h
++++ b/Source/Windows/Common/UmeshuLayout.h
+@@ -7,6 +7,14 @@ inline bool SupportsGuestLayout(const umeshu_guest_layout_v1& Layout, uint32_t B
+   if (umeshu_guest_validate(&Layout) != UMESHU_GUEST_OK || Layout.guest_bits != Bits) {
+     return false;
+   }
++  if (Bits == 64 && Pages && Pages->abi_version) {
++    if (Layout.host_page_size != 16384 || Layout.shared_data_mode != UMESHU_GUEST_RELOCATED ||
++        Pages->abi_version != UMESHU_GUEST_SUBPAGE64_ABI || Pages->struct_size != sizeof(*Pages) ||
++        Pages->instance_id != Layout.instance_id || Pages->generation != Layout.generation ||
++        !Pages->protections || (Pages->protections & 7) ||
++        Pages->protections > UINT64_MAX - (((Layout.guest_end >> 32) + 1) * 8) ||
++        Pages->fault_base != Layout.shared_data + Layout.host_page_size) return false;
++  }
+   if (Layout.base && Layout.guest_page_size != Layout.host_page_size) {
+     if (!Pages || Layout.host_page_size != 16384 || Layout.shared_data_mode != UMESHU_GUEST_RELOCATED ||
+         Pages->abi_version != UMESHU_GUEST_SUBPAGE_ABI || Pages->struct_size != sizeof(*Pages) ||

@@ -110,7 +110,7 @@ void check_mixed_pages() {
         // fault in the caller. Restore the complete page before the oracle.
         int result = mprotect(memory + page, page, PROT_READ);
         const int error = result == 0 ? 0 : errno;
-        std::printf("16 KiB host: 4 KiB subpage mprotect=%d errno=%d, FEX window refused\n", result, error);
+        std::printf("16 KiB host: 4 KiB subpage mprotect=%d errno=%d, unverified descriptor rejected\n", result, error);
         assert(mprotect(memory, span, PROT_READ | PROT_WRITE) == 0);
     }
     std::memset(memory, 0xa5, span);

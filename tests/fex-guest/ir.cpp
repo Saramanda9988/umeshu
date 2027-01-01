@@ -40,18 +40,18 @@ void check_lowering(bool mode64) {
     auto data = e._LoadMemGPR(OpSize::i16Bit, e._Constant(0x12345678));
     UmeshuGuestPass(mode64).Run(&e);
 
-    auto translated = [&](OrderedNodeWrapper arg, unsigned bytes) {
+    auto translated = [&](OrderedNodeWrapper arg, unsigned bytes, bool write = false) {
         auto op = e.GetOpHeader(arg);
         assert(op->Op == OP_UMESHUADDRESS && op->Size == OpSize::i64Bit);
         auto address = op->C<IROp_UmeshuAddress>();
-        assert(address->Bytes == bytes);
+        assert(address->Bytes == bytes && address->Write == write);
         return e.GetOpHeader(address->Addr);
     };
     assert(translated(load.first->Addr, 4) == &g.first->Header);
     assert(translated(tso.first->Addr, 8)->Size == width && tso.first->Offset.IsInvalid());
     assert(translated(vector.first->Addr, 16)->Op == OP_ADDSHIFT && vector.first->Offset.IsInvalid());
-    assert(translated(atomic.first->Addr, 4) == &effective.first->Header);
-    assert(translated(stores.first->Addr, 8)->Size == width && stores.first->Offset == 0);
+    assert(translated(atomic.first->Addr, 4, true) == &effective.first->Header);
+    assert(translated(stores.first->Addr, 8, true)->Size == width && stores.first->Offset == 0);
     assert(translated(validate.first->Address, 11) == &g.first->Header);
     assert(translated(data.first->Addr, 2)->Op == OP_CONSTANT);
     assert(e.GetOpHeader(x87.first->Addr) == &internal.first->Header);

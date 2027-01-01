@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
+#include <vector>
 #include <sys/mman.h>
 #include <unistd.h>
 #ifdef __APPLE__
@@ -36,7 +37,8 @@ static uint8_t* page;
 static size_t page_size;
 static unsigned checks, routines, vectors;
 
-static Translate emit(const umeshu_guest_layout_v1& layout, unsigned bytes, bool overlap) {
+static Translate emit(const umeshu_guest_layout_v1& layout, unsigned bytes, bool overlap,
+                      const uint8_t* pages = nullptr, bool write = false) {
     using namespace ARMEmitter;
     assert(umeshu_guest_validate(&layout) == UMESHU_GUEST_OK);
 #ifdef __APPLE__
@@ -49,7 +51,7 @@ static Translate emit(const umeshu_guest_layout_v1& layout, unsigned bytes, bool
     const auto input = overlap ? Reg::r0 : Reg::r2;
     if (!overlap) e.mov(Size::i64Bit, input, Reg::r0);
     const size_t before = e.GetCursorOffset();
-    FEXCore::CPU::EmitUmeshuAddress(e, layout, Reg::r0, input, Reg::r3, bytes);
+    FEXCore::CPU::EmitUmeshuAddress(e, layout, Reg::r0, input, Reg::r3, bytes, pages, write);
     const bool identity = !layout.base && layout.shared_data_mode == UMESHU_GUEST_FIXED;
     assert((before == e.GetCursorOffset()) == identity);
     e.mrs(Reg::r1, SystemRegister::NZCV);
@@ -134,6 +136,91 @@ static void live_alias(umeshu_guest_layout_v1 p) {
     std::puts("Live read-only alias: native bytes, guard mapping and guest fault addresses passed");
 }
 
+static void check_subpages(umeshu_guest_layout_v1 layout) {
+    layout.host_page_size = 16384;
+    layout.shared_data_mode = UMESHU_GUEST_RELOCATED;
+    layout.shared_data = S;
+    constexpr auto size = UMESHU_GUEST_WINDOW_SIZE >> 12;
+    // Place an inaccessible page immediately after the table to detect
+    // a wrapped G + n indexing beyond the final entry.
+    auto* table = static_cast<uint8_t*>(mmap(nullptr, size + page_size, PROT_READ | PROT_WRITE,
+                                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    assert(table != MAP_FAILED && !mprotect(table + size, page_size, PROT_NONE));
+    umeshu_guest_subpages_v1 pages{UMESHU_GUEST_SUBPAGE_ABI, sizeof(pages), layout.instance_id,
+                                    layout.generation, uintptr_t(table), B + UMESHU_GUEST_WINDOW_SIZE};
+    assert(FEX::Windows::SupportsGuestLayout(layout, 32, &pages));
+    ++pages.generation;
+    assert(!FEX::Windows::SupportsGuestLayout(layout, 32, &pages));
+    --pages.generation;
+    ++pages.abi_version;
+    assert(!FEX::Windows::SupportsGuestLayout(layout, 32, &pages));
+    constexpr uint64_t g = 0x20000;
+    constexpr uint8_t r = UMESHU_GUEST_V_COMMIT | UMESHU_GUEST_V_READ;
+    constexpr uint8_t rw = r | UMESHU_GUEST_V_WRITE;
+    auto* four = table + (g >> 12);
+    table[size - 1] = rw;
+    for (unsigned n : {1, 2, 4, 8, 10, 16, 32, 64}) {
+        for (bool write : {false, true}) {
+            for (bool overlap : {false, true}) {
+                const uint64_t deny = B + (write ? 2 : 1) * UMESHU_GUEST_WINDOW_SIZE;
+                auto translate = emit(layout, n, overlap, table, write);
+                four[0] = rw;
+                four[1] = r;
+                four[2] = UMESHU_GUEST_V_COMMIT;
+                four[3] = rw | UMESHU_GUEST_V_GUARD;
+                check(translate, g, B + g);
+                check(translate, g + 4096, (write ? deny : B) + g + 4096);
+                check(translate, g + 8192, deny + g + 8192);
+                check(translate, g + 12288, deny + g + 12288);
+                four[3] &= ~UMESHU_GUEST_V_GUARD;
+                check(translate, g + 12288, B + g + 12288);
+                for (unsigned i = 1; i < n; ++i) {
+                    check(translate, g + 4096 - i, write ? deny + g + 4096 : B + g + 4096 - i);
+                    check(translate, g + 8192 - i, deny + g + 8192 - (write ? i : 0));
+                    const auto tail = UMESHU_GUEST_WINDOW_SIZE - i;
+                    check(translate, tail, deny + tail);
+                }
+                check(translate, UMESHU_GUEST_WINDOW_SIZE - n, B + UMESHU_GUEST_WINDOW_SIZE - n);
+                four[1] = r | UMESHU_GUEST_V_WRITECOPY;
+                check(translate, g + 4095, B + g + 4095);
+                assert(FEX::Windows::RestoreGuestFaultAddress(layout, deny + g + 42, write) == g + 42);
+            }
+        }
+    }
+    assert(!munmap(table, size + page_size));
+    puts("16 KiB host: FEX reads, writes, guard, crossing and wraparound checks passed");
+}
+
+static void check_subpages64(const umeshu_guest_layout_v1& layout) {
+    // Check address preservation on both sides of S and across a directory
+    // boundary. The Windows PE probe verifies denied accesses and guard faults.
+    std::vector<const uint8_t*> dirs((layout.guest_end >> 32) + 1);
+    std::vector<uint8_t> lower(1u << 20), upper(1u << 20);
+    auto table = reinterpret_cast<const uint8_t*>(dirs.data());
+    umeshu_guest_subpages_v1 pages{UMESHU_GUEST_SUBPAGE64_ABI, sizeof(pages), layout.instance_id,
+        layout.generation, uintptr_t(table), layout.shared_data + layout.host_page_size};
+    assert(FEX::Windows::SupportsGuestLayout(layout, 64, &pages));
+    ++pages.fault_base;
+    assert(!FEX::Windows::SupportsGuestLayout(layout, 64, &pages));
+    --pages.fault_base;
+    ++pages.generation;
+    assert(!FEX::Windows::SupportsGuestLayout(layout, 64, &pages));
+    lower.back() = upper.front() = UMESHU_GUEST_V_COMMIT | UMESHU_GUEST_V_READ | UMESHU_GUEST_V_WRITE;
+    for (uint64_t boundary : {B, S + UMESHU_GUEST_WINDOW_SIZE, layout.guest_end - UMESHU_GUEST_WINDOW_SIZE}) {
+        dirs[(boundary >> 32) - 1] = lower.data();
+        dirs[boundary >> 32] = upper.data();
+        for (bool write : {false, true}) {
+            for (bool overlap : {false, true}) {
+                auto fn = emit(layout, 16, overlap, table, write);
+                for (int offset = -16; offset <= 16; ++offset) check(fn, boundary + offset, boundary + offset);
+                check(fn, K + 1, S + 1);
+                check(fn, S + 1, 0);
+            }
+        }
+    }
+    std::puts("ARM64EC sparse page directory and 4 GiB crossings passed");
+}
+
 namespace FEXCore::IR { void check_lowering(bool mode64); }
 void check_mixed_pages();
 
@@ -205,6 +292,8 @@ int main(int argc, char** argv) {
     irregular.host_page_size = 4096;
     irregular.shared_data = UINT64_C(0x2bac320000);
     live_alias(high);
+    check_subpages(window);
+    check_subpages64(high);
     auto unsupported = high;
     unsupported.host_page_size = 65536;
     assert(!FEX::Windows::SupportsGuestLayout(unsupported, 64));
