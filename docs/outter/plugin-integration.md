@@ -1,6 +1,6 @@
 # 游戏管理器接入 Umeshu
 
-> 最后更新：2027-01-01 10:57 +08:00
+> 最后更新：2027-01-01 15:06 +08:00
 
 游戏管理器保存游戏库、用户设置和所选后端。Umeshu 识别 Windows 主程序，依据游戏特征与设备能力生成 `LaunchPlan`，为每款游戏准备 Wine prefix，并报告会话状态。管理器应分别记录后端标识、协议版本和游戏位数。协议版本相同的后端仍可能具备不同的组件。
 
@@ -188,7 +188,7 @@ val bound = context.bindService(bindIntent, connection, Context.BIND_AUTO_CREATE
 | 控制会话 | `getActiveSessionJson()`、`updateLiveSettingsJson(sessionId, patchJson)`、`stopSessionJson(sessionId)` |
 | 订阅事件 | `registerCallback(cb)`、`unregisterCallback(cb)` |
 
-组件接口接受的可覆盖 `componentKind` 标识为 `wine-pe`、`fex-wow64`、`fex-arm64ec`、`dxvk-x86`、`dxvk-x86-native`、`dxvk-x64`、`cnc-ddraw`、`turnip` 和 `midi-soundfont`；随 APK 打包的 `wine-unix` 与 `vk-loader` 不允许通过接口替换或移除（返回 `unsupported` 错误）。
+组件接口接受的可覆盖 `componentKind` 标识为 `wine-pe`、`fex-wow64`、`fex-arm64ec`、`dxvk-x86`、`dxvk-x86-native`、`dxvk-x64`、`dxvk-arm64ec`、`cnc-ddraw`、`turnip` 和 `midi-soundfont`；随 APK 打包的 `wine-unix` 与 `vk-loader` 不允许通过接口替换或移除（返回 `unsupported` 错误）。
 
 **从服务切换到游戏窗口。** 插件在自己的清单中导出 AAR 提供的游戏 Activity，供第三方管理器通过 `io.umeshu.action.LAUNCH_GAME` 启动。启动前的修改使用声明式 `LaunchOverrides`。例如，`{"schema_version":1,"prefix_id":"novel-jp","scaling":"fit","frame_rate_cap":60}` 指定 prefix、缩放与初始帧率。`extra_args` 是参数数组，`env_overrides` 与 `dll_overrides` 是字符串映射。下例在规划阶段应用修改，将最终计划交给 Activity，避免重复追加参数。示例中的 `launcher` 使用 `ActivityResultContracts.StartActivityForResult()` 注册。
 
@@ -246,26 +246,27 @@ Activity 完成时，结果 Intent 同时带有 `io.umeshu.extra.SESSION_ID` 与
 
 ### 从源码构建发布包与签名要求
 
-在 Apple Silicon Mac 上使用 `brew install vulkan-headers` 安装 Vulkan 头文件（如需本地编译 FEX 另需 `cmake`、`ninja` 与 `LLVM_MINGW`），然后从仓库根目录执行以下命令。打包前将表中的其余运行时组件放入 `target/macos-runtime/`。
+在 Apple Silicon Mac 上使用 `brew install vulkan-headers` 安装 Vulkan 头文件（如需本地编译 FEX 另需 `cmake`、`ninja` 与 `LLVM_MINGW`），然后从仓库根目录执行以下命令。打包前将表中的其余运行时组件放入 `target/macos-runtime/`。发布时传入与 Android 共用的基础前缀归档。开发构建可省略 `--prefix-template`，首次创建前缀时，后端将为随包 Wine 静默生成本机模板。
 
 构建 DXMT 需要 Meson、Ninja、Apple Metal 编译工具、Bison 3、LLVM 15 静态库及支持 ARM64EC 的 LLVM-MinGW。设置 `LLVM_MINGW` 和 `DXMT_LLVM_PATH` 指向相应工具的安装目录。使用解压到自定义目录的 Homebrew LLVM 15 时，还需将 `DXMT_ZSTD_STATIC` 设为 `libzstd.a` 的完整文件名。请先构建 macOS Wine。构建程序会从相同的 Wine 源码编译 WineMetal 所需的导入库。
 
 ```sh
 cargo build --release --locked -p umeshu-cli --bin umeshu-backend
 python3 tools/build_macos.py display-layer
-python3 tools/build_macos.py fex        # 可选：交叉构建 FEX WoW64 / ARM64EC PE DLL
+python3 tools/build_macos.py fex        # 交叉构建 FEX WoW64 / ARM64EC PE DLL
 python3 tools/build_macos.py dxmt-native
 python3 tools/build_macos.py dxmt --arch all
 python3 tools/build_macos.py framework
 python3 tools/build_macos.py player-app
 python3 tools/build_macos.py bundle \
+  --prefix-template target/prefix-template/prefix-template.tar.xz \
   --framework target/macos-runtime/UmeshuRuntime.framework \
   --player-app target/macos-runtime/UmeshuPlayer.app
 ```
 
 `framework` 和 `player-app` 默认将构建结果复制到 `target/macos-runtime/`，可通过 `--out-dir` 指定其他目录。`bundle` 默认要求包含 FFmpeg 的 Wine、FEX 和完整 DXMT。开发期间可分别用 `REQUIRE_FFMPEG=0`、`REQUIRE_FEX=0`、`REQUIRE_DXMT=0` 放宽对应组件的检查。打包结果位于 `target/macos-build/umeshu-desktop-macos-arm64/`。省略任一产品参数时，打包程序在 `target/macos-platform/` 中查找相应产品，找到后才添加对应的清单字段。发布 CI 显式指定两项，并将后端与 `runtime/display/` 一同打包。
 
-> **Apple Silicon 真实 Wine 授权限制**：正式分发签发 Wine ARM64 可执行文件时，须设置正式 `CODESIGN_IDENTITY` 与 `PROVISIONING_PROFILE`，由构建脚本合并 `upstream/wine/loader/wine_arm64_entitlements.plist`（含 Apple 受限授权 `com.apple.developer.cross-architecture-support`）与 JIT 授权并统一签名全部 Wine Unix 动态库与加载器。本地 ad-hoc（`CODESIGN_IDENTITY="-"`）构建默认关闭 `--options runtime` 以避免 dyld Team ID 校验冲突，但因缺少 `cross-architecture-support` 授权无法在 Apple Silicon 上映射 `KUSER_SHARED_DATA`（`0x7FFE0000`），真实 Wine 启动会于早期报错 `guest_address_space_unavailable`（`0xC0000017`）。
+> **Apple Silicon 地址布局。** 普通签名的 macOS 运行包保留 `runtime/wine/.umeshu-guest-relocated`，由后端选择重定位共享页与 WoW64 客体窗口。请使用随包后端启动。固定共享页和 4 KiB 模式要求正式 `CODESIGN_IDENTITY` 和包含 `com.apple.developer.cross-architecture-support` 的 `PROVISIONING_PROFILE`。临时签名构建关闭 Hardened Runtime。
 
 ### 运行时与后端检查
 
@@ -286,6 +287,8 @@ python3 tools/build_macos.py bundle \
 **启动前检查。** 后端默认从 `wine/bin/` 查找 `wine` 或 `wine64` 以及 `wineserver`。管理器也可通过 `--wine` 和 `--wineserver` 指定包内的可执行文件。自包含运行时无需系统预装 Wine 或 Rosetta。先调用 `info` 核对 `backend_id`、`protocol_version`、`wine_binary` 和 `wineserver_binary`。`ready` 和 `missing_components` 仅反映 Wine 与 wineserver 的可用性。再查看 `caps` 的 `available_components` 字段，核对游戏位数对应的 FEX 和图形组件。DXMT 模式下，x86 应检查 `dxmt_x86_native` 或 `dxmt_x86`，x64 应检查 `dxmt_arm64ec` 或 `dxmt_x64`。用 `launch --dry-run` 检查 `stage_actions` 中实际选用的 DLL。使用 Vulkan 时，还应确认 `moltenvk` 和 `display_vk_layer` 均为 `true`。
 
 检查 DXVK 启动计划的 `prepare --dry-run` 报告，确认 `VK_ICD_FILENAMES` 和 `VK_DRIVER_FILES` 指向包内的 `moltenvk/MoltenVK_icd.json`。启用静止帧跳过或 2 倍增量超分辨率处理时，`VK_LAYER_PATH` 应指向 `display/`，`VK_INSTANCE_LAYERS` 应包含 `VK_LAYER_UMESHU_display`。
+
+**显示尺寸。** 播放器启动时把所在屏幕的像素尺寸和刷新率交给共享规划器。嵌入方可用 `umeshu_macos_resolve_display_plan` 计算宿主握手参数，并通过后端的 `--display-width`、`--display-height` 与 `--display-refresh-mhz` 传入同一屏幕数据。刷新率单位为毫赫兹。显式桌面设置 `virtual_desktop` 优先于屏幕尺寸。窗口大小使用 AppKit 点，鼠标事件随画面缩放映射到游戏客户区。
 
 **运行时调整显示设置。** 在启动游戏前，将游戏进程的 `UMESHU_DISPLAY_CONFIG_FILE` 设为当前会话配置文件的绝对文件名。MoltenVK 上的 `VK_LAYER_UMESHU_display` 在获取交换链图像时检查该文件，每秒最多一次。文件每行包含一个设置，例如以下配置启用静止帧跳过、FSR1、去抖动与 CRT 风格：
 
@@ -334,6 +337,8 @@ CLI 调用出错时在 stderr 输出 JSON 错误（`{"error":{"code":"usage_erro
 | `prefix list --prefix-root ROOT` | 枚举游戏 prefix |
 | `prefix info`、`prefix saves`、`prefix reset`、`prefix delete` | 每项都需要 `--prefix-root ROOT --id ID`，分别查询详情、发现存档目录、重置和删除 |
 | `serve` | 常驻逐行请求服务，可用 `--prefix-root ROOT` 设置默认目录 |
+
+**运行时帧率。** 在 `preparing` 事件中读取 `live_controls.supports_live_fps` 和 `initial_target_fps`。前者为真时可向本次启动的标准输入发送 `{"cmd":"set_fps","fps":45}`，以 `fps_updated` 返回的数值更新界面。零表示取消限帧，正数范围为 15 到 120。能力字段缺失时保留启动设置。macOS 的 DXMT 宿主呈现和 Android 的 Turnip 呈现共用帧率调度代码。
 
 **Go 启动示例。** 以下函数演示一次会话控制检查。它在 `launched` 后请求 45 FPS，收到确认或控制错误后发送停止指令。游戏管理界面可在相应的用户操作时发送这两条消息。stdout 仅用于解析事件，stderr 保留给后端诊断。读取到 EOF 后还须等待进程，启动早期的错误可能仅通过 stderr 和进程退出状态报告。
 

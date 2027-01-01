@@ -1,6 +1,6 @@
 # Umeshu 运行时设计
 
-> 最后更新：2027-01-01 10:43 +08:00
+> 最后更新：2027-01-01 15:06 +08:00
 
 Umeshu 面向 Android ARM64 和 macOS Apple Silicon ARM64，目标是从游戏目录启动带汉化 DLL 的 32 位视觉小说和使用 D3D11 的 64 位轻量 Unity 游戏。游戏管理器（如 LunaBox）负责游戏库、界面与元数据，Umeshu 负责识别游戏、生成启动方案、管理 prefix、监管会话并呈现画面。
 
@@ -11,7 +11,11 @@ Umeshu 面向 Android ARM64 和 macOS Apple Silicon ARM64，目标是从游戏�
 | Android，ARM64 骁龙与 Adreno | Wine Unix 侧面向 Bionic；32 位经新式 WoW64 + FEX，64 位经 ARM64EC + FEX | 单个 `SurfaceView`；GDI / `cnc-ddraw` 走共享内存脏区呈现，D3D9 / D3D11 经 DXVK + `libumeshu_vk_loader.so` 走 Turnip 或系统 Vulkan 交换链 |
 | macOS，Apple Silicon ARM64 | 随包提供原生 ARM64 Wine 与 FEX，分别通过 WoW64 和 ARM64EC 执行 x86 和 x64 游戏 | 默认宿主呈现（`UMESHU_MACOS_PRESENT=host` + `UMESHU_HOST_SOCKET`）：`winemac.drv`、`umeshu-dxmt` / `winemetal` 与 `VK_LAYER_UMESHU_display` 经离屏通路输出到 `UmeshuMacHost` / `UmeshuMetalView`；支持 `--presentation wine`（`UMESHU_MACOS_PRESENT=wine`）回退传统 Wine 窗口；`winecoreaudio.drv` 输出音频 |
 
-**macOS 自包含运行时与授权边界。** `UMESHU_RUNTIME_DIR` 指向由 Umeshu 打包的运行时根目录。启动器指定包内的 Wine 与 `wineserver`，无需系统预装 Wine，也没有 Rosetta 回退方案。Wine 装载 Windows PE 并提供 Win32 API。32 位游戏通过 WoW64 调用 FEX 的 `libwow64fex.dll`，使用 x32 DXMT / DXVK。64 位游戏通过 ARM64EC 调用 `libarm64ecfex.dll`，使用 ARM64EC DXMT / DXVK。在 Apple Silicon 上运行真实 ARM64 Wine 映射 Windows `KUSER_SHARED_DATA`（`0x7FFE0000`）需要正式代码签名及 Apple 受限授权 `com.apple.developer.cross-architecture-support`；缺少该授权的本地 ad-hoc 构建会在 Wine 初始化早期上报 `guest_address_space_unavailable`（`0xC0000017`）。
+**Windows 模块的执行方式。** FEX 按指令架构转译游戏与 DLL 中的 x86 或 x64 代码。32 位游戏优先经 x86 代理调用 ARM64 图形库。64 位游戏优先加载 ARM64EC 图形 DLL，其 ARM 指令在处理器上原生执行。兼容包缺少相应组件时，加载 x64 DLL 仍需 FEX。Android 使用 DXVK，macOS 默认使用 DXMT。
+
+**macOS 自包含运行时。** 后端从 `UMESHU_RUNTIME_DIR` 选择随包 Wine 和 `wineserver`。普通签名包使用重定位共享页，WoW64 在高地址预留客体窗口。固定共享页和 4 KiB 模式仍需 Apple 的 `com.apple.developer.cross-architecture-support` 授权。
+
+**共享前缀模板。** 发布构建以同一版本 Wine 生成一份基础注册表与目录结构。宿主为每个游戏创建独立的可写前缀，配套安装平台驱动、系统模块与 FEX，并禁用 Wine 自动更新。游戏存档和用户配置归各自的前缀所有。
 
 DXMT 将 Direct3D 8–11/DXGI 直接转译为 Metal，DXVK 则将 Direct3D 转换为 Vulkan。`crates/umeshu-display` 的 Vulkan Present Layer `VK_LAYER_UMESHU_display` 由 `libumeshu_display_vk_layer.dylib` 提供：在传统窗口模式下衔接 [MoltenVK](https://github.com/KhronosGroup/MoltenVK) 执行静止帧跳过与 2 倍增量超分；在宿主模式（`UMESHU_MACOS_PRESENT=host`）下改用层内虚拟离屏交换链向宿主提交 1× 原生分辨率 RGBA8888，交由宿主 Metal 合成器统一完成差分、超分与后处理。运行时目录和当前后端的探测范围见[插件接入指南](plugin-integration.md)。
 
@@ -47,7 +51,7 @@ Bionic 提供 Android 的 C 库和动态链接器。Wine 在独立 fork（`upstr
 - JNI 与图形桥接（`platforms/android/umeshu/src/main/cpp/` 按进程边界分为 `host/`、`vk_loader/`、`probe/`）：`libumeshu_android_jni.so`、`libumeshu_vk_loader.so`、Mesa Turnip（`libvulkan_freedreno.so`）、Mesa Zink 及 ARM64 原生 DXVK 库（`libdxvk_*.so`、`libwine_dxvk_native.so`）；
 - Wine Unix 侧及本机依赖：`libwine_unix.so`、`libwineserver.so`、`libwine_*.so`、FreeType 与裁剪版 FFmpeg。
 
-同时将 Wine PE、`libwow64fex.dll`、`libarm64ecfex.dll`、DXVK（x32 / x64，可选 ARM64EC）、`cnc-ddraw` 与 MIDI 音色库打包为 `assets/runtime/umeshu-runtime-bundle.zip.zst`（附 `umeshu-runtime-bundle.json` 清单），首次查询状态或启动游戏时由 `RuntimeComponentManager` 按版本戳原子解压到应用私有目录，并保留按组件覆盖安装（如自定义 Turnip 驱动）的能力。Wine 的 `aarch64-unix/winevulkan.so` 在发布构建中重命名为 `libwine_winevulkan.so`，与 `libumeshu_vk_loader.so`、`libvulkan_freedreno.so` 一起放入 APK 的 `jni/arm64-v8a`，由 Android 原生加载器提供 ARM64 执行环境。
+同时将 Wine PE、`libwow64fex.dll`、`libarm64ecfex.dll`、DXVK 的 x32、ARM64EC 与 x64 组件、`cnc-ddraw` 与 MIDI 音色库打包为 `assets/runtime/umeshu-runtime-bundle.zip.zst`（附 `umeshu-runtime-bundle.json` 清单），首次查询状态或启动游戏时由 `RuntimeComponentManager` 按版本戳原子解压到应用私有目录，并保留按组件覆盖安装（如自定义 Turnip 驱动）的能力。Wine 的 `aarch64-unix/winevulkan.so` 在发布构建中重命名为 `libwine_winevulkan.so`，与 `libumeshu_vk_loader.so`、`libvulkan_freedreno.so` 一起放入 APK 的 `jni/arm64-v8a`，由 Android 原生加载器提供 ARM64 执行环境。
 
 Android 以 ARM64 骁龙设备为目标，首批在多个品牌上覆盖骁龙 8 Gen 2 和 8 Gen 3，要求 Android 13（API 33）及以上。运行时探测并记录 SoC、GPU、系统 API 级别、内核页大小（支持 4 KiB / 16 KiB）、`/dev/kgsl-3d0` 可访问性、系统 Vulkan 与 Turnip 能力，按实际能力而非机型白名单选择后端。[Android Bionic 说明](https://android.googlesource.com/platform/bionic/+/refs/heads/main/README.md) · [FEX 构建说明](https://wiki.fex-emu.com/index.php/Development:ARM64EC)
 
@@ -62,9 +66,9 @@ Android 以 ARM64 骁龙设备为目标，首批在多个品牌上覆盖骁龙 8
 | 游戏程序 | Wine 与 FEX 的分工 | prefix 暂存位置与控制 |
 | --- | --- | --- |
 | 32 位 x86 PE | 新式 WoW64 衔接 64 位 Wine。FEX 的 `libwow64fex.dll` 执行 x86 游戏代码及 i386 PE 模块 | 暂存为 `drive_c/windows/system32/xtajit.dll`；默认开启 `FEX_X87REDUCEDPRECISION=1`（可配置） |
-| 64 位 x86-64 PE | ARM64EC 允许 ARM 原生模块与 x64 模块互调。FEX 的 `libarm64ecfex.dll` 执行 x64 代码 | FEX 暂存为 `drive_c/windows/system32/xtajit64.dll`，x64 DXVK 暂存至 `drive_c/windows/system32` |
+| 64 位 x86-64 PE | ARM64EC 允许 ARM 原生模块与 x64 模块互调。FEX 的 `libarm64ecfex.dll` 执行 x64 代码 | FEX 暂存为 `drive_c/windows/system32/xtajit64.dll`，优先将 ARM64EC DXVK 暂存至 `drive_c/windows/system32` |
 
-Wine 在进程内加载 FEX 的 PE 模块。`FEX_TSOENABLED` 由 `umeshu-launch` 按引擎和用户 `fex_tso` 设置控制（Artemis、Kirikiri、BGI、CatSystem2 默认关闭以降低开销，其余及 Unity 默认开启）。DXVK 分别打包 x32 与 x64 PE DLL，并按目标架构暂存至 `syswow64`/`system32` 及 `umeshu-overrides`。
+Wine 在进程内加载 FEX 的 PE 模块。`FEX_TSOENABLED` 由 `umeshu-launch` 按引擎和用户 `fex_tso` 设置控制（Artemis、Kirikiri、BGI、CatSystem2 默认关闭以降低开销，其余及 Unity 默认开启）。DXVK 按目标架构暂存至 `syswow64`/`system32` 及 `umeshu-overrides`。
 
 Android 应用持有 `SurfaceView`、输入焦点和会话状态。每个会话运行独立的原生游戏进程与私有 `wineserver`，与 ART 进程隔离；prefix 位于支持 POSIX 符号链接的应用私有目录中，每款游戏按 `prefix_id` 隔离管理 prefix 与日志。
 

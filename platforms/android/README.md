@@ -1,6 +1,6 @@
 # Android 构建与真机验证
 
-> 最后更新：2026-12-29 01:55 +08:00
+> 最后更新：2027-01-01 15:06 +08:00
 
 `platforms/android/umeshu/` 中的 `:umeshu` 模块提供 Kotlin AAR、JNI 桥接和原生执行探针。`apps/mobile/` 中的 `:mobile` 应用（`io.umeshu.mobile`）采集设备信息并运行 native、x86 和 x64 探针。设备需要 Android 13 或更高版本并支持 `arm64-v8a`。首批验收覆盖骁龙 8 Gen 2、8 Gen 3 和至少两个品牌。
 
@@ -20,7 +20,9 @@ adb shell am start -a android.intent.action.MAIN -c android.intent.category.LAUN
 
 Gradle 将 `target/pe-probe/` 中的 `pe_probe_x86.exe` 和 `pe_probe_x64.exe` 打入 APK 的 `assets/probes/`。APK 的 `lib/arm64-v8a/` 包含 `libumeshu_host.so`、`libumeshu_android_jni.so` 和可执行的 `libumeshu_exec_probe.so`。未签名的发布包位于 `apps/mobile/build/outputs/apk/release/mobile-release-unsigned.apk`。
 
-## 准备全量运行时单包（Wine、FEX、DXVK、Turnip）
+## 准备全量运行时单包
+
+Android 和 macOS 从同一份基础 Wine 前缀模板生成各自的运行包。Android 宿主为每个游戏单独配置前缀，使用 `wineandroid.drv` 与 `wineaaudio.drv`。64 位游戏优先加载 `dxvk-arm64ec`，缺少有效的混合映像时可使用 `dxvk-x64`。32 位游戏优先经 x86 代理调用 ARM64 图形库。
 
 打包运行时需要 `zstd` 命令。发布构建使用 [versions.toml](../../upstream/versions.toml) 指定的版本。首次从旧版 ZIP 迁移时，请重新运行 `runtime-bundle` 打包步骤，确保清单和 `.zip.zst` 文件来自同一次构建。Android 宿主的 JNI 库包含解码器，使用 AAR 的应用无需另行安装解码库。
 

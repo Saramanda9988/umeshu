@@ -1,5 +1,7 @@
 # Umeshu Flutter 插件
 
+> 最后更新：2027-01-01 15:06 +08:00
+
 游戏管理器可通过 `package:umeshu/umeshu.dart` 识别 Windows 游戏、生成启动计划、管理组件和 Wine prefix，并在 Android 游戏窗口中运行游戏。会话事件通过广播流传递，`launch` 返回的 Future 在游戏窗口结束时完成。iOS 保留插件注册和相同的 Dart 接口，`isSupported()` 返回 `false`，其他宿主调用返回 `unsupported`。
 
 ## Android 宿主配置
@@ -87,7 +89,7 @@ Future<String> play(String title, String gameDir) async {
 
 在启动前订阅 `Umeshu.instance.events`，通过事件的 `sessionId` 调用 `updateLiveSettings` 或 `stop`。订阅者可收到 `UmeshuLifecycleEvent`、`UmeshuFrameEvent` 和 `UmeshuExitEvent`。页面销毁时取消订阅。省略 `planJson` 时，游戏窗口会识别目录，并使用可选的 `settingsJson` 生成计划。要在启动时应用 `overridesJson`，应提供尚未应用这些修改的计划。
 
-组件安装与移除使用 AAR 标识符：`wine-pe`、`fex-wow64`、`fex-arm64ec`、`dxvk-x86`、`dxvk-x86-native`、`dxvk-x64`、`cnc-ddraw`、`turnip`、`midi-soundfont`。宿主可捕获 `UmeshuException`，根据 `code` 区分参数错误、文件缺失、会话结束、平台支持情况和内部错误。
+组件安装与移除使用 AAR 标识符：`wine-pe`、`fex-wow64`、`fex-arm64ec`、`dxvk-x86`、`dxvk-x86-native`、`dxvk-x64`、`dxvk-arm64ec`、`cnc-ddraw`、`turnip`、`midi-soundfont`。宿主可捕获 `UmeshuException`，根据 `code` 区分参数错误、文件缺失、会话结束、平台支持情况和内部错误。
 
 ## 开发验证
 
