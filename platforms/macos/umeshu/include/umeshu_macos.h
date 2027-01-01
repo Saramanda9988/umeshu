@@ -73,6 +73,10 @@ UMESHU_MAC_API int32_t umeshu_macos_host_present_iosurface(UmeshuMacHost *host, 
     uint32_t width, uint32_t height, const struct umeshu_dirty_rect *dirty_rects, uint32_t dirty_count);
 
 /* Socket operations and config writes return 0 on success or negative errno. */
+UMESHU_MAC_API int32_t umeshu_macos_resolve_display_plan(
+    uint32_t screen_width_px, uint32_t screen_height_px, uint32_t screen_refresh_mhz,
+    uint32_t virtual_width, uint32_t virtual_height,
+    uint32_t *out_virtual_width, uint32_t *out_virtual_height, uint32_t *out_max_refresh_mhz);
 UMESHU_MAC_API int32_t umeshu_macos_host_start_socket(UmeshuMacHost *host, const char *socket_path,
     uint32_t display_w, uint32_t display_h, uint32_t max_refresh_mhz);
 UMESHU_MAC_API void umeshu_macos_host_stop_socket(UmeshuMacHost *host);

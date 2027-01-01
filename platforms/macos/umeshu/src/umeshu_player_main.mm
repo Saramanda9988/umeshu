@@ -41,12 +41,74 @@ static const char help[] = R"(Usage: umeshu-player [--game-dir DIR] [--exe PATH]
   --scaling fit|integer|stretch|fill
   --fps N                 0 or 15..120
   --damage-overlay        Highlight changing tiles
-  --fast-forward-toggle   Click to toggle Ctrl instead of holding the button
-  --width N --height N    Initial size in points (960 x 600)
+  --no-dedup              Disable frame deduplication
+  --fast-forward-mode hold|toggle
+                          Fast-forward button behavior (default: hold)
+  --fast-forward-toggle   Alias for --fast-forward-mode toggle
+  --width N --height N    Initial window size in points (960 x 600)
+  --virtual-desktop WxH   Explicit guest virtual desktop in pixels
   --self-test             Run offscreen checks and print JSON
   --help, -h              Show this help
 With no game argument the player opens a file chooser.
 )";
+
+struct HostScreenCaps {
+    uint32_t widthPx = 0;
+    uint32_t heightPx = 0;
+    uint32_t refreshMhz = 0;
+    uint32_t densityDpi = 0;
+
+    bool hasSize() const { return widthPx > 0 && heightPx > 0; }
+};
+
+static HostScreenCaps hostScreenCapsFromMetrics(NSSize backingPx, NSInteger maxFps, double dpi) {
+    HostScreenCaps caps{};
+    if (std::isfinite(backingPx.width) && std::isfinite(backingPx.height) &&
+        backingPx.width >= 1.0 && backingPx.height >= 1.0) {
+        caps.widthPx = uint32_t(std::clamp<long>(std::lround(backingPx.width), 1, 16384));
+        caps.heightPx = uint32_t(std::clamp<long>(std::lround(backingPx.height), 1, 16384));
+    }
+    if (maxFps >= 1 && maxFps <= 1000) caps.refreshMhz = uint32_t(maxFps) * 1000u;
+    if (std::isfinite(dpi) && dpi >= 1.0)
+        caps.densityDpi = uint32_t(std::clamp<long>(std::lround(dpi), 1, 2000));
+    return caps;
+}
+
+static HostScreenCaps probeHostScreenCaps(NSScreen *screen) {
+    if (!screen) return {};
+    NSRect backing = [screen convertRectToBacking:screen.frame];
+    double dpi = 0;
+    NSValue *res = screen.deviceDescription[NSDeviceResolution];
+    if ([res isKindOfClass:NSValue.class] && std::isfinite(res.sizeValue.width) && res.sizeValue.width >= 1.0)
+        dpi = res.sizeValue.width;
+    else if (std::isfinite(screen.backingScaleFactor) && screen.backingScaleFactor > 0)
+        dpi = 72.0 * screen.backingScaleFactor;
+    return hostScreenCapsFromMetrics(backing.size, screen.maximumFramesPerSecond, dpi);
+}
+
+static bool parseResolutionString(NSString *raw, uint32_t &outW, uint32_t &outH) {
+    if (![raw isKindOfClass:NSString.class] || !raw.length) return false;
+    NSArray<NSString *> *parts =
+        [raw.lowercaseString componentsSeparatedByString:@"x"];
+    if (parts.count != 2) return false;
+    NSCharacterSet *nonDigits = [NSCharacterSet characterSetWithCharactersInString:@"0123456789"].invertedSet;
+    uint32_t vals[2]{};
+    for (NSUInteger i = 0; i < 2; ++i) {
+        NSString *p = parts[i];
+        if (!p.length || p.length > 5 || [p rangeOfCharacterFromSet:nonDigits].location != NSNotFound)
+            return false;
+        NSInteger n = p.integerValue;
+        if (n < 1 || n > 16384) return false;
+        vals[i] = uint32_t(n);
+    }
+    outW = vals[0];
+    outH = vals[1];
+    return true;
+}
+
+static bool envFlagMatches(id value, NSArray<NSString *> *tokens) {
+    return [value isKindOfClass:NSString.class] && [tokens containsObject:[value lowercaseString]];
+}
 
 static NSArray *filters() {
     return @[ @"off", @"fsr1", @"anime4k_fast" ];
@@ -60,6 +122,9 @@ static NSArray *scales() {
 static NSArray *presentations() {
     return @[ @"host", @"wine" ];
 }
+static NSArray *fastForwardModes() {
+    return @[ @"hold", @"toggle" ];
+}
 static NSDictionary *locales() {
     return @{@"932" : @"ja_jp_sjis", @"936" : @"zh_cn_gbk", @"950" : @"zh_tw_big5", @"utf8" : @"utf8"};
 }
@@ -72,13 +137,17 @@ static NSMutableDictionary *parse(NSArray<NSString *> *args) {
            @"codepage" : @"auto",
            @"style" : @"none",
            @"upscaler" : @"off",
+           @"fast-forward-mode" : @"hold",
            @"presentation" : @"host"} mutableCopy];
     NSMutableSet *explicitOptions = [NSMutableSet set];
     NSArray *strings = @[
         @"game-dir", @"exe", @"runtime-dir", @"backend", @"prefix-root", @"prefix-id", @"title", @"icon",
-        @"codepage", @"upscaler", @"scaling", @"style", @"presentation", @"automation", @"record-inputs"
+        @"codepage", @"upscaler", @"scaling", @"style", @"presentation", @"automation", @"record-inputs",
+        @"virtual-desktop", @"fast-forward-mode"
     ];
-    NSArray *flags = @[ @"self-test", @"damage-overlay", @"fast-forward-toggle", @"dedither", @"headless" ];
+    NSArray *flags = @[
+        @"self-test", @"damage-overlay", @"no-dedup", @"fast-forward-toggle", @"dedither", @"headless"
+    ];
     for (NSUInteger i = 1; i < args.count; ++i) {
         NSString *arg = args[i];
         if ([arg isEqual:@"--help"] || [arg isEqual:@"-h"]) return [@{@"help": @YES} mutableCopy];
@@ -111,8 +180,21 @@ static NSMutableDictionary *parse(NSArray<NSString *> *args) {
     }
     if (![filters() containsObject:opts[@"upscaler"]] || ![scales() containsObject:opts[@"scaling"]] ||
         ![styles() containsObject:opts[@"style"]] || ![presentations() containsObject:opts[@"presentation"]] ||
+        ![fastForwardModes() containsObject:opts[@"fast-forward-mode"]] ||
         (![opts[@"codepage"] isEqual:@"auto"] && !locales()[opts[@"codepage"]]))
         return nil;
+    if ([explicitOptions containsObject:@"fast-forward-toggle"]) {
+        if ([explicitOptions containsObject:@"fast-forward-mode"] &&
+            ![opts[@"fast-forward-mode"] isEqual:@"toggle"])
+            return nil;
+        opts[@"fast-forward-mode"] = @"toggle";
+    }
+    opts[@"fast-forward-toggle"] = @([opts[@"fast-forward-mode"] isEqual:@"toggle"]);
+    if (opts[@"virtual-desktop"]) {
+        uint32_t vw = 0, vh = 0;
+        if (!parseResolutionString(opts[@"virtual-desktop"], vw, vh)) return nil;
+        opts[@"virtual-desktop"] = @{@"width" : @(vw), @"height" : @(vh)};
+    }
     opts[@"explicitOptions"] = explicitOptions;
     return opts;
 }
@@ -281,13 +363,26 @@ static NSDictionary *readAutomationSettings(NSString *dir, NSMutableDictionary *
         }
         opts[key] = settings[key];
     }
-    if (![specified containsObject:@"fast-forward-toggle"] && settings[@"fast_forward_mode"]) {
+    if (![specified containsObject:@"fast-forward-toggle"] &&
+        ![specified containsObject:@"fast-forward-mode"] && settings[@"fast_forward_mode"]) {
         id mode = settings[@"fast_forward_mode"];
-        if (![@[@"hold", @"toggle"] containsObject:mode]) {
+        if (![fastForwardModes() containsObject:mode]) {
             *error = @"invalid fast_forward_mode in settings.json";
             return nil;
         }
+        opts[@"fast-forward-mode"] = mode;
         opts[@"fast-forward-toggle"] = @([mode isEqual:@"toggle"]);
+    }
+    NSDictionary *envOverrides = settings[@"env_overrides"];
+    if (envOverrides) {
+        if (![specified containsObject:@"damage-overlay"]) {
+            id hudVal = envOverrides[@"UMESHU_DISPLAY_DAMAGE_OVERLAY"] ?: envOverrides[@"UMESHU_DAMAGE_OVERLAY"];
+            if (envFlagMatches(hudVal, @[ @"1", @"on", @"true" ])) opts[@"damage-overlay"] = @YES;
+        }
+        if (![specified containsObject:@"no-dedup"]) {
+            id dedupVal = envOverrides[@"UMESHU_DISPLAY_DEDUP"] ?: envOverrides[@"UMESHU_VK_DEDUP"];
+            if (envFlagMatches(dedupVal, @[ @"0", @"off", @"false" ])) opts[@"no-dedup"] = @YES;
+        }
     }
     return settings;
 }
@@ -502,6 +597,35 @@ struct DisplaySettings {
     }
 };
 
+// GUI state belongs to the main thread. Only a backend acknowledgement may
+// change the selected limit after the plan has supplied its initial value.
+struct LiveFrameRate {
+    bool supported = false;
+    bool pending = false;
+    NSInteger selected = 0;
+
+    static bool valid(NSInteger value) { return value == 0 || (value >= 15 && value <= 120); }
+
+    bool observe(NSDictionary *event) {
+        int64_t fps;
+        if ([event[@"event"] isEqual:@"preparing"]) {
+            NSDictionary *controls = event[@"live_controls"];
+            supported = [controls isKindOfClass:NSDictionary.class] &&
+                        controls[@"supports_live_fps"] == (__bridge id)kCFBooleanTrue;
+            selected = supported && extractInt(controls, @"initial_target_fps", 0, 120, fps) && valid(fps)
+                ? fps : 0;
+            pending = false;
+        } else if (pending) {
+            pending = false;
+            if (![event[@"event"] isEqual:@"fps_updated"] ||
+                !extractInt(event, @"fps", 0, 120, fps) || !valid(fps))
+                return false;
+            selected = fps;
+        }
+        return true;
+    }
+};
+
 // Shared session controller for both GUI and headless/automation execution.
 struct PlayerSession {
     NSMutableDictionary *options = nil;
@@ -513,6 +637,8 @@ struct PlayerSession {
     NSString *settingsPath = nil;
     NSString *presentation = @"host";
     CALayer *offscreenLayer = nil;
+    HostScreenCaps hostScreen{};
+    uint32_t desktopWidth = 1920, desktopHeight = 1080, maxRefreshMhz = 60000;
     DisplaySettings display;
     NSUInteger scale = 0;
 
@@ -543,6 +669,7 @@ struct PlayerSession {
     NSNumber *audioUnderruns = nil;
     std::atomic<bool> wineFallback{false};
     void (^hideHostWindow)(void) = nil;
+    void (^liveEvent)(NSDictionary *) = nil;
     NSDictionary *exitedEvent = nil;
     std::string stderrBytes;
     bool running = false;
@@ -586,13 +713,13 @@ struct PlayerSession {
         if (rc) fprintf(stderr, "automation result.json: %s\n", strerror(-rc));
     }
 
-    bool setup(NSMutableDictionary *opts, bool headless, int &outStatus) {
+    bool setup(NSMutableDictionary *opts, bool headless, HostScreenCaps screenCaps, int &outStatus) {
         options = opts;
         presentation = opts[@"presentation"] ?: @"host";
+        // Headless and automation runs keep deterministic screen caps so results
+        // never depend on the attached monitor; interactive GUI uses its NSScreen.
+        hostScreen = (headless || opts[@"automation"]) ? HostScreenCaps{} : screenCaps;
         NSDictionary *automationSettings = nil;
-        // Match resolve_display_plan when the backend has no display caps.
-        // AppKit window points and the guest desktop pixels are independent.
-        int64_t desktopWidth = 1920, desktopHeight = 1080;
         if (opts[@"automation"]) {
             NSString *err = nil;
             automationDir = prepareManagedDirectory(opts[@"automation"], &err);
@@ -605,11 +732,15 @@ struct PlayerSession {
             unlink([automationDir stringByAppendingPathComponent:@".request.claimed"].fileSystemRepresentation);
             automationSettings = readAutomationSettings(automationDir, opts, &err);
             id desktop = automationSettings[@"virtual_desktop"];
-            if (desktop && desktop != NSNull.null &&
-                (![desktop isKindOfClass:NSDictionary.class] ||
-                 !extractInt(desktop, @"width", 1, 16384, desktopWidth) ||
-                 !extractInt(desktop, @"height", 1, 16384, desktopHeight)))
-                err = @"virtual_desktop requires width and height in the range 1..16384";
+            int64_t fileDesktopW = 0, fileDesktopH = 0;
+            if (desktop && desktop != NSNull.null) {
+                if (![desktop isKindOfClass:NSDictionary.class] ||
+                    !extractInt(desktop, @"width", 1, 16384, fileDesktopW) ||
+                    !extractInt(desktop, @"height", 1, 16384, fileDesktopH))
+                    err = @"virtual_desktop requires width and height in the range 1..16384";
+                else if (![opts[@"explicitOptions"] containsObject:@"virtual-desktop"])
+                    opts[@"virtual-desktop"] = @{@"width" : @(fileDesktopW), @"height" : @(fileDesktopH)};
+            }
             if (!automationSettings || err) {
                 fprintf(stderr, "automation settings: %s\n", err.UTF8String);
                 writeFailureResultIfAutomated(2, err, @"host.settings.invalid");
@@ -625,6 +756,20 @@ struct PlayerSession {
         }
         if (!resolveGameOptions(opts, !headless && !automationDir.length, &outStatus)) {
             if (outStatus) writeFailureResultIfAutomated(outStatus, @"invalid game or executable path");
+            return false;
+        }
+        uint32_t explicitVirtualW = 0, explicitVirtualH = 0;
+        if (NSDictionary *vd = opts[@"virtual-desktop"]) {
+            explicitVirtualW = [vd[@"width"] unsignedIntValue];
+            explicitVirtualH = [vd[@"height"] unsignedIntValue];
+        }
+        if (umeshu_macos_resolve_display_plan(hostScreen.widthPx, hostScreen.heightPx, hostScreen.refreshMhz,
+                                              explicitVirtualW, explicitVirtualH,
+                                              &desktopWidth, &desktopHeight, &maxRefreshMhz) != 0) {
+            NSString *msg = @"failed to resolve virtual display plan";
+            fprintf(stderr, "display: %s\n", msg.UTF8String);
+            writeFailureResultIfAutomated(2, msg, @"host.settings.invalid");
+            outStatus = 2;
             return false;
         }
         NSString *recordPath = opts[@"record-inputs"] ? absolute(opts[@"record-inputs"]) : nil;
@@ -646,16 +791,19 @@ struct PlayerSession {
             return false;
         }
         configPath = [sessionDir stringByAppendingPathComponent:@"display.conf"];
-        uint32_t w = [opts[@"width"] unsignedIntValue], h = [opts[@"height"] unsignedIntValue];
+        uint32_t windowW = [opts[@"width"] unsignedIntValue], windowH = [opts[@"height"] unsignedIntValue];
         display.mode = uint32_t([filters() indexOfObject:opts[@"upscaler"]]);
         display.style = uint32_t([styles() indexOfObject:opts[@"style"]]);
         display.dedither = [opts[@"dedither"] boolValue];
         display.hud = [opts[@"damage-overlay"] boolValue];
+        display.dedup = ![opts[@"no-dedup"] boolValue];
         scale = [scales() indexOfObject:opts[@"scaling"]];
 
         if ([presentation isEqual:@"host"]) {
             socketPath = [sessionDir stringByAppendingPathComponent:@"host.sock"];
-            host = umeshu_macos_host_new(w, h);
+            // Placeholder game frame size (matches Android GameSession); the producer
+            // drives real content pixels via WINDOW_GEOMETRY / FRAME_PRESENT.
+            host = umeshu_macos_host_new(640, 480);
             if (!host) {
                 fprintf(stderr, "host: failed to allocate compositor\n");
                 writeFailureResultIfAutomated(1, @"failed to allocate host compositor");
@@ -663,7 +811,7 @@ struct PlayerSession {
                 return false;
             }
             int rc = umeshu_macos_host_start_socket(host, socketPath.fileSystemRepresentation,
-                                                    uint32_t(desktopWidth), uint32_t(desktopHeight), 60000);
+                                                    desktopWidth, desktopHeight, maxRefreshMhz);
             if (rc) {
                 NSString *msg = [NSString stringWithFormat:@"host socket: %s", strerror(-rc)];
                 fprintf(stderr, "%s\n", msg.UTF8String);
@@ -683,7 +831,7 @@ struct PlayerSession {
             if (headless) {
                 offscreenLayer = [CALayer layer];
                 umeshu_macos_host_attach_layer(host, (__bridge void *)offscreenLayer);
-                umeshu_macos_host_set_view_size(host, w, h, 1.0, nullptr);
+                umeshu_macos_host_set_view_size(host, windowW, windowH, 1.0, nullptr);
             }
         }
         int cfgRc = umeshu_macos_write_display_config_ex(configPath.fileSystemRepresentation, display.mode,
@@ -711,6 +859,21 @@ struct PlayerSession {
         return true;
     }
 
+    bool requestFrameRate(LiveFrameRate &state, NSInteger fps) {
+        std::lock_guard lock(stopMutex);
+        if (!state.supported || state.pending || !LiveFrameRate::valid(fps) || stopRequested || !controlPipe)
+            return false;
+        NSString *line = [NSString stringWithFormat:@"{\"cmd\":\"set_fps\",\"fps\":%ld}\n", (long)fps];
+        NSError *error = nil;
+        if (![controlPipe.fileHandleForWriting writeData:[line dataUsingEncoding:NSUTF8StringEncoding]
+                                                  error:&error]) {
+            fprintf(stderr, "backend set_fps: %s\n", error.localizedDescription.UTF8String);
+            return false;
+        }
+        state.pending = true;
+        return true;
+    }
+
     void requestStop() {
         std::lock_guard lock(stopMutex);
         if (host) {
@@ -734,6 +897,12 @@ struct PlayerSession {
             NSData *data = [NSData dataWithBytes:line.data() length:line.size()];
             id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
             if ([obj isKindOfClass:NSDictionary.class]) {
+                if (liveEvent && ([obj[@"event"] isEqual:@"preparing"] ||
+                                  [obj[@"event"] isEqual:@"fps_updated"] ||
+                                  [obj[@"event"] isEqual:@"control_error"])) {
+                    auto callback = liveEvent;
+                    dispatch_async(dispatch_get_main_queue(), ^{ callback(obj); });
+                }
                 if ([obj[@"event"] isEqual:@"preparing"] && host && [obj[@"presentation"] isEqual:@"wine"]) {
                     wineFallback = true;
                     if (hideHostWindow) dispatch_async(dispatch_get_main_queue(), hideHostWindow);
@@ -1042,6 +1211,7 @@ struct PlayerSession {
         settings[@"upscaler"] = options[@"upscaler"];
         settings[@"scaling"] = options[@"scaling"];
         settings[@"fast_forward_mode"] = [options[@"fast-forward-toggle"] boolValue] ? @"toggle" : @"hold";
+        if (options[@"virtual-desktop"]) settings[@"virtual_desktop"] = options[@"virtual-desktop"];
         if (options[@"prefix-id"]) settings[@"prefix_id"] = options[@"prefix-id"];
         if (options[@"extra_args"]) settings[@"extra_args"] = options[@"extra_args"];
         if (options[@"exe"]) settings[@"executable"] = options[@"exe"];
@@ -1049,6 +1219,32 @@ struct PlayerSession {
             settings[@"text_locale"] = locales()[options[@"codepage"]];
         if (options[@"fps"]) settings[@"frame_rate_cap"] = options[@"fps"];
         return settings;
+    }
+
+    static NSArray<NSString *> *buildBackendArguments(NSString *gameDir, NSString *runtime, NSString *prefix,
+                                                      BOOL useSettingsFile, NSString *settingsArg,
+                                                      HostScreenCaps caps) {
+        NSMutableArray<NSString *> *args = [@[
+            @"launch", @"--game-dir", gameDir, @"--runtime-dir", runtime, @"--prefix-root", prefix,
+            (useSettingsFile ? @"--settings-file" : @"--settings-json"), settingsArg, @"--diagnostic-events"
+        ] mutableCopy];
+        if (caps.hasSize()) {
+            [args addObjectsFromArray:@[
+                @"--display-width", [NSString stringWithFormat:@"%u", caps.widthPx],
+                @"--display-height", [NSString stringWithFormat:@"%u", caps.heightPx]
+            ]];
+        }
+        if (caps.refreshMhz > 0) {
+            [args addObjectsFromArray:@[
+                @"--display-refresh-mhz", [NSString stringWithFormat:@"%u", caps.refreshMhz]
+            ]];
+        }
+        if (caps.densityDpi > 0) {
+            [args addObjectsFromArray:@[
+                @"--display-density-dpi", [NSString stringWithFormat:@"%u", caps.densityDpi]
+            ]];
+        }
+        return args;
     }
 
     void launch(void (^onComplete)(int status)) {
@@ -1069,10 +1265,8 @@ struct PlayerSession {
 
         task = [NSTask new];
         task.executableURL = [NSURL fileURLWithPath:absolute(backend)];
-        task.arguments = @[
-            @"launch", @"--game-dir", options[@"game-dir"], @"--runtime-dir", runtime, @"--prefix-root",
-            absolute(prefix), (settingsPath ? @"--settings-file" : @"--settings-json"), settingsArg, @"--diagnostic-events"
-        ];
+        task.arguments = buildBackendArguments(options[@"game-dir"], runtime, absolute(prefix),
+                                               settingsPath != nil, settingsArg, hostScreen);
         task.environment = environment;
         controlPipe = [NSPipe pipe];
         stdoutPipe = [NSPipe pipe];
@@ -1221,6 +1415,32 @@ struct PlayerSession {
     ~PlayerSession() { cleanup(); }
 };
 
+static bool testLiveFrameRate() {
+    PlayerSession session;
+    session.controlPipe = [NSPipe pipe];
+    LiveFrameRate rate;
+    rate.observe(@{@"event" : @"preparing"});
+    if (rate.supported || session.requestFrameRate(rate, 30)) return false;
+    rate.observe(@{@"event" : @"preparing", @"live_controls" : @{@"supports_live_fps" : @NO}});
+    if (rate.supported) return false;
+    rate.observe(@{@"event" : @"preparing", @"live_controls" : @{
+        @"supports_live_fps" : @YES, @"initial_target_fps" : @72}});
+    if (!rate.supported || rate.selected != 72 || session.requestFrameRate(rate, 8) ||
+        !session.requestFrameRate(rate, 45) || !rate.pending || rate.selected != 72 ||
+        session.requestFrameRate(rate, 60)) return false;
+    NSData *data = session.controlPipe.fileHandleForReading.availableData;
+    NSDictionary *request = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![request isEqual:@{@"cmd" : @"set_fps", @"fps" : @45}]) return false;
+    if (!rate.observe(@{@"event" : @"fps_updated", @"fps" : @45}) || rate.pending || rate.selected != 45)
+        return false;
+    if (!session.requestFrameRate(rate, 90) || rate.observe(@{@"event" : @"control_error"}) ||
+        rate.pending || rate.selected != 45) return false;
+    if (!session.requestFrameRate(rate, 0) || !rate.observe(@{@"event" : @"fps_updated", @"fps" : @0}) ||
+        rate.selected != 0) return false;
+    session.requestStop();
+    return !session.requestFrameRate(rate, 30);
+}
+
 static int selfTest() {
     NSString *dir = sessionDirectory();
     NSString *config = [dir stringByAppendingPathComponent:@"display.conf"];
@@ -1232,17 +1452,57 @@ static int selfTest() {
     auto present = [&] { return umeshu_macos_host_present_rgba(host, pixels, 32, 16, 32, nullptr, 0); };
     auto parsed = parse(@[
         @"player", @"--extra-arg", @"--help", @"--arg", @"two words", @"--presentation", @"wine",
-        @"--automation", @"/tmp/auto", @"--headless"
+        @"--automation", @"/tmp/auto", @"--headless", @"--virtual-desktop", @"2560x1440",
+        @"--fast-forward-mode", @"toggle", @"--no-dedup"
     ]);
     auto defaultParsed = parse(@[@"player"]);
+    auto holdParsed = parse(@[@"player", @"--fast-forward-mode", @"hold"]);
+    auto aliasParsed = parse(@[@"player", @"--fast-forward-toggle"]);
     bool parseOk = [parsed[@"extra_args"] isEqual:@[ @"--help", @"two words" ]] &&
                    [parsed[@"presentation"] isEqual:@"wine"] &&
                    [parsed[@"automation"] isEqual:@"/tmp/auto"] &&
                    [parsed[@"headless"] boolValue] &&
+                   [parsed[@"no-dedup"] boolValue] &&
+                   [parsed[@"virtual-desktop"] isEqual:@{@"width" : @2560, @"height" : @1440}] &&
+                   [parsed[@"fast-forward-toggle"] boolValue] &&
                    [defaultParsed[@"presentation"] isEqual:@"host"] &&
+                   ![defaultParsed[@"fast-forward-toggle"] boolValue] &&
+                   ![holdParsed[@"fast-forward-toggle"] boolValue] &&
+                   [aliasParsed[@"fast-forward-toggle"] boolValue] &&
                    !parse(@[@"player", @"--extra-arg"]) &&
                    !parse(@[@"player", @"--arg"]) &&
-                   !parse(@[@"player", @"--presentation", @"invalid"]);
+                   !parse(@[@"player", @"--presentation", @"invalid"]) &&
+                   !parse(@[@"player", @"--virtual-desktop", @"0x1080"]) &&
+                   !parse(@[@"player", @"--virtual-desktop", @"1920"]) &&
+                   !parse(@[@"player", @"--virtual-desktop", @"20000x1080"]) &&
+                   !parse(@[@"player", @"--fast-forward-mode", @"invalid"]) &&
+                   !parse(@[@"player", @"--fast-forward-toggle", @"--fast-forward-mode", @"hold"]);
+    auto resolveCheck = [](uint32_t sw, uint32_t sh, uint32_t smhz, uint32_t vw, uint32_t vh,
+                           uint32_t ew, uint32_t eh, uint32_t emhz) {
+        uint32_t rw = 0, rh = 0, rmhz = 0;
+        return umeshu_macos_resolve_display_plan(sw, sh, smhz, vw, vh, &rw, &rh, &rmhz) == 0 &&
+               rw == ew && rh == eh && rmhz == emhz;
+    };
+    HostScreenCaps retinaCaps = hostScreenCapsFromMetrics(NSMakeSize(3024.0, 1964.0), 120, 144.0);
+    HostScreenCaps emptyCaps = hostScreenCapsFromMetrics(NSMakeSize(0.0, 0.0), 0, 0.0);
+    NSArray<NSString *> *guiArgs =
+        PlayerSession::buildBackendArguments(@"/g", @"/r", @"/p", NO, @"{}", retinaCaps);
+    NSArray<NSString *> *headlessArgs =
+        PlayerSession::buildBackendArguments(@"/g", @"/r", @"/p", NO, @"{}", emptyCaps);
+    uint32_t badW = 0, badH = 0, badMhz = 0;
+    bool displayPlanOk = retinaCaps.widthPx == 3024 && retinaCaps.heightPx == 1964 &&
+                         retinaCaps.refreshMhz == 120000 && retinaCaps.densityDpi == 144 &&
+                         !emptyCaps.hasSize() && !emptyCaps.refreshMhz &&
+                         resolveCheck(0, 0, 0, 0, 0, 1920, 1080, 60000) &&
+                         resolveCheck(3024, 1964, 120000, 0, 0, 3024, 1964, 120000) &&
+                         resolveCheck(1440, 2560, 144000, 0, 0, 2560, 1440, 144000) &&
+                         resolveCheck(1440, 900, 75000, 0, 0, 1920, 1080, 75000) &&
+                         resolveCheck(3024, 1964, 120000, 1280, 720, 1280, 720, 120000) &&
+                         umeshu_macos_resolve_display_plan(3024, 1964, 120000, 1280, 0, &badW, &badH, &badMhz) == -1 &&
+                         [guiArgs containsObject:@"--display-width"] && [guiArgs containsObject:@"3024"] &&
+                         [guiArgs containsObject:@"--display-refresh-mhz"] && [guiArgs containsObject:@"120000"] &&
+                         ![headlessArgs containsObject:@"--display-width"] &&
+                         ![headlessArgs containsObject:@"--display-refresh-mhz"];
     NSData *errSample = [@"warn\n{\"error\":{\"code\":\"runtime_error\",\"message\":\"boom\",\"diagnostics\":{\"schema_version\":1,\"primary_id\":1,\"events\":[]}}}\n"
         dataUsingEncoding:NSUTF8StringEncoding];
     NSDictionary *parsedErr = parseStderrError(errSample);
@@ -1251,7 +1511,8 @@ static int selfTest() {
     umeshu_macos_capture_info capInfo{};
     bool noFrameYet = umeshu_macos_host_capture_png(host, framePng.fileSystemRepresentation, &capInfo) == -ENOENT &&
                       ![NSFileManager.defaultManager fileExistsAtPath:framePng];
-    bool ok = parseOk && diagOk && shouldRunHeadless(@{@"automation" : @"/tmp/auto"}) &&
+    bool liveFps = testLiveFrameRate();
+    bool ok = liveFps && parseOk && displayPlanOk && diagOk && shouldRunHeadless(@{@"automation" : @"/tmp/auto"}) &&
               !shouldRunHeadless(@{}) && noFrameYet && dir && host &&
               umeshu_macos_host_attach_layer(host, (__bridge void *)layer) &&
               umeshu_macos_host_set_view_size(host, 128, 128, 2, rect) && rect[1] == 32 &&
@@ -1296,8 +1557,10 @@ static int selfTest() {
         @"full_frames" : @(s.full_frames),
         @"incremental_frames" : @(s.incremental_frames),
         @"live_config" : @(live),
+        @"live_fps" : @(liveFps),
         @"capture_png" : @(captureOk),
-        @"diagnostics_parse" : @(diagOk)
+        @"diagnostics_parse" : @(diagOk),
+        @"display_plan" : @(displayPlanOk)
     };
     NSData *json = [NSJSONSerialization dataWithJSONObject:report options:NSJSONWritingSortedKeys error:nil];
     fwrite(json.bytes, 1, json.length, stdout);
@@ -1327,10 +1590,12 @@ static int selfTest() {
     PlayerSession _session;
     NSWindow *_window;
     UmeshuMetalView *_gameView;
-    NSMenu *_upscalers, *_scaling, *_styles;
+    NSMenu *_upscalers, *_scaling, *_styles, *_fastMode;
+    NSMenuItem *_fpsItem;
+    LiveFrameRate _frameRate;
     NSMenuItem *_damageItem, *_dedupItem, *_deditherItem, *_fastItem;
     FastButton *_fastButton;
-    BOOL _running, _quitting, _presenting;
+    BOOL _fastForwardToggle, _running, _quitting, _presenting;
 }
 
 - (NSMenuItem *)item:(NSString *)title menu:(NSMenu *)menu action:(SEL)action key:(NSString *)key {
@@ -1352,11 +1617,18 @@ static int selfTest() {
         item.state = item.tag == NSInteger(_session.scale);
     for (NSMenuItem *item in _styles.itemArray)
         item.state = item.tag == _session.display.style;
+    _fpsItem.hidden = !_frameRate.supported;
+    for (NSMenuItem *item in _fpsItem.submenu.itemArray) {
+        item.state = item.tag == _frameRate.selected;
+        item.enabled = !_frameRate.pending;
+    }
     _deditherItem.state = _session.display.dedither;
     _dedupItem.state = _session.display.dedup;
     _damageItem.state = _session.display.hud;
     BOOL fast = _gameView.fastForwardHeld;
     _fastItem.state = fast;
+    for (NSMenuItem *item in _fastMode.itemArray)
+        item.state = (item.tag != 0) == _fastForwardToggle;
     _fastButton.contentTintColor = fast ? NSColor.systemYellowColor : NSColor.whiteColor;
 }
 
@@ -1378,6 +1650,28 @@ static int selfTest() {
     [self refresh];
     NSBeep();
     return NO;
+}
+
+- (void)frameRate:(NSMenuItem *)sender {
+    if (!_running || _quitting || !_session.requestFrameRate(_frameRate, sender.tag)) NSBeep();
+    [self refresh];
+}
+
+- (void)observeLiveEvent:(NSDictionary *)event {
+    if (!_running || _quitting) return;
+    if (!_frameRate.observe(event)) NSBeep();
+    if (_frameRate.supported && !_fpsItem.submenu.numberOfItems) {
+        NSMutableArray<NSNumber *> *caps = [@[ @0, @30, @45, @60, @90, @120 ] mutableCopy];
+        if (![caps containsObject:@(_frameRate.selected)]) {
+            [caps addObject:@(_frameRate.selected)];
+            [caps sortUsingSelector:@selector(compare:)];
+        }
+        for (NSNumber *cap in caps) {
+            NSString *title = cap.integerValue ? [NSString stringWithFormat:@"%@ FPS", cap] : @"Unlimited";
+            [self item:title menu:_fpsItem.submenu action:@selector(frameRate:) key:@""].tag = cap.integerValue;
+        }
+    }
+    [self refresh];
 }
 
 - (void)upscale:(NSMenuItem *)sender {
@@ -1424,6 +1718,18 @@ static int selfTest() {
 - (void)toggleFast:(id)sender {
     [self fast:!_gameView.fastForwardHeld];
 }
+- (void)applyFastForwardMode:(BOOL)toggle {
+    _fastForwardToggle = toggle;
+    if (_fastButton) {
+        _fastButton.toggle = toggle;
+        _fastButton.action = toggle ? @selector(toggleFast:) : nullptr;
+    }
+    [self fast:NO];
+    [self refresh];
+}
+- (void)fastForwardMode:(NSMenuItem *)sender {
+    [self applyFastForwardMode:sender.tag != 0];
+}
 - (void)menuWillOpen:(NSMenu *)menu {
     if (_session.host) umeshu_macos_host_release_held_inputs(_session.host);
 }
@@ -1457,10 +1763,20 @@ static int selfTest() {
     NSArray *labelsByStyle = @[ @"None", @"Trinitron CRT", @"CCFL LCD", @"Warm Paper" ];
     for (NSUInteger i = 0; i < labelsByStyle.count; ++i)
         [self item:labelsByStyle[i] menu:_styles action:@selector(style:) key:@""].tag = i;
+    _fpsItem = [game addItemWithTitle:@"Frame Rate Limit" action:nil keyEquivalent:@""];
+    _fpsItem.submenu = [[NSMenu alloc] initWithTitle:_fpsItem.title];
+    _fpsItem.submenu.autoenablesItems = NO;
+    _fpsItem.hidden = YES;
+    __weak Player *weakPlayer = self;
+    _session.liveEvent = ^(NSDictionary *event) { [weakPlayer observeLiveEvent:event]; };
     _dedupItem = [self item:@"Skip Unchanged Frames" menu:game action:@selector(deduplicate:) key:@"d"];
     _damageItem = [self item:@"Damage HUD" menu:game action:@selector(damage:) key:@"h"];
     [game addItem:NSMenuItem.separatorItem];
+    _fastForwardToggle = [_options[@"fast-forward-toggle"] boolValue];
     _fastItem = [self item:@"Fast Forward" menu:game action:@selector(toggleFast:) key:@"f"];
+    _fastMode = [self submenu:@"Fast Forward Mode" parent:game];
+    [self item:@"Hold" menu:_fastMode action:@selector(fastForwardMode:) key:@""].tag = 0;
+    [self item:@"Toggle" menu:_fastMode action:@selector(fastForwardMode:) key:@""].tag = 1;
     [game addItem:NSMenuItem.separatorItem];
     [self item:@"Close Game…" menu:game action:@selector(quit:) key:@"w"];
     NSApp.mainMenu = bar;
@@ -1480,7 +1796,7 @@ static int selfTest() {
     [root addSubview:pill];
     _fastButton = [[FastButton alloc] initWithFrame:NSZeroRect];
     _fastButton.player = self;
-    _fastButton.toggle = [_options[@"fast-forward-toggle"] boolValue];
+    _fastButton.toggle = _fastForwardToggle;
     NSArray<NSButton *> *buttons = @[ _fastButton, [NSButton new], [NSButton new] ];
     NSArray *icons = @[ @"forward.fill", @"slider.horizontal.3", @"power" ];
     NSArray *labels = @[ @"Fast Forward", @"Display Settings", @"Quit" ];
@@ -1507,10 +1823,41 @@ static int selfTest() {
     [self refresh];
 }
 
+- (void)createWindowWithWidth:(uint32_t)w height:(uint32_t)h {
+    _window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, w, h)
+                                          styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                                                    NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable
+                                            backing:NSBackingStoreBuffered
+                                              defer:NO];
+    _window.releasedWhenClosed = NO;
+    _window.delegate = self;
+    [_window center];
+}
+
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
-    if (!_options[@"game-dir"] && !_options[@"exe"]) [NSApp activate]; // Show the chooser.
     int setupStatus = 0;
-    if (!_session.setup(_options, false, setupStatus)) {
+    if (!_options[@"automation"] && !_options[@"game-dir"] && !_options[@"exe"]) {
+        [NSApp activate]; // Show the chooser.
+        if (!resolveGameOptions(_options, YES, &setupStatus)) {
+            _status = setupStatus;
+            [NSApp terminate:self];
+            return;
+        }
+    }
+    uint32_t w = [_options[@"width"] unsignedIntValue], h = [_options[@"height"] unsignedIntValue];
+    NSString *presentation = _options[@"presentation"] ?: @"host";
+    HostScreenCaps screenCaps{};
+    if (!_options[@"automation"]) {
+        if ([presentation isEqual:@"host"]) {
+            [self createWindowWithWidth:w height:h];
+            screenCaps = probeHostScreenCaps(_window.screen ?: NSScreen.mainScreen ?: NSScreen.screens.firstObject);
+        } else {
+            screenCaps = probeHostScreenCaps(NSScreen.mainScreen ?: NSScreen.screens.firstObject);
+        }
+    }
+    if (!_session.setup(_options, false, screenCaps, setupStatus)) {
+        _window.delegate = nil;
+        _window = nil;
         _status = setupStatus;
         [NSApp terminate:self];
         return;
@@ -1520,20 +1867,12 @@ static int selfTest() {
         if (icon) NSApp.applicationIconImage = icon;
     }
     if (_session.host) {
-        uint32_t w = [_options[@"width"] unsignedIntValue], h = [_options[@"height"] unsignedIntValue];
-        _window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, w, h)
-                                              styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
-                                                        NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable
-                                                backing:NSBackingStoreBuffered
-                                                  defer:NO];
-        _window.releasedWhenClosed = NO;
-        _window.delegate = self;
+        if (!_window) [self createWindowWithWidth:w height:h];
         _window.title = _options[@"title"] ?: [_options[@"game-dir"] lastPathComponent];
         _gameView = (__bridge_transfer UmeshuMetalView *)umeshu_macos_host_create_view(_session.host, w, h);
         _window.contentView = _gameView;
         _window.initialFirstResponder = _gameView;
         [self controls];
-        [_window center];
         // Keep an attached layer so the first frame can be produced while
         // Wine prepares its private prefix. Never reveal an empty game view.
         __weak Player *weakSelf = self;
@@ -1634,7 +1973,7 @@ int main() {
         if (shouldRunHeadless(opts)) {
             PlayerSession session;
             int status = 0;
-            if (!session.setup(opts, true, status)) {
+            if (!session.setup(opts, true, {}, status)) {
                 session.cleanup();
                 return status;
             }

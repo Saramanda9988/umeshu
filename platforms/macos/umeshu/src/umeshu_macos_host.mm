@@ -632,6 +632,15 @@ uint32_t umeshu_macos_host_get_generation(const UmeshuMacHost *host) {
     return host ? host->generation.load(std::memory_order_acquire) : 0;
 }
 
+int32_t umeshu_macos_resolve_display_plan(uint32_t screen_width_px, uint32_t screen_height_px,
+                                          uint32_t screen_refresh_mhz, uint32_t virtual_width,
+                                          uint32_t virtual_height, uint32_t *out_virtual_width,
+                                          uint32_t *out_virtual_height, uint32_t *out_max_refresh_mhz) {
+    return umeshu_launch_resolve_display_plan(screen_width_px, screen_height_px, screen_refresh_mhz,
+                                              virtual_width, virtual_height, out_virtual_width,
+                                              out_virtual_height, out_max_refresh_mhz);
+}
+
 int32_t umeshu_macos_host_start_socket(UmeshuMacHost *host, const char *path, uint32_t w, uint32_t h,
                                        uint32_t mhz) {
     if (!host || !w || !h) return -EINVAL;
