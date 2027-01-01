@@ -1657,14 +1657,15 @@ static void playerAutomationTest() {
              "settings=\"\"\n"
              "for arg in \"$@\"; do if [ \"$settings\" = next ]; then settings=\"$arg\"; break; fi; if [ \"$arg\" = --settings-file ]; then settings=next; fi; done\n"
              "test -f \"$settings\"\n"
-             "printf 'PRESENT=%%s\\nSOCKET=%%s\\nARGS=%%s\\n' \"$UMESHU_MACOS_PRESENT\" \"$UMESHU_HOST_SOCKET\" \"$*\" > '%@'\n"
-             "cat \"$settings\" >> '%@'\n"
+             "printf 'PRESENT=%%s\\nSOCKET=%%s\\nARGS=%%s\\n' \"$UMESHU_MACOS_PRESENT\" \"$UMESHU_HOST_SOCKET\" \"$*\" > '%@.tmp'\n"
+             "cat \"$settings\" >> '%@.tmp'\n"
+             "mv '%@.tmp' '%@'\n"
              "printf '{\"event\":\"preparing\",\"log_dir\":\"%@\",\"prefix_dir\":\"%@\"}\\n'\n"
              "printf '{\"event\":\"launched\",\"pid\":1234}\\n'\n"
              "printf '{\"event\":\"diagnostic\",\"diagnostic\":{\"id\":1,\"code\":\"process_started\",\"severity\":\"info\"}}\\n'\n"
              "read line || true\n"
              "printf '{\"event\":\"exited\",\"exit_code\":0,\"stopped\":true,\"abnormal\":false,\"diagnostics\":{\"schema_version\":1,\"primary_id\":null,\"events\":[]}}\\n'\n",
-            logDir, logDir, logDir, envDump, envDump, logDir, prefixRoot];
+            logDir, logDir, logDir, envDump, envDump, envDump, envDump, logDir, prefixRoot];
         assert([script writeToFile:mock atomically:YES encoding:NSUTF8StringEncoding error:nil]);
         assert(chmod(mock.fileSystemRepresentation, 0700) == 0);
 
@@ -1965,10 +1966,11 @@ static void playerAutomationTest() {
             @"#!/bin/sh\n"
              "set -e\n"
              "while [ \"$1\" != --settings-file ]; do shift; done\n"
-             "cat \"$2\" > '%@'\n"
+             "cat \"$2\" > '%@.tmp'\n"
+             "mv '%@.tmp' '%@'\n"
              "printf '{\"event\":\"preparing\",\"presentation\":\"wine\"}\\n'\n"
              "printf '{\"event\":\"audio_metrics\",\"audio_samples\":2400}\\n'\n"
-             "read line || true\n", dump];
+             "read line || true\n", dump, dump, dump];
         assert([script writeToFile:mock atomically:YES encoding:NSUTF8StringEncoding error:nil]);
         assert(!chmod(mock.fileSystemRepresentation, 0700));
         task = [NSTask new];
@@ -1982,7 +1984,8 @@ static void playerAutomationTest() {
         while (![[NSString stringWithContentsOfFile:events encoding:NSUTF8StringEncoding error:nil]
                  containsString:@"audio_metrics"] && umeshu_sock_now_ms() < deadline) usleep(10000);
         json = [NSData dataWithContentsOfFile:dump];
-        NSDictionary *actual = [NSJSONSerialization JSONObjectWithData:json options:0 error:nil];
+        NSDictionary *actual = json.length ? [NSJSONSerialization JSONObjectWithData:json options:0 error:nil] : nil;
+        assert([actual isKindOfClass:NSDictionary.class]);
         for (NSString *key in custom) assert([actual[key] isEqual:custom[key]]);
         NSString *sock = actual[@"env_overrides"][@"UMESHU_HOST_SOCKET"];
         prod = umeshu_sock_connect(sock.fileSystemRepresentation);
@@ -2017,13 +2020,15 @@ static void playerAutomationTest() {
         script = [NSString stringWithFormat:
             @"#!/bin/sh\n"
              "set -e\n"
-             "cp \"$UMESHU_DISPLAY_CONFIG_FILE\" '%@'\n"
+             "cp \"$UMESHU_DISPLAY_CONFIG_FILE\" '%@.tmp'\n"
+             "mv '%@.tmp' '%@'\n"
              "while [ \"$1\" != --settings-file ]; do shift; done\n"
-             "cat \"$2\" > '%@'\n"
+             "cat \"$2\" > '%@.tmp'\n"
+             "mv '%@.tmp' '%@'\n"
              "printf '{\"event\":\"preparing\",\"presentation\":\"host\"}\\n'\n"
              "read line || true\n"
              "printf '{\"event\":\"exited\",\"exit_code\":0,\"stopped\":true,\"abnormal\":false,\"diagnostics\":{\"schema_version\":1,\"primary_id\":null,\"events\":[]}}\\n'\n",
-            displayConfDump, overrideDump];
+            displayConfDump, displayConfDump, displayConfDump, overrideDump, overrideDump, overrideDump];
         assert([script writeToFile:mock atomically:YES encoding:NSUTF8StringEncoding error:nil]);
         assert(!chmod(mock.fileSystemRepresentation, 0700));
         task = [NSTask new];
@@ -2038,9 +2043,10 @@ static void playerAutomationTest() {
         deadline = umeshu_sock_deadline(5000);
         while (![fm fileExistsAtPath:overrideDump] && umeshu_sock_now_ms() < deadline) usleep(10000);
         assert([fm fileExistsAtPath:overrideDump]);
-        NSDictionary *overridden = [NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:overrideDump]
-                                                                   options:0
-                                                                     error:nil];
+        NSData *overrideData = [NSData dataWithContentsOfFile:overrideDump];
+        NSDictionary *overridden =
+            overrideData.length ? [NSJSONSerialization JSONObjectWithData:overrideData options:0 error:nil] : nil;
+        assert([overridden isKindOfClass:NSDictionary.class]);
         assert(([overridden[@"virtual_desktop"] isEqual:@{@"width" : @1600, @"height" : @900}]));
         assert([overridden[@"fast_forward_mode"] isEqual:@"hold"]);
         NSString *confText = [NSString stringWithContentsOfFile:displayConfDump encoding:NSUTF8StringEncoding error:nil];
