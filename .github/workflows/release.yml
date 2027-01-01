@@ -854,7 +854,8 @@ jobs:
             python3 -m tools.scenarios matrix target/harness/guest-macos/matrix.json \
               --driver macos --player-bin "$PWD/target/macos-build/${BUNDLE}/UmeshuPlayer.app/Contents/MacOS/umeshu-player" \
               --runtime-dir "$PWD/target/macos-build/${BUNDLE}/runtime" \
-              --manifest target/harness/guest-macos/manifest.json
+              --manifest target/harness/guest-macos/manifest.json \
+              --output-dir target/harness/release-macos
           fi
           "target/macos-build/${BUNDLE}/runtime/wine/bin/wine" --version
           "target/macos-build/${BUNDLE}/runtime/wine/lib/wine/aarch64-unix/wine.app/Contents/MacOS/wine" --version
@@ -865,6 +866,35 @@ jobs:
           mkdir -p "${OUT_DIR}"
           COPYFILE_DISABLE=1 tar -czf "${OUT_DIR}/${BUNDLE}-${{ needs.prepare.outputs.tag }}.tar.gz" -C target/macos-build "${BUNDLE}"
           ls -lh "${OUT_DIR}/"
+
+      - name: Report packaged player scenario results
+        if: always() && hashFiles('target/harness/release-macos/matrix-result.json') != ''
+        run: |
+          python3 - <<'PYTHON'
+          import json
+          from pathlib import Path
+          root = Path("target/harness/release-macos")
+          for path in sorted(root.glob("*/result.json")):
+              case = json.loads(path.read_text())
+              print(case["scenario_id"], case["status"], case.get("duration_ms"), "ms")
+              if case["status"] != "passed":
+                  verdict = case.get("verdict") or {}
+                  print("Failure:", verdict.get("failed_step"), verdict.get("reason"))
+                  print("Last checkpoint:", verdict.get("last_passed_checkpoint"))
+                  outcome = case.get("host_outcome") or {}
+                  print("Exit:", outcome.get("exit_code"), "abnormal:", outcome.get("abnormal"))
+                  for event in (outcome.get("diagnostics") or {}).get("events", [])[-12:]:
+                      print(event.get("code"), event.get("message"))
+          PYTHON
+
+      - name: Retain failed public probe reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-probes-${{ github.run_attempt }}
+          path: target/harness/release-macos/
+          retention-days: 3
+          if-no-files-found: ignore
 
       - name: Save desktop backend (${{ matrix.target }}) to run handoff cache
         uses: actions/cache/save@v4
