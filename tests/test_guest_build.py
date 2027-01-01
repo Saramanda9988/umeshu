@@ -552,7 +552,7 @@ class GuestBuildConfigTest(unittest.TestCase):
                 display_dir=None, fex_dir=None, version="test", framework=None, player_app=None,
             )
             with (
-                mock.patch.dict(os.environ, {"REQUIRE_FFMPEG": "0", "REQUIRE_FEX": "0", "REQUIRE_DXMT": "0"}, clear=True),
+                mock.patch.dict(os.environ, {"REQUIRE_FFMPEG": "0", "REQUIRE_FEX": "0", "REQUIRE_DXMT": "0", "REQUIRE_WINEMETALGL": "0"}, clear=True),
                 mock.patch.object(build_macos, "PLATFORM", root / "platform"),
                 mock.patch("builtins.print"),
             ):

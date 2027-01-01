@@ -40,8 +40,17 @@ MIDI_LIB = "libumeshu_midi.dylib"
 SOUNDFONT = "TimGM6mb.sf2"
 LAYER_LIB = "libumeshu_display_vk_layer.dylib"
 LAYER_JSON = "umeshu_display_layer.json"
-COMPONENTS = ("wine", "fex", "dxvk", "dxmt", "cnc-ddraw", "moltenvk", "midi")
-RUNTIME_MACHO_COMPONENTS = ("moltenvk", "display", "dxmt", "midi")
+COMPONENTS = ("wine", "fex", "dxvk", "dxmt", "winemetalgl", "cnc-ddraw", "moltenvk", "midi")
+RUNTIME_MACHO_COMPONENTS = ("moltenvk", "display", "dxmt", "winemetalgl", "midi")
+WMGL_LIB = "libwinemetalgl.dylib"
+WMGL_ABI = 1
+WMGL_SYMBOLS = (
+    "wmgl_initialize", "wmgl_get_pixel_formats", "wmgl_surface_create_pbuffer",
+    "wmgl_surface_create_window", "wmgl_surface_destroy", "wmgl_surface_flush",
+    "wmgl_surface_present_bytes", "wmgl_context_create", "wmgl_context_destroy",
+    "wmgl_make_current", "wmgl_get_proc_address", "wmgl_set_buffer_memory",
+)
+
 MACHO_MAGICS = (
     b"\xfe\xed\xfa\xce",
     b"\xce\xfa\xed\xfe",
@@ -137,11 +146,15 @@ def check_env(args):
     initialized = (dxmt_src / "meson.build").is_file()
     record("upstream/dxmt", initialized,
            dxmt_src if initialized else "git submodule update --init --recursive upstream/dxmt")
+    wmgl = ROOT / "upstream/winemetalgl"
+    require_wmgl = os.environ.get("REQUIRE_WINEMETALGL") != "0"
+    record("upstream/winemetalgl", (wmgl / "include/winemetalgl/driver.h").is_file(),
+           "git submodule update --init upstream/winemetalgl", optional=not require_wmgl)
     cmake = shutil.which("cmake")
-    record("cmake", cmake, cmake or "required for FreeType and FEX")
+    record("cmake", cmake, cmake or "required for FreeType, FEX and WineMetalGL")
     require_dxmt = os.environ.get("REQUIRE_DXMT") != "0"
     for name, available in dxmt_tools().items():
-        record(name, available, available or "required for DXMT", optional=not require_dxmt)
+        record(name, available, available or "required for DXMT", optional=not (require_dxmt or (name == "ninja" and require_wmgl)))
     search = os.environ.get("PATH", os.defpath)
     if os.environ.get("LLVM_MINGW"):
         search = str(Path(os.environ["LLVM_MINGW"]) / "bin") + os.pathsep + search
@@ -164,7 +177,7 @@ def check_env(args):
 
 def output_dir(path):
     path = path.resolve()
-    for protected in (ROOT / "upstream/src", ROOT / "upstream/wine", ROOT / "upstream/dxmt"):
+    for protected in (ROOT / "upstream/src", ROOT / "upstream/wine", ROOT / "upstream/dxmt", ROOT / "upstream/winemetalgl"):
         if path.is_relative_to(protected.resolve()):
             raise RuntimeError(f"Cannot stage build output in an upstream checkout: {path}")
     path.mkdir(parents=True, exist_ok=True)
@@ -201,6 +214,93 @@ def midi(args):
         for item in sorted(stage.iterdir()):
             item.replace(out / item.name)
             print(out / item.name)
+    return 0
+
+
+def _wmgl_source_info():
+    component = upstream.load_versions()["winemetalgl"]
+    pin = upstream.submodule_pin(component["submodule"])
+    if not pin:
+        raise RuntimeError("Missing WineMetalGL gitlink in the Umeshu checkout")
+    url = component["url"].removesuffix(".git")
+    return f"WineMetalGL {component['version']} ({component['license']})\nSource: {url}/tree/{pin}\n"
+
+
+def verify_winemetalgl_runtime(directory):
+    """Check the staged core, including its ABI on machines without a Metal device."""
+    if directory.is_symlink() or not directory.is_dir():
+        raise RuntimeError(f"Missing WineMetalGL runtime: {directory}. Run python3 tools/build_macos.py winemetalgl")
+    source = ROOT / "upstream/winemetalgl"
+    if not (source / "LICENSES/GPL-3.0.txt").is_file():
+        raise RuntimeError("Run git submodule update --init upstream/winemetalgl")
+    notices = [Path("LICENSE"), *(p.relative_to(source) for p in (source / "LICENSES").glob("*.txt"))]
+    required = {Path(WMGL_LIB), Path("SOURCE.txt"), *notices}
+    for path in directory.rglob("*"):
+        if path.is_symlink() or (not path.is_dir() and path.relative_to(directory) not in required):
+            raise RuntimeError(f"Unexpected WineMetalGL runtime entry: {path}")
+    for rel in required:
+        path = directory / rel
+        if not path.is_file() or not path.stat().st_size:
+            raise RuntimeError(f"Missing WineMetalGL runtime file: {path}")
+    if (directory / "SOURCE.txt").read_text(encoding="utf-8") != _wmgl_source_info():
+        raise RuntimeError("WineMetalGL source revision mismatch. Rebuild the staged core.")
+    for rel in notices:
+        if (source / rel).read_bytes() != (directory / rel).read_bytes():
+            raise RuntimeError(f"WineMetalGL license mismatch: {rel}")
+    core = directory / WMGL_LIB
+    subprocess.run(["lipo", core, "-verify_arch", "arm64"], check=True)
+    links = subprocess.check_output(["otool", "-L", core], text=True)
+    for line in links.splitlines()[1:]:
+        dep = line.strip().split(" (compatibility version", 1)[0]
+        if not dep.startswith(("/usr/lib/", "/System/Library/", "@rpath/" + WMGL_LIB)) or "OpenGL.framework/" in dep:
+            raise RuntimeError(f"Unexpected WineMetalGL dependency: {dep}")
+    # Use an isolated helper: an in-process dlopen would retain the first build
+    # and keep its driver globals alive across packaging attempts.
+    subprocess.run([sys.executable, "-I", "-c", """
+import ctypes
+import sys
+core = ctypes.CDLL(sys.argv[1])
+for symbol in sys.argv[3:]:
+    getattr(core, symbol)
+if core.wmgl_initialize(int(sys.argv[2])) != 0:
+    raise SystemExit("WineMetalGL rejected the driver ABI")
+onscreen = ctypes.c_uint()
+formats = core.wmgl_get_pixel_formats(None, 0, ctypes.byref(onscreen))
+if not 0 < onscreen.value <= formats:
+    raise SystemExit("WineMetalGL provided no usable window pixel formats")
+""", core, str(WMGL_ABI), *WMGL_SYMBOLS],
+                   env={**os.environ, "WINEMETALGL_CRASH_HANDLER": "0"}, check=True)
+
+
+def winemetalgl(args):
+    """Compile the native Metal core only. Wine owns both PE frontends and WoW64."""
+    if not apple_silicon():
+        raise RuntimeError("WineMetalGL requires an Apple Silicon macOS host")
+    source = ROOT / "upstream/winemetalgl"
+    pin = upstream.inspect("winemetalgl", upstream.load_versions()["winemetalgl"])
+    if not pin["matches_pin"] or pin["dirty"]:
+        raise RuntimeError("Expected a clean pinned WineMetalGL checkout. Run git submodule update --init upstream/winemetalgl")
+    out = output_dir(args.out_dir)
+    with tempfile.TemporaryDirectory(prefix="wmgl-") as scratch:
+        build = Path(scratch) / "build"
+        stage = Path(scratch) / "stage"
+        stage.mkdir()
+        subprocess.run(["cmake", "-S", source, "-B", build, "-G", "Ninja", "-DWMGL_HOST_ONLY=ON",
+                        "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_OSX_ARCHITECTURES=arm64",
+                        "-DCMAKE_BUILD_WITH_INSTALL_NAME_DIR=ON"], check=True)
+        subprocess.run(["cmake", "--build", build, "--target", "winemetalgl_core",
+                        "--parallel", os.environ.get("JOBS", "4")], check=True)
+        core = stage / WMGL_LIB
+        shutil.copy2(build / WMGL_LIB, core)
+        subprocess.run(codesign_command(core), check=True)
+        shutil.copy2(source / "LICENSE", stage / "LICENSE")
+        shutil.copytree(source / "LICENSES", stage / "LICENSES")
+        (stage / "SOURCE.txt").write_text(_wmgl_source_info(), encoding="utf-8")
+        verify_winemetalgl_runtime(stage)
+        for file in stage.rglob("*"):
+            if file.is_file():
+                stage_file(file, out / file.relative_to(stage))
+    print(out)
     return 0
 
 
@@ -1369,6 +1469,9 @@ def bundle(args):
     if complete_dxmt or (runtime / "dxmt").exists():
         verify_dxmt_runtime(runtime / "dxmt", complete=complete_dxmt)
 
+    if os.environ.get("REQUIRE_WINEMETALGL") != "0" or (runtime / "winemetalgl").exists():
+        verify_winemetalgl_runtime(runtime / "winemetalgl")
+
     with tempfile.TemporaryDirectory(dir=out) as scratch:
         stage = Path(scratch) / BUNDLE
         (stage / "bin").mkdir(parents=True)
@@ -1451,6 +1554,9 @@ def main():
     mode.add_argument("--unix-only", action="store_true", help="build only the ARM64 bridge")
     mode.add_argument("--strict", action="store_true", help="require the full native and x86 proxy sets (default)")
     native.set_defaults(run=dxmt_native)
+    wmgl = commands.add_parser("winemetalgl", help="build the pinned ARM64 Metal OpenGL core and stage its licenses")
+    wmgl.add_argument("--out-dir", type=Path, default=RUNTIME / "winemetalgl")
+    wmgl.set_defaults(run=winemetalgl)
     synth = commands.add_parser("midi", help="build the native DirectMusic synthesizer and stage a SoundFont")
     synth.add_argument("--out-dir", type=Path, default=RUNTIME / "midi")
     synth.add_argument("--soundfont", type=Path, help=f"override upstream/src/timgm6mb/{SOUNDFONT}")
@@ -1494,12 +1600,12 @@ def main():
     package = commands.add_parser(
         "bundle",
         help=f"assemble {BUNDLE} from staged files",
-        description="Require Wine with FFmpeg, FEX translators and complete DXMT. Development builds can set REQUIRE_FFMPEG=0, REQUIRE_FEX=0 or REQUIRE_DXMT=0.",
+        description="Require Wine with FFmpeg, FEX, DXMT and WineMetalGL. Development builds can set REQUIRE_FFMPEG=0, REQUIRE_FEX=0, REQUIRE_DXMT=0 or REQUIRE_WINEMETALGL=0.",
     )
     package.add_argument("--version", default="0.1.0")
     package.add_argument("--backend", type=Path, default=TARGET / "release/umeshu-backend")
     package.add_argument("--runtime-dir", type=Path, default=RUNTIME,
-                         help="staging root with display, Wine, FEX, DXMT and optional DXVK, cnc-ddraw, MoltenVK and MIDI")
+                         help="staging root with display, Wine, FEX, DXMT, WineMetalGL and optional DXVK, cnc-ddraw, MoltenVK and MIDI")
     package.add_argument("--display-dir", type=Path, help="override the staged display directory")
     package.add_argument("--fex-dir", type=Path, help="override the staged FEX directory")
     package.add_argument("--prefix-template", type=Path, help="shared ARM64 prefix-template.tar.xz")

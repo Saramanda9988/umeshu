@@ -34,6 +34,66 @@ def make_pe_fixture(machine, *, wine_builtin=True):
 
 
 class RuntimeBuildTest(unittest.TestCase):
+    def test_winemetalgl_core_uses_a_clean_fork_and_includes_license_and_source(self):
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            mock.patch.object(build_macos, "ROOT", Path(temp)),
+            mock.patch.object(build_macos, "apple_silicon", return_value=True),
+            mock.patch.object(upstream, "inspect", return_value={"matches_pin": True, "dirty": False}) as inspect,
+            mock.patch.object(upstream, "submodule_pin", return_value="a" * 40),
+            mock.patch.object(subprocess, "run") as run,
+            mock.patch.object(subprocess, "check_output", return_value="winemetalgl:\n  @rpath/libwinemetalgl.dylib\n") as links,
+            mock.patch("builtins.print"),
+        ):
+            root = Path(temp)
+            fork = root / "upstream/winemetalgl"
+            (fork / "LICENSES").mkdir(parents=True)
+            for name in ("LICENSE", "LICENSES/GPL-3.0.txt", "LICENSES/glslang.txt"):
+                (fork / name).write_text(name)
+            out = root / "runtime/winemetalgl"
+            args = argparse.Namespace(out_dir=out)
+
+            def build(cmd, **kwargs):
+                if cmd[:2] == ["cmake", "--build"]:
+                    Path(cmd[2]).mkdir()
+                    (Path(cmd[2]) / build_macos.WMGL_LIB).write_bytes(b"core")
+            run.side_effect = build
+            self.assertEqual(build_macos.winemetalgl(args), 0)
+            component = inspect.call_args.args[1]
+            self.assertEqual(component["url"], "https://github.com/Saramanda9988/WineMetalGL.git")
+            configure, compile_core, sign, verify_arch, verify_abi = [call.args[0] for call in run.call_args_list]
+            self.assertIn("-DWMGL_HOST_ONLY=ON", configure)
+            self.assertIn("-DCMAKE_OSX_ARCHITECTURES=arm64", configure)
+            self.assertIn(fork, configure)
+            self.assertIn("winemetalgl_core", compile_core)
+            self.assertEqual(sign[0], "codesign")
+            self.assertEqual(verify_arch[-1], "arm64")
+            self.assertIn("wmgl_surface_present_bytes", verify_abi)
+            self.assertIn("wmgl_set_buffer_memory", verify_abi)
+            self.assertEqual(run.call_args.kwargs["env"]["WINEMETALGL_CRASH_HANDLER"], "0")
+            self.assertIn("a" * 40, (out / "SOURCE.txt").read_text())
+            self.assertEqual((out / "LICENSES/glslang.txt").read_text(), "LICENSES/glslang.txt")
+            self.assertEqual(list(out.rglob("*.dll")), [])
+            self.assertEqual(list(build_macos._runtime_libraries(out.parent)), [out / build_macos.WMGL_LIB])
+            links.return_value = "core:\n    /System/Library/Frameworks/OpenGL.framework/OpenGL\n"
+            with self.assertRaisesRegex(RuntimeError, "dependency"):
+                build_macos.verify_winemetalgl_runtime(out)
+            (out / "opengl32.dll").touch()
+            with self.assertRaisesRegex(RuntimeError, "Unexpected WineMetalGL runtime entry"):
+                build_macos.verify_winemetalgl_runtime(out)
+            (out / "opengl32.dll").unlink()
+            (out / "SOURCE.txt").write_text("wrong gitlink")
+            with self.assertRaisesRegex(RuntimeError, "revision"):
+                build_macos.verify_winemetalgl_runtime(out)
+            (out / "LICENSE").unlink()
+            with self.assertRaisesRegex(RuntimeError, "LICENSE"):
+                build_macos.verify_winemetalgl_runtime(out)
+            inspect.return_value["dirty"] = True
+            with self.assertRaisesRegex(RuntimeError, "clean pinned"):
+                build_macos.winemetalgl(args)
+            with self.assertRaisesRegex(RuntimeError, "upstream checkout"):
+                build_macos.output_dir(fork / "out")
+
     def test_macos_ffmpeg_build_uses_pin_and_shared_profile(self):
         with tempfile.TemporaryDirectory() as tmp:
             prefix = Path(tmp) / "ffmpeg"
@@ -116,6 +176,10 @@ class RuntimeBuildTest(unittest.TestCase):
             (dxmt / "meson.build").touch()
             self.assertEqual(build_macos.check_env(argparse.Namespace(strict=True)), 2)
             dxmt_tools.return_value["xcrun metal"] = "metal"
+            self.assertEqual(build_macos.check_env(argparse.Namespace(strict=True)), 2)
+            header = Path(tmp) / "upstream/winemetalgl/include/winemetalgl/driver.h"
+            header.parent.mkdir(parents=True)
+            header.touch()
             self.assertEqual(build_macos.check_env(argparse.Namespace(strict=True)), 0)
             report = json.loads((Path(tmp) / "harness/macos-env.json").read_text())
             checks = {row["name"]: row for row in report["checks"]}
@@ -124,7 +188,7 @@ class RuntimeBuildTest(unittest.TestCase):
                 self.assertFalse(checks[name]["optional"])
 
     def test_macos_bundle_checks_wine_ffmpeg_links_before_replacing_archive(self):
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"REQUIRE_FEX": "0", "REQUIRE_DXMT": "0"}, clear=True):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"REQUIRE_FEX": "0", "REQUIRE_DXMT": "0", "REQUIRE_WINEMETALGL": "0"}, clear=True):
             root = Path(tmp)
             runtime = root / "runtime"
             display = runtime / "display"
@@ -354,7 +418,7 @@ class RuntimeBuildTest(unittest.TestCase):
             mock.patch.object(build_macos, "check_pe_any"),
             mock.patch.object(build_macos, "check_wine_builtin_stamp"),
             mock.patch.object(build_macos, "PLATFORM", Path(tmp) / "platform"),
-            mock.patch.dict(os.environ, REQUIRE_FFMPEG="0", REQUIRE_FEX="0", REQUIRE_DXMT="0"),
+            mock.patch.dict(os.environ, REQUIRE_FFMPEG="0", REQUIRE_FEX="0", REQUIRE_DXMT="0", REQUIRE_WINEMETALGL="0"),
             mock.patch("builtins.print"),
         ):
             root = Path(tmp)
@@ -943,6 +1007,9 @@ otool() {
             midi.mkdir()
             (midi / build_macos.MIDI_LIB).write_bytes(b"midi")
             (midi / build_macos.SOUNDFONT).write_bytes(b"sf2")
+            wmgl = runtime / "winemetalgl"
+            wmgl.mkdir()
+            (wmgl / build_macos.WMGL_LIB).write_bytes(b"core")
 
             wine = runtime / "wine"
             unix = wine / "lib/wine/aarch64-unix"
@@ -1036,6 +1103,7 @@ otool() {
             with (
                 mock.patch.object(build_macos.shutil, "which", return_value="/usr/bin/codesign"),
                 mock.patch.object(subprocess, "run", side_effect=fake_codesign),
+                mock.patch.object(build_macos, "verify_winemetalgl_runtime"),
                 mock.patch("builtins.print"),
             ):
                 # Positive: formal bundle() signs moltenvk/display/dxmt/midi/backend/framework/player_app consistently.
@@ -1043,7 +1111,7 @@ otool() {
                 signed_state.update(wine_formal_state)
                 sign_calls.clear()
                 with mock.patch.dict(os.environ, {
-                    "REQUIRE_FFMPEG": "0", "REQUIRE_FEX": "0", "REQUIRE_DXMT": "0", "CODESIGN_IDENTITY": formal_id,
+                    "REQUIRE_FFMPEG": "0", "REQUIRE_FEX": "0", "REQUIRE_DXMT": "0", "REQUIRE_WINEMETALGL": "0", "CODESIGN_IDENTITY": formal_id,
                 }, clear=True):
                     build_macos.bundle(args)
                 signed_rels = [row[0] for row in sign_calls]
@@ -1055,6 +1123,7 @@ otool() {
                     "runtime/display/libumeshu_display_vk_layer.dylib",
                     "runtime/dxmt/libwine_dxmt_native.dylib",
                     "runtime/dxmt/dxmt_native.so",
+                    "runtime/winemetalgl/libwinemetalgl.dylib",
                     "runtime/midi/libumeshu_midi.dylib",
                     f"frameworks/{build_macos.FRAMEWORK}",
                     build_macos.PLAYER_APP,
@@ -1078,7 +1147,7 @@ otool() {
                 # Negative 1: formal Wine + ad-hoc moltenvk when CODESIGN_IDENTITY is unset fails verification.
                 signed_state.clear()
                 signed_state.update(wine_formal_state)
-                with mock.patch.dict(os.environ, {"REQUIRE_FFMPEG": "0", "REQUIRE_FEX": "0", "REQUIRE_DXMT": "0"}, clear=True):
+                with mock.patch.dict(os.environ, {"REQUIRE_FFMPEG": "0", "REQUIRE_FEX": "0", "REQUIRE_DXMT": "0", "REQUIRE_WINEMETALGL": "0"}, clear=True):
                     with self.assertRaisesRegex(RuntimeError, "libMoltenVK.dylib|libvulkan.1.4.363.dylib"):
                         build_macos.bundle(args)
 
@@ -1091,12 +1160,14 @@ otool() {
                     "runtime/display/libumeshu_display_vk_layer.dylib": ("TEAMAAAAA1", False),
                     "runtime/dxmt/libwine_dxmt_native.dylib": ("TEAMAAAAA1", False),
                     "runtime/dxmt/dxmt_native.so": ("TEAMAAAAA1", False),
+                    "runtime/winemetalgl/libwinemetalgl.dylib": ("TEAMAAAAA1", False),
                     "runtime/midi/libumeshu_midi.dylib": ("TEAMAAAAA1", False),
                 }
                 for bad_rel in (
                     "runtime/moltenvk/libvulkan.1.4.363.dylib",
                     "runtime/display/libumeshu_display_vk_layer.dylib",
                     "runtime/dxmt/dxmt_native.so",
+                    "runtime/winemetalgl/libwinemetalgl.dylib",
                     "runtime/midi/libumeshu_midi.dylib",
                 ):
                     signed_state.clear()
@@ -1124,7 +1195,7 @@ otool() {
                 # Negative 4: formal CODESIGN_IDENTITY rejects ad-hoc Wine (never weakens formal requirement).
                 signed_state.clear()
                 with mock.patch.dict(os.environ, {
-                    "REQUIRE_FFMPEG": "0", "REQUIRE_FEX": "0", "REQUIRE_DXMT": "0", "CODESIGN_IDENTITY": formal_id,
+                    "REQUIRE_FFMPEG": "0", "REQUIRE_FEX": "0", "REQUIRE_DXMT": "0", "REQUIRE_WINEMETALGL": "0", "CODESIGN_IDENTITY": formal_id,
                 }, clear=True):
                     with self.assertRaisesRegex(RuntimeError, "ad-hoc signed.*formal CODESIGN_IDENTITY"):
                         build_macos.bundle(args)
@@ -1184,7 +1255,7 @@ otool() {
                     build_macos.fex(argparse.Namespace(out_dir=out))
 
     def test_macos_bundle_requires_and_verifies_fex_pe_set(self):
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"REQUIRE_FFMPEG": "0", "REQUIRE_DXMT": "0"}, clear=True):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"REQUIRE_FFMPEG": "0", "REQUIRE_DXMT": "0", "REQUIRE_WINEMETALGL": "0"}, clear=True):
             root = Path(tmp)
             runtime = root / "runtime"
             display = runtime / "display"
