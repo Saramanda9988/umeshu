@@ -1,6 +1,6 @@
 # Guest Address-Space Probes (A2 / B2 / C1)
 
-> 最后更新：2027-01-01 13:36 +08:00
+> 最后更新：2027-01-01 15:06 +08:00
 
 用于验证 Umeshu 客体地址空间设计（`UMESHU-GUEST.md` 阶段 A2、B2、C1）的独立 Windows x86 / x64 可执行探针与场景套件。
 
@@ -106,15 +106,15 @@ python3 tests/guest-probe/android_graphics.py --check-d3d9 target/harness/guest-
 
 `--check-d3d9` 要求矩阵包含 `d3d9`、`indexed` 与 `mixed` 三组，并验证每个场景均通过。工具逐次核查绘制后端、中心和边角颜色、资源引用计数，以及同一后端下普通绘制、索引绘制和混合位数启动的 FNV-1a 摘要一致性。
 
-## macOS 实验运行包验证
+## macOS 普通签名运行包验证
 
-`macos_matrix.py` 读取本机探针清单，为 Apple Silicon 实验包生成 13 项场景。首次构建需要设置 `LLVM_MINGW`。将 `BUNDLE` 设为包含 `UmeshuPlayer.app` 和 `runtime` 的开发包目录。
+`macos_matrix.py` 读取本机探针清单，为 Apple Silicon 运行包生成 20 项场景。首次构建需要设置 `LLVM_MINGW`。将 `BUNDLE` 设为包含 `UmeshuPlayer.app` 和 `runtime` 的运行包目录。
 
 ```sh
 export PATH="$LLVM_MINGW/bin:$PATH"
 sh tests/guest-probe/build.sh
 make -C tests/gdi-probe
-make -C tests/dxvk-probe x86 x64
+make -C tests/dxvk-probe x86 x64 d3d11-map
 sh tests/wgl-probe/build.sh
 sh tests/story-probe/build.sh
 python3 tests/guest-probe/macos_matrix.py
@@ -123,7 +123,7 @@ python3 -m tools.scenarios matrix target/harness/guest-macos/matrix.json \
     --runtime-dir "$BUNDLE/runtime" --manifest target/harness/guest-macos/manifest.json
 ```
 
-命令行后端在带有 `runtime/wine/.umeshu-guest-experimental` 标记的本机临时签名运行包中，为 x86 助手进程默认请求客体窗口，同时重定位共享页。纯 x64 场景只要求 x64 进程报告重定位后的活动布局。混合位数场景还要求 x86 子进程报告活动窗口。D3D9 探针沿用 Windows 标准接口，验证 DXMT 桥模块加载、顶点绘制、像素读回和设备重置。无人值守测试默认采用离屏窗口。
+命令行后端在带有 `runtime/wine/.umeshu-guest-relocated` 或实验标记 `.umeshu-guest-experimental` 的临时签名运行包中，为 x86 助手进程默认请求客体窗口，同时重定位共享页。纯 x64 场景只要求 x64 进程报告重定位后的活动布局。混合位数场景还要求 x86 子进程报告活动窗口。D3D8 至 D3D11 探针验证 DXMT 桥模块加载、顶点绘制、像素读回及设备重置或交换链尺寸调整。x64 场景还要求 Wine 在实际加载的图形 DLL 中识别到 ARM64EC 代码页。无人值守测试默认采用离屏窗口。
 
 检验后端默认布局时，清除环境中的两个模式变量，使用以下命令生成默认配置场景，再执行前面的矩阵命令。
 

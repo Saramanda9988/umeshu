@@ -209,7 +209,8 @@ class GuestBuildConfigTest(unittest.TestCase):
                 self.assertTrue(rel_wine.is_file())
                 self.assertTrue((root / "target/macos-build/scripts/wine-entitlements.plist").is_file())
                 rel_text = rel_wine.read_text(encoding="utf-8")
-                self.assertNotIn("UMESHU_GUEST_EXPERIMENTAL", rel_text)
+                self.assertIn("wine_relocated_marker=.umeshu-guest-relocated", rel_text)
+                self.assertIn("wine_extra_cflags=-DUMESHU_GUEST_EXPERIMENTAL=1", rel_text)
                 self.assertIn(build_android.WINE_GUEST_HEADER_CHECK, rel_text)
                 subprocess.run(["sh", "-n", str(rel_wine)], check=True)
 
@@ -222,7 +223,7 @@ class GuestBuildConfigTest(unittest.TestCase):
                 self.assertTrue((exp_dir / "wine-entitlements.plist").is_file())
                 exp_text = exp_wine.read_text(encoding="utf-8")
                 self.assertIn("wine_extra_cflags=-DUMESHU_GUEST_EXPERIMENTAL=1", exp_text)
-                self.assertIn("wine_extra_crosscflags=-DUMESHU_GUEST_EXPERIMENTAL=1", exp_text)
+                self.assertIn('wine_extra_crosscflags="$wine_extra_cflags"', exp_text)
                 self.assertIn('wine_default_prefix="$root/target/harness/guest-build/macos-runtime/wine"', exp_text)
                 self.assertIn('wine_default_build_root="$root/target/harness/guest-build/macos-build"', exp_text)
                 self.assertIn("wine_work_prefix='wine-experimental'", exp_text)
@@ -365,6 +366,9 @@ class GuestBuildConfigTest(unittest.TestCase):
                 encoding="utf-8",
             )
 
+            (root / "tools/build_macos.py").write_text(
+                "import sys\nassert sys.argv[1:3] == ['freetype', '--out-dir']\n", encoding="utf-8",
+            )
             # Stub configure captures CFLAGS/CROSSCFLAGS/prefix/pwd and stops before real make.
             capture = root / "configure-env.txt"
             configure = root / "upstream/wine/configure"
@@ -407,14 +411,28 @@ class GuestBuildConfigTest(unittest.TestCase):
                 "REQUIRE_FFMPEG": "0",
             }
 
-            # 1. Default script runs configure with -Os and official prefix, without UMESHU_GUEST_EXPERIMENTAL.
+            # 1. Unprovisioned releases build both halves of the relocated layout.
             res = subprocess.run(["sh", str(rel_script)], env=base_env, capture_output=True, text=True)
             self.assertEqual(res.returncode, 1)  # configure exits 99 -> script exits 1 after tail config.log
             captured = dict(line.split("=", 1) for line in capture.read_text(encoding="utf-8").splitlines())
-            self.assertEqual(captured["CFLAGS"], "-Os")
-            self.assertEqual(captured["CROSSCFLAGS"], "-Os")
+            self.assertEqual(captured["CFLAGS"], "-Os -DUMESHU_GUEST_EXPERIMENTAL=1")
+            self.assertEqual(captured["CROSSCFLAGS"], "-Os -DUMESHU_GUEST_EXPERIMENTAL=1")
             self.assertIn(f"--prefix={root}/target/macos-runtime/wine", captured["ARGS"])
             self.assertTrue(Path(captured["PWD"]).resolve().is_relative_to((root / "target/macos-build").resolve()))
+
+            # A provisioned release retains Wine's fixed-address build.
+            capture.unlink()
+            profile = root / "developer profile"
+            profile.touch()
+            res = subprocess.run(
+                ["sh", str(rel_script)],
+                env={**base_env, "CODESIGN_IDENTITY": "Developer ID", "PROVISIONING_PROFILE": str(profile)},
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, 1)
+            captured = dict(line.split("=", 1) for line in capture.read_text(encoding="utf-8").splitlines())
+            self.assertEqual(captured["CFLAGS"], "-Os")
+            self.assertEqual(captured["CROSSCFLAGS"], "-Os")
 
             # 2. Experimental script runs configure with -DUMESHU_GUEST_EXPERIMENTAL=1 and isolated paths.
             capture.unlink()
@@ -459,6 +477,60 @@ class GuestBuildConfigTest(unittest.TestCase):
             self.assertNotEqual(drifted.returncode, 0)
             self.assertIn("Wine guest header mirror differs", drifted.stderr)
             self.assertFalse(capture.exists())
+
+    def test_macos_wine_target_applies_to_optional_dylibs_too(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {}, clear=True):
+            root = Path(tmp)
+            library = root / "libfreetype.6.dylib"
+            library.write_bytes(b"\xcf\xfa\xed\xfe")
+            (root / "wine.inf").write_bytes(b"text")
+            with mock.patch.object(subprocess, "check_output", return_value="    minos 26.4\n") as otool:
+                self.assertEqual(build_macos.verify_macos_minimum(root), "26.4")
+                otool.assert_called_once_with(["otool", "-arch", "arm64", "-l", library], text=True)
+                for output in ("    minos 26.4.1\n", "    minos 27.0\n", "missing"):
+                    otool.return_value = output
+                    with self.assertRaisesRegex(RuntimeError, "libfreetype"):
+                        build_macos.verify_macos_minimum(root)
+                with mock.patch.dict(os.environ, MACOSX_DEPLOYMENT_TARGET="26.3"):
+                    with self.assertRaisesRegex(RuntimeError, "requires macOS 26.4"):
+                        build_macos.verify_macos_minimum(root)
+
+    def test_packaged_macos_loader_requires_the_matching_guest_layout(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {}, clear=True):
+            root = Path(tmp)
+            app = root / "lib/wine/aarch64-unix/wine.app/Contents"
+            loader = app / "MacOS/wine"
+            loader.parent.mkdir(parents=True)
+            loader.write_bytes(b"loader")
+            marker = root / build_macos.WINE_RELOCATED_MARKER
+            profile = app / "embedded.provisionprofile"
+            with self.assertRaisesRegex(RuntimeError, "Expected exactly one"):
+                build_macos.verify_wine_layout(root)
+            marker.write_bytes(b"relocated\n")
+            with self.assertRaisesRegex(RuntimeError, "libfreetype"):
+                build_macos.verify_wine_layout(root)
+            (root / "lib/libfreetype.6.dylib").write_bytes(b"font library")
+            nls = root / "share/wine/nls"
+            nls.mkdir(parents=True)
+            for name in build_macos.wine_prune.KEEP_NLS_FILES:
+                if name != "c_10001.nls":
+                    (nls / name).write_bytes(b"codepage")
+            with self.assertRaisesRegex(RuntimeError, "c_10001.nls"):
+                build_macos.verify_wine_layout(root)
+            (nls / "c_10001.nls").write_bytes(b"codepage")
+            with mock.patch.object(subprocess, "run") as run:
+                self.assertEqual(build_macos.verify_wine_layout(root), "relocated")
+                self.assertEqual(run.call_args.kwargs["env"]["PROVISIONING_PROFILE"], "")
+                self.assertIn(build_macos.WINE_VERIFY_LOADER_LAYOUT, run.call_args.args[0])
+                profile.write_bytes(b"profile")
+                with self.assertRaisesRegex(RuntimeError, "Expected exactly one"):
+                    build_macos.verify_wine_layout(root)
+                marker.unlink()
+                with self.assertRaisesRegex(RuntimeError, "formal"):
+                    build_macos.verify_wine_layout(root)
+                with mock.patch.dict(os.environ, CODESIGN_IDENTITY="Developer ID"):
+                    self.assertEqual(build_macos.verify_wine_layout(root), "fixed")
+                self.assertEqual(run.call_args.kwargs["env"]["PROVISIONING_PROFILE"], str(profile))
 
     def test_release_bundlers_reject_experimental_wine_markers(self):
         # macOS bundle() refuses a Wine runtime marked as experimental.
@@ -520,17 +592,20 @@ class GuestBuildConfigTest(unittest.TestCase):
                 build_android.runtime_bundle(args)
             self.assertFalse((out_dir / "umeshu-runtime-bundle.zip.zst").exists())
 
-    def test_release_workflow_keeps_default_non_experimental_wine_builds(self):
+    def test_release_workflow_uses_platform_defaults_and_no_experimental_artifacts(self):
         release = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         self.assertIn("python3 tools/build_macos.py wine-plan\n", release)
         self.assertIn("python3 tools/build_android.py wine-fex-plan\n", release)
+        # Only the probe step may mention these variables, to clear inherited overrides.
+        defaults = "unset UMESHU_GUEST32_MODE UMESHU_SHARED_DATA_MODE"
+        self.assertEqual(release.count(defaults), 1)
         for forbidden in (
             "--guest-experimental",
             "UMESHU_GUEST_EXPERIMENTAL",
             "UMESHU_GUEST32_MODE",
             "UMESHU_SHARED_DATA_MODE",
         ):
-            self.assertNotIn(forbidden, release, f"Release workflow must keep default off: found {forbidden}")
+            self.assertNotIn(forbidden, release.replace(defaults, ""), f"Release overrides defaults: {forbidden}")
         desktop = release.split("\n  desktop-backend:", 1)[1].split("\n  fex-pe-arm64:", 1)[0]
         self.assertNotIn("--guest-experimental", desktop)
         self.assertIn("hashFiles('tools/build_macos.py')", desktop)

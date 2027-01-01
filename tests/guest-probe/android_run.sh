@@ -4,6 +4,7 @@ set -eu
 root=$PWD
 native=$1
 export UMESHU_GUEST32_MODE=$2 UMESHU_SHARED_DATA_MODE=$3
+export USER=shell
 export WINEPREFIX="$root/prefix-$2-$3-$4" TMPDIR="$root/cache" HOME="$root/files"
 export WINELOADER="$native/libwine_unix.so" WINESERVER="$native/libwineserver.so"
 export WINEUNIXLIBDIR="$native" WINE_DLL_DIR="$root/wine/lib/wine" WINE_DATA_DIR="$root/wine/share/wine"
@@ -17,6 +18,9 @@ esac
 mkdir -p "$HOME" "$TMPDIR"
 if [ ! -d "$WINEPREFIX" ]; then
     cp -r "$root/wine/prefix-template" "$WINEPREFIX"
+    # The isolated probe runs without the Kotlin/JNI host. Resolve the
+    # shared template's user token for this private test account.
+    sed -i 's/__UMESHU_WINE_USER__/shell/g' "$WINEPREFIX"/*.reg
     c="$WINEPREFIX/drive_c"
     win="$c/windows"
     mkdir -p "$WINEPREFIX/dosdevices" "$win"/{system32/drivers,syswow64,fonts,temp,globalization/sorting}

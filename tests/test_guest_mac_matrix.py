@@ -19,7 +19,7 @@ class MacGuestMatrixTests(unittest.TestCase):
             probes = Path(temp)
             (probes / "manifest.json").write_text(json.dumps({"games": {}}), encoding="utf-8")
             _, entries = matrix.generate(probes, matrix.GROUPS, defaults=defaults)
-        self.assertEqual(len(entries), 13)
+        self.assertEqual(len(entries), 20)
         return {entry["inline"]["id"]: entry["inline"] for entry in entries}
 
     def test_guest_layout_belongs_to_the_architecture_that_executed(self):
@@ -57,12 +57,29 @@ class MacGuestMatrixTests(unittest.TestCase):
             self.assertNotIn("UMESHU_SHARED_DATA_MODE", env)
             self.assertEqual(case["steps"], explicit[key.replace("-defaults", "-relocated")]["steps"])
 
-    def test_d3d9_requires_the_correct_dxmt_module_and_readback(self):
+    def test_each_d3d_version_requires_the_correct_dxmt_module_and_readback(self):
         cases = self.generate()
         for arch, module in (("x86", "dxmt_native.dll"), ("x64", "winemetal.dll")):
-            case = cases[f"macos-d3d9-{arch}-relocated"]
-            self.assertEqual(case["settings"]["graphics_override"], "dxmt")
-            outputs = [step["wait_output"] for step in case["steps"] if "wait_output" in step]
-            self.assertIn({"stream": "stderr", "contains": module}, outputs)
-            self.assertIn('"GetRenderTargetData": "0x00000000"', outputs)
+            for version, read in ((8, "GetFrontBuffer"), (9, "GetRenderTargetData"),
+                                  (10, "MapRead"), (11, "MapRead")):
+                case = cases[f"macos-d3d{version}-{arch}-relocated"]
+                self.assertEqual(case["settings"]["graphics_override"], "dxmt")
+                outputs = [step["wait_output"] for step in case["steps"] if "wait_output" in step]
+                self.assertIn({"stream": "stderr", "contains": module}, outputs)
+                self.assertEqual('"d3d_arm64ec": true' in outputs, arch == "x64")
+                self.assertIn(f'"{read}": "0x00000000"', outputs)
+                self.assertIn('"corner_rgba": [26, 51, 77, 255]', outputs)
+
+    def test_d3d11_checks_native_mapping_readback_and_resize(self):
+        cases = self.generate(defaults=True)
+        mapped = cases["macos-d3d11_map-x64-defaults"]
+        self.assertEqual(mapped["game_key"], "dxmt_d3d11_map_x64")
+        for field in ("d3d_arm64ec", "dynamic_buffer", "staging_buffer_rw", "dynamic_linear_tex2d", "dynamic_tex3d"):
+            self.assertIn({"wait_output": f'"{field}": true'}, mapped["steps"])
+        for arch in ("x86", "x64"):
+            case = cases[f"macos-d3d11-{arch}-defaults"]
+            outputs = [s["wait_output"] for s in case["steps"] if "wait_output" in s]
+            self.assertEqual('"d3d_arm64ec": true' in outputs, arch == "x64")
+            for call in ("MapVB", "MapRead", "ResizeBuffers", "Present2"):
+                self.assertIn(f'"{call}": "0x00000000"', outputs)
             self.assertIn('"corner_rgba": [26, 51, 77, 255]', outputs)

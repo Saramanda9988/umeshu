@@ -43,6 +43,8 @@ def d3d9(arch, indexed, games):
     markers = [f'"arch": "{arch}"', '"ok": true']
     if arch == "x86":
         markers.append('"dxvk_native_bridge": true')
+    else:
+        markers.append('"d3d_arm64ec": true')
     markers.extend(f'"{call}": "0x00000000"' for call in calls)
     return {
         "schema_version": 1, "game_key": key, "settings": {"graphics_override": "dxvk"},
@@ -108,6 +110,8 @@ def check_d3d9(directory):
                     raise ValueError(f"{log}: unsuccessful probe or wrong architecture")
                 if data["dlls"]["dxvk_native_bridge"] != (arch == "x86"):
                     raise ValueError(f"{log}: unexpected DXVK backend")
+                if arch == "x64" and data["dlls"].get("d3d_arm64ec") is not True:
+                    raise ValueError(f"{log}: loaded D3D9 module has no ARM64EC code")
                 resources = data["resources"]
                 if resources["created"] <= 0 or resources["created"] != resources["released"]:
                     raise ValueError(f"{log}: unbalanced resource counts")

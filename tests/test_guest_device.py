@@ -195,7 +195,8 @@ class GuestGraphicsMatrixTest(unittest.TestCase):
                 folder = directory / f"{case}-r1"
                 folder.mkdir()
                 report = {
-                    "ok": True, "arch": arch, "dlls": {"dxvk_native_bridge": arch == "x86"},
+                    "ok": True, "arch": arch,
+                    "dlls": {"dxvk_native_bridge": arch == "x86", "d3d_arm64ec": arch == "x64"},
                     "resources": {"created": 7, "released": 7},
                     "readback": {"corner_rgba": [26, 51, 77, 255], "center_rgba": [128, 64, 64, 255],
                                  "width": 64, "height": 64, "fnv1a_32": "0x54064ac4"},
@@ -207,6 +208,12 @@ class GuestGraphicsMatrixTest(unittest.TestCase):
                 "matrix_id": cases["id"], "scenarios": scenarios, "status": "passed"
             }))
             self.assertEqual(self.graphics.check_d3d9(directory), {"x86": "0x54064ac4", "x64": "0x54064ac4"})
+            native = directory / "guest-d3d9-x64-identity-relocated-r1/stdout.log"
+            text = native.read_text()
+            native.write_text(text.replace('"d3d_arm64ec": true', '"d3d_arm64ec": false'))
+            with self.assertRaisesRegex(ValueError, "ARM64EC"):
+                self.graphics.check_d3d9(directory)
+            native.write_text(text)
             log = directory / "guest-indexed-x86-window-relocated-r1/stdout.log"
             text = log.read_text()
             for original, wrong in [("54064ac4", "54064ac5"), ('"released": 7', '"released": 6'),
