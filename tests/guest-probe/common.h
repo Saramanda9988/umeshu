@@ -167,6 +167,8 @@ extern const uint8_t probe_kuser_const_write_recover_pc[];
 
 uint32_t probe_dyn_read32_indexed(uintptr_t base, uintptr_t offset);
 
+void probe_call_smc_stub(void *stub, uintptr_t eax_val, uintptr_t *out_di, intptr_t *out_sp_delta);
+
 uintptr_t probe_teb_read_stack_base(void);
 uintptr_t probe_teb_read_stack_limit(void);
 uintptr_t probe_teb_read_self(void);
@@ -230,6 +232,7 @@ int probe_run_basic_thread(const GuestImageInfo *info);
 
 /* Advanced suite modules (advanced.c). */
 int probe_run_adv_exceptions(void);
+int probe_run_adv_subpage_smc(void);
 int probe_run_adv_threads17(const GuestImageInfo *info);
 
 /* Shared-section & remote-process IPC modules (ipc.c). */

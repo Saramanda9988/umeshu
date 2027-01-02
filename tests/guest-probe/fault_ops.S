@@ -164,6 +164,34 @@ probe_dyn_read32_indexed:
     movl (%rcx,%rdx,1), %eax
     ret
 
+/* Trampoline to call a generated SMC stub and capture post-call RDI and RSP delta.
+ * Win64 ABI: rcx=stub, rdx=rax_val, r8=out_di, r9=out_sp_delta. */
+.globl probe_call_smc_stub
+probe_call_smc_stub:
+    pushq %rbp
+    movq %rsp, %rbp
+    pushq %rsi
+    pushq %rdi
+    pushq %r12
+    pushq %r13
+    movq %r8, %r12
+    movq %r9, %r13
+    movq %rdx, %rax
+    xorq %rdi, %rdi
+    movq %rsp, %rsi
+    callq *%rcx
+    movq %rsp, %rdx
+    subq %rsi, %rdx
+    movq %rsi, %rsp
+    movq %rdi, (%r12)
+    movq %rdx, (%r13)
+    popq %r13
+    popq %r12
+    popq %rdi
+    popq %rsi
+    popq %rbp
+    ret
+
 /* Direct GS-segment TEB reads on x64 Windows. */
 .globl probe_teb_read_stack_base
 probe_teb_read_stack_base:
@@ -371,6 +399,33 @@ _probe_dyn_read32_indexed:
     movl 4(%esp), %ecx
     movl 8(%esp), %edx
     movl (%ecx,%edx,1), %eax
+    ret
+
+/* Trampoline to call a generated SMC stub and capture post-call EDI and ESP delta.
+ * cdecl ABI: 4(%esp)=stub, 8(%esp)=eax_val, 12(%esp)=out_di, 16(%esp)=out_sp_delta. */
+.globl _probe_call_smc_stub
+_probe_call_smc_stub:
+    pushl %ebp
+    movl %esp, %ebp
+    pushl %ebx
+    pushl %esi
+    pushl %edi
+    movl 8(%ebp), %ecx
+    movl 12(%ebp), %eax
+    xorl %edi, %edi
+    movl %esp, %esi
+    call *%ecx
+    movl %esp, %edx
+    subl %esi, %edx
+    movl %esi, %esp
+    movl 16(%ebp), %ecx
+    movl %edi, (%ecx)
+    movl 20(%ebp), %ecx
+    movl %edx, (%ecx)
+    popl %edi
+    popl %esi
+    popl %ebx
+    popl %ebp
     ret
 
 /* Direct FS-segment TEB reads on x86 Windows / WoW64. */

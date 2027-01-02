@@ -352,6 +352,8 @@ int probe_run_adv_exceptions(void)
         if (!verify_av("kuser_pre_cross_read128", r, 0u, GUEST_KUSER_ADDR - 8u, GUEST_KUSER_ADDR - 8u)) goto done;
     }
 
+    if (!probe_run_adv_subpage_smc()) goto done;
+
     puts("GUEST_ADV_EXCEPTIONS_OK");
     ok = 1;
 
@@ -359,6 +361,140 @@ done:
     disarm_fault();
     if (block) VirtualFree(block, 0, MEM_RELEASE);
     RemoveVectoredExceptionHandler(veh);
+    return ok;
+}
+
+/* ---------------- 16 KiB subpage inline & non-inline SMC checks ---------------- */
+
+typedef void (*VoidStubFn)(void);
+typedef uint32_t (*U32StubFn)(void);
+
+int probe_run_adv_subpage_smc(void)
+{
+    int ok = 0;
+    uint8_t *base = (uint8_t *)VirtualAlloc(NULL, 65536u, MEM_RESERVE, PAGE_NOACCESS);
+    if (!base) {
+        fprintf(stderr, "SMC VirtualAlloc(64K reserve) failed (Win32 %lu)\n", GetLastError());
+        return 0;
+    }
+    if (!VirtualAlloc(base, 32768u, MEM_COMMIT, PAGE_EXECUTE_READWRITE)) {
+        fprintf(stderr, "SMC VirtualAlloc(32K commit RWX) failed (Win32 %lu)\n", GetLastError());
+        goto done;
+    }
+
+    /* Region A (0x0000..0x3FFF, 16 KiB aligned):
+     *   p0 = PAGE_EXECUTE_READWRITE, sibling p1 = PAGE_READWRITE.
+     *   When FEX SMC-protects p0 to PAGE_EXECUTE_READ, p1 keeps the 16 KiB host
+     *   page writable so p0 relies on 4 KiB subpage trapping.
+     *   Execute a generated stub:
+     *     push sentinel; pop edi/rdi; mov [moffs], eax/rax; ret
+     *   writing into p0 itself (inline SMC via MOV moffs, A3 / 48 A3). */
+    uint8_t *p0 = base + 0x0000u;
+    uint8_t *p1 = base + 0x1000u;
+    DWORD old_prot = 0;
+    if (!VirtualProtect(p1, 4096u, PAGE_READWRITE, &old_prot)) {
+        fprintf(stderr, "SMC VirtualProtect(p1, RW) failed (Win32 %lu)\n", GetLastError());
+        goto done;
+    }
+
+    p0[0] = 0xC3u; /* ret: warm up p0 so SMC write-trapping is armed before stub entry */
+
+    uint8_t *stub = p0 + 0x10u;
+    uint8_t *target = p0 + 0x800u;
+    const uint32_t sentinel32 = UINT32_C(0x13579BDF);
+    const uintptr_t sentinel = (uintptr_t)sentinel32;
+#if GUEST_ARCH_BITS == 64u
+    const uintptr_t store_val = UINT64_C(0xCAFE1234DEADBEEF);
+#else
+    const uintptr_t store_val = UINT32_C(0xCAFE1234);
+#endif
+    *(volatile uintptr_t *)target = 0u;
+
+    size_t n = 0;
+    stub[n++] = 0x68u; /* push imm32 (sign-extended positive sentinel on x64) */
+    memcpy(stub + n, &sentinel32, sizeof(sentinel32));
+    n += sizeof(sentinel32);
+    stub[n++] = 0x5Fu; /* pop edi / pop rdi */
+#if GUEST_ARCH_BITS == 64u
+    stub[n++] = 0x48u; /* REX.W */
+    stub[n++] = 0xA3u; /* mov [moffs64], rax */
+    uint64_t moffs64 = (uint64_t)(uintptr_t)target;
+    memcpy(stub + n, &moffs64, sizeof(moffs64));
+    n += sizeof(moffs64);
+#else
+    stub[n++] = 0xA3u; /* mov [moffs32], eax */
+    uint32_t moffs32 = (uint32_t)(uintptr_t)target;
+    memcpy(stub + n, &moffs32, sizeof(moffs32));
+    n += sizeof(moffs32);
+#endif
+    stub[n++] = 0xC3u; /* ret */
+
+    FlushInstructionCache(GetCurrentProcess(), p0, 4096u);
+
+    ((VoidStubFn)p0)();
+
+    uintptr_t got_di = 0;
+    intptr_t sp_delta = -1;
+    probe_call_smc_stub(stub, store_val, &got_di, &sp_delta);
+    uintptr_t stored = *(const volatile uintptr_t *)target;
+    if (got_di != sentinel || sp_delta != 0 || stored != store_val) {
+        fprintf(stderr,
+                "Inline subpage SMC (MOV moffs) failed: di=0x%" PRIxPTR " (exp 0x%" PRIxPTR
+                ") sp_delta=%" PRIdPTR " (exp 0) stored=0x%" PRIxPTR " (exp 0x%" PRIxPTR ")\n",
+                got_di, sentinel, sp_delta, stored, store_val);
+        goto done;
+    }
+
+    /* Region B (0x4000..0x7FFF, 16 KiB aligned):
+     *   q0 = PAGE_EXECUTE_READWRITE, sibling q1 = PAGE_READWRITE.
+     *   Execute a stub on q0 to arm subpage SMC trapping, then write to q0 from
+     *   outside q0 (non-inline subpage SMC write, regression check for ARM64EC
+     *   fault-gate retry advancement). */
+    uint8_t *q0 = base + 0x4000u;
+    uint8_t *q1 = base + 0x5000u;
+    if (!VirtualProtect(q1, 4096u, PAGE_READWRITE, &old_prot)) {
+        fprintf(stderr, "SMC VirtualProtect(q1, RW) failed (Win32 %lu)\n", GetLastError());
+        goto done;
+    }
+
+    const uint32_t val1 = UINT32_C(0x12345678);
+    const uint32_t val2 = UINT32_C(0x87654321);
+    q0[0] = 0xB8u; /* mov eax, imm32 */
+    memcpy(q0 + 1u, &val1, sizeof(val1));
+    q0[5] = 0xC3u; /* ret */
+    *(volatile uint32_t *)(q0 + 0x800u) = 0u;
+    FlushInstructionCache(GetCurrentProcess(), q0, 4096u);
+
+    uint32_t r1 = ((U32StubFn)q0)();
+    if (r1 != val1) {
+        fprintf(stderr, "Non-inline subpage SMC initial call returned 0x%08lX (exp 0x%08lX)\n",
+                (unsigned long)r1, (unsigned long)val1);
+        goto done;
+    }
+
+    /* Patch q0 from outside q0 while q0 is subpage SMC-trapped. */
+    *(volatile uint32_t *)(q0 + 1u) = val2;
+    FlushInstructionCache(GetCurrentProcess(), q0, 4096u);
+
+    uint32_t r2 = ((U32StubFn)q0)();
+    if (r2 != val2) {
+        fprintf(stderr, "Non-inline subpage SMC post-patch call returned 0x%08lX (exp 0x%08lX)\n",
+                (unsigned long)r2, (unsigned long)val2);
+        goto done;
+    }
+
+    /* After re-execution re-arms q0, also verify an external data write into q0. */
+    if (probe_write32_exec((uintptr_t)(q0 + 0x800u), UINT32_C(0xA5A55A5A)) != 0 ||
+        *(const volatile uint32_t *)(q0 + 0x800u) != UINT32_C(0xA5A55A5A)) {
+        fprintf(stderr, "Non-inline subpage SMC data write to q0 failed\n");
+        goto done;
+    }
+
+    puts("GUEST_ADV_SUBPAGE_SMC_OK");
+    ok = 1;
+
+done:
+    if (base) VirtualFree(base, 0, MEM_RELEASE);
     return ok;
 }
 

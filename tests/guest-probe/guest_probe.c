@@ -4,7 +4,7 @@
  *   basic      - Image/relocation check, memory R/W/protect, KUSER const+dyn reads, basic thread
  *   advanced   - Hardware OOB/RO/16K-mixed/KUSER exceptions, 25 concurrent threads TEB/PEB, IPC
  *   all        - Both basic and advanced suites
- *   memory | kuser | thread | exceptions | threads17 | ipc - Individual sub-tests
+ *   memory | kuser | thread | exceptions | smc | threads17 | ipc - Individual sub-tests
  *
  * Returns exit code 42 on pass, non-42 on failure.
  */
@@ -40,7 +40,7 @@ int main(int argc, char **argv)
     } else if (argc == 3 && strcmp(argv[1], "--suite") == 0) {
         suite = argv[2];
     } else if (argc != 1) {
-        fprintf(stderr, "Usage: guest_probe [basic|advanced|all|memory|kuser|thread|exceptions|threads17|ipc]\n");
+        fprintf(stderr, "Usage: guest_probe [basic|advanced|all|memory|kuser|thread|exceptions|smc|threads17|ipc]\n");
         return 2;
     }
 
@@ -100,6 +100,9 @@ int main(int argc, char **argv)
     }
     if (strcmp(suite, "exceptions") == 0) {
         return probe_run_adv_exceptions() ? GUEST_EXIT_PASS : 20;
+    }
+    if (strcmp(suite, "smc") == 0) {
+        return probe_run_adv_subpage_smc() ? GUEST_EXIT_PASS : 23;
     }
     if (strcmp(suite, "threads17") == 0) {
         return probe_run_adv_threads17(&info) ? GUEST_EXIT_PASS : 21;
