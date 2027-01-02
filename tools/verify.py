@@ -61,10 +61,11 @@ def require(*names):
 def host(run):
     require("cargo", "rustc", "cc", "c++", "clang", "make", "mktemp")
     py_sources = [
-        "tools/build_android.py", "tools/build_macos.py", "tools/compile_display_shaders.py",
-        "tools/diff_compare.py", "tools/eval_dxmt_parity.py", "tools/upstream.py",
+        "tools/archive_macos.py", "tools/build_android.py", "tools/build_macos.py", "tools/compile_display_shaders.py",
+        "tools/diff_compare.py", "tools/dxmt_airconv.py", "tools/eval_dxmt_parity.py", "tools/upstream.py",
         "tools/wine_prune.py", "tools/verify.py",
-        "tests/test_wine_prune.py", "tests/test_ffmpeg_codecs.py", "tests/test_display_shaders.py",
+        "tests/test_android_bundle.py", "tests/test_archive_macos.py", "tests/test_wine_prune.py",
+        "tests/test_ffmpeg_codecs.py", "tests/test_display_shaders.py",
         "tests/test_zink_android.py", "tests/test_runtime_builds.py",
         "crates/umeshu-dxvk/pe/stamp_wine_builtin.py",
         "crates/umeshu-dxmt/pe/stamp_wine_builtin.py",

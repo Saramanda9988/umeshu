@@ -1,6 +1,6 @@
 # 关键文件落点（Anchors）
 
-> 最后更新：2027-01-01 18:45 +08:00
+> 最后更新：2027-01-02 12:22 +08:00
 > 路径均相对仓库根目录。先查本表定位职责，再读对应领域规范与源码。
 
 ## Rust Workspace（`crates/`）
@@ -49,6 +49,8 @@
 | 上游补丁目录（FEX / DXVK / FreeType / FFmpeg 等，含 FEX 诊断补丁） | `upstream/<名称>/patches/` | [upstream-and-build.md](upstream-and-build.md) |
 | 宿主、Wine 与场景自动化统一验证入口、DXVK↔DXMT 对齐评测工具 | `tools/verify.py`、`tools/eval_dxmt_parity.py` | [workflow.md](workflow.md) |
 | 跨平台场景自动化、视觉对比、结构化诊断断言、矩阵、基线与性能评测框架 | `tools/scenarios/`（详见 `tools/scenarios/README.md`） | [workflow.md](workflow.md) |
+| macOS 共享 AIR 编译器、桌面归档与发布验证 | `tools/dxmt_airconv.py`、`tools/archive_macos.py`、`tests/test_runtime_builds.py`、`tests/test_archive_macos.py` | [upstream-and-build.md](upstream-and-build.md) |
+| Android 运行时文件排序、压缩与流式解码验证 | `tools/build_android.py`、`tests/test_android_bundle.py`、`tests/runtime-bundle/BundleStreamTest.java` | [upstream-and-build.md](upstream-and-build.md) |
 | Android 与 macOS 共用的基础前缀模板、构建和打包（含 `build_macos.py fex`、`build_macos.py winemetalgl` 与代码签名校验）、共享 FFmpeg 配置与设备报告采集脚本 | `tools/build_android.py`、`tools/build_macos.py`、`tools/build_prefix_template.py`、`tools/ffmpeg_config.py` | [upstream-and-build.md](upstream-and-build.md) |
 | 上游拉取与 pin 校验、Wine 裁剪与 NLS 同步、着色器编译生成 | `tools/upstream.py`、`tools/wine_prune.py`、`tools/compile_display_shaders.py` | [upstream-and-build.md](upstream-and-build.md) |
 | 真机差异对比与 PC 只读游戏串流调试工具 | `tools/diff_compare.py`、`tools/pc_game_bridge.py` | [workflow.md](workflow.md) |

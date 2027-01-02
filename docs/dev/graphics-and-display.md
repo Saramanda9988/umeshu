@@ -1,6 +1,6 @@
 # 图形、显示与增量超分规范
 
-> 最后更新：2027-01-01 18:44 +08:00
+> 最后更新：2027-01-02 12:21 +08:00
 > 覆盖范围：`upstream/wine/dlls/winemac.drv`、`upstream/winemetalgl`、`crates/umeshu-display`、`crates/umeshu-gl`、`crates/umeshu-dxvk/`、`crates/umeshu-dxmt/`、`platforms/android/umeshu/src/main/cpp/vk_loader/`。
 > 本文件只约束架构边界、同步不变量与校验规则，文件落点见 [anchors.md](anchors.md)。
 
@@ -56,6 +56,8 @@ Rust 库仅提供 ABI 常量和校验测试。Makefile 负责构建覆盖 D3D8 /
 
 - MUST `include/umeshu_dxmt_abi.h` 与 `include/umeshu_dxmt_d3d*_defs.h` 保持跨 32/64 位零隐式填充布局，严格对齐 `umeshu-dxvk` 操作码并在 D3D9/DXGI 完整支持 `GetDC`/`ReleaseDC`。
 - MUST 严格遵守游戏进程内铁律：不安装信号处理器、不引入带运行时的依赖；严禁向 32 位客体暴露 64 位原生指针（所有对象引用经带 generation 句柄表隔离，超 4 GiB 映射经 bounce-buffer 桥接）。
+**着色器编译。** 声明 `dxmt-airconv` 的运行包必须提供同一份 `libdxmt_airconv.dylib`。`winemetal.dylib` 与 `winemetal.so` 仅共享着色器编译器，均须保留 DXSO 和 SM50 接口。两个入口须分别管理显示、缓存、COM 对象和资源释放，私有 Objective-C 类名须在进程内保持唯一。验收须覆盖归档迁移、原有前缀升级和共享库缺失。旧运行包可继续使用内嵌编译器。
+
 - MUST 正式桥接库仅使用原生 DXMT，初始化时检查 `winemetal`、`dxgi`、`d3d11`、`d3d10core`、`d3d9` 与 `d3d8` 六个动态库、关键函数和 `dxmt_umeshu_wsi_set_callbacks`。加载失败须上报结构化诊断。确定性 CPU 光栅器仅链接到宿主测试程序。
 - MUST 在 Android Vulkan 和 macOS DXMT 宿主呈现中复用 `frame_pacer.hpp`。仅在生产端支持热更新时声明 `supports_live_fps`。共享帧槽的等待应遵守超时，并在断开连接时唤醒。Metal 命令完成回调仅负责提交和释放资源。
 - MUST 让返回给游戏的 D3D11 映射地址遵守 Windows 页权限。ARM64EC 图形模块的回归检查须包含 `RtlIsEcCode` 与客体实际访问映射资源的证据。

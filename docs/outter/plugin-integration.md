@@ -1,6 +1,6 @@
 # 游戏管理器接入 Umeshu
 
-> 最后更新：2027-01-01 18:44 +08:00
+> 最后更新：2027-01-02 12:22 +08:00
 
 游戏管理器保存游戏库、用户设置和所选后端。Umeshu 识别 Windows 主程序，依据游戏特征与设备能力生成 `LaunchPlan`，为每款游戏准备 Wine prefix，并报告会话状态。管理器应分别记录后端标识、协议版本和游戏位数。协议版本相同的后端仍可能具备不同的组件。
 
@@ -12,7 +12,7 @@
 | macOS 管理器启动 `UmeshuPlayer.app` | 启动包内的 `umeshu-player` 进程 | 原生播放器管理独立窗口、菜单栏和悬浮 HUD |
 | LunaBox 在 macOS Apple Silicon 上调用 `umeshu-backend` | 执行本机程序，使用 JSON 查询，使用逐行 JSON（NDJSON）控制进程 | Wine 提供桌面窗口，管理器指定游戏目录和 prefix 根目录 |
 
-Android CI 将单一全量运行时模块归入 `umeshu-aar-arm64-v8a`（对应唯一 Maven 产物 `io.umeshu:umeshu-runtime`），将自包含独立插件和移动示例分别归入 `umeshu-plugin-apk-arm64-v8a` 和 `umeshu-mobile-arm64-v8a`。GitHub Release 提供 `umeshu-maven-repo-<tag>.tar.gz`、`umeshu-runtime-<tag>.aar`、独立插件与示例 APK、macOS 归档 `umeshu-desktop-macos-arm64-<tag>.tar.gz` 和 `SHA256SUMS.txt`。
+Android CI 将单一全量运行时模块归入 `umeshu-aar-arm64-v8a`（对应唯一 Maven 产物 `io.umeshu:umeshu-runtime`），将自包含独立插件和移动示例分别归入 `umeshu-plugin-apk-arm64-v8a` 和 `umeshu-mobile-arm64-v8a`。GitHub Release 提供 `umeshu-maven-repo-<tag>.tar.gz`、`umeshu-runtime-<tag>.aar`、独立插件与示例 APK、macOS 归档（默认 `umeshu-desktop-macos-arm64-<tag>.tar.xz`） 和 `SHA256SUMS.txt`。
 
 **Android 开箱即用的单包结构。** 系统对可写目录中的本机可执行文件施加执行限制。单一 AAR（`io.umeshu:umeshu-runtime`）在 `jni/arm64-v8a/` 中内置 7 个 Rust 原生库（`libumeshu_host.so`、`libumeshu_display.so`、`libumeshu_audio.so`、`libumeshu_midi.so`、`libumeshu_media.so`、`libumeshu_sync.so`、`libumeshu_gl.so`）、JNI（`libumeshu_android_jni.so`）、`libumeshu_vk_loader.so`、Turnip（`libvulkan_freedreno.so`）、ARM64 原生 DXVK（`libdxvk_*.so`、`libwine_dxvk_native.so`）以及 Wine 的 `libwine_unix.so`、`libwineserver.so`、`libwine_*.so`、FreeType 与裁剪版 FFmpeg，随 APK 安装到 `applicationInfo.nativeLibraryDir`。同时在 `assets/runtime/` 中内置 `umeshu-runtime-bundle.zip.zst` 与 `umeshu-runtime-bundle.json`（含 Wine PE、FEX x86/x64、DXVK x32/x32-native/x64、cnc-ddraw 和 `TimGM6mb.sf2` MIDI 音色库）。首次调用 `backendInfo()`、`deviceCaps()` 或启动游戏时，运行时自动按版本戳将内嵌归档原子解压到 `wineDir`、`fexDir` 和 `runtimeDir`，宿主管理器无需自行下载或拼装组件；如需替换单个组件（例如自定义 Turnip 驱动或音色库），仍可通过 `rt.components` 覆盖安装。
 
@@ -234,9 +234,11 @@ Activity 完成时，结果 Intent 同时带有 `io.umeshu.extra.SESSION_ID` 与
 
 ### 嵌入框架与独立播放器
 
-`platforms/macos/umeshu/` 提供两种接入方式，分别对应 `platforms/android/umeshu/` 的嵌入式 AAR 和基于该模块构建的独立插件 APK。解压 `umeshu-desktop-macos-arm64-<tag>.tar.gz` 后，从 `manifest.json` 读取相对于归档根目录的 `framework`、`player_app`、`backend` 和 `runtime`。
+`platforms/macos/umeshu/` 提供两种接入方式，分别对应 `platforms/android/umeshu/` 的嵌入式 AAR 和基于该模块构建的独立插件 APK。解压桌面归档后，从 `manifest.json` 读取相对于归档根目录的 `framework`、`player_app`、`backend` 和 `runtime`。
 
 **嵌入模式。** 将 `frameworks/UmeshuRuntime.framework` 连同同目录的 `libumeshu_host.dylib` 和 `libumeshu_display.dylib` 嵌入管理器的 `Contents/Frameworks/`，保留框架内部的符号链接。通过 `umeshu_macos.h` 的 C ABI 调用 `umeshu_macos_host_new` 创建宿主，在主线程调用 `umeshu_macos_host_create_view` 创建 `UmeshuMetalView` 并加入窗口。支持运行期调节去抖动（`umeshu_macos_host_set_dedither_enabled`）、复古显示风格（`umeshu_macos_host_set_display_style`）、跨线程同步释放按住按键与快进（`umeshu_macos_host_release_held_inputs`）、查询当前代号（`umeshu_macos_host_get_generation`）、按需零常驻开销截取合成画面含弹窗（`umeshu_macos_host_capture_rgba` / `umeshu_macos_host_capture_png`）以及可选人工输入观测（`umeshu_macos_host_set_input_callback`）。通过 `umeshu_macos_host_start_socket` 在私有目录监听并通过后端 `env_overrides` 传入 `UMESHU_MACOS_PRESENT=host` 与 `UMESHU_HOST_SOCKET` 即可将 Wine 画面与输入接入宿主视图（协商可选 `UMESHU_FEATURE_FRAME_RELEASE` 逐帧释放确认）；不设或设为 `UMESHU_MACOS_PRESENT=wine` 时回退传统 Wine 自管窗口。结束会话时先停止外部调用，再在主线程调用 `umeshu_macos_host_free`。
+
+**下载与解压。** 在 `SHA256SUMS.txt` 中查找 `umeshu-desktop-macos-arm64-<tag>` 对应的完整文件名并校验摘要。默认的 `.tar.xz` 和旧版 `.tar.gz` 均可用 Finder 或 `/usr/bin/tar -xf 文件名` 解压。手动发布的 `.tar.zst` 需要安装 Zstandard，使用 `zstd -dc --long=27 文件名 | /usr/bin/tar -xf -`。保留解压后的目录结构与符号链接。
 
 **独立播放器。** 用户可从 Finder 打开 `UmeshuPlayer.app`。管理器可启动 `UmeshuPlayer.app/Contents/MacOS/umeshu-player`，通过 `--help` 查看参数。播放器默认采用 `--presentation host`，通过 `--presentation wine` 启用原生 Wine 窗口。宿主模式优先采用随包 WineMetalGL，支持运行期间首次请求 WGL 的游戏。管理器可在游戏的 `env_overrides` 中设置 `UMESHU_MACOS_OPENGL` 为 `apple` 或 `winemetalgl` 选择实现。宿主截图和输入控制保持可用。显式启用 Wine 窗口时，这两项操作报告 `blocked`。
 
@@ -278,7 +280,7 @@ python3 tools/build_macos.py bundle \
 | --- | --- |
 | `wine/` | 原生 ARM64 Wine 的 `bin/wine`、`bin/wineserver` 和配套库，支持 `UMESHU_MACOS_PRESENT=host` 宿主呈现与传统 `winemac.drv` 窗口，使用 `winecoreaudio.drv` 输出音频 |
 | `fex/` | WoW64 使用 `libwow64fex.dll` 执行 x86 代码，ARM64EC 使用 `libarm64ecfex.dll` 执行 x64 代码 |
-| `dxmt/` | x86 优先使用 `x32-native/` 代理、`dxmt_native.so` 和六个 ARM64 动态库，另有 `x32/` 作为备选。x64 优先使用 `arm64ec/`，其次使用 `x64/`。三个 PE 目录的内置 `winemetal.dll` 共用 `winemetal.so` |
+| `dxmt/` | x86 优先使用 `x32-native/` 代理、`dxmt_native.so` 和六个 ARM64 动态库，另有 `x32/` 作为备选。x64 优先使用 `arm64ec/`，其次使用 `x64/`。三个 PE 目录的内置 `winemetal.dll` 共用 `winemetal.so`。清单含 `dxmt-airconv` 时，`winemetal.so` 和原生入口 `winemetal.dylib` 共同依赖同目录的 `libdxmt_airconv.dylib` |
 | `dxvk/` | `x32/` 供 x86 游戏使用，`arm64ec/` 供 x64 游戏使用。核心包含 `d3d9.dll`、`d3d11.dll` 和 `dxgi.dll`，并按需探测可选 `d3d8.dll`、`d3d10.dll`、`d3d10_1.dll`、`d3d10core.dll` |
 | `cnc-ddraw/` | `ddraw.dll` 为旧版 DirectDraw 游戏提供兼容支持 |
 | `moltenvk/` | `MoltenVK_icd.json` 与 `libMoltenVK.dylib` 将 Vulkan 调用映射到 Metal |

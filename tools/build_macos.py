@@ -21,6 +21,7 @@ from build_android import (
 )
 from ffmpeg_config import FFMPEG_FLAGS
 import build_prefix_template
+import dxmt_airconv
 import upstream
 import wine_prune
 
@@ -80,6 +81,7 @@ DXMT_PE_MACHINES = {"x32": (0x14C,), "x32-native": (0x14C,), "x64": (0x8664,),
                     "arm64ec": (0xAA64, 0xA641)}
 DXMT_PE_DLLS = DXVK_PE_DLLS
 DXMT_BRIDGE = "libwine_dxmt_native.dylib"
+DXMT_ZSTD_LICENSE = ROOT / "upstream/zstd/LICENSE"
 DXMT_NATIVE_LIBS = ("winemetal", "dxgi", "d3d11", "d3d10core", "d3d9", "d3d8")
 FFMPEG_LIBRARIES = ("avutil", "avcodec", "avformat")
 
@@ -357,22 +359,33 @@ def verify_dxmt_runtime(directory, *, complete=True):
                 if arch == "arm64ec":
                     verify_arm64ec_image(group / name)
             check_wine_builtin_stamp(group / bridge)
+    if complete or any((directory / name).exists() for name in ("winemetal.so", "winemetal.dylib")):
+        require_dxmt_files(directory, (dxmt_airconv.LIBRARY, "LICENSE.zstd"))
+        if (directory / "LICENSE.zstd").read_bytes() != DXMT_ZSTD_LICENSE.read_bytes():
+            raise RuntimeError("Invalid DXMT Zstandard license")
     if not complete:
         for group in (native, libraries):
             if any((directory / name).exists() for name in group):
                 require_dxmt_files(directory, group)
         return
     require_dxmt_files(directory, libraries)
-    for name in (*native, "winemetal.so", *libraries):
+    for name in (*native, "winemetal.so", *libraries, dxmt_airconv.LIBRARY):
         subprocess.run(["lipo", directory / name, "-verify_arch", "arm64"], check=True)
         dependencies = subprocess.check_output(["otool", "-L", directory / name], text=True)
         for line in dependencies.splitlines()[1:]:
             dep = line.strip().split(" (compatibility version", 1)[0]
             if not dep.startswith(("@rpath/", "@loader_path/", "/usr/lib/", "/System/Library/")):
                 raise RuntimeError(f"Non-relocatable DXMT dependency in {name}: {dep}")
-    commands = subprocess.check_output(["otool", "-l", directory / "winemetal.so"], text=True)
-    if "path @executable_path/../../.. (offset " not in commands:
-        raise RuntimeError("WineMetal cannot locate the Wine Unix libraries from an isolated prefix")
+    for entry in ("winemetal.so", "winemetal.dylib"):
+        dxmt_airconv.verify_entry(directory / entry)
+    dxmt_airconv.verify_exports(directory / dxmt_airconv.LIBRARY)
+
+
+def link_winemetal(build, image):
+    library = dxmt_airconv.relink(build, image)
+    subprocess.run(["lipo", library, "-verify_arch", "arm64"], check=True)
+    subprocess.run(codesign_command(library), check=True)
+    return library
 
 
 def dxmt_wine_sdk(build, arches):
@@ -424,6 +437,14 @@ def dxmt_meson(build, arch=None, *, wine=None, unix_only=False):
             options.append(f"-Dbuild.cpp_link_args={shlex.join(native_ld)}")
         # Only the ARM64EC cross file targets ARM64 for the WineMetal Unix module.
         if arch == "arm64ec":
+            # ObjC registers classes process-wide. Keep the Unix module's private
+            # classes distinct when both bridges load. C++ also has unrelated
+            # CacheReader/CacheWriter types, so rename those in C only.
+            options.extend([
+                "-Dbuild.c_args=-DCacheReader=UmeshuWineCacheReader -DCacheWriter=UmeshuWineCacheWriter",
+                "-Dbuild.cpp_args=-DUmeshuOffscreenMetalDrawable=UmeshuWineOffscreenMetalDrawable "
+                "-DUmeshuOffscreenMetalLayer=UmeshuWineOffscreenMetalLayer",
+            ])
             targets.append("src/winemetal/unix/winemetal.so")
         if not unix_only:
             targets.extend(["src/dxgi/dxgi.dll",
@@ -471,6 +492,8 @@ def dxmt(args):
             dxmt_meson(build, arch, wine=wine, unix_only=arch not in arches)
             if arch == "arm64ec":
                 unix = dxmt_image(build, "winemetal.so")
+                compiler = link_winemetal(build, unix)
+                images.extend([(compiler, out / compiler.name), (DXMT_ZSTD_LICENSE, out / "LICENSE.zstd")])
                 subprocess.run(["lipo", unix, "-verify_arch", "arm64"], check=True)
                 # Wine loads this from a per-prefix override directory. Its
                 # ntdll and winemac siblings live three levels above the app's
@@ -532,6 +555,7 @@ def dxmt_native(args):
         native = Path(scratch) / "native"
         dxmt_meson(native)
         libraries = [dxmt_image(native, f"{lib}.dylib") for lib in DXMT_NATIVE_LIBS]
+        compiler = link_winemetal(native, dxmt_image(native, "winemetal.dylib"))
         for library in libraries:
             subprocess.run(["lipo", library, "-verify_arch", "arm64"], check=True)
             subprocess.run(codesign_command(library), check=True)
@@ -539,8 +563,9 @@ def dxmt_native(args):
             stage_file(build / name, out / name)
         for name in (*DXMT_PE_DLLS, "dxmt_native.dll"):
             stage_file(build / name, out / "x32-native" / name)
-        for library in libraries:
+        for library in [*libraries, compiler]:
             stage_file(library, out / library.name)
+        stage_file(DXMT_ZSTD_LICENSE, out / "LICENSE.zstd")
     return 0
 
 
@@ -1495,6 +1520,8 @@ def bundle(args):
                             verify_dxvk_pe_set(source / arch)
                 shutil.copytree(source, stage / "runtime" / name, symlinks=True)
                 components.append(name)
+                if name == "dxmt" and (source / dxmt_airconv.LIBRARY).is_file():
+                    components.append("dxmt-airconv")
         template = getattr(args, "prefix_template", None)
         if template:
             if "wine" not in components:

@@ -17,8 +17,15 @@ sys.path.insert(0, str(ROOT / "tools"))
 
 import build_android
 import build_macos
+import dxmt_airconv
 from ffmpeg_config import FFMPEG_FLAGS
 import upstream
+
+
+def mock_airconv(build, image):
+    output = image.with_name(dxmt_airconv.LIBRARY)
+    output.write_bytes(b"ARM64")
+    return output
 
 
 def make_pe_fixture(machine, *, wine_builtin=True):
@@ -374,6 +381,43 @@ class RuntimeBuildTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Expected PE machine"):
                 build_android.dxvk(args)
 
+    def test_macos_dxmt_split_compiler_retains_target_objects_and_abi(self):
+        with (tempfile.TemporaryDirectory() as tmp,
+              mock.patch.object(subprocess, "run") as run,
+              mock.patch.object(subprocess, "check_output", return_value="\n".join(dxmt_airconv.EXPORTS)) as nm):
+            build = Path(tmp) / "build with spaces"
+            (build / "meson-info").mkdir(parents=True)
+            for name in ("winemetal.dylib", "winemetal.so"):
+                image = build / name
+                obj = build / (name + ".p") / "cache.o"
+                obj.parent.mkdir()
+                obj.touch()
+                args = ["-framework", "Metal", "-L/llvm/lib", "-lLLVMCore", "libairconv.a", "libzstd.a"]
+                targets = [{"filename": [str(image)], "target_sources": [
+                    {"sources": [str(build / "cache.c")]}, {"linker": ["clang++"], "parameters": args},
+                ]}]
+                (build / "meson-info/intro-targets.json").write_text(json.dumps(targets))
+                commands = [{"directory": str(build), "file": "cache.c", "output": str(out)}
+                            for out in ("other.p/cache.o", obj.relative_to(build))]
+                (build / "compile_commands.json").write_text(json.dumps(commands))
+                run.reset_mock()
+                lib = dxmt_airconv.relink(build, image)
+                compiler, bridge = [call.args[0] for call in run.call_args_list]
+                self.assertIn(dxmt_airconv.INSTALL_NAME, compiler)
+                self.assertEqual(bridge[-3:], ["-reexport_library", "-Xlinker", lib])
+                self.assertIn(obj.resolve(), bridge)
+                self.assertIn("Metal", bridge)
+                self.assertEqual("-Wl,-rpath," + dxmt_airconv.WINE_RPATH in bridge, name == "winemetal.so")
+                for arg in args[2:]:
+                    self.assertIn(arg, compiler)
+                    self.assertNotIn(arg, bridge)
+                obj.unlink()
+                with self.assertRaisesRegex(RuntimeError, "Incomplete Meson object list"):
+                    dxmt_airconv.relink(build, image)
+            nm.return_value = "_LLVMPrivate"
+            with self.assertRaisesRegex(RuntimeError, "Unexpected DXMT shader compiler ABI"):
+                dxmt_airconv.verify_exports(lib)
+
     def test_macos_dxmt_pe_build_and_verification(self):
         with (
             tempfile.TemporaryDirectory() as tmp,
@@ -381,6 +425,7 @@ class RuntimeBuildTest(unittest.TestCase):
             mock.patch.object(build_macos, "dxmt_tools", return_value={"meson": "meson"}),
             mock.patch.object(build_macos, "mingw", return_value="clang"),
             mock.patch.object(build_macos, "dxmt_wine_sdk", return_value="-Dwine_build_path=/sdk"),
+            mock.patch.object(build_macos, "link_winemetal", side_effect=mock_airconv),
             mock.patch.object(build_macos, "check_wine_builtin_stamp"),
             mock.patch.object(build_macos, "check_pe_any"),
             mock.patch.object(build_macos, "ROOT", Path(tmp)),
@@ -413,6 +458,8 @@ class RuntimeBuildTest(unittest.TestCase):
             self.assertTrue(any(call.args[0][0] == "install_name_tool"
                                 and "@executable_path/../../.." in call.args[0] for call in runner.call_args_list))
             self.assertTrue((out / "winemetal.so").is_file())
+            self.assertEqual((out / dxmt_airconv.LIBRARY).read_bytes(), b"ARM64")
+            self.assertEqual((out / "LICENSE.zstd").read_bytes(), build_macos.DXMT_ZSTD_LICENSE.read_bytes())
             for arch in ("x32", "x64", "arm64ec"):
                 directory = out / arch
                 build_macos.verify_dxmt_pe_set(directory)
@@ -458,6 +505,7 @@ class RuntimeBuildTest(unittest.TestCase):
                     (build / f"{name}.dylib").write_bytes(b"Metal")
 
             with (mock.patch.object(subprocess, "run", side_effect=run),
+                  mock.patch.object(build_macos, "link_winemetal", side_effect=mock_airconv),
                   mock.patch.object(build_macos, "dxmt_meson", side_effect=meson)):
                 argv = ["build_macos.py", "dxmt-native", "--out-dir", str(out)]
                 with mock.patch.object(sys, "argv", argv + ["--unix-only"]):
@@ -482,7 +530,8 @@ class RuntimeBuildTest(unittest.TestCase):
             build_macos.bundle(args)
             bundle = root / build_macos.BUNDLE
             self.assertIn("dxmt", json.loads((bundle / "manifest.json").read_text())["components"])
-            for name in ("libwine_dxmt_native.dylib", "dxmt_native.so", "x32-native/dxmt_native.dll",
+            self.assertIn("dxmt-airconv", json.loads((bundle / "manifest.json").read_text())["components"])
+            for name in (dxmt_airconv.LIBRARY, "LICENSE.zstd", "libwine_dxmt_native.dylib", "dxmt_native.so", "x32-native/dxmt_native.dll",
                          "x32-native/d3d9.dll", "d3d8.dylib"):
                 self.assertTrue((bundle / "runtime/dxmt" / name).is_file())
                 source = out / name
@@ -503,7 +552,12 @@ class RuntimeBuildTest(unittest.TestCase):
             root = Path(tmp)
             def query(cmd, **kwargs):
                 if cmd[:2] == ["otool", "-l"]:
-                    return "path @executable_path/../../.. (offset 12)"
+                    return ("path @executable_path/../../.. (offset 12)\n"
+                            "path @loader_path (offset 12)\n"
+                            f"path {dxmt_airconv.WINE_RPATH} (offset 12)\n"
+                            f"Load command 6\ncmd LC_REEXPORT_DYLIB\nname {dxmt_airconv.INSTALL_NAME} (offset 24)")
+                if cmd[0] == "nm":
+                    return "\n".join(dxmt_airconv.EXPORTS)
                 if cmd[0] == "otool":
                     return "test:\n\t@rpath/winemetal.dylib (compatibility version 0.0.0)\n"
                 return "CHPEMetadata [\n    0x1000 - 0x2000  ARM64EC\n]"
@@ -517,12 +571,22 @@ class RuntimeBuildTest(unittest.TestCase):
                 bridge = "dxmt_native.dll" if arch == "x32-native" else "winemetal.dll"
                 for name in (*build_macos.DXMT_PE_DLLS, bridge):
                     (root / arch / name).write_bytes(make_pe_fixture(machine))
+            with self.assertRaisesRegex(RuntimeError, dxmt_airconv.LIBRARY):
+                build_macos.verify_dxmt_runtime(root)
+            (root / dxmt_airconv.LIBRARY).write_bytes(b"ARM64")
+            (root / "LICENSE.zstd").write_bytes(build_macos.DXMT_ZSTD_LICENSE.read_bytes())
             with self.assertRaisesRegex(RuntimeError, "winemetal.dylib"):
                 build_macos.verify_dxmt_runtime(root)
             for name in build_macos.DXMT_NATIVE_LIBS:
                 (root / f"{name}.dylib").write_bytes(b"ARM64")
             build_macos.verify_dxmt_runtime(root)
-            self.assertEqual(run.call_count, len(build_macos.DXMT_NATIVE_LIBS) + 3)
+            self.assertEqual(run.call_count, len(build_macos.DXMT_NATIVE_LIBS) + 4)
+            output.side_effect = lambda cmd, **kw: query(cmd).replace("LC_REEXPORT_DYLIB", "LC_LOAD_DYLIB")
+            with self.assertRaisesRegex(RuntimeError, "must re-export"):
+                build_macos.verify_dxmt_runtime(root)
+            output.side_effect = lambda cmd, **kw: query(cmd).replace("_DXSOCompile", "_LLVMUnexpected")
+            with self.assertRaisesRegex(RuntimeError, "Unexpected DXMT shader compiler ABI"):
+                build_macos.verify_dxmt_runtime(root)
             output.side_effect = None
             output.return_value = "Format: COFF-ARM64"
             with self.assertRaisesRegex(RuntimeError, "CHPE metadata"):
@@ -1339,7 +1403,7 @@ otool() {
         self.assertIn('MACOSX_DEPLOYMENT_TARGET: "26.4"', desktop)
         steps = ("python3 tools/build_macos.py bundle", "sh tests/guest-probe/build.sh",
                  "make -C tests/gdi-probe", "macos_matrix.py --defaults --groups basic mixed gdi",
-                 "python3 -m tools.scenarios matrix", "tar -czf")
+                 "python3 -m tools.scenarios matrix", "python3 tools/archive_macos.py")
         positions = [desktop.index(step) for step in steps]
         self.assertEqual(positions, sorted(positions))
         # Ensure Android FEX job remains untouched and gated by build_android.

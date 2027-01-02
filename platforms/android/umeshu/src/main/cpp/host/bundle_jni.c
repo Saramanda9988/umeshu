@@ -7,7 +7,8 @@ Java_io_umeshu_runtime_BundleInputStream_create(JNIEnv *env, jclass cls)
 {
     ZSTD_DStream *stream = ZSTD_createDStream();
     if (!stream) return 0;
-    /* Level 19 uses an 8 MiB window. Reject unexpected larger allocations. */
+    /* Match tools/build_android.py --long=23. Keep the same 8 MiB ceiling
+     * for older frames, regardless of the encoder's compression level. */
     if (ZSTD_isError(ZSTD_DCtx_setParameter(stream, ZSTD_d_windowLogMax, 23))) {
         ZSTD_freeDStream(stream);
         return 0;

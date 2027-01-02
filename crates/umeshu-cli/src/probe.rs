@@ -227,11 +227,26 @@ impl Runtime {
             umeshu_launch::graphics::dxmt::required_pe_dlls()
                 .all(|dll| dxmt_file(&format!("dxmt/{arch}/{dll}")))
         };
-        let dxmt_winemetal = dxmt_file("dxmt/winemetal.so");
+        // Earlier bundles embed AIR conversion in both WineMetal images.
+        // A split bundle needs the shared compiler even for its x86 bridge.
+        let requires_airconv = self
+            .runtime_dir
+            .as_deref()
+            .and_then(Path::parent)
+            .and_then(|root| fs::read(root.join("manifest.json")).ok())
+            .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok())
+            .is_some_and(|manifest| {
+                manifest["components"]
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(|item| item == "dxmt-airconv"))
+            });
+        let compiler_ready = !requires_airconv || dxmt_file("dxmt/libdxmt_airconv.dylib");
+        let dxmt_winemetal = compiler_ready && dxmt_file("dxmt/winemetal.so");
         let dxmt = |arch: &str| {
             dxmt_winemetal && dxmt_file(&format!("dxmt/{arch}/winemetal.dll")) && dxmt_pe(arch)
         };
-        let dxmt_native = DXMT_UNIX.iter().any(|path| dxmt_file(path))
+        let dxmt_native = compiler_ready
+            && DXMT_UNIX.iter().any(|path| dxmt_file(path))
             && DXMT_BRIDGE.iter().any(|path| dxmt_file(path))
             && dxmt_pe("x32-native")
             && ["winemetal", "dxgi", "d3d11", "d3d10core", "d3d9", "d3d8"]

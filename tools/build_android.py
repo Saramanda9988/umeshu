@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import zlib
 from zipfile import ZipFile, ZipInfo
 
 import build_prefix_template
@@ -1428,6 +1429,71 @@ def verify_dxvk_pe_set(directory, *, verify_arch=False):
             verify_dxvk_image(dll, directory.name)
 
 
+# Use zero-extended words in PE tables as anchors. Unlike fixed offsets,
+# they survive changes in the size or placement of the preceding section.
+# Only file order depends on these samples. All files are stored in full.
+def _pe_samples(data):
+    samples = set()
+    for match in re.finditer(rb"\0\0", data):
+        end = match.start()
+        # Sample one quarter of the possible high bytes and skip padding.
+        if end >= 12 and data[end - 2] and data[end - 1] and not (data[end - 1] & 3):
+            samples.add(zlib.crc32(data[end - 12:end]))
+            if len(samples) == 8192:
+                break
+    return samples
+
+
+def _related_pe_order(samples):
+    """Keep similar Wine modules near each other in the 8 MiB Zstd window."""
+    remaining = samples.copy()
+    previous = set()
+    while remaining:
+        def rank(name):
+            current = remaining[name]
+            # Normalize by both sample counts to avoid favoring large DLLs.
+            overlap = len(previous & current) / (1 + len(previous) + len(current))
+            return overlap, len(current), name
+
+        name = max(remaining, key=rank)
+        previous = remaining.pop(name)
+        yield name
+
+
+def _wine_bundle_files(archive, scratch):
+    # Spool the tar in one pass: seeking back through .tar.xz for every
+    # selected module would decompress the Wine archive hundreds of times.
+    spans = {}
+    samples = {}
+    with tempfile.TemporaryFile(dir=scratch) as spool:
+        with tarfile.open(archive, "r|*") as tf:
+            for member in tf:
+                if not member.isfile():
+                    continue
+                rel = member.name.removeprefix("./").lstrip("/")
+                if not rel:
+                    continue
+                if rel == WINE_GUEST_EXPERIMENTAL_MARKER:
+                    raise RuntimeError(
+                        f"Refusing to package experimental guest Wine archive into a release bundle: {archive}"
+                    )
+                if rel in spans:
+                    raise RuntimeError(f"Duplicate Wine bundle entry: {rel}")
+                with tf.extractfile(member) as source:
+                    data = source.read()
+                spans[rel] = (spool.tell(), len(data))
+                spool.write(data)
+                if rel.startswith("lib/wine/") and data.startswith(b"MZ"):
+                    samples[rel] = _pe_samples(data)
+
+        order = list(_related_pe_order(samples))
+        order.extend(sorted(spans.keys() - samples.keys()))
+        for name in order:
+            offset, length = spans[name]
+            spool.seek(offset)
+            yield name, spool.read(length)
+
+
 def runtime_bundle(args):
     versions = upstream.load_versions()
     out_dir = args.out_dir.resolve()
@@ -1450,22 +1516,8 @@ def runtime_bundle(args):
         staged_zip = Path(scratch) / "bundle.zip"
         with ZipFile(staged_zip, "w") as zf:
             if args.wine_tar and args.wine_tar.is_file():
-                with tarfile.open(args.wine_tar, "r:*") as tf:
-                    members = sorted(
-                        (m for m in tf.getmembers() if m.isfile()),
-                        key=lambda m: m.name,
-                    )
-                    for member in members:
-                        rel = member.name.removeprefix("./").lstrip("/")
-                        if not rel:
-                            continue
-                        if rel == WINE_GUEST_EXPERIMENTAL_MARKER:
-                            raise RuntimeError(
-                                f"Refusing to package experimental guest Wine archive into a release bundle: {args.wine_tar}"
-                            )
-                        extracted = tf.extractfile(member)
-                        if extracted is not None:
-                            add_bytes(zf, f"wine/{rel}", extracted.read(), "wine-pe")
+                for rel, data in _wine_bundle_files(args.wine_tar, scratch):
+                    add_bytes(zf, f"wine/{rel}", data, "wine-pe")
                 if "wine-pe" in stats:
                     components["wine-pe"] = versions["wine"]["version"]
 
@@ -1537,7 +1589,7 @@ def runtime_bundle(args):
 
         staged = Path(scratch) / archive_path.name
         subprocess.run(
-            ["zstd", "-q", "-19", "--single-thread", "--check", "-o", str(staged), str(staged_zip)],
+            ["zstd", "-q", "-19", "--long=23", "--single-thread", "--check", "-o", str(staged), str(staged_zip)],
             check=True,
         )
         with staged.open("rb") as fh:

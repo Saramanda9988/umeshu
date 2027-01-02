@@ -1,6 +1,6 @@
 # Umeshu Agent 地图
 
-> 最后更新：2027-01-01 18:47 +08:00
+> 最后更新：2027-01-02 12:22 +08:00
 > 这是一份**地图**，不是手册。先读这里，按任务所属领域按需跳转 [docs/dev/](docs/dev/) 下的专题约束文档。
 
 ## 项目概况
@@ -21,7 +21,7 @@ Umeshu 是主要面向 ARM64 平台的 Proton-like Windows 兼容层（基于 Wi
 | `bindings/` | 面向外部框架的绑定包（`flutter/`、`mygo/`、`react-native/`） |
 | `.github/workflows/` | 宿主与各框架绑定按变更文件分别执行检查，`release.yml` 负责发布打包 |
 | `upstream/` | `upstream/wine`（git submodule，fork 分支 `umeshu-12.0`）、`upstream/mesa`（git submodule，fork 分支 `umeshu-26.3.0`）、`upstream/dxmt`（git submodule，fork 分支 `umeshu-0.81`）、`upstream/winemetalgl`（git submodule，fork 分支 `main`）、`upstream/versions.toml` 与其余上游补丁目录 `upstream/<名称>/patches/` |
-| `tools/` | 验证（`verify.py` 含 `host`/`wine`/`scenario`）、跨平台场景自动化框架（`tools/scenarios/`）、构建打包（`build_android.py`、`build_macos.py`、`build_prefix_template.py`）、上游同步（`upstream.py`）、Wine 裁剪（`wine_prune.py`）与着色器生成（`compile_display_shaders.py`） |
+| `tools/` | 验证（`verify.py` 含 `host`/`wine`/`scenario`）、跨平台场景自动化框架（`tools/scenarios/`）、构建打包（`build_android.py`、`build_macos.py`、`build_prefix_template.py`、`archive_macos.py`）、DXMT 共享编译器（`dxmt_airconv.py`）、上游同步（`upstream.py`）、Wine 裁剪（`wine_prune.py`）与着色器生成（`compile_display_shaders.py`） |
 | `tests/` | Python 单测、公开场景示例（`tests/scenarios/`）、x86/x64 PE/GDI/DXVK/诊断探针（`tests/diagnostic-probe/`）、macOS 跨进程宿主联测（`tests/macos-host/`）、MIDI 与运行时包测试 |
 | `docs/dev/` | 面向 Agent 与贡献者的开发规范（只写约束、规则与边界，不写实现教程） |
 | `docs/outter/` | 面向外部用户与游戏管理器接入方的说明文档（架构概览、接入指南） |

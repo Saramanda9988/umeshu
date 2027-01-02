@@ -893,6 +893,28 @@ fn macos_dxmt_probe_plan_and_prepare_native_arm64ec_and_x64() {
         for dll in ["winemetal", "dxgi", "d3d11", "d3d10core", "d3d8", "d3d9"] {
             stage(&format!("dxmt/{dll}.dylib"));
         }
+        // Original, monolithic installs still work without a shared compiler.
+        assert_eq!(probe()["available_components"]["dxmt_winemetal"], true);
+        fs::write(
+            g.root.join("manifest.json"),
+            r#"{"components":["dxmt","dxmt-airconv"]}"#,
+        )
+        .unwrap();
+        for truncated in [false, true] {
+            if truncated {
+                fs::write(root.join("dxmt/libdxmt_airconv.dylib"), b"").unwrap();
+            }
+            let missing = probe();
+            for name in [
+                "dxmt_x86_native",
+                "dxmt_arm64ec",
+                "dxmt_x64",
+                "dxmt_winemetal",
+            ] {
+                assert_eq!(missing["available_components"][name], false, "{name}");
+            }
+        }
+        stage("dxmt/libdxmt_airconv.dylib");
         if variant == "x64" {
             for dir in ["arm64ec", "x32", "x32-native"] {
                 fs::remove_dir_all(root.join("dxmt").join(dir)).unwrap();

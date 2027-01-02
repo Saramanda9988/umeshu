@@ -23,6 +23,11 @@ on:
         description: "Build and package macOS deliverables (UmeshuRuntime.framework, UmeshuPlayer.app, DXMT/Wine bundle)"
         type: boolean
         default: true
+      macos_archive:
+        description: "macOS download format (xz for Finder, zst for Zstandard clients, gz for older clients)"
+        type: choice
+        default: xz
+        options: [xz, zst, gz]
       build_fex:
         description: "Include FEX translators (always included when publishing)"
         type: boolean
@@ -53,6 +58,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  MACOS_ARCHIVE: ${{ inputs.macos_archive || 'xz' }}
   ANDROID_COMPILE_SDK: "35"
   ANDROID_BUILD_TOOLS: "34.0.0"
   ANDROID_NDK_VERSION: "27.2.12479018"
@@ -614,6 +620,8 @@ jobs:
 
   desktop-backend:
     name: Build desktop backend (${{ matrix.target }})
+    outputs:
+      archive_sha256: ${{ steps.desktop-archive.outputs.sha256 }}
     needs: [prepare, wine-prefix-template]
     if: ${{ needs.prepare.outputs.build_macos == 'true' }}
     env:
@@ -671,7 +679,7 @@ jobs:
           git submodule update --init --recursive --depth 1 upstream/dxmt
           git submodule update --init --depth 1 upstream/winemetalgl
           echo "winemetalgl_rev=$(git -C upstream/winemetalgl rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          brew install vulkan-headers vulkan-loader pkg-config bison cmake ninja zstd
+          brew install vulkan-headers vulkan-loader pkg-config bison cmake ninja
           python3 -m pip install meson==1.13.1
           if ! xcrun -sdk macosx metal --version; then
             xcodebuild -downloadComponent MetalToolchain
@@ -679,8 +687,19 @@ jobs:
           xcrun -sdk macosx metal --version
           xcrun -sdk macosx --find metallib
           echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
-          echo "DXMT_ZSTD_STATIC=$(brew --prefix zstd)/lib/libzstd.a" >> "$GITHUB_ENV"
           echo "DXMT_LLVM_PATH=$RUNNER_TEMP/dxmt-llvm15" >> "$GITHUB_ENV"
+
+      # Use the project's pinned zstd for AIR and optional Zstandard downloads.
+      # Homebrew's static library can require a newer OS than the app.
+      - name: Build Zstandard with the desktop deployment target
+        run: |
+          python3 tools/upstream.py fetch --component zstd
+          make -C upstream/src/zstd/lib -j3 libzstd.a
+          echo "DXMT_ZSTD_STATIC=$PWD/upstream/src/zstd/lib/libzstd.a" >> "$GITHUB_ENV"
+          if [ "$MACOS_ARCHIVE" = zst ]; then
+            make -C upstream/src/zstd/programs -j3 zstd
+            echo "$PWD/upstream/src/zstd/programs" >> "$GITHUB_PATH"
+          fi
 
       # DXMT's AIR converter uses LLVM 15 static archives. This pinned ARM64
       # Sonoma bottle works on newer Apple Silicon runners without replacing clang.
@@ -807,7 +826,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: target/macos-runtime/dxmt
-          key: macos-dxmt-v1-${{ needs.prepare.outputs.dxmt_rev }}-${{ needs.prepare.outputs.wine_rev }}-${{ steps.mingw.outputs.sha }}-${{ hashFiles('crates/umeshu-dxmt/**', 'crates/umeshu-guest/include/**', 'crates/umeshu-display/cpp/*.hpp', 'crates/umeshu-protocol/include/**', 'tools/build_macos.py', 'upstream/versions.toml') }}
+          key: macos-dxmt-v2-${{ needs.prepare.outputs.dxmt_rev }}-${{ needs.prepare.outputs.wine_rev }}-${{ steps.mingw.outputs.sha }}-${{ hashFiles('crates/umeshu-dxmt/**', 'crates/umeshu-guest/include/**', 'crates/umeshu-display/cpp/*.hpp', 'crates/umeshu-protocol/include/**', 'tools/build_macos.py', 'tools/dxmt_airconv.py', 'upstream/versions.toml') }}
 
       - name: Build native DXMT, x86 proxies, x32, ARM64EC and x64 DXMT with WineMetal
         if: steps.macos-dxmt-cache.outputs.cache-hit != 'true'
@@ -857,6 +876,7 @@ jobs:
           done
           test -s "target/macos-build/${BUNDLE}/runtime/winemetalgl/libwinemetalgl.dylib"
           test -s "target/macos-build/${BUNDLE}/runtime/dxmt/libwine_dxmt_native.dylib"
+          test -s "target/macos-build/${BUNDLE}/runtime/dxmt/libdxmt_airconv.dylib"
           test -s "target/macos-build/${BUNDLE}/runtime/dxmt/x32-native/d3d11.dll"
           make -C crates/umeshu-dxmt native-test DXMT_DIR="$PWD/target/macos-build/${BUNDLE}/runtime/dxmt"
           if [ "${REQUIRE_FEX}" = "1" ]; then
@@ -896,10 +916,14 @@ jobs:
           for file in libumeshu_display.dylib libumeshu_display_vk_layer.dylib umeshu_display_layer.json; do
             test -s "target/macos-build/${BUNDLE}/runtime/display/${file}"
           done
-          OUT_DIR="target/release-inputs/desktop/${{ matrix.target }}"
-          mkdir -p "${OUT_DIR}"
-          COPYFILE_DISABLE=1 tar -czf "${OUT_DIR}/${BUNDLE}-${{ needs.prepare.outputs.tag }}.tar.gz" -C target/macos-build "${BUNDLE}"
-          ls -lh "${OUT_DIR}/"
+
+      - name: Compress and verify the signed desktop bundle
+        id: desktop-archive
+        run: |
+          bundle="umeshu-desktop-${{ matrix.target }}"
+          asset="target/release-inputs/desktop/${{ matrix.target }}/$bundle-${{ needs.prepare.outputs.tag }}.tar.$MACOS_ARCHIVE"
+          python3 tools/archive_macos.py --bundle "target/macos-build/$bundle" --format "$MACOS_ARCHIVE" --output "$asset"
+          echo "sha256=$(shasum -a 256 "$asset" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
       - name: Report packaged player scenario results
         if: always() && hashFiles('target/harness/release-macos/matrix-result.json') != ''
@@ -1889,6 +1913,7 @@ jobs:
           CHANNEL: ${{ needs.prepare.outputs.channel }}
           CODENAME: ${{ needs.prepare.outputs.codename }}
           RELEASE_TITLE: ${{ needs.prepare.outputs.release_title }}
+          DESKTOP_SHA256: ${{ needs.desktop-backend.outputs.archive_sha256 }}
           BUILD_ANDROID: ${{ needs.prepare.outputs.build_android }}
           BUILD_MACOS: ${{ needs.prepare.outputs.build_macos }}
         run: |
@@ -1959,12 +1984,15 @@ jobs:
               copy_asset(find_file(inputs / "mobile-apk", "mobile-release-unsigned.apk"), f"umeshu-mobile-{tag}-arm64-v8a-release-unsigned.apk")
 
           if build_macos:
-              # 3. Desktop backend archives
-              desktop_archives = sorted((inputs / "desktop").rglob("*.tar.gz")) if (inputs / "desktop").exists() else []
-              if not desktop_archives:
-                  raise FileNotFoundError(f"Missing macOS desktop archives under {inputs / 'desktop'}")
-              for archive in desktop_archives:
-                  copy_asset(archive, archive.name)
+              # 3. Publish exactly the archive verified by the macOS runner.
+              fmt = os.environ["MACOS_ARCHIVE"]
+              if fmt not in ("xz", "zst", "gz"):
+                  raise ValueError(f"Unsupported macOS archive format: {fmt}")
+              desktop_name = f"umeshu-desktop-macos-arm64-{tag}.tar.{fmt}"
+              archive = inputs / "desktop" / "macos-arm64" / desktop_name
+              if not archive.is_file() or archive.is_symlink() or sha256(archive) != os.environ["DESKTOP_SHA256"]:
+                  raise RuntimeError(f"Missing or mismatched macOS archive: {desktop_name}")
+              copy_asset(archive, desktop_name)
 
           # 4. SHA256SUMS.txt
           sums = []
@@ -1990,6 +2018,13 @@ jobs:
               notes_lines.append(
                   f"- **Embedded Android runtime components**: {', '.join(f'`{k}` ({v})' for k, v in sorted(bundle_comps.items())) or 'none'}"
               )
+          if build_macos:
+              notes_lines.extend(["", "### macOS", ""])
+              if fmt == "zst":
+                  notes_lines.append(f"With Zstandard installed, run `zstd -dc --long=27 {desktop_name} | tar -xf -`.")
+              else:
+                  notes_lines.append(f"Double-click `{desktop_name}` in Finder or run `/usr/bin/tar -xf {desktop_name}`.")
+              notes_lines.append("Keep the extracted folder together and open `UmeshuPlayer.app` inside it.")
           notes_lines.extend([
               "",
               "### Deliverables",

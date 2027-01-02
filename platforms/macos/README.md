@@ -1,6 +1,6 @@
 # Umeshu for macOS
 
-> Last updated: 2027-01-01 18:53 +08:00
+> Last updated: 2027-01-02 12:22 +08:00
 
 Build on Apple Silicon with macOS 14 or later, Apple Clang, Rust and Make. The player also needs Vulkan headers from `brew install vulkan-headers` or `VULKAN_SDK/include`. Run these commands from the repository root.
 
@@ -11,6 +11,29 @@ make -C platforms/macos/umeshu host-test
 ```
 
 All products and the Cargo cache for this build are under `target/macos-platform/`. Add `RELEASE=1` for optimized Rust builds. An unset, blank or `-` value for `CODESIGN_IDENTITY` selects ad-hoc signing for local development.
+
+## Desktop downloads
+
+Verify the filename and SHA-256 against `SHA256SUMS.txt`. Double-click the default `.tar.xz` in Finder or run `/usr/bin/tar -xf <archive>`. Keep the extracted folder together and open `UmeshuPlayer.app` inside it. The same instructions work for older `.tar.gz` releases.
+
+The release job produces one archive. Its `macos_archive` input accepts `xz` (default), `gz` for older clients or `zst` for clients with Zstandard. To extract a `.tar.zst`, run `zstd -dc --long=27 <archive> | /usr/bin/tar -xf -`. The XZ and Zstandard formats use a 128 MiB dictionary or window to compress similar files across architectures. All formats restore the same files.
+
+For local builds, use the pinned Zstandard library when linking DXMT with LLVM 15. Build it for the same minimum macOS version as the runtime.
+
+```sh
+export MACOSX_DEPLOYMENT_TARGET=26.4
+python3 tools/upstream.py fetch --component zstd
+make -C upstream/src/zstd/lib -j3 libzstd.a
+export DXMT_ZSTD_STATIC="$PWD/upstream/src/zstd/lib/libzstd.a"
+```
+
+The Wine PE bridge loads `winemetal.so` and native ARM64 DXMT uses `winemetal.dylib`. Both load one copy of the AIR converter and LLVM from `runtime/dxmt/libdxmt_airconv.dylib`. Keep the three files together. WineMetalGL remains a separate OpenGL implementation.
+
+After `python3 tools/build_macos.py bundle`, run the following command. The packager extracts the archive and checks file hashes, modes, symlinks and code signatures before replacing the destination.
+
+```sh
+python3 tools/archive_macos.py --format xz --output target/umeshu-desktop-macos-arm64.tar.xz
+```
 
 ## Runtime permissions
 
