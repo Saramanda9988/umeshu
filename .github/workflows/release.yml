@@ -401,6 +401,7 @@ jobs:
           fi
           xcodebuild -version 2>/dev/null || /usr/bin/clang --version
           test -f "$(xcrun --show-sdk-path)/usr/include/os/arch/arm64.h"
+          git submodule update --init --depth 1 upstream/winemetalgl
           brew install vulkan-headers
 
       - name: Build pinned Zstandard CLI for optional zst desktop archive
