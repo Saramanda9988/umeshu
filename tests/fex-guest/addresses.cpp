@@ -13,6 +13,7 @@
 #include <unistd.h>
 #ifdef __APPLE__
 #include <pthread.h>
+#include <sys/sysctl.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #endif
@@ -38,7 +39,7 @@ static size_t page_size;
 static unsigned checks, routines, vectors;
 
 static Translate emit(const umeshu_guest_layout_v1& layout, unsigned bytes, bool overlap,
-                      const uint8_t* pages = nullptr, bool write = false) {
+                      const uint8_t* pages = nullptr, bool write = false, bool rcpc = false, bool flat = false) {
     using namespace ARMEmitter;
     assert(umeshu_guest_validate(&layout) == UMESHU_GUEST_OK);
 #ifdef __APPLE__
@@ -51,7 +52,7 @@ static Translate emit(const umeshu_guest_layout_v1& layout, unsigned bytes, bool
     const auto input = overlap ? Reg::r0 : Reg::r2;
     if (!overlap) e.mov(Size::i64Bit, input, Reg::r0);
     const size_t before = e.GetCursorOffset();
-    FEXCore::CPU::EmitUmeshuAddress(e, layout, Reg::r0, input, Reg::r3, bytes, pages, write);
+    FEXCore::CPU::EmitUmeshuAddress(e, layout, Reg::r0, input, Reg::r3, bytes, pages, write, rcpc, flat);
     const bool identity = !layout.base && layout.shared_data_mode == UMESHU_GUEST_FIXED;
     assert((before == e.GetCursorOffset()) == identity);
     e.mrs(Reg::r1, SystemRegister::NZCV);
@@ -191,7 +192,7 @@ static void check_subpages(umeshu_guest_layout_v1 layout) {
     puts("16 KiB host: FEX reads, writes, guard, crossing and wraparound checks passed");
 }
 
-static void check_subpages64(const umeshu_guest_layout_v1& layout) {
+static void check_subpages64(const umeshu_guest_layout_v1& layout, bool rcpc) {
     // Check address preservation on both sides of S and across a directory
     // boundary. The Windows PE probe verifies denied accesses and guard faults.
     std::vector<const uint8_t*> dirs((layout.guest_end >> 32) + 1);
@@ -211,21 +212,63 @@ static void check_subpages64(const umeshu_guest_layout_v1& layout) {
         dirs[boundary >> 32] = upper.data();
         for (bool write : {false, true}) {
             for (bool overlap : {false, true}) {
-                auto fn = emit(layout, 16, overlap, table, write);
-                for (int offset = -16; offset <= 16; ++offset) check(fn, boundary + offset, boundary + offset);
-                check(fn, K + 1, S + 1);
-                check(fn, S + 1, 0);
+                for (unsigned n : {1, 2, 4, 8, 10, 16, 32, 64}) {
+                    auto fn = emit(layout, n, overlap, table, write, rcpc);
+                    for (int offset = -64; offset <= 64; ++offset) check(fn, boundary + offset, boundary + offset);
+                    check(fn, K + 1, layout.shared_data + 1);
+                    check(fn, layout.shared_data - n + 1, 0);
+                    check(fn, layout.shared_data + UMESHU_GUEST_SHARED_RESERVATION_SIZE - 1, 0);
+                    check(fn, layout.guest_end - n + 1, 0);
+                    check(fn, UINT64_MAX, 0);
+                }
             }
         }
     }
     std::puts("ARM64EC sparse page directory and 4 GiB crossings passed");
 }
 
+static void check_flat64(umeshu_guest_layout_v1 layout, bool rcpc) {
+    // Cover two 4 GiB directories with a small flat table. Make the private
+    // view itself readable here to ensure its address checks are independent.
+    constexpr uint64_t boundary = UMESHU_GUEST_WINDOW_SIZE;
+    layout.shared_data = boundary + 0x20000;
+    layout.guest_end = 2 * boundary;
+    constexpr auto rw = UMESHU_GUEST_V_COMMIT | UMESHU_GUEST_V_READ | UMESHU_GUEST_V_WRITE;
+    std::vector<uint8_t> table(layout.guest_end >> 12, rw);
+    umeshu_guest_subpages_v1 pages{UMESHU_GUEST_SUBPAGE64_FLAT_ABI, sizeof(pages), layout.instance_id,
+        layout.generation, uintptr_t(table.data()), layout.shared_data + layout.host_page_size};
+    assert(FEX::Windows::SupportsGuestLayout(layout, 64, &pages));
+    auto bad = pages;
+    bad.protections = UINT64_MAX - 65535;
+    assert(!FEX::Windows::SupportsGuestLayout(layout, 64, &bad));
+    bad = pages;
+    ++bad.generation;
+    assert(!FEX::Windows::SupportsGuestLayout(layout, 64, &bad));
+    bad = pages;
+    ++bad.abi_version;
+    assert(!FEX::Windows::SupportsGuestLayout(layout, 64, &bad));
+    for (unsigned n : {1, 2, 4, 8, 10, 16, 32, 64}) {
+        for (bool write : {false, true}) {
+            for (bool overlap : {false, true}) {
+                auto fn = emit(layout, n, overlap, table.data(), write, rcpc, true);
+                for (uint64_t at : {K, K + 4096, K + 65536, boundary, layout.shared_data,
+                                    layout.shared_data + UMESHU_GUEST_SHARED_RESERVATION_SIZE, layout.guest_end}) {
+                    for (int i = -65; i <= 65; ++i) check(fn, at + i, reference(layout, at + i, n));
+                }
+                check(fn, UINT64_MAX, 0);
+            }
+        }
+    }
+    std::puts("ARM64EC flat page table, private view and 4 GiB crossings passed");
+}
+
 namespace FEXCore::IR { void check_lowering(bool mode64); }
 void check_mixed_pages();
+void check_page_query();
 
 int main(int argc, char** argv) {
     assert(argc == 2);
+    check_page_query();
     check_mixed_pages();
     FEXCore::IR::check_lowering(false);
     FEXCore::IR::check_lowering(true);
@@ -293,7 +336,22 @@ int main(int argc, char** argv) {
     irregular.shared_data = UINT64_C(0x2bac320000);
     live_alias(high);
     check_subpages(window);
-    check_subpages64(high);
+    auto lowest = high;
+    lowest.shared_data = K - 65536;
+    assert(!FEX::Windows::SupportsGuestLayout(lowest, 64));
+    lowest.shared_data = UMESHU_GUEST_WINDOW_SIZE;
+    check_subpages64(high, false);
+    check_subpages64(lowest, false);
+    check_flat64(high, false);
+#ifdef __APPLE__
+    int rcpc = 0;
+    size_t len = sizeof(rcpc);
+    if (!sysctlbyname("hw.optional.arm.FEAT_LRCPC", &rcpc, &len, nullptr, 0) && rcpc) {
+        check_subpages64(high, true);
+        check_subpages64(lowest, true);
+        check_flat64(high, true);
+    }
+#endif
     auto unsupported = high;
     unsupported.host_page_size = 65536;
     assert(!FEX::Windows::SupportsGuestLayout(unsupported, 64));

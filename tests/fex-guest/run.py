@@ -66,7 +66,7 @@ def main():
             flags += ["-I", inc]
         binary = work / "fex-guest"
         subprocess.run([os.environ.get("CXX", "c++"), "-std=c++20", "-O2", *flags,
-                        HERE / "addresses.cpp", HERE / "ir.cpp", HERE / "mixed_pages.cpp",
+                        HERE / "addresses.cpp", HERE / "ir.cpp", HERE / "mixed_pages.cpp", HERE / "query.cpp",
                         source / "Interface/IR/IREmitter.cpp", "-pthread",
                         "-o", binary], check=True)
         return subprocess.run([binary, ROOT / "crates/umeshu-guest/tests/vectors/addresses.txt"]).returncode
