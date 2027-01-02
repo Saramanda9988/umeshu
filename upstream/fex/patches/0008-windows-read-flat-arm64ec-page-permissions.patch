@@ -1,0 +1,165 @@
+diff --git a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+index 711cb78..002baff 100644
+--- a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+@@ -19,7 +19,8 @@ $end_info$
+ namespace FEXCore::CPU {
+
+ void Arm64JITCore::EmitGuestAddress(ARMEmitter::Register Dst, ARMEmitter::Register Src, ARMEmitter::Register Scratch, unsigned Bytes, bool Write) {
+-  EmitUmeshuAddress(*this, CTX->GuestLayout, Dst, Src, Scratch, Bytes, CTX->GuestSubpages, Write, CTX->HostFeatures.SupportsRCPC);
++  EmitUmeshuAddress(*this, CTX->GuestLayout, Dst, Src, Scratch, Bytes, CTX->GuestSubpages, Write,
++                    CTX->HostFeatures.SupportsRCPC, CTX->GuestFlatSubpages);
+ }
+
+ DEF_OP(UmeshuAddress) {
+diff --git a/FEXCore/Source/Interface/Core/JIT/UmeshuAddress.h b/FEXCore/Source/Interface/Core/JIT/UmeshuAddress.h
+index b6a1b43..6275d4f 100644
+--- a/FEXCore/Source/Interface/Core/JIT/UmeshuAddress.h
++++ b/FEXCore/Source/Interface/Core/JIT/UmeshuAddress.h
+@@ -11,7 +11,7 @@ namespace FEXCore::CPU {
+ // The owner protects the guest zero page and the private guard in relocated mode.
+ inline void EmitUmeshuAddress(ARMEmitter::Emitter& E, const umeshu_guest_layout_v1& Layout, ARMEmitter::Register Dst,
+                               ARMEmitter::Register Src, ARMEmitter::Register Scratch, unsigned Bytes,
+-                              const uint8_t* Subpages = nullptr, bool Write = false, bool SupportsRCPC = false) {
++                              const uint8_t* Subpages = nullptr, bool Write = false, bool SupportsRCPC = false, bool Flat = false) {
+   constexpr auto X = ARMEmitter::Size::i64Bit;
+   constexpr auto W = ARMEmitter::Size::i32Bit;
+   constexpr auto K = UMESHU_GUEST_SHARED_ADDRESS;
+@@ -112,7 +112,8 @@ inline void EmitUmeshuAddress(ARMEmitter::Emitter& E, const umeshu_guest_layout_
+   (void)E.tbz(Scratch, 63, &Invalid);
+
+   // Hide the private native mapping, including the unused host subpages.
+-  // Above this reservation the operand cannot alias either S or K.
++  // Layout validation places the private view at or above 4 GiB and
++  // K below 4 GiB. An operand above the reservation cannot alias either.
+   // Compute the end first so these addresses jump straight to the lookup.
+   Load(Scratch, Layout.shared_data + UMESHU_GUEST_SHARED_RESERVATION_SIZE);
+   E.sub(X, Scratch, Dst, Scratch);
+@@ -121,7 +122,6 @@ inline void EmitUmeshuAddress(ARMEmitter::Emitter& E, const umeshu_guest_layout_
+   if (Bytes > 1) E.add(X, Scratch, Scratch, Bytes - 1);
+   (void)E.tbz(Scratch, 63, &Invalid);
+
+-
+   // Do not assume K or its neighbors are unmapped host addresses. Only
+   // access the private view when the complete operand lies on the page.
+   // A guard mirrors the guest offset, so the exception path can distinguish
+@@ -146,26 +146,32 @@ inline void EmitUmeshuAddress(ARMEmitter::Emitter& E, const umeshu_guest_layout_
+
+   (void)E.Bind(&Other);
+   if (Subpages) {
+-    // Wine owns a two-level table: a pointer for every 4 GiB interval,
+-    // then one permissions byte for every 4 KiB in that interval.
++    // Each 4 KiB page has one permissions byte. Select the table shape
++    // while emitting the block, never at guest execution time.
+     ARMEmitter::BiDirectionalLabel Retry {};
+     (void)E.Bind(&Retry);
+     const auto Check64 = [&](bool Tail) {
+       ARMEmitter::ForwardLabel Missing {}, Allowed {}, Fault {};
+       if (Tail) E.add(X, Dst, Dst, Bytes - 1);
+       Load(Scratch, reinterpret_cast<uintptr_t>(Subpages));
+-      E.add(X, Scratch, Scratch, Dst, ARMEmitter::ShiftType::LSR, 29);
+-      E.and_(X, Scratch, Scratch, ~uint64_t{7});
+-      // Wine metadata publication only needs acquire ordering. Do not
+-      // serialize with unrelated earlier guest release stores on RCpc.
+-      if (SupportsRCPC) E.ldapr(Scratch.X(), Scratch);
+-      else E.ldar(Scratch.X(), Scratch);
+-      (void)E.cbz(X, Scratch, &Missing);
+-      // Rotate the source back before any fault or branch. Neither the
+-      // guest effective address nor NZCV is clobbered by this lookup.
+-      E.ror(X, Dst, Dst, 32);
+-      E.add(X, Scratch, Scratch, Dst, ARMEmitter::ShiftType::LSR, 44);
+-      E.ror(X, Dst, Dst, 32);
++      if (Flat) {
++        // The complete operand was range checked before entering the lookup.
++        // Missing pages read as zero, just like an absent sparse directory.
++        E.add(X, Scratch, Scratch, Dst, ARMEmitter::ShiftType::LSR, 12);
++      } else {
++        E.add(X, Scratch, Scratch, Dst, ARMEmitter::ShiftType::LSR, 29);
++        E.and_(X, Scratch, Scratch, ~uint64_t{7});
++        // Wine metadata publication only needs acquire ordering. Do not
++        // serialize with unrelated earlier guest release stores on RCpc.
++        if (SupportsRCPC) E.ldapr(Scratch.X(), Scratch);
++        else E.ldar(Scratch.X(), Scratch);
++        (void)E.cbz(X, Scratch, &Missing);
++        // Rotate the source back before any fault or branch. Neither the
++        // guest effective address nor NZCV is clobbered by this lookup.
++        E.ror(X, Dst, Dst, 32);
++        E.add(X, Scratch, Scratch, Dst, ARMEmitter::ShiftType::LSR, 44);
++        E.ror(X, Dst, Dst, 32);
++      }
+       if (SupportsRCPC) E.ldaprb(Scratch.W(), Scratch);
+       else E.ldarb(Scratch, Scratch);
+       (void)E.Bind(&Missing);
+diff --git a/FEXCore/include/FEXCore/Core/Context.h b/FEXCore/include/FEXCore/Core/Context.h
+index 544b114..42f9655 100644
+--- a/FEXCore/include/FEXCore/Core/Context.h
++++ b/FEXCore/include/FEXCore/Core/Context.h
+@@ -55,6 +55,7 @@ public:
+   // compiler contexts and older Wine using fixed addresses.
+   umeshu_guest_layout_v1 GuestLayout {};
+   const uint8_t* GuestSubpages {};
++  bool GuestFlatSubpages {};
+   bool TranslatesGuestAddresses() const {
+     return GuestLayout.base || (GuestLayout.guest_bits == 64 && GuestLayout.shared_data_mode == UMESHU_GUEST_RELOCATED);
+   }
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index adb502e..c060a54 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -814,6 +814,7 @@ NTSTATUS ProcessInit() {
+
+   CTX->GuestLayout = Layout;
+   CTX->GuestSubpages = reinterpret_cast<const uint8_t*>(Pages.protections);
++  CTX->GuestFlatSubpages = Pages.abi_version == UMESHU_GUEST_SUBPAGE64_FLAT_ABI;
+   CTX->SetSignalDelegator(SignalDelegator.get());
+   CTX->SetSyscallHandler(SyscallHandler.get());
+   CTX->InitCore();
+diff --git a/Source/Windows/Common/UmeshuGuest.h b/Source/Windows/Common/UmeshuGuest.h
+index b592f55..d2245e8 100644
+--- a/Source/Windows/Common/UmeshuGuest.h
++++ b/Source/Windows/Common/UmeshuGuest.h
+@@ -22,14 +22,22 @@ inline bool QueryGuestLayout(umeshu_guest_layout_v1& Layout, UINT Bits, umeshu_g
+   }
+   if (Bits == 64 && Layout.host_page_size == 16384 && Layout.shared_data_mode == UMESHU_GUEST_RELOCATED) {
+     if (!Pages) return false;
+-    auto Status = Query(reinterpret_cast<umeshu_guest_layout_v1*>(Pages), sizeof(*Pages), UMESHU_GUEST_SUBPAGE64_ABI);
++    // Use the contiguous view only on explicit agreement with the publisher.
++    // A malformed success or a transient error must never weaken protection.
++    auto Status = Query(reinterpret_cast<umeshu_guest_layout_v1*>(Pages), sizeof(*Pages), UMESHU_GUEST_SUBPAGE64_FLAT_ABI);
++    if (!Status) {
++      return Pages->abi_version == UMESHU_GUEST_SUBPAGE64_FLAT_ABI && SupportsGuestLayout(Layout, Bits, Pages);
++    }
++    if (Status != STATUS_NOT_SUPPORTED && Status != STATUS_REVISION_MISMATCH) return false;
++    *Pages = {};
++    Status = Query(reinterpret_cast<umeshu_guest_layout_v1*>(Pages), sizeof(*Pages), UMESHU_GUEST_SUBPAGE64_ABI);
+     // Non-Apple hosts and pre-extension Wine builds retain the original
+     // hardware page protections. No guard policy changes in that case.
+     if (Status == STATUS_NOT_SUPPORTED || Status == STATUS_REVISION_MISMATCH) {
+       *Pages = {};
+       return SupportsGuestLayout(Layout, Bits);
+     }
+-    if (Status || !Pages->abi_version) return false;
++    if (Status || Pages->abi_version != UMESHU_GUEST_SUBPAGE64_ABI) return false;
+   }
+   return SupportsGuestLayout(Layout, Bits, Pages);
+ }
+diff --git a/Source/Windows/Common/UmeshuLayout.h b/Source/Windows/Common/UmeshuLayout.h
+index 8e338a9..a238575 100644
+--- a/Source/Windows/Common/UmeshuLayout.h
++++ b/Source/Windows/Common/UmeshuLayout.h
+@@ -8,11 +8,13 @@ inline bool SupportsGuestLayout(const umeshu_guest_layout_v1& Layout, uint32_t B
+     return false;
+   }
+   if (Bits == 64 && Pages && Pages->abi_version) {
++    const bool Flat = Pages->abi_version == UMESHU_GUEST_SUBPAGE64_FLAT_ABI;
++    const auto TableBytes = Flat ? (Layout.guest_end >> 12) : (((Layout.guest_end >> 32) + 1) * 8);
+     if (Layout.host_page_size != 16384 || Layout.shared_data_mode != UMESHU_GUEST_RELOCATED ||
+-        Pages->abi_version != UMESHU_GUEST_SUBPAGE64_ABI || Pages->struct_size != sizeof(*Pages) ||
++        (!Flat && Pages->abi_version != UMESHU_GUEST_SUBPAGE64_ABI) || Pages->struct_size != sizeof(*Pages) ||
+         Pages->instance_id != Layout.instance_id || Pages->generation != Layout.generation ||
+         !Pages->protections || (Pages->protections & 7) ||
+-        Pages->protections > UINT64_MAX - (((Layout.guest_end >> 32) + 1) * 8) ||
++        Pages->protections > UINT64_MAX - TableBytes ||
+         Pages->fault_base != Layout.shared_data + Layout.host_page_size) return false;
+   }
+   if (Layout.base && Layout.guest_page_size != Layout.host_page_size) {
