@@ -35,8 +35,20 @@ static int check_native64(void)
 #if defined(UMESHU_GUEST_EXPERIMENTAL) && UMESHU_GUEST_EXPERIMENTAL
     if (host_page_size == 16384)
     {
-        umeshu_guest_subpages_v1 pages;
+        umeshu_guest_subpages_v1 pages, flat;
+        BYTE *table;
+        const size_t first = out.shared_data >> page_shift;
+        const size_t boundary = (size_t)0x1000000000 >> page_shift;
+        void *span = (void *)((boundary - 1) << page_shift);
         CHECK( !guest_page_fault_gate );
+        CHECK( __wine_umeshu_guest_layout( (void *)&flat, sizeof(flat) - 1, UMESHU_GUEST_SUBPAGE64_FLAT_ABI )
+               == STATUS_INFO_LENGTH_MISMATCH && !guest_page_fault_gate );
+        /* Simulate an unavailable reservation before negotiating the ABI. */
+        table = guest_flat_vprot;
+        guest_flat_vprot = NULL;
+        CHECK( __wine_umeshu_guest_layout( (void *)&flat, sizeof(flat), UMESHU_GUEST_SUBPAGE64_FLAT_ABI )
+               == STATUS_NOT_SUPPORTED && !guest_page_fault_gate );
+        guest_flat_vprot = table;
         CHECK( __wine_umeshu_guest_layout( (void *)&pages, sizeof(pages) - 1, UMESHU_GUEST_SUBPAGE64_ABI )
                == STATUS_INFO_LENGTH_MISMATCH && !guest_page_fault_gate );
         CHECK( !__wine_umeshu_guest_layout( (void *)&pages, sizeof(pages), UMESHU_GUEST_SUBPAGE64_ABI ) );
@@ -44,6 +56,27 @@ static int check_native64(void)
         CHECK( pages.protections == (UINT_PTR)pages_vprot );
         CHECK( pages.fault_base == out.shared_data + host_page_size && guest_page_fault_gate == pages.fault_base );
         CHECK( !get_host_page_vprot( (void *)pages.fault_base ) );
+        CHECK( !__wine_umeshu_guest_layout( (void *)&flat, sizeof(flat), UMESHU_GUEST_SUBPAGE64_FLAT_ABI ) );
+        CHECK( flat.abi_version == UMESHU_GUEST_SUBPAGE64_FLAT_ABI && flat.struct_size == sizeof(flat) );
+        CHECK( flat.generation == pages.generation && flat.instance_id == pages.instance_id );
+        CHECK( flat.fault_base == pages.fault_base && flat.protections == (UINT_PTR)guest_flat_vprot );
+        table = (BYTE *)(UINT_PTR)flat.protections;
+        CHECK( table && !((UINT_PTR)table & (UMESHU_GUEST_WINDOW_SIZE - 1)) );
+        CHECK( table[first] == (VPROT_READ | VPROT_COMMITTED) );
+        CHECK( !table[pages.fault_base >> page_shift] );
+        /* A new allocation crossing a directory boundary must remain visible
+         * to both generations of the translator through protection changes. */
+        CHECK( !table[boundary - 1] && !table[boundary] );
+        CHECK( alloc_pages_vprot( span, page_size * 2 ) );
+        set_page_vprot( span, page_size * 2, VPROT_READ | VPROT_COMMITTED | VPROT_GUARD );
+        CHECK( table[boundary - 1] == (VPROT_READ | VPROT_COMMITTED | VPROT_GUARD) );
+        CHECK( table[boundary] == table[boundary - 1] );
+        CHECK( &pages_vprot[boundary >> pages_vprot_shift][0] == &table[boundary] );
+        set_page_vprot( span, page_size, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED );
+        CHECK( table[boundary - 1] & VPROT_WRITE );
+        CHECK( table[boundary] & VPROT_GUARD );
+        set_page_vprot( span, page_size * 2, 0 );
+        CHECK( !table[boundary - 1] && !table[boundary] );
     }
 #endif
     CHECK( out.shared_data == (UINT_PTR)__wine_umeshu_user_shared_data() );
