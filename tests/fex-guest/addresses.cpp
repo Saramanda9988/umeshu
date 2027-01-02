@@ -337,11 +337,13 @@ static void check_flat64(umeshu_guest_layout_v1 layout, bool rcpc) {
 namespace FEXCore::IR { void check_lowering(bool mode64); }
 void check_mixed_pages();
 void check_page_query();
+void check_side_effects();
 
 int main(int argc, char** argv) {
     assert(argc == 2);
     check_page_query();
     check_mixed_pages();
+    check_side_effects();
     FEXCore::IR::check_lowering(false);
     FEXCore::IR::check_lowering(true);
     page_size = sysconf(_SC_PAGESIZE);

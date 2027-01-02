@@ -57,17 +57,83 @@ def main():
                         work / "FEX.1", config / "ConfigOptions.inl"], check=True)
         flags = []
         if sys.platform == "darwin":
-            # The unused Linux allocator helpers include malloc.h and refer
-            # to huge-page advice constants, which Darwin spells differently.
+            # The unused Linux allocator, mutex and signal helpers include
+            # Linux-only headers and syscall constants not present on Darwin.
             (work / "malloc.h").write_text("#include <malloc/malloc.h>\n")
-            flags += ["-DMADV_HUGEPAGE=MADV_NORMAL", "-DMADV_NOHUGEPAGE=MADV_NORMAL"]
+            (work / "linux").mkdir()
+            (work / "linux/futex.h").write_text(
+                "#pragma once\n"
+                "#define FUTEX_WAIT_PRIVATE 128\n"
+                "#define FUTEX_WAKE_PRIVATE 129\n"
+                "#define FUTEX_PRIVATE_FLAG 128\n"
+                "#define FUTEX_WAIT_BITSET 9\n"
+                "#define FUTEX_WAKE_BITSET 10\n"
+            )
+            flags += [
+                "-DMADV_HUGEPAGE=MADV_NORMAL",
+                "-DMADV_NOHUGEPAGE=MADV_NORMAL",
+                "-DSYS_rt_sigprocmask=0",
+                "-DSYS_futex=0",
+                "-Wno-deprecated-declarations",
+            ]
+        # OpcodeDispatcher.h transitively includes unordered_dense and xxhash.
+        # Use the checkout's submodules when present, or minimal offline shims
+        # so --fetch-fmt CI runs need no extra submodule downloads.
+        unordered_dense = checkout / "External/unordered_dense/include"
+        if (unordered_dense / "ankerl/unordered_dense.h").is_file():
+            flags += ["-I", unordered_dense]
+        else:
+            (work / "ankerl").mkdir()
+            (work / "ankerl/unordered_dense.h").write_text(
+                "#pragma once\n"
+                "#include <unordered_map>\n"
+                "#include <unordered_set>\n"
+                "namespace ankerl::unordered_dense {\n"
+                "template<class K, class T, class H = std::hash<K>, class E = std::equal_to<K>, class A = void>\n"
+                "using map = std::unordered_map<K, T, H, E>;\n"
+                "template<class K, class H = std::hash<K>, class E = std::equal_to<K>, class A = void>\n"
+                "using set = std::unordered_set<K, H, E>;\n"
+                "}\n"
+            )
+        xxhash_dir = checkout / "External/xxhash"
+        if (xxhash_dir / "xxhash.h").is_file():
+            flags += ["-I", xxhash_dir]
+        else:
+            (work / "xxhash.h").write_text(
+                "#pragma once\n"
+                "#include <cstddef>\n"
+                "#include <cstdint>\n"
+                "struct XXH128_hash_t { uint64_t low64; uint64_t high64; };\n"
+                "inline uint64_t XXH3_64bits(const void*, size_t) { return 0; }\n"
+            )
         for inc in (work, source, src / "Source", src / "FEXCore/include", src / "FEXHeaderUtils",
                     src / "CodeEmitter", fmt):
             flags += ["-I", inc]
+        cxx = os.environ.get("CXX", "c++")
+        # Compile the real patched X86Tables units and emit trap stubs for the
+        # uncalled OpDispatchBuilder member pointers stored in those tables.
+        table_objs = []
+        dispatch_syms = set()
+        for table in ("BaseTables.cpp", "SecondaryTables.cpp", "VEXTables.cpp"):
+            obj = work / f"{Path(table).stem}.o"
+            subprocess.run([cxx, "-std=c++20", "-O2", "-c", *flags,
+                            source / "Interface/Core/X86Tables" / table, "-o", obj], check=True)
+            table_objs.append(obj)
+            nm = subprocess.run(["nm", "-u", obj], capture_output=True, text=True, check=True)
+            for line in nm.stdout.splitlines():
+                parts = line.split()
+                if parts and "OpDispatchBuilder" in parts[-1]:
+                    dispatch_syms.add(parts[-1])
+        stubs = work / "dispatch_stubs.S"
+        stub_lines = [".text", ".p2align 2"]
+        for sym in sorted(dispatch_syms):
+            stub_lines += [f".globl {sym}", f"{sym}:", "    brk #0"]
+        stubs.write_text("\n".join(stub_lines) + "\n")
         binary = work / "fex-guest"
-        subprocess.run([os.environ.get("CXX", "c++"), "-std=c++20", "-O2", *flags,
-                        HERE / "addresses.cpp", HERE / "ir.cpp", HERE / "mixed_pages.cpp", HERE / "query.cpp",
-                        source / "Interface/IR/IREmitter.cpp", "-pthread",
+        subprocess.run([cxx, "-std=c++20", "-O2", *flags,
+                        HERE / "addresses.cpp", HERE / "ir.cpp", HERE / "mixed_pages.cpp",
+                        HERE / "query.cpp", HERE / "side_effects.cpp",
+                        source / "Interface/IR/IREmitter.cpp", *table_objs, stubs, "-pthread",
                         "-o", binary], check=True)
         return subprocess.run([binary, ROOT / "crates/umeshu-guest/tests/vectors/addresses.txt"]).returncode
 
