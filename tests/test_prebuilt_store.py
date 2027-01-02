@@ -71,6 +71,17 @@ class PrebuiltStoreResolutionTests(unittest.TestCase):
             files = prebuilt_store.resolve_component(name)["inputs"]["files"]
             self.assertIn("tools/ffmpeg_config.py", files, name)
 
+    def test_expand_globs_matches_nested_files_under_double_star_across_python_versions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "a/b/c").mkdir(parents=True)
+            f1 = root / "a/top.h"
+            f2 = root / "a/b/c/nested.patch"
+            f1.write_text("1")
+            f2.write_text("2")
+            found = [p.relative_to(root.resolve()).as_posix() for p in prebuilt_store.expand_globs(root, ("a/**",))]
+            self.assertEqual(found, ["a/b/c/nested.patch", "a/top.h"])
+
 
 class PrebuiltStoreFileBackendTests(unittest.TestCase):
     def test_file_backend_round_trip_preserves_symlinks_and_modes(self):

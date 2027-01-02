@@ -339,12 +339,22 @@ def gitlink_rev(root: Path, submodule_path: str) -> str:
 
 
 def expand_globs(root: Path, patterns: tuple[str, ...]) -> list[Path]:
+    root_resolved = root.resolve()
     matched: set[Path] = set()
     for pattern in patterns:
-        for path in root.glob(pattern):
-            if path.is_file():
-                matched.add(path.resolve())
-    return sorted(matched, key=lambda p: p.relative_to(root.resolve()).as_posix())
+        if pattern.endswith("/**"):
+            # Python <=3.12 Path.glob("dir/**") only yields directories, not files.
+            # Walk recursively via rglob("*") so hashing is identical across Python 3.11-3.14+.
+            base = root_resolved / pattern[:-3]
+            if base.is_dir():
+                for path in base.rglob("*"):
+                    if path.is_file():
+                        matched.add(path.resolve())
+        else:
+            for path in root_resolved.glob(pattern):
+                if path.is_file():
+                    matched.add(path.resolve())
+    return sorted(matched, key=lambda p: p.relative_to(root_resolved).as_posix())
 
 
 def resolve_component(
