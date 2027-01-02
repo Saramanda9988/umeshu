@@ -1,6 +1,6 @@
 # 平台宿主、应用与绑定层规范
 
-> 最后更新：2027-01-01 15:06 +08:00
+> 最后更新：2027-01-02 17:37 +08:00
 > 覆盖范围：`platforms/android/`、`platforms/macos/`、`apps/`、`bindings/`。
 > 本文件只约束平台边界、进程隔离、分发契约与绑定同步规则，文件落点见 [anchors.md](anchors.md)。
 
@@ -31,7 +31,7 @@
 ## macOS 平台（`platforms/macos/umeshu/`）
 
 - **自包含运行时与签名授权限制（MUST）**：面向 Apple Silicon ARM64，框架以 macOS 14 为起点，普通签名 Wine 使用 macOS 26.4 及以上系统，只使用 Umeshu 自打包的原生 ARM64 Wine + FEX + DXMT / MoltenVK + `umeshu-display`；MUST NOT 依赖本机预装 Wine 或回退到 Rosetta。
-  - **Wine 地址布局**：普通签名包使用 `.umeshu-guest-relocated` 标记，后端为共享页选择 `relocated`，为 WoW64 选择 `window`。须验证启动器的线程 ABI、x86 与 x64 客体以及混合位数子进程的实际运行。临时签名须关闭 Hardened Runtime，避免 dyld 拒绝加载异团队库。固定地址 `0x7FFE0000` 与 4 KiB 模式需要 `com.apple.developer.cross-architecture-support` 授权，仅在正式签名并提供对应授权文件时采用固定布局。
+  - **Wine 地址布局**：普通签名包使用 `.umeshu-guest-relocated` 标记，后端为共享页选择 `relocated`，为 WoW64 选择 `window`。须验证启动器的线程 ABI、x86 与 x64 客体以及混合位数子进程的实际运行。临时签名须关闭 Hardened Runtime，避免 dyld 拒绝加载异团队库。Apple Silicon 构建使用原生 16 KiB 宿主页，Windows 使用 4 KiB 客体页。固定地址 `0x7FFE0000` 需要 `com.apple.developer.cross-architecture-support` 授权，仅在正式签名并提供对应授权文件时采用固定布局。
 - **宿主呈现模式与传统回退（MUST）**：
   - `UMESHU_MACOS_PRESENT=host` 且 `UMESHU_HOST_SOCKET` 非空时启用 macOS 宿主呈现：`upstream/wine/dlls/winemac.drv/umeshu_host.c` 复用与 `wineandroid.drv` 共享的 `umeshu_bridge.h` 处理 GDI/输入/窗口路由并导出 `umeshu_macdrv_window_id` 与 Vulkan 表面查询符号，DXMT/Metal 与 `VK_LAYER_UMESHU_display` 经离屏通路与 `UMESHU_FEATURE_FRAME_RELEASE` 逐帧释放确认向 `UmeshuMacHost` 提交画面；
   - 传入 `--presentation wine`（或设 `UMESHU_MACOS_PRESENT=wine` / 未设 `UMESHU_HOST_SOCKET`）时完整回退至传统 Wine 自管 macOS 窗口，不得遗留半开启的宿主钩子。

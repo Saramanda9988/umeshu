@@ -1,6 +1,6 @@
 # Umeshu for macOS
 
-> Last updated: 2027-01-02 12:22 +08:00
+> Last updated: 2027-01-02 17:37 +08:00
 
 Build on Apple Silicon with macOS 14 or later, Apple Clang, Rust and Make. The player also needs Vulkan headers from `brew install vulkan-headers` or `VULKAN_SDK/include`. Run these commands from the repository root.
 
@@ -39,7 +39,7 @@ python3 tools/archive_macos.py --format xz --output target/umeshu-desktop-macos-
 
 Host presentation uses the game's own shared buffers and a private Unix socket. Input comes from the focused view or the explicit automation controller. Neither operation needs system-wide keyboard monitoring or desktop capture.
 
-The framework supports macOS 14 and later. The bundled ad-hoc Wine loader targets macOS 26.4 or later. Standard builds without a provisioning profile use relocated shared data and a WoW64 guest window on native 16 KiB pages. The fixed Windows address layout and `UMESHU_WINE_4K_PAGES=1` require the Apple-granted `com.apple.developer.cross-architecture-support` entitlement. A fixed-address failure at `0x7ffe0000` means the guest could not reserve its shared data page.
+The framework supports macOS 14 and later. The bundled ad-hoc Wine loader targets macOS 26.4 or later. All Apple Silicon builds use native 16 KiB host pages and preserve 4 KiB Windows guest pages. Standard builds without a provisioning profile use relocated shared data and a WoW64 guest window. The fixed Windows address layout requires the Apple-granted `com.apple.developer.cross-architecture-support` entitlement. A fixed-address failure at `0x7ffe0000` means the guest could not reserve its shared data page.
 
 For formal signing, use the same `CODESIGN_IDENTITY` for Wine, the player, runtime libraries and packaging. Set `PROVISIONING_PROFILE` to the file authorizing the Wine app before running the generated build script. Only `wine.app` embeds this profile and receives the restricted entitlement. Verify Windows startup separately with `PATH="$PWD/target/macos-runtime/wine/bin:$PATH" python3 tools/verify.py wine`. The backend's `info.ready` field checks component availability. A successful `wine --version` only confirms that the loader can print a version.
 

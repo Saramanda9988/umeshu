@@ -1,6 +1,6 @@
 # Umeshu 运行时设计
 
-> 最后更新：2027-01-01 18:44 +08:00
+> 最后更新：2027-01-02 17:37 +08:00
 
 Umeshu 面向 Android ARM64 和 macOS Apple Silicon ARM64，目标是从游戏目录启动带汉化 DLL 的 32 位视觉小说和使用 D3D11 的 64 位轻量 Unity 游戏。游戏管理器（如 LunaBox）负责游戏库、界面与元数据，Umeshu 负责识别游戏、生成启动方案、管理 prefix、监管会话并呈现画面。
 
@@ -13,7 +13,7 @@ Umeshu 面向 Android ARM64 和 macOS Apple Silicon ARM64，目标是从游戏�
 
 **Windows 模块的执行方式。** FEX 按指令架构转译游戏与 DLL 中的 x86 或 x64 代码。32 位游戏优先经 x86 代理调用 ARM64 图形库。64 位游戏优先加载 ARM64EC 图形 DLL，其 ARM 指令在处理器上原生执行。兼容包缺少相应组件时，加载 x64 DLL 仍需 FEX。Android 使用 DXVK，macOS 默认使用 DXMT。
 
-**macOS 自包含运行时。** 后端从 `UMESHU_RUNTIME_DIR` 选择随包 Wine 和 `wineserver`。普通签名包使用重定位共享页，WoW64 在高地址预留客体窗口。固定共享页和 4 KiB 模式仍需 Apple 的 `com.apple.developer.cross-architecture-support` 授权。
+**macOS 自包含运行时。** 后端从 `UMESHU_RUNTIME_DIR` 选择随包 Wine 和 `wineserver`。普通签名包使用重定位共享页，WoW64 在高地址预留客体窗口。Wine 使用原生 16 KiB 宿主页，Windows 客体页为 4 KiB。固定共享页仍需 Apple 的 `com.apple.developer.cross-architecture-support` 授权。
 
 **共享前缀模板。** 发布构建以同一版本 Wine 生成一份基础注册表与目录结构。宿主为每个游戏创建独立的可写前缀，配套安装平台驱动、系统模块与 FEX，并禁用 Wine 自动更新。游戏存档和用户配置归各自的前缀所有。
 

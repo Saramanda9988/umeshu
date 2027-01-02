@@ -1,6 +1,6 @@
 # 游戏管理器接入 Umeshu
 
-> 最后更新：2027-01-02 12:22 +08:00
+> 最后更新：2027-01-02 17:37 +08:00
 
 游戏管理器保存游戏库、用户设置和所选后端。Umeshu 识别 Windows 主程序，依据游戏特征与设备能力生成 `LaunchPlan`，为每款游戏准备 Wine prefix，并报告会话状态。管理器应分别记录后端标识、协议版本和游戏位数。协议版本相同的后端仍可能具备不同的组件。
 
@@ -268,7 +268,7 @@ python3 tools/build_macos.py bundle \
 
 `framework` 和 `player-app` 默认将构建结果复制到 `target/macos-runtime/`，可通过 `--out-dir` 指定其他目录。`bundle` 默认要求包含 FFmpeg 的 Wine、FEX 和完整 DXMT。开发期间可分别用 `REQUIRE_FFMPEG=0`、`REQUIRE_FEX=0`、`REQUIRE_DXMT=0` 放宽对应组件的检查。打包结果位于 `target/macos-build/umeshu-desktop-macos-arm64/`。省略任一产品参数时，打包程序在 `target/macos-platform/` 中查找相应产品，找到后才添加对应的清单字段。发布 CI 显式指定两项，并将后端与 `runtime/display/` 一同打包。
 
-> **Apple Silicon 地址布局。** 普通签名的 macOS 运行包保留 `runtime/wine/.umeshu-guest-relocated`，由后端选择重定位共享页与 WoW64 客体窗口。请使用随包后端启动。固定共享页和 4 KiB 模式要求正式 `CODESIGN_IDENTITY` 和包含 `com.apple.developer.cross-architecture-support` 的 `PROVISIONING_PROFILE`。临时签名构建关闭 Hardened Runtime。
+> **Apple Silicon 地址布局。** 普通签名的 macOS 运行包保留 `runtime/wine/.umeshu-guest-relocated`，由后端选择重定位共享页与 WoW64 客体窗口。请使用随包后端启动。所有签名方式均使用原生 16 KiB 宿主页，Windows 客体页为 4 KiB。固定共享页要求正式 `CODESIGN_IDENTITY` 和包含 `com.apple.developer.cross-architecture-support` 的 `PROVISIONING_PROFILE`。临时签名构建关闭 Hardened Runtime。
 
 ### 运行时与后端检查
 

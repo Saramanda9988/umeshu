@@ -1,6 +1,6 @@
 # Umeshu 客体地址空间设计与验收
 
-> 最后更新：2027-01-01 15:08 +08:00
+> 最后更新：2027-01-02 17:37 +08:00
 >
 > macOS 标准构建按签名配置选择地址布局。Android 保留独立实验构建。原设计基于 Umeshu `a7defaa`、Wine `53cfc0c7`、FEX `4f9c1f1e`。本节保留首轮历史记录并补充新验证结果，后文保留设计目标与验收条件。
 >
@@ -8,7 +8,7 @@
 
 ## 本轮验收
 
-**Android 标准构建维持恒等映射与固定共享页。macOS 标准构建在缺少授权文件时选择重定位共享页和 WoW64 客体窗口。** macOS 的固定地址布局和 `UMESHU_WINE_4K_PAGES=1` 仍需 Apple 的 `com.apple.developer.cross-architecture-support` 授权。
+**Android 标准构建维持恒等映射与固定共享页。macOS 标准构建在缺少授权文件时选择重定位共享页和 WoW64 客体窗口。** 所有 Apple Silicon 构建使用原生 16 KiB 宿主页，Windows 仍以 4 KiB 客体页管理访问权限。macOS 的固定地址布局仍需 Apple 的 `com.apple.developer.cross-architecture-support` 授权。
 
 开发版使用 `python3 tools/build_android.py wine-fex-plan --guest-experimental` 或 `python3 tools/build_macos.py wine-plan --guest-experimental` 生成独立构建脚本。实验版 Wine 需要配套的原生组件与 FEX。启动设置中的 `env_overrides` 可分别指定 `UMESHU_GUEST32_MODE=identity|window` 与 `UMESHU_SHARED_DATA_MODE=fixed|relocated`。纯 x64 实例省略窗口状态，x86 重定位共享页须配合窗口模式。
 

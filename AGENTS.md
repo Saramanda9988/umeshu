@@ -1,6 +1,6 @@
 # Umeshu Agent 地图
 
-> 最后更新：2027-01-02 12:22 +08:00
+> 最后更新：2027-01-02 17:37 +08:00
 > 这是一份**地图**，不是手册。先读这里，按任务所属领域按需跳转 [docs/dev/](docs/dev/) 下的专题约束文档。
 
 ## 项目概况
@@ -8,7 +8,7 @@
 Umeshu 是主要面向 ARM64 平台的 Proton-like Windows 兼容层（基于 Wine 与 FEX），针对视觉小说及同类游戏优化，作为嵌入式库或独立插件供游戏管理器（如 LunaBox）调用。
 
 - **Android**：面向 Android 13+、高通骁龙与 Adreno GPU 的 ARM64 设备，按系统与驱动能力选择后端（核心支持为骁龙 8 Gen 2 和 8 Gen 3），采用 Bionic Wine + FEX + 单一全量 AAR / 独立插件 APK。
-- **macOS**：面向 Apple Silicon ARM64 设备，采用 Umeshu 自打包的原生 ARM64 Wine + FEX + DXMT（Metal 原生 D3D8–D3D11/DXGI，通过 `umeshu-dxmt` 原生桥与 ARM64EC PE 运行），OpenGL 使用 ARM64 原生 WineMetalGL，保留系统 OpenGL 选项。MoltenVK 与 `umeshu-display` 可提供 Vulkan 兼容支持，用户无需预装 Wine 或 Rosetta。支持默认宿主呈现（`UMESHU_MACOS_PRESENT=host` + `UMESHU_HOST_SOCKET` 接入 `UmeshuMacHost` / `UmeshuMetalView`）与传统 Wine 窗口回退（`UMESHU_MACOS_PRESENT=wine`）。普通签名包采用重定位共享页与 WoW64 客体窗口。固定共享页和 4 KiB 模式仍需 Apple `com.apple.developer.cross-architecture-support` 授权。
+- **macOS**：面向 Apple Silicon ARM64 设备，采用 Umeshu 自打包的原生 ARM64 Wine + FEX + DXMT（Metal 原生 D3D8–D3D11/DXGI，通过 `umeshu-dxmt` 原生桥与 ARM64EC PE 运行），OpenGL 使用 ARM64 原生 WineMetalGL，保留系统 OpenGL 选项。MoltenVK 与 `umeshu-display` 可提供 Vulkan 兼容支持，用户无需预装 Wine 或 Rosetta。支持默认宿主呈现（`UMESHU_MACOS_PRESENT=host` + `UMESHU_HOST_SOCKET` 接入 `UmeshuMacHost` / `UmeshuMetalView`）与传统 Wine 窗口回退（`UMESHU_MACOS_PRESENT=wine`）。普通签名包采用重定位共享页与 WoW64 客体窗口。Wine 使用原生 16 KiB 宿主页并保留 Windows 4 KiB 客体页语义。固定共享页仍需 Apple `com.apple.developer.cross-architecture-support` 授权。
 
 ## 仓库结构
 
