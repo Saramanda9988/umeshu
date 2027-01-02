@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
 import build_android
+import prebuilt_store
 
 
 class FexGuestTests(unittest.TestCase):
@@ -20,21 +21,18 @@ class FexGuestTests(unittest.TestCase):
         commands = build_android.FEX_COMMANDS
         self.assertIn('cp "$root/crates/umeshu-guest/include/umeshu_guest.h"', commands)
         self.assertIn("__wine_umeshu_fex_guest_abi", commands)
-        release = (ROOT / ".github/workflows/release.yml").read_text()
-        keys = [line for line in release.splitlines()
-                if "key:" in line and "needs.prepare.outputs.fex_rev" in line]
-        self.assertEqual(len(keys), 2)
-        for key in keys:
+        for name in ("fex-pe-arm64", "macos-fex-pe"):
+            spec = prebuilt_store.COMPONENTS[name]
             for dep in ("upstream/fex/patches/**", "crates/umeshu-guest/include/**", "tools/build_android.py"):
-                self.assertIn(dep, key)
-        dxvk = next(line for line in release.splitlines() if "key: dxvk-native-" in line)
-        self.assertIn("crates/umeshu-guest/include/**", dxvk)
-        wine = next(line for line in release.splitlines() if "WINE_BUILD_HASH:" in line)
-        self.assertIn("crates/umeshu-guest/include/umeshu_guest.h", wine)
-        macos = next(key for key in keys if "macos-fex" in key)
-        self.assertIn("tests/fex-guest/**", macos)
-        self.assertIn("crates/umeshu-guest/tests/vectors/**", macos)
-        self.assertIn("python3 tests/fex-guest/run.py --fetch-fmt", release)
+                self.assertIn(dep, spec.globs, name)
+        self.assertIn("crates/umeshu-guest/include/**", prebuilt_store.COMPONENTS["dxvk-native-arm64"].globs)
+        self.assertIn("crates/umeshu-guest/include/umeshu_guest.h", prebuilt_store.COMPONENTS["wine-android-arm64"].globs)
+        self.assertIn("crates/umeshu-guest/include/umeshu_guest.h", prebuilt_store.COMPONENTS["macos-wine"].globs)
+        macos_spec = prebuilt_store.COMPONENTS["macos-fex-pe"]
+        self.assertIn("tests/fex-guest/**", macos_spec.globs)
+        self.assertIn("crates/umeshu-guest/tests/vectors/**", macos_spec.globs)
+        prebuilt_macos = (ROOT / ".github/workflows/prebuilt-macos.yml").read_text()
+        self.assertIn("python3 tests/fex-guest/run.py --fetch-fmt", prebuilt_macos)
 
     def test_plan_copies_guest_header_from_checkout_with_custom_script_directory(self):
         with tempfile.TemporaryDirectory(prefix="FEX with spaces ") as tmp:

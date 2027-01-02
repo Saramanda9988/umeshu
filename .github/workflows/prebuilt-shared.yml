@@ -1,0 +1,219 @@
+name: Prebuilt Shared Components (GHCR OCI)
+
+on:
+  workflow_dispatch:
+    inputs:
+      component:
+        description: "Shared component to build and publish to GHCR OCI"
+        type: choice
+        default: all
+        options:
+          - all
+          - wine-prefix-template
+      force_rebuild:
+        description: "Rebuild and overwrite even if the exact tag already exists in GHCR"
+        type: boolean
+        default: false
+      llvm_mingw_tag:
+        description: "Optional mstorsjo/llvm-mingw release tag (default: 20261117)"
+        type: string
+        default: "20261117"
+  workflow_call:
+    inputs:
+      component:
+        type: string
+        default: "all"
+      force_rebuild:
+        type: boolean
+        default: false
+      llvm_mingw_tag:
+        type: string
+        default: "20261117"
+    outputs:
+      tag_wine_prefix_template:
+        description: "Resolved GHCR OCI tag for wine-prefix-template"
+        value: ${{ jobs.resolve.outputs.tag_wine_prefix_template }}
+
+permissions:
+  contents: read
+  packages: write
+  actions: write
+
+env:
+  LLVM_MINGW_TAG: ${{ inputs.llvm_mingw_tag || '20261117' }}
+
+jobs:
+  resolve:
+    name: Resolve shared prebuilt tags
+    runs-on: ubuntu-24.04
+    outputs:
+      tag_wine_prefix_template: ${{ steps.check.outputs.tag_wine_prefix_template }}
+      hit_wine_prefix_template: ${{ steps.check.outputs.hit_wine_prefix_template }}
+      wine_rev: ${{ steps.meta.outputs.wine_rev }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          submodules: false
+
+      - name: Resolve submodule revisions
+        id: meta
+        run: echo "wine_rev=$(git rev-parse HEAD:upstream/wine)" >> "$GITHUB_OUTPUT"
+
+      - name: Check GHCR OCI prebuilt tags
+        id: check
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 tools/prebuilt_store.py resolve \
+            --platform shared \
+            --check \
+            --github-output "$GITHUB_OUTPUT"
+
+  wine-prefix-template:
+    name: Prebuild shared ARM64 Wine prefix template
+    needs: [resolve]
+    if: >-
+      ${{ (inputs.component == 'all' || inputs.component == 'wine-prefix-template')
+      && (inputs.force_rebuild || needs.resolve.outputs.hit_wine_prefix_template != 'true') }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+
+      - name: Checkout pinned Wine submodule
+        run: git submodule update --init --depth 1 upstream/wine
+
+      - name: Install Wine host build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            autoconf bison flex gcc g++ make pkg-config xz-utils curl jq ccache \
+            libfreetype-dev
+
+      - name: Resolve llvm-mingw release
+        id: mingw
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ env.LLVM_MINGW_TAG }}
+        run: |
+          API="https://api.github.com/repos/mstorsjo/llvm-mingw/releases/tags/${TAG}"
+          RELEASE_JSON="$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" "${API}")"
+          RESOLVED_TAG="$(printf '%s' "${RELEASE_JSON}" | jq -r '.tag_name')"
+          URL="$(printf '%s' "${RELEASE_JSON}" | jq -r '[.assets[] | select(.name | test("ucrt-ubuntu-.*-x86_64\\.tar\\.xz$"))][0].browser_download_url')"
+          test -n "${RESOLVED_TAG}" && test "${URL}" != "null"
+          echo "tag=${RESOLVED_TAG}" >> "${GITHUB_OUTPUT}"
+          echo "url=${URL}" >> "${GITHUB_OUTPUT}"
+
+      - name: Cache llvm-mingw
+        id: mingw-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/llvm-mingw
+          key: llvm-mingw-${{ steps.mingw.outputs.tag }}-x86_64
+
+      - name: Download llvm-mingw
+        if: steps.mingw-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p /tmp/llvm-mingw
+          curl -fsSL "${{ steps.mingw.outputs.url }}" | tar -xJf - --strip-components=1 -C /tmp/llvm-mingw
+
+      - name: Restore template Wine ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/wine-tpl-ccache
+          key: wine-tpl-ccache-${{ steps.mingw.outputs.tag }}-${{ needs.resolve.outputs.wine_rev }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            wine-tpl-ccache-${{ steps.mingw.outputs.tag }}-${{ needs.resolve.outputs.wine_rev }}-
+            wine-tpl-ccache-${{ steps.mingw.outputs.tag }}-
+
+      - name: Build headless pruned Wine and generate ARM64 prefix template
+        env:
+          CCACHE_DIR: /tmp/wine-tpl-ccache
+          CCACHE_MAXSIZE: 2G
+        run: |
+          set -eu
+          JOBS="$(nproc)"
+          WORK="/tmp/wine-tpl-work"
+          BUILD="${WORK}/build"
+          INSTALL="${WORK}/install"
+          PFX="/tmp/wine-tpl-pfx"
+          CCACHE_BIN="${WORK}/ccache-bin"
+          rm -rf "${WORK}" "${PFX}"
+          mkdir -p "${BUILD}" "${INSTALL}" "${PFX}" "${CCACHE_DIR}" "${CCACHE_BIN}"
+          CCACHE_EXE="$(command -v ccache)"
+          ln -sf "${CCACHE_EXE}" "${CCACHE_BIN}/gcc"
+          ln -sf "${CCACHE_EXE}" "${CCACHE_BIN}/g++"
+          ln -sf "${CCACHE_EXE}" "${CCACHE_BIN}/clang"
+          export PATH="${CCACHE_BIN}:/tmp/llvm-mingw/bin:${PATH}"
+          export CCACHE_BASEDIR="${WORK}"
+          export CCACHE_NOHASHDIR=1
+          export CCACHE_COMPILERCHECK=content
+          ccache --zero-stats
+
+          python3 tools/wine_prune.py verify
+          TPL_FLAGS="$(python3 tools/build_prefix_template.py flags | tr '\n' ' ')"
+          cd "${BUILD}"
+          # shellcheck disable=SC2086
+          CFLAGS="-O2" CXXFLAGS="-O2" CROSSCFLAGS="-O2" \
+            "${GITHUB_WORKSPACE}/upstream/wine/configure" \
+            --enable-archs=x86_64,i386 \
+            --with-mingw=clang \
+            --with-freetype \
+            ${TPL_FLAGS} \
+            --prefix="${INSTALL}" \
+            --exec-prefix="${INSTALL}"
+          make -s -j"${JOBS}" all
+          make -s install
+          cd "${GITHUB_WORKSPACE}"
+          python3 tools/wine_prune.py prune-nls "${INSTALL}"
+
+          timeout 90 env \
+            WINEPREFIX="${PFX}" \
+            WINEDEBUG=-all \
+            WINEDLLOVERRIDES="mscoree,mshtml=" \
+            DISPLAY= \
+            WAYLAND_DISPLAY= \
+            XDG_RUNTIME_DIR=/tmp \
+            USER=umeshu \
+            "${INSTALL}/bin/wineboot" --init
+          timeout 30 env \
+            WINEPREFIX="${PFX}" \
+            WINEDEBUG=-all \
+            "${INSTALL}/bin/wineboot" --shutdown || true
+          timeout 30 env \
+            WINEPREFIX="${PFX}" \
+            WINEDEBUG=-all \
+            "${INSTALL}/bin/wineserver" -w || \
+            env WINEPREFIX="${PFX}" "${INSTALL}/bin/wineserver" -k || true
+
+          python3 tools/build_prefix_template.py sanitize "${PFX}" \
+            --out target/prefix-template/prefix-template.tar.xz
+          ccache -s || true
+
+      - name: Save template Wine ccache
+        if: ${{ !cancelled() && steps.mingw.outcome == 'success' }}
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/wine-tpl-ccache
+          key: wine-tpl-ccache-${{ steps.mingw.outputs.tag }}-${{ needs.resolve.outputs.wine_rev }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Verify prebuilt prefix template
+        run: |
+          python3 tools/build_prefix_template.py verify target/prefix-template/prefix-template.tar.xz
+          ls -lh target/prefix-template/prefix-template.tar.xz
+
+      - name: Push wine-prefix-template to GHCR OCI
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 tools/prebuilt_store.py push wine-prefix-template \
+            --src target/prefix-template \
+            --tag "${{ needs.resolve.outputs.tag_wine_prefix_template }}"
+
+      - name: Abort release run on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run cancel "${{ github.run_id }}" || true

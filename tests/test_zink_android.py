@@ -87,24 +87,25 @@ class ZinkAndroidConfigTest(unittest.TestCase):
             self.assertIn("128 * 1024 * 1024", zink_bo)
 
     def test_release_workflow_builds_and_verifies_zink_arm64(self) -> None:
-        text = RELEASE_YML.read_text(encoding="utf-8")
+        release_text = RELEASE_YML.read_text(encoding="utf-8")
+        prebuilt_text = (ROOT / ".github/workflows/prebuilt-android.yml").read_text(encoding="utf-8")
         try:
             import yaml
         except ImportError:
             yaml = None
 
         if yaml is not None:
-            data = yaml.safe_load(text)
-            jobs = data["jobs"]
-            self.assertIn("zink-arm64", jobs)
-            self.assertIn("zink-arm64", jobs["android-packages"]["needs"])
-            self.assertIn("zink-arm64", jobs["cleanup-handoff-caches"]["needs"])
-            self.assertIn("needs.zink-arm64.result == 'success'", jobs["android-packages"]["if"])
+            prebuilt_jobs = yaml.safe_load(prebuilt_text)["jobs"]
+            self.assertIn("zink-arm64", prebuilt_jobs)
+            release_jobs = yaml.safe_load(release_text)["jobs"]
+            self.assertIn("prebuilt-android", release_jobs["android-packages"]["needs"])
+            self.assertIn("needs.prebuilt-android.result == 'success'", release_jobs["android-packages"]["if"])
 
-        self.assertIn("python3 tools/build_android.py zink-android --out-dir target/zink", text)
-        self.assertIn("handoff-${{ github.run_id }}-zink-arm64-${{ github.run_attempt }}", text)
-        self.assertIn('"libEGL_mesa.so", "libgallium_dri.so"', text)
-        self.assertIn("forbidden_system_libs", text)
+        self.assertIn("python3 tools/build_android.py zink-android --out-dir target/zink", prebuilt_text)
+        self.assertIn("python3 tools/prebuilt_store.py push zink-arm64", prebuilt_text)
+        self.assertIn("python3 tools/prebuilt_store.py pull zink-arm64", release_text)
+        self.assertIn('"libEGL_mesa.so", "libgallium_dri.so"', release_text)
+        self.assertIn("forbidden_system_libs", release_text)
 
     def test_turnip_statically_links_libcxx_and_cache_tracks_build_script(self) -> None:
         text = BUILD_ANDROID.read_text(encoding="utf-8")
@@ -118,16 +119,12 @@ class ZinkAndroidConfigTest(unittest.TestCase):
         self.assertIn("ZINK_ANDROID_FORBIDDEN_NEEDED", body)
         self.assertIn("libc++_shared.so", build_android.ZINK_ANDROID_FORBIDDEN_NEEDED)
 
-        wf = RELEASE_YML.read_text(encoding="utf-8")
-        self.assertIn(
-            "key: turnip-v4-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.mesa_rev }}-${{ hashFiles('tools/build_android.py') }}",
-            wf,
-        )
-        self.assertIn(
-            "key: zink-v2-${{ env.ANDROID_NDK_VERSION }}-${{ needs.prepare.outputs.mesa_rev }}-${{ hashFiles('tools/build_android.py') }}",
-            wf,
-        )
-        self.assertIn('["git", "rev-parse", "HEAD:upstream/mesa"]', wf)
+        import prebuilt_store
+        for comp in ("turnip-arm64", "zink-arm64"):
+            spec = prebuilt_store.COMPONENTS[comp]
+            self.assertIn("upstream/mesa", spec.submodules)
+            self.assertIn("android_ndk", spec.env_params)
+            self.assertIn("tools/build_android.py", spec.globs)
 
 
 if __name__ == "__main__":

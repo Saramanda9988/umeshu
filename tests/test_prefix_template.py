@@ -76,9 +76,12 @@ class SharedPrefixTests(unittest.TestCase):
 
     def test_both_release_targets_require_the_same_archive(self):
         release = (ROOT / ".github/workflows/release.yml").read_text()
+        shared = (ROOT / ".github/workflows/prebuilt-shared.yml").read_text()
         for job in ("desktop-backend", "android-packages"):
             block = release.split(f"\n  {job}:", 1)[1].split("\n  publish-release:", 1)[0]
-            self.assertIn("wine-prefix-template", block.split("    if:", 1)[0])
+            self.assertIn("prebuilt-shared", block.split("    if:", 1)[0])
+            self.assertIn("python3 tools/prebuilt_store.py pull wine-prefix-template", block)
             self.assertIn("--prefix-template target/prefix-template/prefix-template.tar.xz", block)
-        build = release.split("\n  wine-prefix-template:", 1)[1].split("    runs-on:", 1)[0]
-        self.assertIn("build_android == 'true' || needs.prepare.outputs.build_macos == 'true'", build)
+        caller = release.split("\n  prebuilt-shared:", 1)[1].split("\n  prebuilt-android:", 1)[0]
+        self.assertIn("build_android == 'true' || needs.prepare.outputs.build_macos == 'true'", caller)
+        self.assertIn("python3 tools/prebuilt_store.py push wine-prefix-template", shared)

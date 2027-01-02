@@ -1,0 +1,507 @@
+name: Prebuilt macOS Components (GHCR OCI)
+
+on:
+  workflow_dispatch:
+    inputs:
+      component:
+        description: "macOS component to build and publish to GHCR OCI"
+        type: choice
+        default: all
+        options:
+          - all
+          - macos-winemetalgl
+          - macos-ffmpeg
+          - macos-fex-pe
+          - macos-wine
+          - macos-dxmt
+      force_rebuild:
+        description: "Rebuild and overwrite even if the exact tag already exists in GHCR"
+        type: boolean
+        default: false
+      build_fex:
+        description: "Include macOS FEX PE DLLs when component=all"
+        type: boolean
+        default: true
+      llvm_mingw_tag:
+        description: "Optional mstorsjo/llvm-mingw release tag (default: 20261117)"
+        type: string
+        default: "20261117"
+  workflow_call:
+    inputs:
+      component:
+        type: string
+        default: "all"
+      force_rebuild:
+        type: boolean
+        default: false
+      build_fex:
+        type: boolean
+        default: true
+      llvm_mingw_tag:
+        type: string
+        default: "20261117"
+    outputs:
+      tag_macos_winemetalgl:
+        value: ${{ jobs.resolve.outputs.tag_macos_winemetalgl }}
+      tag_macos_ffmpeg:
+        value: ${{ jobs.resolve.outputs.tag_macos_ffmpeg }}
+      tag_macos_fex_pe:
+        value: ${{ jobs.resolve.outputs.tag_macos_fex_pe }}
+      tag_macos_wine:
+        value: ${{ jobs.resolve.outputs.tag_macos_wine }}
+      tag_macos_dxmt:
+        value: ${{ jobs.resolve.outputs.tag_macos_dxmt }}
+
+permissions:
+  contents: read
+  packages: write
+  actions: write
+
+env:
+  MACOSX_DEPLOYMENT_TARGET: "26.4"
+  LLVM_MINGW_TAG: ${{ inputs.llvm_mingw_tag || '20261117' }}
+
+jobs:
+  resolve:
+    name: Resolve macOS prebuilt tags
+    runs-on: ubuntu-24.04
+    outputs:
+      tag_macos_winemetalgl: ${{ steps.check.outputs.tag_macos_winemetalgl }}
+      hit_macos_winemetalgl: ${{ steps.check.outputs.hit_macos_winemetalgl }}
+      tag_macos_ffmpeg: ${{ steps.check.outputs.tag_macos_ffmpeg }}
+      hit_macos_ffmpeg: ${{ steps.check.outputs.hit_macos_ffmpeg }}
+      tag_macos_fex_pe: ${{ steps.check.outputs.tag_macos_fex_pe }}
+      hit_macos_fex_pe: ${{ steps.check.outputs.hit_macos_fex_pe }}
+      tag_macos_wine: ${{ steps.check.outputs.tag_macos_wine }}
+      hit_macos_wine: ${{ steps.check.outputs.hit_macos_wine }}
+      tag_macos_dxmt: ${{ steps.check.outputs.tag_macos_dxmt }}
+      hit_macos_dxmt: ${{ steps.check.outputs.hit_macos_dxmt }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          submodules: false
+
+      - name: Check GHCR OCI prebuilt tags
+        id: check
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 tools/prebuilt_store.py resolve \
+            --platform macos \
+            --check \
+            --github-output "$GITHUB_OUTPUT"
+
+  macos-winemetalgl:
+    name: Build macOS WineMetalGL (arm64)
+    needs: [resolve]
+    if: >-
+      ${{ (inputs.component == 'all' || inputs.component == 'macos-winemetalgl')
+      && (inputs.force_rebuild || needs.resolve.outputs.hit_macos_winemetalgl != 'true') }}
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Select Xcode SDK and install WineMetalGL build tools
+        run: |
+          if [ ! -f "$(xcrun --show-sdk-path)/usr/include/os/arch/arm64.h" ]; then
+            for app in $(ls -d /Applications/Xcode_26.*.app /Applications/Xcode.app 2>/dev/null | sort -Vr); do
+              if [ -f "$app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include/os/arch/arm64.h" ]; then
+                sudo xcode-select -s "$app/Contents/Developer"
+                break
+              fi
+            done
+          fi
+          xcodebuild -version 2>/dev/null || /usr/bin/clang --version
+          test -f "$(xcrun --show-sdk-path)/usr/include/os/arch/arm64.h"
+          git submodule update --init --depth 1 upstream/winemetalgl
+          brew install cmake ninja
+
+      - name: Build the ARM64 WineMetalGL core and stage license files
+        run: python3 tools/build_macos.py winemetalgl
+
+      - name: Push macos-winemetalgl to GHCR OCI
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 tools/prebuilt_store.py push macos-winemetalgl \
+            --src target/macos-runtime/winemetalgl \
+            --tag "${{ needs.resolve.outputs.tag_macos_winemetalgl }}"
+
+      - name: Abort release run on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run cancel "${{ github.run_id }}" || true
+
+  macos-ffmpeg:
+    name: Build macOS FFmpeg (arm64)
+    needs: [resolve]
+    if: >-
+      ${{ (inputs.component == 'all'
+      || inputs.component == 'macos-ffmpeg'
+      || (inputs.component == 'macos-wine' && needs.resolve.outputs.hit_macos_ffmpeg != 'true')
+      || (inputs.component == 'macos-dxmt' && needs.resolve.outputs.hit_macos_wine != 'true' && needs.resolve.outputs.hit_macos_ffmpeg != 'true'))
+      && (inputs.force_rebuild || needs.resolve.outputs.hit_macos_ffmpeg != 'true') }}
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Select Xcode SDK
+        run: |
+          if [ ! -f "$(xcrun --show-sdk-path)/usr/include/os/arch/arm64.h" ]; then
+            for app in $(ls -d /Applications/Xcode_26.*.app /Applications/Xcode.app 2>/dev/null | sort -Vr); do
+              if [ -f "$app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include/os/arch/arm64.h" ]; then
+                sudo xcode-select -s "$app/Contents/Developer"
+                break
+              fi
+            done
+          fi
+          xcodebuild -version 2>/dev/null || /usr/bin/clang --version
+          test -f "$(xcrun --show-sdk-path)/usr/include/os/arch/arm64.h"
+
+      - name: Build pinned macOS FFmpeg
+        run: python3 tools/build_macos.py ffmpeg
+
+      - name: Push macos-ffmpeg to GHCR OCI
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 tools/prebuilt_store.py push macos-ffmpeg \
+            --src target/macos-runtime/ffmpeg \
+            --tag "${{ needs.resolve.outputs.tag_macos_ffmpeg }}"
+
+      - name: Abort release run on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run cancel "${{ github.run_id }}" || true
+
+  macos-fex-pe:
+    name: Build macOS FEX PE DLLs (WoW64 & ARM64EC)
+    needs: [resolve]
+    if: >-
+      ${{ ((inputs.component == 'all' && inputs.build_fex) || inputs.component == 'macos-fex-pe')
+      && (inputs.force_rebuild || needs.resolve.outputs.hit_macos_fex_pe != 'true') }}
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Select Xcode SDK and install FEX build tools
+        run: |
+          if [ ! -f "$(xcrun --show-sdk-path)/usr/include/os/arch/arm64.h" ]; then
+            for app in $(ls -d /Applications/Xcode_26.*.app /Applications/Xcode.app 2>/dev/null | sort -Vr); do
+              if [ -f "$app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include/os/arch/arm64.h" ]; then
+                sudo xcode-select -s "$app/Contents/Developer"
+                break
+              fi
+            done
+          fi
+          xcodebuild -version 2>/dev/null || /usr/bin/clang --version
+          test -f "$(xcrun --show-sdk-path)/usr/include/os/arch/arm64.h"
+          brew install cmake ninja
+
+      - name: Resolve llvm-mingw release (macOS)
+        id: mingw
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MINGW_TAG: ${{ env.LLVM_MINGW_TAG }}
+        run: |
+          tag="${MINGW_TAG:-20261117}"
+          if [ "$tag" = 20261117 ]; then
+            url="https://github.com/mstorsjo/llvm-mingw/releases/download/$tag/llvm-mingw-$tag-ucrt-macos-universal.tar.xz"
+            sha=98d340bbb8d46b09ad6886ffba88bd9d5415e131c316de48e6bd7647377446aa
+          else
+            asset="$(gh api "repos/mstorsjo/llvm-mingw/releases/tags/$tag" --jq '.assets[] | select(.name | endswith("-ucrt-macos-universal.tar.xz"))')"
+            url="$(jq -er .browser_download_url <<< "$asset")"
+            sha="$(jq -er '.digest | ltrimstr("sha256:")' <<< "$asset")"
+          fi
+          [[ "$sha" =~ ^[0-9a-f]{64}$ ]]
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Cache llvm-mingw (macOS)
+        id: mingw-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/llvm-mingw
+          key: llvm-mingw-${{ steps.mingw.outputs.sha }}-macos-universal
+
+      - name: Download llvm-mingw (macOS)
+        if: steps.mingw-cache.outputs.cache-hit != 'true'
+        env:
+          URL: ${{ steps.mingw.outputs.url }}
+          SHA: ${{ steps.mingw.outputs.sha }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/llvm-mingw"
+          curl --retry 3 -fsSL "$URL" -o "$RUNNER_TEMP/llvm-mingw.tar.xz"
+          echo "$SHA  $RUNNER_TEMP/llvm-mingw.tar.xz" | shasum -a 256 -c -
+          tar -xJf "$RUNNER_TEMP/llvm-mingw.tar.xz" --strip-components=1 -C "$RUNNER_TEMP/llvm-mingw"
+
+      - name: Fetch pinned FEX source and build macOS PE DLLs
+        env:
+          LLVM_MINGW: ${{ runner.temp }}/llvm-mingw
+        run: |
+          python3 tools/upstream.py fetch --component fex
+          python3 tools/upstream.py verify-pins
+          python3 tests/fex-guest/run.py --fetch-fmt
+          python3 tools/build_macos.py fex
+          ls -lh target/macos-runtime/fex/
+
+      - name: Push macos-fex-pe to GHCR OCI
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 tools/prebuilt_store.py push macos-fex-pe \
+            --src target/macos-runtime/fex \
+            --tag "${{ needs.resolve.outputs.tag_macos_fex_pe }}"
+
+      - name: Abort release run on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run cancel "${{ github.run_id }}" || true
+
+  macos-wine:
+    name: Build macOS Wine (arm64)
+    needs: [resolve, macos-ffmpeg]
+    if: >-
+      ${{ always() && !cancelled()
+      && needs.resolve.result == 'success'
+      && contains(fromJSON('["success","skipped"]'), needs.macos-ffmpeg.result)
+      && (inputs.component == 'all' || inputs.component == 'macos-wine' || (inputs.component == 'macos-dxmt' && needs.resolve.outputs.hit_macos_wine != 'true'))
+      && (inputs.force_rebuild || needs.resolve.outputs.hit_macos_wine != 'true') }}
+    runs-on: macos-26
+    env:
+      REQUIRE_FFMPEG: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Select Xcode SDK and install macOS Wine build dependencies
+        run: |
+          if [ ! -f "$(xcrun --show-sdk-path)/usr/include/os/arch/arm64.h" ]; then
+            for app in $(ls -d /Applications/Xcode_26.*.app /Applications/Xcode.app 2>/dev/null | sort -Vr); do
+              if [ -f "$app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include/os/arch/arm64.h" ]; then
+                sudo xcode-select -s "$app/Contents/Developer"
+                break
+              fi
+            done
+          fi
+          xcodebuild -version 2>/dev/null || /usr/bin/clang --version
+          test -f "$(xcrun --show-sdk-path)/usr/include/os/arch/arm64.h"
+          git submodule update --init --depth 1 upstream/wine
+          git submodule update --init --depth 1 upstream/winemetalgl
+          brew install vulkan-headers vulkan-loader pkg-config bison cmake ninja
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+
+      - name: Resolve llvm-mingw release (macOS)
+        id: mingw
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MINGW_TAG: ${{ env.LLVM_MINGW_TAG }}
+        run: |
+          tag="${MINGW_TAG:-20261117}"
+          if [ "$tag" = 20261117 ]; then
+            url="https://github.com/mstorsjo/llvm-mingw/releases/download/$tag/llvm-mingw-$tag-ucrt-macos-universal.tar.xz"
+            sha=98d340bbb8d46b09ad6886ffba88bd9d5415e131c316de48e6bd7647377446aa
+          else
+            asset="$(gh api "repos/mstorsjo/llvm-mingw/releases/tags/$tag" --jq '.assets[] | select(.name | endswith("-ucrt-macos-universal.tar.xz"))')"
+            url="$(jq -er .browser_download_url <<< "$asset")"
+            sha="$(jq -er '.digest | ltrimstr("sha256:")' <<< "$asset")"
+          fi
+          [[ "$sha" =~ ^[0-9a-f]{64}$ ]]
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Cache llvm-mingw (macOS)
+        id: mingw-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/llvm-mingw
+          key: llvm-mingw-${{ steps.mingw.outputs.sha }}-macos-universal
+
+      - name: Download llvm-mingw (macOS)
+        if: steps.mingw-cache.outputs.cache-hit != 'true'
+        env:
+          URL: ${{ steps.mingw.outputs.url }}
+          SHA: ${{ steps.mingw.outputs.sha }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/llvm-mingw"
+          curl --retry 3 -fsSL "$URL" -o "$RUNNER_TEMP/llvm-mingw.tar.xz"
+          echo "$SHA  $RUNNER_TEMP/llvm-mingw.tar.xz" | shasum -a 256 -c -
+          tar -xJf "$RUNNER_TEMP/llvm-mingw.tar.xz" --strip-components=1 -C "$RUNNER_TEMP/llvm-mingw"
+
+      - name: Pull macos-ffmpeg from GHCR OCI
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 tools/prebuilt_store.py pull macos-ffmpeg \
+            --out target/macos-runtime/ffmpeg \
+            --tag "${{ needs.resolve.outputs.tag_macos_ffmpeg }}"
+
+      - name: Build macOS Wine with pinned FFmpeg
+        env:
+          LLVM_MINGW: ${{ runner.temp }}/llvm-mingw
+        run: |
+          python3 tools/build_macos.py wine-plan
+          export PATH="$(brew --prefix bison)/bin:$PATH"
+          export LDFLAGS="-L$(brew --prefix vulkan-loader)/lib"
+          sh target/macos-build/scripts/build_wine_macos.sh
+
+      - name: Push macos-wine to GHCR OCI
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 tools/prebuilt_store.py push macos-wine \
+            --src target/macos-runtime/wine \
+            --tag "${{ needs.resolve.outputs.tag_macos_wine }}"
+
+      - name: Abort release run on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run cancel "${{ github.run_id }}" || true
+
+  macos-dxmt:
+    name: Build macOS DXMT (native, x86 proxies, x32/ARM64EC/x64 PE)
+    needs: [resolve, macos-wine]
+    if: >-
+      ${{ always() && !cancelled()
+      && needs.resolve.result == 'success'
+      && contains(fromJSON('["success","skipped"]'), needs.macos-wine.result)
+      && (inputs.component == 'all' || inputs.component == 'macos-dxmt')
+      && (inputs.force_rebuild || needs.resolve.outputs.hit_macos_dxmt != 'true') }}
+    runs-on: macos-26
+    env:
+      REQUIRE_DXMT: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Select Xcode SDK and install DXMT build dependencies
+        run: |
+          if [ ! -f "$(xcrun --show-sdk-path)/usr/include/os/arch/arm64.h" ]; then
+            for app in $(ls -d /Applications/Xcode_26.*.app /Applications/Xcode.app 2>/dev/null | sort -Vr); do
+              if [ -f "$app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include/os/arch/arm64.h" ]; then
+                sudo xcode-select -s "$app/Contents/Developer"
+                break
+              fi
+            done
+          fi
+          xcodebuild -version 2>/dev/null || /usr/bin/clang --version
+          test -f "$(xcrun --show-sdk-path)/usr/include/os/arch/arm64.h"
+          git submodule update --init --depth 1 upstream/wine
+          git submodule update --init --recursive --depth 1 upstream/dxmt
+          brew install pkg-config bison cmake ninja
+          python3 -m pip install meson==1.13.1
+          if ! xcrun -sdk macosx metal --version; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          xcrun -sdk macosx metal --version
+          xcrun -sdk macosx --find metallib
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          echo "DXMT_LLVM_PATH=$RUNNER_TEMP/dxmt-llvm15" >> "$GITHUB_ENV"
+
+      - name: Build Zstandard with the desktop deployment target
+        run: |
+          python3 tools/upstream.py fetch --component zstd
+          make -C upstream/src/zstd/lib -j3 libzstd.a
+          echo "DXMT_ZSTD_STATIC=$PWD/upstream/src/zstd/lib/libzstd.a" >> "$GITHUB_ENV"
+
+      - name: Cache LLVM 15 for DXMT shaders
+        id: dxmt-llvm-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/dxmt-llvm15
+          key: macos-dxmt-llvm15-arm64-sonoma-b767f1c1ae0719c1
+
+      - name: Fetch LLVM 15 headers and static libraries
+        if: steps.dxmt-llvm-cache.outputs.cache-hit != 'true'
+        run: |
+          sha=b767f1c1ae0719c1a8d1b5f7e7c7d9cead4eca26cab4b204c72800e824c06845
+          token=$(curl --retry 3 -fsSL 'https://ghcr.io/token?service=ghcr.io&scope=repository:homebrew/core/llvm/15:pull' | jq -er .token)
+          curl --retry 3 -fsSL -H "Authorization: Bearer $token" \
+            "https://ghcr.io/v2/homebrew/core/llvm/15/blobs/sha256:$sha" -o "$RUNNER_TEMP/llvm15.tar.gz"
+          echo "$sha  $RUNNER_TEMP/llvm15.tar.gz" | shasum -a 256 -c -
+          mkdir -p "$DXMT_LLVM_PATH"
+          tar -xzf "$RUNNER_TEMP/llvm15.tar.gz" --strip-components 2 -C "$DXMT_LLVM_PATH" 'llvm@15/*/include' 'llvm@15/*/lib/*.a'
+
+      - name: Resolve llvm-mingw release (macOS)
+        id: mingw
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MINGW_TAG: ${{ env.LLVM_MINGW_TAG }}
+        run: |
+          tag="${MINGW_TAG:-20261117}"
+          if [ "$tag" = 20261117 ]; then
+            url="https://github.com/mstorsjo/llvm-mingw/releases/download/$tag/llvm-mingw-$tag-ucrt-macos-universal.tar.xz"
+            sha=98d340bbb8d46b09ad6886ffba88bd9d5415e131c316de48e6bd7647377446aa
+          else
+            asset="$(gh api "repos/mstorsjo/llvm-mingw/releases/tags/$tag" --jq '.assets[] | select(.name | endswith("-ucrt-macos-universal.tar.xz"))')"
+            url="$(jq -er .browser_download_url <<< "$asset")"
+            sha="$(jq -er '.digest | ltrimstr("sha256:")' <<< "$asset")"
+          fi
+          [[ "$sha" =~ ^[0-9a-f]{64}$ ]]
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Cache llvm-mingw (macOS)
+        id: mingw-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/llvm-mingw
+          key: llvm-mingw-${{ steps.mingw.outputs.sha }}-macos-universal
+
+      - name: Download llvm-mingw (macOS)
+        if: steps.mingw-cache.outputs.cache-hit != 'true'
+        env:
+          URL: ${{ steps.mingw.outputs.url }}
+          SHA: ${{ steps.mingw.outputs.sha }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/llvm-mingw"
+          curl --retry 3 -fsSL "$URL" -o "$RUNNER_TEMP/llvm-mingw.tar.xz"
+          echo "$SHA  $RUNNER_TEMP/llvm-mingw.tar.xz" | shasum -a 256 -c -
+          tar -xJf "$RUNNER_TEMP/llvm-mingw.tar.xz" --strip-components=1 -C "$RUNNER_TEMP/llvm-mingw"
+
+      - name: Pull macos-wine from GHCR OCI (for winemac.so / ntdll.so linking)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 tools/prebuilt_store.py pull macos-wine \
+            --out target/macos-runtime/wine \
+            --tag "${{ needs.resolve.outputs.tag_macos_wine }}"
+
+      - name: Build native DXMT, x86 proxies, x32, ARM64EC and x64 DXMT with WineMetal
+        env:
+          LLVM_MINGW: ${{ runner.temp }}/llvm-mingw
+        run: |
+          python3 tools/build_macos.py dxmt-native --strict
+          python3 tools/build_macos.py dxmt --arch all
+
+      - name: Push macos-dxmt to GHCR OCI
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 tools/prebuilt_store.py push macos-dxmt \
+            --src target/macos-runtime/dxmt \
+            --tag "${{ needs.resolve.outputs.tag_macos_dxmt }}"
+
+      - name: Abort release run on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run cancel "${{ github.run_id }}" || true

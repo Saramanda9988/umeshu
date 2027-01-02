@@ -594,22 +594,26 @@ class GuestBuildConfigTest(unittest.TestCase):
 
     def test_release_workflow_uses_platform_defaults_and_no_experimental_artifacts(self):
         release = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
-        self.assertIn("python3 tools/build_macos.py wine-plan\n", release)
-        self.assertIn("python3 tools/build_android.py wine-fex-plan\n", release)
+        prebuilt_macos = (ROOT / ".github/workflows/prebuilt-macos.yml").read_text(encoding="utf-8")
+        prebuilt_android = (ROOT / ".github/workflows/prebuilt-android.yml").read_text(encoding="utf-8")
+        prebuilt_shared = (ROOT / ".github/workflows/prebuilt-shared.yml").read_text(encoding="utf-8")
+        all_wf = "\n".join((release, prebuilt_macos, prebuilt_android, prebuilt_shared))
+
+        self.assertIn("python3 tools/build_macos.py wine-plan\n", prebuilt_macos)
+        self.assertIn("python3 tools/build_android.py wine-fex-plan\n", prebuilt_android)
         # Only the probe step may mention these variables, to clear inherited overrides.
         defaults = "unset UMESHU_GUEST32_MODE UMESHU_SHARED_DATA_MODE"
-        self.assertEqual(release.count(defaults), 1)
+        self.assertEqual(all_wf.count(defaults), 1)
         for forbidden in (
             "--guest-experimental",
             "UMESHU_GUEST_EXPERIMENTAL",
             "UMESHU_GUEST32_MODE",
             "UMESHU_SHARED_DATA_MODE",
         ):
-            self.assertNotIn(forbidden, release.replace(defaults, ""), f"Release overrides defaults: {forbidden}")
-        desktop = release.split("\n  desktop-backend:", 1)[1].split("\n  fex-pe-arm64:", 1)[0]
-        self.assertNotIn("--guest-experimental", desktop)
-        self.assertIn("hashFiles('tools/build_macos.py')", desktop)
-        wine_android = release.split("\n  wine-android-arm64:", 1)[1].split("\n  wine-prefix-template:", 1)[0]
+            self.assertNotIn(forbidden, all_wf.replace(defaults, ""), f"Workflow overrides defaults: {forbidden}")
+        import prebuilt_store
+        self.assertIn("tools/build_macos.py", prebuilt_store.COMPONENTS["macos-wine"].globs)
+        wine_android = prebuilt_android.split("\n  wine-android-arm64:", 1)[1]
         self.assertNotIn("--guest-experimental", wine_android)
         self.assertIn("sh target/android-build/scripts/build_wine_android.sh", wine_android)
 

@@ -1,6 +1,6 @@
 # 上游源码、Wine 裁剪与构建打包规范
 
-> 最后更新：2027-01-02 12:22 +08:00
+> 最后更新：2027-01-03 00:12 +08:00
 > 覆盖范围：`upstream/`、`tools/`、`.github/workflows/`。
 > 本文件只约束上游管理、裁剪规则、构建产物契约与脚本边界，文件落点见 [anchors.md](anchors.md)。
 
@@ -35,6 +35,7 @@
 - MUST macOS 发行包同时包含 x86 代理、Wine 桥、六个 ARM64 原生 DXMT 动态库、x32、ARM64EC 与 x64 PE 组件及 WineMetal。打包检查应验证各组件架构、ARM64EC 的 CHPE 元数据、Wine 内置 DLL 标记和动态库依赖。发布时应从归档目录加载原生后端并确认类型，缺少任一组件或加载失败均应终止发布。
 - MUST macOS 发布包从 `upstream/winemetalgl` 固定提交构建 `winemetalgl_core`，仅将 ARM64 原生库、来源和许可文件置于 `runtime/winemetalgl/`。两种位数的客体继续使用 Wine 内置 OpenGL 模块。用 `WINEMETALGL_CRASH_HANDLER=0` 关闭上游异常处理，保留 Wine 的进程异常机制。
 - MUST 在打包时检查 WineMetalGL 架构、依赖、签名、许可、来源和驱动 ABI。发布测试应在有 Metal 设备的主机上检查 x86 与 x64 的实际渲染器、像素回读和宿主画面。缺少 Metal 设备时须标注硬件测试未执行。开发包可设置 `REQUIRE_WINEMETALGL=0` 省略整个组件，存在的组件仍需验证。
-- MUST 打包脚本（`tools/build_android.py`、`tools/build_macos.py`、`tools/archive_macos.py`、`tools/build_prefix_template.py`）与 `.github/workflows/release.yml` 保持单一真源，避免 CI 中手写与本地脚本漂移的重复构建逻辑。
+- MUST 打包脚本（`tools/build_android.py`、`tools/build_macos.py`、`tools/archive_macos.py`、`tools/build_prefix_template.py`、`tools/prebuilt_store.py`）与 `.github/workflows/{release,prebuilt-shared,prebuilt-android,prebuilt-macos}.yml` 保持单一真源，避免 CI 中手写与本地脚本漂移的重复构建逻辑。
+- MUST 上游与运行时预编译组件通过 `tools/prebuilt_store.py` 按确定性内容指纹（含 submodule gitlink、工具链版本与 `umeshu_guest.h`/`umeshu-protocol` 等 C ABI 输入哈希）发布到 GHCR OCI（`ghcr.io/<owner>/umeshu-prebuilt`），各组件支持通过 `prebuilt-{shared,android,macos}.yml` 独立触发或由 `release.yml` 按需复用；主仓发布阶段不得将重型预编译组件或跨 job 中转产物写入 10 GB 配额的 `actions/cache`。
 - MUST 修改 `tools/*.py` 或 `tests/test_*.py` 后，须通过 `python3 tools/verify.py host` 中的 `python-syntax` 与全部 Python 单元测试。
 - SHOULD 构建脚本对缺失的本机工具链或未暂存的上游资产给出清晰可操作的错误提示（如 `check-env`），不静默跳过关键步骤产出残缺包。

@@ -1,0 +1,704 @@
+name: Prebuilt Android Components (GHCR OCI)
+
+on:
+  workflow_dispatch:
+    inputs:
+      component:
+        description: "Android component to build and publish to GHCR OCI"
+        type: choice
+        default: all
+        options:
+          - all
+          - cnc-ddraw-x86
+          - turnip-arm64
+          - zink-arm64
+          - dxvk-pe
+          - dxvk-native-arm64
+          - fex-pe-arm64
+          - wine-android-arm64
+      force_rebuild:
+        description: "Rebuild and overwrite even if the exact tag already exists in GHCR"
+        type: boolean
+        default: false
+      build_fex:
+        description: "Include FEX PE DLLs when component=all"
+        type: boolean
+        default: true
+      build_wine:
+        description: "Force Android Wine rebuild even if already in GHCR"
+        type: boolean
+        default: false
+      allow_omit_wine:
+        description: "Allow omitting Android Wine when missing in GHCR (unpublished validation only)"
+        type: boolean
+        default: false
+      llvm_mingw_tag:
+        description: "Optional mstorsjo/llvm-mingw release tag (default: 20261117)"
+        type: string
+        default: "20261117"
+  workflow_call:
+    inputs:
+      component:
+        type: string
+        default: "all"
+      force_rebuild:
+        type: boolean
+        default: false
+      build_fex:
+        type: boolean
+        default: true
+      build_wine:
+        type: boolean
+        default: false
+      allow_omit_wine:
+        type: boolean
+        default: false
+      llvm_mingw_tag:
+        type: string
+        default: "20261117"
+    outputs:
+      tag_cnc_ddraw_x86:
+        value: ${{ jobs.resolve.outputs.tag_cnc_ddraw_x86 }}
+      tag_turnip_arm64:
+        value: ${{ jobs.resolve.outputs.tag_turnip_arm64 }}
+      tag_zink_arm64:
+        value: ${{ jobs.resolve.outputs.tag_zink_arm64 }}
+      tag_dxvk_pe_x32:
+        value: ${{ jobs.resolve.outputs.tag_dxvk_pe_x32 }}
+      tag_dxvk_pe_x64:
+        value: ${{ jobs.resolve.outputs.tag_dxvk_pe_x64 }}
+      tag_dxvk_pe_arm64ec:
+        value: ${{ jobs.resolve.outputs.tag_dxvk_pe_arm64ec }}
+      tag_dxvk_native_arm64:
+        value: ${{ jobs.resolve.outputs.tag_dxvk_native_arm64 }}
+      tag_fex_pe_arm64:
+        value: ${{ jobs.resolve.outputs.tag_fex_pe_arm64 }}
+      tag_wine_android_arm64:
+        value: ${{ jobs.resolve.outputs.tag_wine_android_arm64 }}
+      wine_mode:
+        value: ${{ jobs.resolve.outputs.wine_mode }}
+
+permissions:
+  contents: read
+  packages: write
+  actions: write
+
+env:
+  ANDROID_NDK_VERSION: "27.2.12479018"
+  LLVM_MINGW_TAG: ${{ inputs.llvm_mingw_tag || '20261117' }}
+
+jobs:
+  resolve:
+    name: Resolve Android prebuilt tags
+    runs-on: ubuntu-24.04
+    outputs:
+      tag_cnc_ddraw_x86: ${{ steps.check.outputs.tag_cnc_ddraw_x86 }}
+      hit_cnc_ddraw_x86: ${{ steps.check.outputs.hit_cnc_ddraw_x86 }}
+      tag_turnip_arm64: ${{ steps.check.outputs.tag_turnip_arm64 }}
+      hit_turnip_arm64: ${{ steps.check.outputs.hit_turnip_arm64 }}
+      tag_zink_arm64: ${{ steps.check.outputs.tag_zink_arm64 }}
+      hit_zink_arm64: ${{ steps.check.outputs.hit_zink_arm64 }}
+      tag_dxvk_pe_x32: ${{ steps.check.outputs.tag_dxvk_pe_x32 }}
+      hit_dxvk_pe_x32: ${{ steps.check.outputs.hit_dxvk_pe_x32 }}
+      tag_dxvk_pe_x64: ${{ steps.check.outputs.tag_dxvk_pe_x64 }}
+      hit_dxvk_pe_x64: ${{ steps.check.outputs.hit_dxvk_pe_x64 }}
+      tag_dxvk_pe_arm64ec: ${{ steps.check.outputs.tag_dxvk_pe_arm64ec }}
+      hit_dxvk_pe_arm64ec: ${{ steps.check.outputs.hit_dxvk_pe_arm64ec }}
+      tag_dxvk_native_arm64: ${{ steps.check.outputs.tag_dxvk_native_arm64 }}
+      hit_dxvk_native_arm64: ${{ steps.check.outputs.hit_dxvk_native_arm64 }}
+      tag_fex_pe_arm64: ${{ steps.check.outputs.tag_fex_pe_arm64 }}
+      hit_fex_pe_arm64: ${{ steps.check.outputs.hit_fex_pe_arm64 }}
+      tag_wine_android_arm64: ${{ steps.check.outputs.tag_wine_android_arm64 }}
+      hit_wine_android_arm64: ${{ steps.check.outputs.hit_wine_android_arm64 }}
+      wine_mode: ${{ steps.wine-mode.outputs.mode }}
+      wine_rev: ${{ steps.meta.outputs.wine_rev }}
+      wine_build_hash: ${{ steps.meta.outputs.wine_build_hash }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          submodules: false
+
+      - name: Resolve Wine ccache metadata
+        id: meta
+        env:
+          WINE_BUILD_HASH: ${{ hashFiles('upstream/versions.toml', 'crates/umeshu-guest/include/umeshu_guest.h', 'crates/umeshu-protocol/include/**', 'upstream/freetype/patches/**', 'upstream/ffmpeg/patches/**', 'tools/wine_prune.py', 'tools/build_android.py', 'tools/ffmpeg_config.py') }}
+        run: |
+          echo "wine_rev=$(git rev-parse HEAD:upstream/wine)" >> "$GITHUB_OUTPUT"
+          echo "wine_build_hash=${WINE_BUILD_HASH}" >> "$GITHUB_OUTPUT"
+
+      - name: Check GHCR OCI prebuilt tags
+        id: check
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 tools/prebuilt_store.py resolve \
+            --platform android \
+            --check \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Select Android Wine mode
+        id: wine-mode
+        env:
+          HIT: ${{ steps.check.outputs.hit_wine_android_arm64 }}
+          FORCE_BUILD: ${{ inputs.force_rebuild || inputs.build_wine }}
+          ALLOW_OMIT: ${{ inputs.allow_omit_wine }}
+        run: |
+          if [ "$FORCE_BUILD" = "true" ]; then
+            mode=build
+          elif [ "$HIT" = "true" ]; then
+            mode=cache
+          elif [ "$ALLOW_OMIT" = "true" ]; then
+            mode=omit
+            echo "::notice::No matching Android Wine OCI artifact for this unpublished validation build"
+          else
+            mode=build
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+
+  cnc-ddraw-x86:
+    name: Build cnc-ddraw (x86)
+    needs: [resolve]
+    if: >-
+      ${{ (inputs.component == 'all' || inputs.component == 'cnc-ddraw-x86')
+      && (inputs.force_rebuild || needs.resolve.outputs.hit_cnc_ddraw_x86 != 'true') }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install i686 MinGW-w64 cross compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-i686 make
+
+      - name: Fetch pinned cnc-ddraw source and build x86 DirectDraw DLL
+        run: |
+          python3 tools/upstream.py fetch --component cnc-ddraw
+          python3 tools/upstream.py verify-pins
+          python3 tools/build_android.py cnc-ddraw --out-dir target/cnc-ddraw
+          test -s target/cnc-ddraw/ddraw.dll
+
+      - name: Push cnc-ddraw-x86 to GHCR OCI
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 tools/prebuilt_store.py push cnc-ddraw-x86 \
+            --src target/cnc-ddraw \
+            --tag "${{ needs.resolve.outputs.tag_cnc_ddraw_x86 }}"
+
+      - name: Abort release run on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run cancel "${{ github.run_id }}" || true
+
+  dxvk-pe:
+    name: Build DXVK DLLs (${{ matrix.arch }})
+    needs: [resolve]
+    if: >-
+      ${{ (inputs.component == 'all' || inputs.component == 'dxvk-pe')
+      && (inputs.force_rebuild
+      || needs.resolve.outputs.hit_dxvk_pe_x32 != 'true'
+      || needs.resolve.outputs.hit_dxvk_pe_x64 != 'true'
+      || needs.resolve.outputs.hit_dxvk_pe_arm64ec != 'true') }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: x32
+            component_name: dxvk-pe-x32
+            tag_key: tag_dxvk_pe_x32
+            hit_key: hit_dxvk_pe_x32
+            mingw_pkg: gcc-mingw-w64-i686-posix g++-mingw-w64-i686-posix
+          - arch: x64
+            component_name: dxvk-pe-x64
+            tag_key: tag_dxvk_pe_x64
+            hit_key: hit_dxvk_pe_x64
+            mingw_pkg: gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix
+          - arch: arm64ec
+            component_name: dxvk-pe-arm64ec
+            tag_key: tag_dxvk_pe_arm64ec
+            hit_key: hit_dxvk_pe_arm64ec
+            mingw_pkg: ""
+    steps:
+      - name: Check whether rebuild is needed
+        id: gate
+        run: |
+          hit="${{ needs.resolve.outputs[matrix.hit_key] }}"
+          force="${{ inputs.force_rebuild }}"
+          if [ "$force" = "true" ] || [ "$hit" != "true" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "Reusing existing GHCR OCI artifact ${{ needs.resolve.outputs[matrix.tag_key] }}"
+          fi
+
+      - if: steps.gate.outputs.build == 'true'
+        uses: actions/checkout@v4
+
+      - name: Install Meson, glslang and MinGW-w64 POSIX compiler (${{ matrix.arch }})
+        if: steps.gate.outputs.build == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            meson ninja-build glslang-tools ${{ matrix.mingw_pkg }}
+
+      - name: Cache llvm-mingw for ARM64EC
+        if: steps.gate.outputs.build == 'true' && matrix.arch == 'arm64ec'
+        id: dxvk-mingw
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/llvm-mingw
+          key: dxvk-llvm-mingw-${{ env.LLVM_MINGW_TAG }}-x86_64
+
+      - name: Install llvm-mingw for ARM64EC
+        if: steps.gate.outputs.build == 'true' && matrix.arch == 'arm64ec' && steps.dxvk-mingw.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MINGW_TAG: ${{ env.LLVM_MINGW_TAG }}
+        run: |
+          tag="${MINGW_TAG:-20261117}"
+          if [ "$tag" = 20261117 ]; then
+            url="https://github.com/mstorsjo/llvm-mingw/releases/download/$tag/llvm-mingw-$tag-ucrt-ubuntu-22.04-x86_64.tar.xz"
+            sha=e7a15a49a2ea95e9f3d8a9d0cfabe5052a4b10fb4777cc54de5a8c27b64bb701
+          else
+            asset="$(gh api "repos/mstorsjo/llvm-mingw/releases/tags/$tag" --jq '[.assets[] | select(.name | contains("-ucrt-ubuntu-") and endswith("-x86_64.tar.xz"))][0]')"
+            url="$(jq -er .browser_download_url <<< "$asset")"
+            sha="$(jq -er '.digest | ltrimstr("sha256:")' <<< "$asset")"
+          fi
+          [[ "$sha" =~ ^[0-9a-f]{64}$ ]]
+          curl --retry 3 -fsSL "$url" -o "$RUNNER_TEMP/llvm-mingw.tar.xz"
+          echo "$sha  $RUNNER_TEMP/llvm-mingw.tar.xz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/llvm-mingw"
+          tar -xJf "$RUNNER_TEMP/llvm-mingw.tar.xz" --strip-components=1 -C "$RUNNER_TEMP/llvm-mingw"
+
+      - name: Select ARM64EC toolchain
+        if: steps.gate.outputs.build == 'true' && matrix.arch == 'arm64ec'
+        run: echo "LLVM_MINGW=$RUNNER_TEMP/llvm-mingw" >> "$GITHUB_ENV"
+
+      - name: Fetch pinned DXVK source and build ${{ matrix.arch }} DLLs
+        if: steps.gate.outputs.build == 'true'
+        run: |
+          python3 tools/upstream.py fetch --component dxvk
+          python3 tools/upstream.py verify-pins
+          python3 tools/build_android.py dxvk --arch ${{ matrix.arch }} --out-dir target/dxvk
+          python3 tools/build_android.py dxvk --arch ${{ matrix.arch }} --out-dir target/dxvk --verify-only
+          ls -lh target/dxvk/${{ matrix.arch }}
+
+      - name: Push ${{ matrix.component_name }} to GHCR OCI
+        if: steps.gate.outputs.build == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 tools/prebuilt_store.py push ${{ matrix.component_name }} \
+            --src target/dxvk/${{ matrix.arch }} \
+            --tag "${{ needs.resolve.outputs[matrix.tag_key] }}"
+
+      - name: Abort release run on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run cancel "${{ github.run_id }}" || true
+
+  dxvk-native-arm64:
+    name: Build ARM64 native DXVK backend and x86 PE proxies
+    needs: [resolve]
+    if: >-
+      ${{ (inputs.component == 'all' || inputs.component == 'dxvk-native-arm64')
+      && (inputs.force_rebuild || needs.resolve.outputs.hit_dxvk_native_arm64 != 'true') }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Meson, glslang and i686 MinGW cross compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            meson ninja-build pkg-config glslang-tools gcc-mingw-w64-i686 make
+
+      - name: Install Android NDK ${{ env.ANDROID_NDK_VERSION }}
+        run: |
+          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          (yes || true) | "${SDKMANAGER}" --licenses >/dev/null || true
+          "${SDKMANAGER}" "ndk;${ANDROID_NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}" >> "${GITHUB_ENV}"
+
+      - name: Fetch pinned DXVK source and build ARM64 native backend + x86 proxies
+        run: |
+          python3 tools/upstream.py fetch --component dxvk
+          python3 tools/upstream.py verify-pins
+          python3 tools/build_android.py dxvk-native --out-dir target/dxvk-native-dist
+          ls -lh target/dxvk-native-dist/arm64-v8a target/dxvk-native-dist/x32-native target/dxvk-native-dist/i386-windows
+
+      - name: Verify ARM64 native DXVK outputs
+        run: |
+          for f in \
+            target/dxvk-native-dist/arm64-v8a/libdxvk_dxgi.so \
+            target/dxvk-native-dist/arm64-v8a/libdxvk_d3d11.so \
+            target/dxvk-native-dist/arm64-v8a/libdxvk_d3d10core.so \
+            target/dxvk-native-dist/arm64-v8a/libdxvk_d3d9.so \
+            target/dxvk-native-dist/arm64-v8a/libdxvk_d3d8.so \
+            target/dxvk-native-dist/arm64-v8a/libwine_dxvk_native.so \
+            target/dxvk-native-dist/x32-native/dxgi.dll \
+            target/dxvk-native-dist/x32-native/d3d11.dll \
+            target/dxvk-native-dist/x32-native/d3d10core.dll \
+            target/dxvk-native-dist/x32-native/d3d10.dll \
+            target/dxvk-native-dist/x32-native/d3d10_1.dll \
+            target/dxvk-native-dist/x32-native/d3d9.dll \
+            target/dxvk-native-dist/x32-native/d3d8.dll \
+            target/dxvk-native-dist/i386-windows/dxvk_native.dll; do
+            test -s "${f}"
+          done
+
+      - name: Push dxvk-native-arm64 to GHCR OCI
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 tools/prebuilt_store.py push dxvk-native-arm64 \
+            --src target/dxvk-native-dist \
+            --tag "${{ needs.resolve.outputs.tag_dxvk_native_arm64 }}"
+
+      - name: Abort release run on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run cancel "${{ github.run_id }}" || true
+
+  turnip-arm64:
+    name: Build Mesa Turnip Vulkan driver (arm64-v8a)
+    needs: [resolve]
+    if: >-
+      ${{ (inputs.component == 'all' || inputs.component == 'turnip-arm64')
+      && (inputs.force_rebuild || needs.resolve.outputs.hit_turnip_arm64 != 'true') }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Mesa Turnip build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build pkg-config python3-pip python3-mako python3-yaml python3-packaging \
+            glslang-tools bison flex cmake
+          python3 -m pip install --user --break-system-packages 'meson>=1.5.0,<2.0'
+          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+          "${HOME}/.local/bin/meson" --version
+
+      - name: Install Android NDK ${{ env.ANDROID_NDK_VERSION }}
+        run: |
+          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          (yes || true) | "${SDKMANAGER}" --licenses >/dev/null || true
+          "${SDKMANAGER}" "ndk;${ANDROID_NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}" >> "${GITHUB_ENV}"
+
+      - name: Checkout pinned Mesa submodule and build Turnip arm64-v8a driver
+        run: |
+          python3 tools/upstream.py fetch --component mesa
+          python3 tools/upstream.py verify-pins
+          python3 tools/build_android.py turnip --out-dir target/turnip
+          test -s target/turnip/libvulkan_freedreno.so
+          ls -lh target/turnip/libvulkan_freedreno.so
+
+      - name: Push turnip-arm64 to GHCR OCI
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 tools/prebuilt_store.py push turnip-arm64 \
+            --src target/turnip \
+            --tag "${{ needs.resolve.outputs.tag_turnip_arm64 }}"
+
+      - name: Abort release run on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run cancel "${{ github.run_id }}" || true
+
+  zink-arm64:
+    name: Build Mesa Zink OpenGL-on-Vulkan runtime (arm64-v8a)
+    needs: [resolve]
+    if: >-
+      ${{ (inputs.component == 'all' || inputs.component == 'zink-arm64')
+      && (inputs.force_rebuild || needs.resolve.outputs.hit_zink_arm64 != 'true') }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Mesa Zink build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build pkg-config python3-pip python3-mako python3-yaml python3-packaging \
+            bison flex cmake
+          python3 -m pip install --user --break-system-packages 'meson>=1.5.0,<2.0'
+          echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+          "${HOME}/.local/bin/meson" --version
+
+      - name: Install Android NDK ${{ env.ANDROID_NDK_VERSION }}
+        run: |
+          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          (yes || true) | "${SDKMANAGER}" --licenses >/dev/null || true
+          "${SDKMANAGER}" "ndk;${ANDROID_NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}" >> "${GITHUB_ENV}"
+
+      - name: Checkout pinned Mesa submodule and build Zink arm64-v8a runtime
+        run: |
+          python3 tools/upstream.py fetch --component mesa
+          python3 tools/upstream.py verify-pins
+          python3 tools/build_android.py zink-android --out-dir target/zink
+          ls -lh target/zink
+
+      - name: Verify Mesa Zink runtime (arm64-v8a)
+        run: |
+          test -s target/zink/libEGL_mesa.so
+          test -s target/zink/libgallium_dri.so
+          for forbidden in libEGL.so libGLESv2.so libGLESv1_CM.so libvulkan.so; do
+            if [ -e "target/zink/${forbidden}" ]; then
+              echo "::error::Forbidden system-shadowing library found in target/zink: ${forbidden}"
+              exit 1
+            fi
+          done
+
+      - name: Push zink-arm64 to GHCR OCI
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 tools/prebuilt_store.py push zink-arm64 \
+            --src target/zink \
+            --tag "${{ needs.resolve.outputs.tag_zink_arm64 }}"
+
+      - name: Abort release run on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run cancel "${{ github.run_id }}" || true
+
+  fex-pe-arm64:
+    name: Build FEX PE DLLs (WoW64 & ARM64EC)
+    needs: [resolve]
+    if: >-
+      ${{ ((inputs.component == 'all' && inputs.build_fex) || inputs.component == 'fex-pe-arm64')
+      && (inputs.force_rebuild || needs.resolve.outputs.hit_fex_pe_arm64 != 'true') }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build xz-utils curl jq
+
+      - name: Resolve llvm-mingw release
+        id: mingw
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ env.LLVM_MINGW_TAG }}
+        run: |
+          API="https://api.github.com/repos/mstorsjo/llvm-mingw/releases/tags/${TAG}"
+          RELEASE_JSON="$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" "${API}")"
+          RESOLVED_TAG="$(printf '%s' "${RELEASE_JSON}" | jq -r '.tag_name')"
+          URL="$(printf '%s' "${RELEASE_JSON}" | jq -r '[.assets[] | select(.name | test("ucrt-ubuntu-.*-x86_64\\.tar\\.xz$"))][0].browser_download_url')"
+          test -n "${RESOLVED_TAG}" && test "${URL}" != "null"
+          echo "tag=${RESOLVED_TAG}" >> "${GITHUB_OUTPUT}"
+          echo "url=${URL}" >> "${GITHUB_OUTPUT}"
+
+      - name: Cache llvm-mingw
+        id: mingw-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/llvm-mingw
+          key: llvm-mingw-${{ steps.mingw.outputs.tag }}-x86_64
+
+      - name: Download llvm-mingw
+        if: steps.mingw-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p /tmp/llvm-mingw
+          curl -fsSL "${{ steps.mingw.outputs.url }}" | tar -xJf - --strip-components=1 -C /tmp/llvm-mingw
+
+      - name: Fetch pinned FEX source and build WoW64 + ARM64EC DLLs
+        env:
+          LLVM_MINGW: /tmp/llvm-mingw
+        run: |
+          export JOBS="$(nproc)"
+          python3 tools/upstream.py fetch --component fex
+          python3 tools/upstream.py verify-pins
+          python3 tools/build_android.py wine-fex-plan
+          sh target/android-build/scripts/build_fex_pe.sh
+          mkdir -p target/android-artifacts/fex
+          cp target/android-build/fex.*/wow64fex/Bin/libwow64fex.dll target/android-artifacts/fex/
+          cp target/android-build/fex.*/arm64ecfex/Bin/libarm64ecfex.dll target/android-artifacts/fex/
+          test -s target/android-artifacts/fex/libwow64fex.dll
+          test -s target/android-artifacts/fex/libarm64ecfex.dll
+          ls -lh target/android-artifacts/fex/
+
+      - name: Push fex-pe-arm64 to GHCR OCI
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 tools/prebuilt_store.py push fex-pe-arm64 \
+            --src target/android-artifacts/fex \
+            --tag "${{ needs.resolve.outputs.tag_fex_pe_arm64 }}"
+
+      - name: Abort release run on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run cancel "${{ github.run_id }}" || true
+
+  wine-android-arm64:
+    name: Build Android Bionic Wine (arm64-v8a)
+    needs: [resolve]
+    if: >-
+      ${{ (inputs.component == 'all' || inputs.component == 'wine-android-arm64')
+      && needs.resolve.outputs.wine_mode == 'build' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space on runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift
+          df -h
+
+      - name: Install Wine host build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            autoconf bison flex gcc g++ make pkg-config xz-utils curl jq ccache \
+            cmake ninja-build libfreetype-dev
+
+      - name: Install Android NDK ${{ env.ANDROID_NDK_VERSION }}
+        run: |
+          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          (yes || true) | "${SDKMANAGER}" --licenses >/dev/null || true
+          "${SDKMANAGER}" "ndk;${ANDROID_NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}" >> "${GITHUB_ENV}"
+
+      - name: Resolve llvm-mingw release
+        id: mingw
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ env.LLVM_MINGW_TAG }}
+        run: |
+          API="https://api.github.com/repos/mstorsjo/llvm-mingw/releases/tags/${TAG}"
+          RELEASE_JSON="$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" "${API}")"
+          RESOLVED_TAG="$(printf '%s' "${RELEASE_JSON}" | jq -r '.tag_name')"
+          URL="$(printf '%s' "${RELEASE_JSON}" | jq -r '[.assets[] | select(.name | test("ucrt-ubuntu-.*-x86_64\\.tar\\.xz$"))][0].browser_download_url')"
+          test -n "${RESOLVED_TAG}" && test "${URL}" != "null"
+          echo "tag=${RESOLVED_TAG}" >> "${GITHUB_OUTPUT}"
+          echo "url=${URL}" >> "${GITHUB_OUTPUT}"
+
+      - name: Cache llvm-mingw
+        id: mingw-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/llvm-mingw
+          key: llvm-mingw-${{ steps.mingw.outputs.tag }}-x86_64
+
+      - name: Download llvm-mingw
+        if: steps.mingw-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p /tmp/llvm-mingw
+          curl -fsSL "${{ steps.mingw.outputs.url }}" | tar -xJf - --strip-components=1 -C /tmp/llvm-mingw
+
+      - name: Restore Wine ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/wine-ccache
+          key: wine-ccache-${{ env.ANDROID_NDK_VERSION }}-${{ steps.mingw.outputs.tag }}-${{ needs.resolve.outputs.wine_rev }}-${{ needs.resolve.outputs.wine_build_hash }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            wine-ccache-${{ env.ANDROID_NDK_VERSION }}-${{ steps.mingw.outputs.tag }}-${{ needs.resolve.outputs.wine_rev }}-${{ needs.resolve.outputs.wine_build_hash }}-
+            wine-ccache-${{ env.ANDROID_NDK_VERSION }}-${{ steps.mingw.outputs.tag }}-
+
+      - name: Fetch pinned Wine source and build arm64-v8a Bionic binaries
+        env:
+          LLVM_MINGW: /tmp/llvm-mingw
+          CCACHE_DIR: /tmp/wine-ccache
+          CCACHE_MAXSIZE: 3G
+        run: |
+          mkdir -p "${CCACHE_DIR}"
+          ccache --zero-stats
+          export JOBS="$(nproc)"
+          python3 tools/upstream.py fetch --component wine
+          python3 tools/upstream.py fetch --component freetype
+          python3 tools/upstream.py fetch --component ffmpeg
+          python3 tools/upstream.py verify-pins
+          python3 tools/build_android.py wine-fex-plan
+          sh target/android-build/scripts/build_wine_android.sh
+          WINE_WORK="$(ls -d target/android-build/wine.* | head -n 1)"
+          export PATH="/tmp/llvm-mingw/bin:${PATH}"
+          make -s -C "${WINE_WORK}/android" install
+          mkdir -p target/android-artifacts/wine/jniLibs/arm64-v8a
+          cp "${WINE_WORK}/android/loader/wine" target/android-artifacts/wine/jniLibs/arm64-v8a/libwine_unix.so
+          cp "${WINE_WORK}/android/server/wineserver" target/android-artifacts/wine/jniLibs/arm64-v8a/libwineserver.so
+          cp "${WINE_WORK}/freetype-install/lib/libfreetype.so" target/android-artifacts/wine/jniLibs/arm64-v8a/libfreetype.so
+          for lib in libavutil.so libavcodec.so libavformat.so; do
+            cp "${WINE_WORK}/ffmpeg-install/lib/${lib}" target/android-artifacts/wine/jniLibs/arm64-v8a/
+          done
+          for so in "${WINE_WORK}/install/lib/wine/aarch64-unix/"*.so; do
+            [ -f "${so}" ] || continue
+            cp "${so}" "target/android-artifacts/wine/jniLibs/arm64-v8a/libwine_$(basename "${so}")"
+          done
+          NDK_STRIP="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+          PE_STRIP="/tmp/llvm-mingw/bin/llvm-strip"
+          "${NDK_STRIP}" --strip-unneeded target/android-artifacts/wine/jniLibs/arm64-v8a/*.so
+          for lib in libwine_{unix,ntdll,winevulkan,wineandroid,wineaaudio,dsound,winedmo,winegstreamer} \
+                     libwineserver libfreetype libavutil libavcodec libavformat; do
+            test -s "target/android-artifacts/wine/jniLibs/arm64-v8a/${lib}.so"
+          done
+          rm -rf "${WINE_WORK}/install/include" "${WINE_WORK}/install/share/man" "${WINE_WORK}/install/share/applications" \
+            "${WINE_WORK}/install/lib/pkgconfig" "${WINE_WORK}/install/bin" "${WINE_WORK}/install/lib/wine/aarch64-unix"
+          find "${WINE_WORK}/install/lib" -maxdepth 1 -type f -delete
+          find "${WINE_WORK}/install" -type f -name '*.a' -delete
+          find "${WINE_WORK}/install/lib/wine/aarch64-windows" "${WINE_WORK}/install/lib/wine/i386-windows" -type f \( \
+            -iname '*.dll' -o -iname '*.exe' -o -iname '*.drv' -o -iname '*.ocx' -o \
+            -iname '*.cpl' -o -iname '*.sys' -o -iname '*.acm' -o -iname '*.ax' -o \
+            -iname '*.ds' -o -iname '*.scr' -o -iname '*.tsp' \
+          \) -print0 | xargs -0 -r -n 16 -P "${JOBS}" sh -eu -c '
+            strip="$1"; shift
+            for f in "$@"; do
+              if [ "$(dd if="$f" bs=2 count=1 2>/dev/null)" = "MZ" ]; then
+                "$strip" --strip-unneeded "$f"
+              fi
+            done
+          ' _ "${PE_STRIP}"
+          test -s "${WINE_WORK}/install/lib/wine/aarch64-windows/ntdll.dll"
+          test -s "${WINE_WORK}/install/lib/wine/i386-windows/kernel32.dll"
+          for pe in "${WINE_WORK}/install/lib/wine/aarch64-windows/user32.dll" "${WINE_WORK}/install/lib/wine/i386-windows/user32.dll"; do
+            lfanew="$(od -An -t u4 -j 60 -N 4 "${pe}" | tr -d ' ')"
+            alignment="$(od -An -t u4 -j $((lfanew + 60)) -N 4 "${pe}" | tr -d ' ')"
+            test "${alignment}" = 512 || { echo "::error::${pe} FileAlignment is ${alignment} after strip, expected 512"; exit 1; }
+          done
+          python3 tools/wine_prune.py prune-nls "${WINE_WORK}/install"
+          du -sh "${WINE_WORK}/install" "${WINE_WORK}/install/lib/wine/"* "${WINE_WORK}/install/share/wine/"*
+          tar -C "${WINE_WORK}/install" -cf - . | xz -T0 -9 > target/android-artifacts/wine/wine-android-arm64-v8a.tar.xz
+          ls -lh target/android-artifacts/wine/ target/android-artifacts/wine/jniLibs/arm64-v8a/
+
+      - name: Report Wine ccache and disk usage
+        if: always()
+        env:
+          CCACHE_DIR: /tmp/wine-ccache
+        run: |
+          ccache -s || true
+          df -h
+
+      - name: Save Wine ccache
+        if: ${{ !cancelled() && steps.mingw.outcome == 'success' }}
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/wine-ccache
+          key: wine-ccache-${{ env.ANDROID_NDK_VERSION }}-${{ steps.mingw.outputs.tag }}-${{ needs.resolve.outputs.wine_rev }}-${{ needs.resolve.outputs.wine_build_hash }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Push wine-android-arm64 to GHCR OCI
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 tools/prebuilt_store.py push wine-android-arm64 \
+            --src target/android-artifacts/wine \
+            --tag "${{ needs.resolve.outputs.tag_wine_android_arm64 }}"
+
+      - name: Abort release run on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run cancel "${{ github.run_id }}" || true

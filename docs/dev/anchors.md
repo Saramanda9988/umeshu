@@ -1,6 +1,6 @@
 # 关键文件落点（Anchors）
 
-> 最后更新：2027-01-02 12:22 +08:00
+> 最后更新：2027-01-03 00:12 +08:00
 > 路径均相对仓库根目录。先查本表定位职责，再读对应领域规范与源码。
 
 ## Rust Workspace（`crates/`）
@@ -55,7 +55,8 @@
 | 上游拉取与 pin 校验、Wine 裁剪与 NLS 同步、着色器编译生成 | `tools/upstream.py`、`tools/wine_prune.py`、`tools/compile_display_shaders.py` | [upstream-and-build.md](upstream-and-build.md) |
 | 真机差异对比与 PC 只读游戏串流调试工具 | `tools/diff_compare.py`、`tools/pc_game_bridge.py` | [workflow.md](workflow.md) |
 | Python 单元与场景测试、公开场景示例、Windows 诊断探针、macOS 跨进程驱动↔框架联测、PE/GDI/DXVK/MIDI/运行时包探针 | `tests/`（含 `tests/scenarios/`、`tests/test_scenarios*.py`、`tests/diagnostic-probe/`、`tests/macos-host/run.py`） | [workflow.md](workflow.md) |
-| 宿主验证与发布打包 | `.github/workflows/host.yml`、`.github/workflows/release.yml` | [upstream-and-build.md](upstream-and-build.md) |
+| GHCR OCI 预编译组件内容指纹计算、推送、拉取与校验工具 | `tools/prebuilt_store.py`、`tests/test_prebuilt_store.py` | [upstream-and-build.md](upstream-and-build.md) |
+| 宿主验证、独立组件预编译（GHCR OCI）与发布打包 | `.github/workflows/host.yml`、`.github/workflows/prebuilt-{shared,android,macos}.yml`、`.github/workflows/release.yml` | [upstream-and-build.md](upstream-and-build.md) |
 | 框架绑定验证 | `.github/workflows/` 下的 `flutter.yml`、`mygo.yml`、`react-native.yml` | [platforms-and-bindings.md](platforms-and-bindings.md) |
 
 ## 文档分层目录

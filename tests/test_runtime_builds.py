@@ -103,19 +103,32 @@ class RuntimeBuildTest(unittest.TestCase):
 
     def test_release_stages_winemetalgl_and_checks_both_guest_architectures(self):
         release = (ROOT / ".github/workflows/release.yml").read_text()
-        desktop = release.split("\n  desktop-backend:", 1)[1].split("\n  fex-pe-arm64:", 1)[0]
-        steps = ["git submodule update --init --depth 1 upstream/winemetalgl", "python3 tools/build_macos.py winemetalgl",
-                 "python3 tools/build_macos.py bundle", "runtime/winemetalgl/libwinemetalgl.dylib",
-                 "sh tests/wgl-probe/build.sh", "wmgl_groups=(wgl wmgl)", "python3 -m tools.scenarios matrix"]
+        prebuilt_macos = (ROOT / ".github/workflows/prebuilt-macos.yml").read_text()
+        wmgl_job = prebuilt_macos.split("\n  macos-winemetalgl:", 1)[1].split("\n  macos-ffmpeg:", 1)[0]
+        self.assertLess(
+            wmgl_job.index("git submodule update --init --depth 1 upstream/winemetalgl"),
+            wmgl_job.index("python3 tools/build_macos.py winemetalgl"),
+        )
+        self.assertIn("python3 tools/prebuilt_store.py push macos-winemetalgl", wmgl_job)
+
+        desktop = release.split("\n  desktop-backend:", 1)[1].split("\n  android-packages:", 1)[0]
+        steps = [
+            "python3 tools/prebuilt_store.py pull macos-winemetalgl",
+            "python3 tools/build_macos.py bundle",
+            "runtime/winemetalgl/libwinemetalgl.dylib",
+            "sh tests/wgl-probe/build.sh",
+            "wmgl_groups=(wgl wmgl)",
+            "python3 -m tools.scenarios matrix",
+        ]
         positions = [desktop.index(step) for step in steps]
         self.assertEqual(positions, sorted(positions))
         self.assertIn('REQUIRE_WINEMETALGL: "1"', desktop)
         self.assertIn("MTLCreateSystemDefaultDevice", desktop)
         self.assertIn("WineMetalGL GPU tests were not run", desktop)
-        self.assertIn("git -C upstream/winemetalgl rev-parse HEAD", desktop)
-        self.assertIn("steps.macos-tools.outputs.winemetalgl_rev", desktop)
-        self.assertIn("upstream/winemetalgl/include/winemetalgl/driver.h", desktop)
         self.assertIn('"${wmgl_groups[@]}"', desktop)
+        import prebuilt_store
+        self.assertIn("upstream/winemetalgl", prebuilt_store.COMPONENTS["macos-winemetalgl"].submodules)
+        self.assertIn("upstream/winemetalgl", prebuilt_store.COMPONENTS["macos-wine"].submodules)
 
     def test_macos_ffmpeg_build_uses_pin_and_shared_profile(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -258,64 +271,56 @@ class RuntimeBuildTest(unittest.TestCase):
 
     def test_release_requires_macos_ffmpeg_and_keys_wine_caches_by_shared_config(self):
         release = (ROOT / ".github/workflows/release.yml").read_text()
-        desktop = release.split("\n  desktop-backend:", 1)[1].split("\n  fex-pe-arm64:", 1)[0]
+        prebuilt_macos = (ROOT / ".github/workflows/prebuilt-macos.yml").read_text()
+        prebuilt_android = (ROOT / ".github/workflows/prebuilt-android.yml").read_text()
+        desktop = release.split("\n  desktop-backend:", 1)[1].split("\n  android-packages:", 1)[0]
         self.assertIn('REQUIRE_FFMPEG: "1"', desktop)
-        steps = ["python3 tools/build_macos.py ffmpeg", "python3 tools/build_macos.py wine-plan",
-                 "sh target/macos-build/scripts/build_wine_macos.sh", "python3 tools/build_macos.py bundle"]
-        positions = [desktop.index(step) for step in steps]
-        self.assertEqual(positions, sorted(positions))
-        self.assertRegex(release, r"WINE_BUILD_HASH: .*hashFiles\(.*'tools/ffmpeg_config.py'")
-        self.assertIn('"wine_build_hash": os.environ["WINE_BUILD_HASH"]', release)
-        self.assertIn("wine_build_hash: ${{ steps.meta.outputs.wine_build_hash }}", release)
-        for cache in ("wine-ccache", "wine-runtime"):
-            keys = re.findall(rf"^ +(?:key: )?({cache}-.*)$", release, re.MULTILINE)
-            self.assertTrue(keys, cache)
-            for key in keys:
-                self.assertIn("needs.prepare.outputs.wine_build_hash", key)
-                self.assertIn("needs.prepare.outputs.wine_rev", key)
-                self.assertIn("env.ANDROID_NDK_VERSION", key)
-            # The durable save key and restore prefix must describe the same inputs.
-            self.assertTrue(any(a != b and a.startswith(b) for a in keys for b in keys))
+        self.assertIn("python3 tools/build_macos.py ffmpeg", prebuilt_macos)
+        self.assertIn("python3 tools/prebuilt_store.py push macos-ffmpeg", prebuilt_macos)
+        wine_job = prebuilt_macos.split("\n  macos-wine:", 1)[1].split("\n  macos-dxmt:", 1)[0]
+        wine_steps = [
+            "python3 tools/prebuilt_store.py pull macos-ffmpeg",
+            "python3 tools/build_macos.py wine-plan",
+            "sh target/macos-build/scripts/build_wine_macos.sh",
+            "python3 tools/prebuilt_store.py push macos-wine",
+        ]
+        self.assertEqual([wine_job.index(s) for s in wine_steps], sorted(wine_job.index(s) for s in wine_steps))
+        self.assertIn("python3 tools/prebuilt_store.py pull macos-wine", desktop)
+        self.assertIn("python3 tools/build_macos.py bundle", desktop)
+
+        import prebuilt_store
+        for comp in ("wine-android-arm64", "macos-wine", "macos-ffmpeg"):
+            self.assertIn("tools/ffmpeg_config.py", prebuilt_store.COMPONENTS[comp].globs, comp)
+        self.assertRegex(prebuilt_android, r"WINE_BUILD_HASH: .*hashFiles\(.*'tools/ffmpeg_config.py'")
+        keys = re.findall(r"^ +(?:key: )?(wine-ccache-.*)$", prebuilt_android, re.MULTILINE)
+        self.assertTrue(keys)
+        for key in keys:
+            self.assertIn("env.ANDROID_NDK_VERSION", key)
 
     def test_release_selects_complete_wine_on_publish_and_reuses_paired_cache(self):
-        release = (ROOT / ".github/workflows/release.yml").read_text()
-        job = release.split("\n  wine-android-arm64:", 1)[1].split("\n  wine-prefix-template:", 1)[0]
-        script = textwrap.dedent(job.split("id: wine-mode", 1)[1].split("run: |\n", 1)[1].split("\n\n", 1)[0])
+        prebuilt_android = (ROOT / ".github/workflows/prebuilt-android.yml").read_text()
+        resolve_job = prebuilt_android.split("\n  resolve:", 1)[1].split("\n  cnc-ddraw-x86:", 1)[0]
+        script = textwrap.dedent(resolve_job.split("id: wine-mode", 1)[1].split("run: |\n", 1)[1])
         with tempfile.TemporaryDirectory() as directory:
-            work = Path(directory)
-            runtime = work / "target/android-artifacts/wine"
-            libs = runtime / "jniLibs/arm64-v8a"
-            output = work / "output"
+            output = Path(directory) / "output"
 
-            def mode(*, publish=True, force=False):
+            def mode(*, hit=False, force=False, allow_omit=False):
                 output.write_text("")
-                env = dict(os.environ, FORCE_BUILD=str(force).lower(), PUBLISH=str(publish).lower(),
-                           GITHUB_OUTPUT=str(output), RUNNER_TEMP=directory)
-                subprocess.run(["bash", "-eu", "-c", script], cwd=work, env=env, check=True, capture_output=True)
+                env = dict(
+                    os.environ,
+                    HIT=str(hit).lower(),
+                    FORCE_BUILD=str(force).lower(),
+                    ALLOW_OMIT=str(allow_omit).lower(),
+                    GITHUB_OUTPUT=str(output),
+                )
+                subprocess.run(["bash", "-eu", "-c", script], env=env, check=True, capture_output=True)
                 return output.read_text().strip()
 
-            def stage_libraries():
-                libs.mkdir(parents=True, exist_ok=True)
-                for name in ("wine_unix", "wine_ntdll", "wine_winevulkan", "wine_wineandroid",
-                             "wine_wineaaudio", "wine_dsound", "wine_winedmo", "wine_winegstreamer",
-                             "wineserver", "freetype", "avutil", "avcodec", "avformat"):
-                    (libs / f"lib{name}.so").write_bytes(b"ELF")
-
-            self.assertEqual(mode(publish=False), "mode=omit")
-            self.assertEqual(mode(), "mode=build")
-            stage_libraries()
-            self.assertEqual(mode(), "mode=build")  # Native libraries without the PE tree.
-            stage_libraries()
-            archive = runtime / "wine-android-arm64-v8a.tar.xz"
-            archive.write_bytes(b"truncated")
-            self.assertEqual(mode(), "mode=build")
-            stage_libraries()
-            with tarfile.open(archive, "w:xz") as tf:
-                for image in ("aarch64-windows/ntdll.dll", "i386-windows/kernel32.dll"):
-                    tf.add(libs / "libwine_ntdll.so", arcname="./lib/wine/" + image)
-            self.assertEqual(mode(), "mode=cache")
-            self.assertEqual(mode(publish=False), "mode=cache")
-            self.assertEqual(mode(force=True), "mode=build")
+            self.assertEqual(mode(hit=False, allow_omit=True), "mode=omit")
+            self.assertEqual(mode(hit=False, allow_omit=False), "mode=build")
+            self.assertEqual(mode(hit=True, allow_omit=False), "mode=cache")
+            self.assertEqual(mode(hit=True, allow_omit=True), "mode=cache")
+            self.assertEqual(mode(hit=True, force=True), "mode=build")
 
     def test_release_fex_policy_for_tags_and_manual_builds(self):
         release = (ROOT / ".github/workflows/release.yml").read_text()
@@ -641,22 +646,35 @@ class RuntimeBuildTest(unittest.TestCase):
 
     def test_release_builds_dxmt_before_desktop_bundle(self):
         release = (ROOT / ".github/workflows/release.yml").read_text()
-        desktop = release.split("\n  desktop-backend:", 1)[1].split("\n  fex-pe-arm64:", 1)[0]
-        self.assertLess(desktop.index("upstream/dxmt"), desktop.index("python3 tools/build_macos.py dxmt-native"))
-        self.assertLess(desktop.index("python3 tools/build_macos.py dxmt-native"),
-                        desktop.index("python3 tools/build_macos.py bundle"))
+        prebuilt_macos = (ROOT / ".github/workflows/prebuilt-macos.yml").read_text()
+        dxmt_job = prebuilt_macos.split("\n  macos-dxmt:", 1)[1]
+        self.assertIn("needs: [resolve, macos-wine]", dxmt_job)
+        self.assertLess(dxmt_job.index("upstream/dxmt"), dxmt_job.index("python3 tools/build_macos.py dxmt-native"))
+        self.assertLess(
+            dxmt_job.index("python3 tools/prebuilt_store.py pull macos-wine"),
+            dxmt_job.index("python3 tools/build_macos.py dxmt --arch all"),
+        )
+        self.assertIn("xcodebuild -downloadComponent MetalToolchain", dxmt_job)
+        self.assertIn("DXMT_LLVM_PATH=", dxmt_job)
+        self.assertIn("python3 tools/prebuilt_store.py push macos-dxmt", dxmt_job)
+
+        desktop = release.split("\n  desktop-backend:", 1)[1].split("\n  android-packages:", 1)[0]
+        self.assertIn("prebuilt-macos", desktop.split("    if:", 1)[0])
         self.assertIn("runtime/dxmt/libwine_dxmt_native.dylib", desktop)
         self.assertIn("runtime/dxmt/x32-native/d3d11.dll", desktop)
         self.assertIn('REQUIRE_DXMT: "1"', desktop)
-        self.assertIn("xcodebuild -downloadComponent MetalToolchain", desktop)
-        self.assertIn("DXMT_LLVM_PATH=", desktop)
-        self.assertLess(desktop.index("python3 tools/build_macos.py dxmt --arch all"),
-                        desktop.index("python3 tools/build_macos.py bundle"))
-        self.assertLess(desktop.index("python3 tools/build_macos.py bundle"),
-                        desktop.index("make -C crates/umeshu-dxmt native-test"))
+        self.assertLess(
+            desktop.index("python3 tools/prebuilt_store.py pull macos-dxmt"),
+            desktop.index("python3 tools/build_macos.py bundle"),
+        )
+        self.assertLess(
+            desktop.index("python3 tools/build_macos.py bundle"),
+            desktop.index("make -C crates/umeshu-dxmt native-test"),
+        )
 
     def test_release_supports_selecting_android_and_macos_platforms(self):
         release = (ROOT / ".github/workflows/release.yml").read_text()
+        prebuilt_android = (ROOT / ".github/workflows/prebuilt-android.yml").read_text()
         for token in (
             "build_android:",
             "build_macos:",
@@ -667,6 +685,10 @@ class RuntimeBuildTest(unittest.TestCase):
             "(needs.prepare.outputs.build_macos != 'true' || needs.desktop-backend.result == 'success')",
         ):
             self.assertIn(token, release)
+        self.assertNotIn("handoff-", release)
+        self.assertIn("uses: ./.github/workflows/prebuilt-shared.yml", release)
+        self.assertIn("uses: ./.github/workflows/prebuilt-android.yml", release)
+        self.assertIn("uses: ./.github/workflows/prebuilt-macos.yml", release)
         try:
             import yaml
         except ImportError:
@@ -677,33 +699,26 @@ class RuntimeBuildTest(unittest.TestCase):
             self.assertTrue(inputs["build_android"]["default"])
             self.assertTrue(inputs["build_macos"]["default"])
             jobs = data["jobs"]
-            for android_job in (
-                "pe-probes", "dxvk-pe", "dxvk-native-arm64", "turnip-arm64",
-                "zink-arm64", "rust-host-arm64", "fex-pe-arm64",
-                "wine-android-arm64", "wine-prefix-template", "android-packages",
-            ):
+            for android_job in ("prebuilt-android", "pe-probes", "rust-host-arm64", "android-packages"):
                 self.assertIn("build_android == 'true'", str(jobs[android_job].get("if", "")), android_job)
-            self.assertIn("build_macos == 'true'", str(jobs["desktop-backend"].get("if", "")))
+            for macos_job in ("prebuilt-macos", "desktop-backend"):
+                self.assertIn("build_macos == 'true'", str(jobs[macos_job].get("if", "")), macos_job)
             self.assertIn("always()", str(jobs["publish-release"].get("if", "")))
-            self.assertIn("always()", str(jobs["cleanup-handoff-caches"].get("if", "")))
             self.assertEqual(data["permissions"]["actions"], "write")
-            self.assertTrue(jobs["dxvk-pe"]["strategy"]["fail-fast"])
-            archs = jobs["dxvk-pe"]["strategy"]["matrix"]["include"]
-            self.assertEqual({a["arch"] for a in archs}, {"x32", "x64", "arm64ec"})
-            self.assertIn("target/dxvk/arm64ec", str(jobs["android-packages"]))
-            self.assertIn("dxvk-arm64ec", str(jobs["android-packages"]))
+            self.assertEqual(data["permissions"]["packages"], "write")
             self.assertTrue(jobs["desktop-backend"]["strategy"]["fail-fast"])
-            for build_job in (
-                "pe-probes", "dxvk-pe", "dxvk-native-arm64", "turnip-arm64",
-                "zink-arm64", "rust-host-arm64", "desktop-backend", "fex-pe-arm64",
-                "wine-android-arm64", "wine-prefix-template", "android-packages",
-            ):
+            for build_job in ("pe-probes", "rust-host-arm64", "desktop-backend", "android-packages"):
                 abort_steps = [s for s in jobs[build_job]["steps"] if s.get("name") == "Abort release run on failure"]
                 self.assertEqual(len(abort_steps), 1, build_job)
                 self.assertEqual(abort_steps[0].get("if"), "failure()")
                 self.assertIn("gh run cancel", abort_steps[0].get("run", ""))
-            self.assertIn("contains(needs.*.result, 'failure')", str(jobs["cleanup-handoff-caches"].get("if", "")))
             self.assertIn("contains(needs.*.result, 'failure')", str(jobs["release-status"].get("if", "")))
+            pa_jobs = yaml.safe_load(prebuilt_android)["jobs"]
+            self.assertTrue(pa_jobs["dxvk-pe"]["strategy"]["fail-fast"])
+            archs = pa_jobs["dxvk-pe"]["strategy"]["matrix"]["include"]
+            self.assertEqual({a["arch"] for a in archs}, {"x32", "x64", "arm64ec"})
+            self.assertIn("target/dxvk/arm64ec", str(jobs["android-packages"]))
+            self.assertIn("dxvk-arm64ec", str(jobs["android-packages"]))
 
     def test_macos_wine_script_uses_apple_clang_shim_and_llvm_mingw(self):
         self.assertIn('CC="/usr/bin/clang" CXX="/usr/bin/clang++"', build_macos.WINE_COMMANDS)
@@ -1388,14 +1403,22 @@ otool() {
 
     def test_release_builds_macos_fex_and_verifies_wine_executability(self):
         release = (ROOT / ".github/workflows/release.yml").read_text()
-        desktop = release.split("\n  desktop-backend:", 1)[1].split("\n  fex-pe-arm64:", 1)[0]
+        prebuilt_macos = (ROOT / ".github/workflows/prebuilt-macos.yml").read_text()
+        prebuilt_android = (ROOT / ".github/workflows/prebuilt-android.yml").read_text()
+
+        fex_macos = prebuilt_macos.split("\n  macos-fex-pe:", 1)[1].split("\n  macos-wine:", 1)[0]
+        self.assertIn("xcodebuild -version 2>/dev/null || /usr/bin/clang --version", fex_macos)
+        self.assertIn("cmake ninja", fex_macos)
+        self.assertIn("python3 tools/upstream.py fetch --component fex", fex_macos)
+        self.assertIn("python3 tools/build_macos.py fex", fex_macos)
+        self.assertIn("python3 tools/prebuilt_store.py push macos-fex-pe", fex_macos)
+
+        desktop = release.split("\n  desktop-backend:", 1)[1].split("\n  android-packages:", 1)[0]
         self.assertIn("REQUIRE_FEX:", desktop)
-        self.assertIn("xcodebuild -version 2>/dev/null || /usr/bin/clang --version", desktop)
-        self.assertIn("cmake ninja", desktop)
-        self.assertIn("macos-fex-pe-v1-${{ needs.prepare.outputs.fex_rev }}", desktop)
-        self.assertIn("python3 tools/upstream.py fetch --component fex", desktop)
-        self.assertLess(desktop.index("python3 tools/build_macos.py fex"),
-                        desktop.index("python3 tools/build_macos.py bundle"))
+        self.assertLess(
+            desktop.index("python3 tools/prebuilt_store.py pull macos-fex-pe"),
+            desktop.index("python3 tools/build_macos.py bundle"),
+        )
         self.assertIn('runtime/fex/libwow64fex.dll', desktop)
         self.assertIn('runtime/fex/libarm64ecfex.dll', desktop)
         self.assertIn('runtime/wine/bin/wine" --version', desktop)
@@ -1406,11 +1429,11 @@ otool() {
                  "python3 -m tools.scenarios matrix", "python3 tools/archive_macos.py")
         positions = [desktop.index(step) for step in steps]
         self.assertEqual(positions, sorted(positions))
-        # Ensure Android FEX job remains untouched and gated by build_android.
-        fex_android = release.split("\n  fex-pe-arm64:", 1)[1].split("\n  wine-android-arm64:", 1)[0]
+
+        # Ensure Android FEX job remains in prebuilt-android.yml and gated by build_fex.
+        fex_android = prebuilt_android.split("\n  fex-pe-arm64:", 1)[1].split("\n  wine-android-arm64:", 1)[0]
         self.assertIn("runs-on: ubuntu-24.04", fex_android)
-        self.assertIn("needs.prepare.outputs.build_android == 'true' && needs.prepare.outputs.build_fex == 'true'",
-                      fex_android)
+        self.assertIn("inputs.build_fex", fex_android)
 
     def test_cnc_ddraw_patch_series_is_repeatable(self):
         checkout = upstream.UPSTREAM / "src/cnc-ddraw"
