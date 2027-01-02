@@ -1,0 +1,142 @@
+diff --git a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+index 002baff..8c8eee3 100644
+--- a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+@@ -25,7 +25,11 @@ void Arm64JITCore::EmitGuestAddress(ARMEmitter::Register Dst, ARMEmitter::Regist
+
+ DEF_OP(UmeshuAddress) {
+   const auto Op = IROp->C<IR::IROp_UmeshuAddress>();
+-  EmitGuestAddress(GetReg(Node), GetReg(Op->Addr), TMP1, Op->Bytes, Op->Write);
++  // Address IR nodes have all four JIT temporaries free. Stack, gather
++  // and masked-vector helpers have live temporaries and use the scalar form.
++  constexpr UmeshuAddressTemps Temps {TMP2, TMP3, TMP4};
++  EmitUmeshuAddress(*this, CTX->GuestLayout, GetReg(Node), GetReg(Op->Addr), TMP1, Op->Bytes,
++                    CTX->GuestSubpages, Op->Write, CTX->HostFeatures.SupportsRCPC, CTX->GuestFlatSubpages, &Temps);
+ }
+
+ DEF_OP(LoadContext) {
+diff --git a/FEXCore/Source/Interface/Core/JIT/UmeshuAddress.h b/FEXCore/Source/Interface/Core/JIT/UmeshuAddress.h
+index 6275d4f..167f8ff 100644
+--- a/FEXCore/Source/Interface/Core/JIT/UmeshuAddress.h
++++ b/FEXCore/Source/Interface/Core/JIT/UmeshuAddress.h
+@@ -6,12 +6,31 @@
+
+ namespace FEXCore::CPU {
+
++struct UmeshuAddressTemps {
++  ARMEmitter::Register Page, Last, Rights;
++};
++
++// LSRV indexes the low six bits of a permission byte. Within that range,
++// only [32, 47] is committed without a guard. One MOVZ loads the entire
++// read or write truth table, ignoring the two unrelated high bits.
++constexpr uint16_t UmeshuPageRights(bool Write) {
++  static_assert(UMESHU_GUEST_V_COMMIT == 32 && UMESHU_GUEST_V_GUARD == 16);
++  const unsigned Access = Write ? UMESHU_GUEST_V_WRITE | UMESHU_GUEST_V_WRITECOPY :
++                                  UMESHU_GUEST_V_READ | UMESHU_GUEST_V_WRITE | UMESHU_GUEST_V_EXEC | UMESHU_GUEST_V_WRITECOPY;
++  uint16_t Mask {};
++  for (unsigned i = 0; i < 16; ++i) {
++    if (i & Access) Mask |= 1U << i;
++  }
++  return Mask;
++}
++
+ // This emitter is shared by both Windows translators and the native ARM64
+ // differential test. Every instruction preserves NZCV. Dst may equal Src.
+ // The owner protects the guest zero page and the private guard in relocated mode.
+ inline void EmitUmeshuAddress(ARMEmitter::Emitter& E, const umeshu_guest_layout_v1& Layout, ARMEmitter::Register Dst,
+                               ARMEmitter::Register Src, ARMEmitter::Register Scratch, unsigned Bytes,
+-                              const uint8_t* Subpages = nullptr, bool Write = false, bool SupportsRCPC = false, bool Flat = false) {
++                              const uint8_t* Subpages = nullptr, bool Write = false, bool SupportsRCPC = false, bool Flat = false,
++                              const UmeshuAddressTemps* Temps = nullptr) {
+   constexpr auto X = ARMEmitter::Size::i64Bit;
+   constexpr auto W = ARMEmitter::Size::i32Bit;
+   constexpr auto K = UMESHU_GUEST_SHARED_ADDRESS;
+@@ -105,10 +124,15 @@ inline void EmitUmeshuAddress(ARMEmitter::Emitter& E, const umeshu_guest_layout_
+     E.mov(X, Dst, Src);
+   }
+   ARMEmitter::ForwardLabel Invalid {}, Other {}, Done {};
+-  (void)E.tbnz(Dst, 63, &Invalid);
++  const bool Compact = Flat && Subpages && Temps;
++  const auto Last = Compact && Bytes > 1 ? Temps->Last : Dst;
++  if (Compact && Bytes > 1) E.add(X, Last, Dst, Bytes - 1);
+   Load(Scratch, Layout.guest_end);
+-  E.sub(X, Scratch, Dst, Scratch);
+-  if (Bytes > 1) E.add(X, Scratch, Scratch, Bytes - 1);
++  E.sub(X, Scratch, Last, Scratch);
++  if (!Compact && Bytes > 1) E.add(X, Scratch, Scratch, Bytes - 1);
++  // A negative start is invalid even if the end wrapped. The offset
++  // fits a signed comparison for nonnegative starts (guest_end > 4 GiB).
++  E.bic(X, Scratch, Scratch, Dst);
+   (void)E.tbz(Scratch, 63, &Invalid);
+
+   // Hide the private native mapping, including the unused host subpages.
+@@ -145,7 +169,49 @@ inline void EmitUmeshuAddress(ARMEmitter::Emitter& E, const umeshu_guest_layout_
+   (void)E.b(&Done);
+
+   (void)E.Bind(&Other);
+-  if (Subpages) {
++  if (Compact) {
++    const auto Page = Temps->Page;
++    const auto Rights = Temps->Rights;
++    ARMEmitter::BackwardLabel Retry {};
++    ARMEmitter::ForwardLabel Fault {};
++    (void)E.Bind(&Retry);
++    Load(Page, reinterpret_cast<uintptr_t>(Subpages));
++    E.add(X, Page, Page, Dst, ARMEmitter::ShiftType::LSR, 12);
++    E.movz(X, Rights, UmeshuPageRights(Write), 32);
++    const auto Check = [&] {
++      if (SupportsRCPC) E.ldaprb(Scratch.W(), Page);
++      else E.ldarb(Scratch, Page);
++      E.lsrv(X, Scratch, Rights, Scratch);
++      (void)E.tbz(Scratch, 0, &Fault);
++    };
++    Check();
++    if (Bytes > 1) {
++      // The validated table base is aligned, and one operand spans at
++      // most two adjacent pages. Pointer parity identifies the last page.
++      E.eor(X, Scratch, Page, Last, ARMEmitter::ShiftType::LSR, 12);
++      (void)E.tbz(Scratch, 0, &Done);
++      E.add(X, Page, Page, 1);
++      Check();
++      E.eor(X, Scratch, Last, K);
++      E.lsr(X, Scratch, Scratch, 12);
++      (void)E.cbz(X, Scratch, &Guard);
++    }
++    (void)E.b(&Done);
++
++    // Keep the trap at the original instruction, preserving Dst for Wine.
++    // Select the second-page bit from the current byte pointer, then retry
++    // the entire operand after a handled fault, including a one-shot guard.
++    (void)E.Bind(&Fault);
++    Load(Scratch, Layout.shared_data + Layout.host_page_size);
++    if (Bytes > 1) {
++      E.eor(X, Page, Page, Dst, ARMEmitter::ShiftType::LSR, 12);
++      E.ubfiz(X, Page, Page, std::countr_zero(UMESHU_GUEST_SUBPAGE64_TAIL), 1);
++      E.add(X, Scratch, Scratch, Page);
++    }
++    const auto Offset = Dst.Idx() * 8 + (Write ? UMESHU_GUEST_SUBPAGE64_WRITE : 0);
++    E.ldr(ARMEmitter::XReg::zr, ARMEmitter::ExtendedMemOperand(Scratch.X(), ARMEmitter::IndexType::OFFSET, Offset));
++    (void)E.b(&Retry);
++  } else if (Subpages) {
+     // Each 4 KiB page has one permissions byte. Select the table shape
+     // while emitting the block, never at guest execution time.
+     ARMEmitter::BiDirectionalLabel Retry {};
+@@ -202,15 +268,15 @@ inline void EmitUmeshuAddress(ARMEmitter::Emitter& E, const umeshu_guest_layout_
+       Check64(true);
+     }
+   }
+-  if (Bytes > 1) {
++  if (!Compact && Bytes > 1) {
+     // A single host operation cannot combine an independent preceding page
+     // with S. Fail closed until split access is supported for this case.
+     E.add(X, Scratch, Dst, Bytes - 1);
+     E.eor(X, Scratch, Scratch, K);
+     E.lsr(X, Scratch, Scratch, 12);
+     (void)E.cbnz(X, Scratch, &Done);
+-  } else {
++  } else if (!Compact) {
+     (void)E.b(&Done);
+   }
+
+   (void)E.Bind(&Guard);
