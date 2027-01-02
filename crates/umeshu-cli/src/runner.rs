@@ -702,7 +702,6 @@ fn build_cached_template(
                 | "DYLD_FALLBACK_LIBRARY_PATH"
                 | "UMESHU_GUEST32_MODE"
                 | "UMESHU_SHARED_DATA_MODE"
-                | "UMESHU_WINE_4K_PAGES"
                 | "UMESHU_DIAGNOSTIC_SOCKET"
         )
     });
