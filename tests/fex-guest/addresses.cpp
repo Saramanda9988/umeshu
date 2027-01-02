@@ -6,6 +6,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <sstream>
 #include <vector>
@@ -38,8 +39,49 @@ static uint8_t* page;
 static size_t page_size;
 static unsigned checks, routines, vectors;
 
+struct Emission {
+    unsigned instructions{}, branches{};
+};
+
+struct Options {
+    bool compact = true;
+    bool observe_fault = false;
+    Emission* stats = nullptr;
+};
+
+// Inspect the emitted words before the routine becomes executable. For the
+// denial oracle only, return the effective gate address in x1 instead of
+// issuing the final faulting LDR XZR,[X3,#offset] and retry. All branches,
+// permission loads and offset calculations remain the translator's own.
+// The unmodified instruction is also exercised by the Windows VEH probes.
+static void inspect(size_t start, size_t end, Options options) {
+    using namespace ARMEmitter;
+    unsigned traps = 0;
+    for (size_t off = start; off < end; off += sizeof(uint32_t)) {
+        uint32_t word;
+        std::memcpy(&word, page + off, sizeof(word));
+        if (options.stats) {
+            ++options.stats->instructions;
+            if ((word & 0xfc000000) == 0x14000000 ||  // B
+                (word & 0x7c000000) == 0x34000000)   // CBZ, CBNZ, TBZ, TBNZ
+                ++options.stats->branches;
+        }
+        if (!options.observe_fault || (word & 0xffc003ff) != 0xf940007f) continue;
+        assert(off + 8 <= end);
+        uint32_t retry;
+        std::memcpy(&retry, page + off + 4, sizeof(retry));
+        assert((retry & 0xfe000000) == 0x16000000);  // backward B
+        Emitter probe(page + off, 8);
+        probe.add(Size::i64Bit, Reg::r1, Reg::r3, ((word >> 10) & 4095) * 8);
+        probe.ret();
+        ++traps;
+    }
+    if (options.observe_fault) assert(traps);
+}
+
 static Translate emit(const umeshu_guest_layout_v1& layout, unsigned bytes, bool overlap,
-                      const uint8_t* pages = nullptr, bool write = false, bool rcpc = false, bool flat = false) {
+                      const uint8_t* pages = nullptr, bool write = false, bool rcpc = false, bool flat = false,
+                      Options options = {}) {
     using namespace ARMEmitter;
     assert(umeshu_guest_validate(&layout) == UMESHU_GUEST_OK);
 #ifdef __APPLE__
@@ -52,9 +94,12 @@ static Translate emit(const umeshu_guest_layout_v1& layout, unsigned bytes, bool
     const auto input = overlap ? Reg::r0 : Reg::r2;
     if (!overlap) e.mov(Size::i64Bit, input, Reg::r0);
     const size_t before = e.GetCursorOffset();
-    FEXCore::CPU::EmitUmeshuAddress(e, layout, Reg::r0, input, Reg::r3, bytes, pages, write, rcpc, flat);
+    constexpr FEXCore::CPU::UmeshuAddressTemps temps{Reg::r4, Reg::r5, Reg::r6};
+    FEXCore::CPU::EmitUmeshuAddress(e, layout, Reg::r0, input, Reg::r3, bytes, pages, write, rcpc, flat,
+                                  options.compact ? &temps : nullptr);
     const bool identity = !layout.base && layout.shared_data_mode == UMESHU_GUEST_FIXED;
     assert((before == e.GetCursorOffset()) == identity);
+    if (options.observe_fault || options.stats) inspect(before, e.GetCursorOffset(), options);
     e.mrs(Reg::r1, SystemRegister::NZCV);
     e.ret();
 #ifdef __APPLE__
@@ -250,12 +295,39 @@ static void check_flat64(umeshu_guest_layout_v1 layout, bool rcpc) {
     for (unsigned n : {1, 2, 4, 8, 10, 16, 32, 64}) {
         for (bool write : {false, true}) {
             for (bool overlap : {false, true}) {
-                auto fn = emit(layout, n, overlap, table.data(), write, rcpc, true);
-                for (uint64_t at : {K, K + 4096, K + 65536, boundary, layout.shared_data,
-                                    layout.shared_data + UMESHU_GUEST_SHARED_RESERVATION_SIZE, layout.guest_end}) {
-                    for (int i = -65; i <= 65; ++i) check(fn, at + i, reference(layout, at + i, n));
+                Emission stats[2]{};
+                for (bool compact : {false, true}) {
+                    auto fn = emit(layout, n, overlap, table.data(), write, rcpc, true, {compact, false, &stats[compact]});
+                    for (uint64_t at : {K, K + 4096, K + 65536, boundary, layout.shared_data,
+                                        layout.shared_data + UMESHU_GUEST_SHARED_RESERVATION_SIZE, layout.guest_end}) {
+                        for (int i = -65; i <= 65; ++i) check(fn, at + i, reference(layout, at + i, n));
+                    }
+                    check(fn, UINT64_MAX, 0);
+                    fn = emit(layout, n, overlap, table.data(), write, rcpc, true, {compact, true});
+                    for (unsigned p = 0; p < 256; ++p) {
+                        const bool allowed = (p & UMESHU_GUEST_V_COMMIT) && !(p & UMESHU_GUEST_V_GUARD) &&
+                            (p & (write ? UMESHU_GUEST_V_WRITE | UMESHU_GUEST_V_WRITECOPY : 15));
+                        for (bool tail : {false, true}) {
+                            const auto addr = boundary - (n == 1 ? 1 : n - 1);
+                            auto& slot = table[(boundary >> 12) - (tail ? 0 : 1)];
+                            slot = uint8_t(p);
+                            const uint64_t fault = pages.fault_base + (write ? UMESHU_GUEST_SUBPAGE64_WRITE : 0)
+                                                                   + (tail ? UMESHU_GUEST_SUBPAGE64_TAIL : 0);
+                            const uint64_t flags = uint64_t(p & 15) << 28;
+                            const auto got = fn(addr, flags);
+                            assert(got.address == addr);
+                            assert(got.flags == (allowed || (n == 1 && tail) ? flags : fault));
+                            ++checks;
+                            slot = rw;
+                        }
+                    }
                 }
-                check(fn, UINT64_MAX, 0);
+                if (n > 1) assert(stats[1].instructions < stats[0].instructions);
+                assert(stats[1].branches < stats[0].branches);
+                if (n == 16 && !overlap)
+                    std::printf("ARM64EC %s16 RCpc=%d: instructions %u -> %u, bytes %u -> %u, branches %u -> %u\n",
+                                write ? "store" : "load", rcpc, stats[0].instructions, stats[1].instructions,
+                                4 * stats[0].instructions, 4 * stats[1].instructions, stats[0].branches, stats[1].branches);
             }
         }
     }
