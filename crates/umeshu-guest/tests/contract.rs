@@ -18,6 +18,7 @@ fn layout_and_wine_mirror() {
     assert_eq!(ABI_VERSION, 1);
     assert_eq!(SUBPAGE_ABI, 0x1_0001);
     assert_eq!(SUBPAGE64_ABI, 0x1_0002);
+    assert_eq!(SUBPAGE64_FLAT_ABI, 0x1_0003);
     assert_eq!((SUBPAGE64_WRITE, SUBPAGE64_TAIL), (256, 512));
     assert_eq!(size_of::<GuestSubpagesV1>(), 40);
     let subpages = [
