@@ -1638,6 +1638,7 @@ int presentPopup(UmeshuMacHost *host, uint32_t pid, uint64_t window, const uint8
 }
 
 - (void)pointer:(NSEvent *)event kind:(uint8_t)kind {
+    [self syncReleasedModifiers:event.modifierFlags];
     // This view is flipped. AppKit backing coordinates can have a negative
     // y-axis, while the host expects pixels measured from the top left.
     // Use the same local bounds and pixel scale as syncSize.
@@ -1708,11 +1709,33 @@ int presentPopup(UmeshuMacHost *host, uint32_t pid, uint64_t window, const uint8
     if (_host && e.keyCode < sizeof(vk) && vk[e.keyCode])
         _host->key(e.keyCode, vk[e.keyCode], down, e.type == NSEventTypeKeyDown && e.isARepeat, toggle);
 }
+- (void)syncReleasedModifiers:(NSEventModifierFlags)flags {
+    if (!_host) return;
+    static const struct {
+        uint16_t left, right;
+        NSEventModifierFlags mask, leftMask, rightMask;
+    } pairs[] = {
+        {56, 60, NSEventModifierFlagShift, NX_DEVICELSHIFTKEYMASK, NX_DEVICERSHIFTKEYMASK},
+        {58, 61, NSEventModifierFlagOption, NX_DEVICELALTKEYMASK, NX_DEVICERALTKEYMASK},
+        {59, 62, NSEventModifierFlagControl, NX_DEVICELCTLKEYMASK, NX_DEVICERCTLKEYMASK},
+    };
+    for (auto pair : pairs) {
+        if (!(flags & pair.mask)) {
+            _host->key(pair.left, 0, false);
+            _host->key(pair.right, 0, false);
+        } else if (flags & (pair.leftMask | pair.rightMask)) {
+            if (!(flags & pair.leftMask)) _host->key(pair.left, 0, false);
+            if (!(flags & pair.rightMask)) _host->key(pair.right, 0, false);
+        }
+    }
+}
 - (void)keyDown:(NSEvent *)e {
+    [self syncReleasedModifiers:e.modifierFlags];
     if (e.modifierFlags & NSEventModifierFlagCommand) return;
     [self key:e down:YES toggle:NO];
 }
 - (void)keyUp:(NSEvent *)e {
+    [self syncReleasedModifiers:e.modifierFlags];
     [self key:e down:NO toggle:NO];
 }
 - (void)flagsChanged:(NSEvent *)e {
@@ -1738,11 +1761,14 @@ int presentPopup(UmeshuMacHost *host, uint32_t pid, uint64_t window, const uint8
                 _host->key(pair.left, 0, false);
                 _host->key(pair.right, 0, false);
             }
+            [self syncReleasedModifiers:flags];
             return;
         }
         [self key:e down:(flags & (sided ? side : pair.mask)) != 0 toggle:!sided];
+        [self syncReleasedModifiers:flags];
         return;
     }
+    [self syncReleasedModifiers:e.modifierFlags];
 }
 @end
 

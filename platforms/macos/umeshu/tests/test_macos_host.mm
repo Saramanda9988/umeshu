@@ -771,6 +771,18 @@ static void keyboardTest(UmeshuMacHost *host, int fd) {
     flags(56, 0);
     expect(UMESHU_INPUT_KEY_UP, 16);
 
+    // Global hotkeys (e.g. screenshot tools bound to Fn+Opt+Shift+F12) can
+    // swallow modifier releases without resigning focus; subsequent events
+    // carrying cleared modifierFlags must release the stale modifiers.
+    flags(58, NSEventModifierFlagOption);
+    expect(UMESHU_INPUT_KEY_DOWN, 18);
+    flags(56, NSEventModifierFlagOption | NSEventModifierFlagShift);
+    expect(UMESHU_INPUT_KEY_DOWN, 16);
+    flags(63, 0); // Fn release with Option and Shift already physically up.
+    expect(UMESHU_INPUT_KEY_UP, 16);
+    expect(UMESHU_INPUT_KEY_UP, 18);
+    quiet();
+
     flags(59, NSEventModifierFlagControl);
     expect(UMESHU_INPUT_KEY_DOWN, 17);
     view.fastForwardHeld = YES;
