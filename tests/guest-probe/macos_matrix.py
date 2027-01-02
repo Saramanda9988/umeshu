@@ -25,7 +25,12 @@ def load(stem):
 
 def contract(arch):
     source = load("guest_basic_x64_relocated" if arch == "x64" else "guest_advanced_x86_window_relocated")
-    return next(step["assert_exit"]["diagnostics"] for step in source["steps"] if "assert_exit" in step)
+    diagnostics = next(step["assert_exit"]["diagnostics"] for step in source["steps"] if "assert_exit" in step)
+    # The shared scenarios also cover Android hosts with a different native page size.
+    for event in diagnostics["has_events"]:
+        if event["code"] == "guest_layout":
+            event["details"]["host_page_size"] = 16384
+    return diagnostics
 
 
 def dxmt(api, arch, games):

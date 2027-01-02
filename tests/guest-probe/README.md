@@ -1,6 +1,6 @@
 # Guest Address-Space Probes (A2 / B2 / C1)
 
-> 最后更新：2027-01-01 18:44 +08:00
+> 最后更新：2027-01-02 17:37 +08:00
 
 用于验证 Umeshu 客体地址空间设计（`UMESHU-GUEST.md` 阶段 A2、B2、C1）的独立 Windows x86 / x64 可执行探针与场景套件。
 
@@ -108,7 +108,7 @@ python3 tests/guest-probe/android_graphics.py --check-d3d9 target/harness/guest-
 
 ## macOS 普通签名运行包验证
 
-`macos_matrix.py` 读取本机探针清单，为 Apple Silicon 运行包生成 20 项场景。首次构建需要设置 `LLVM_MINGW`。将 `BUNDLE` 设为包含 `UmeshuPlayer.app` 和 `runtime` 的运行包目录。
+`macos_matrix.py` 读取本机探针清单，为 Apple Silicon 运行包生成 20 项场景。场景校验实际运行的 Wine 进程通过 `guest_layout` 报告的宿主页大小为 16384 字节，混合位数场景同时检查 x64 父进程和 x86 子进程。首次构建需要设置 `LLVM_MINGW`。将 `BUNDLE` 设为包含 `UmeshuPlayer.app` 和 `runtime` 的运行包目录。
 
 ```sh
 export PATH="$LLVM_MINGW/bin:$PATH"

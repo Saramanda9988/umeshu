@@ -81,6 +81,7 @@ class MacGuestMatrixTests(unittest.TestCase):
                     self.assertEqual(event["evidence"], "producer")
                     details = event["details"]
                     self.assertEqual(details["state"], "active")
+                    self.assertEqual(details["host_page_size"], 16384)
                     self.assertEqual(details["shared_data_mode"], "relocated")
                     if details["guest_arch"] == "x86":
                         self.assertEqual(details["guest32_mode"], "window")
