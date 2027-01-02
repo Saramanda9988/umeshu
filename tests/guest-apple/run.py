@@ -401,13 +401,6 @@ def summarize_probe_evidence(check_id: str, ev: dict) -> str:
         sub = ev.get("subpages_per_host_page")
         sub_unsup = ev.get("subpage_hw_prot_unsupported")
         return f"Host page size {ps} bytes ({sub}x Windows 4 KiB pages; 4 KiB hardware mprotect unsupported={sub_unsup})"
-    if chk == "page_4k_spawn":
-        diag = ev.get("diagnosis") or ev.get("reason")
-        return (
-            f"4 KiB spawn mode {status}: {diag} "
-            f"(spawn_rc={ev.get('posix_spawn_rc')}, child_sig={ev.get('child_term_signal')}, "
-            f"child_ps={ev.get('child_reported_pagesize')})"
-        )
     if chk == "low_k_reserve":
         diag = ev.get("diagnosis")
         kr = (ev.get("mach_vm_map_fixed") or {}).get("kern_return_name")
@@ -697,12 +690,9 @@ def main() -> int:
         }
     )
 
-    # 1. Host page size & 4 KiB subpage granularity + 4 KiB spawn contrast
+    # 1. Native 16 KiB host pages and Windows 4 KiB subpage granularity
     page_chk = exec_probe_json("page", "page", bin_plain, ["page"], logs_dir)
-    page_4k_chk = exec_probe_json(
-        "page_4k_spawn", "page_contrast", bin_plain, ["spawn-4k", str(bin_plain)], logs_dir
-    )
-    checks.extend([page_chk, page_4k_chk])
+    checks.append(page_chk)
 
     # 2. Low-address K=0x7FFE0000 non-overwriting reservation + link-option contrasts
     low_k_chk = exec_probe_json("low_k_reserve", "low_k_reserve", bin_plain, ["low-k"], logs_dir)
@@ -1032,7 +1022,6 @@ def main() -> int:
                 "relocated_high_window_with_x18_pe": relocated_with_x18_verdict,
                 "relocated_high_window_non_x18_host_primitives": relocated_non_x18_verdict,
                 "host_page_16k_confirmed": page_chk["status"],
-                "page_4k_spawn_adhoc": page_4k_chk["status"],
                 "low_k_fixed_reserve_adhoc": low_k_chk["status"],
                 "low_k_vs_conflict_distinguished": distinction["distinguished"],
                 "high_window_4gib_and_shared_ro_views": worst_status(

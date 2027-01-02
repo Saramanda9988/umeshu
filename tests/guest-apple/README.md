@@ -1,6 +1,6 @@
 # `tests/guest-apple` — B1 macOS ARM64 Native Capability Probes
 
-> 最后更新：2027-01-01 12:38 +08:00
+> 最后更新：2027-01-02 17:37 +08:00
 
 Standalone native macOS Apple Silicon (`arm64`) empirical probes for Umeshu B1 under **ad-hoc normal signing** (`codesign --force --sign -`, without `com.apple.developer.cross-architecture-support` and without Hardened Runtime).
 
@@ -14,7 +14,7 @@ All probes execute in isolated child processes and install **zero signal handler
 
 ## Covered Capabilities
 
-1. **Page geometry (`page`, `page_4k_spawn`)**: Verifies host page size (`sysconf`, `getpagesize`, `vm_page_size`, `vm_kernel_page_size`, `sysctl hw.pagesize`), empirical 4 KiB `mmap` allocation rounding, 4 KiB subpage `mprotect` granularity, and `posix_spawnattr_set_4k_page_size_np` behavior.
+1. **Page geometry (`page`)**: Verifies the native 16 KiB host page size (`sysconf`, `getpagesize`, `vm_page_size`, `vm_kernel_page_size`, `sysctl hw.pagesize`), empirical 4 KiB `mmap` allocation rounding, and 4 KiB subpage `mprotect` granularity. This probe observes host capabilities. The macOS guest matrix checks the actual Wine processes.
 2. **Low-address `K = 0x7FFE0000` non-overwriting reservation (`low_k_reserve`)**: Tests `mach_vm_map(..., VM_FLAGS_FIXED)` (no `VM_FLAGS_OVERWRITE`), `mach_vm_allocate(..., VM_FLAGS_FIXED)`, and non-`MAP_FIXED` `mmap` hint, plus `-Wl,-pagezero_size,0x10000` and `-Wl,-x86_64_layout_emulation` ad-hoc contrasts.
 3. **Normal mapping conflict control (`conflict_control`, `low_k_vs_conflict_distinction`)**: Runs the exact same non-overwriting primitives against an occupied user RW page above `__PAGEZERO`, verifies sentinel bytes remain intact, reclaims after `munmap`, and contrasts `KERN_NO_SPACE` (occupied user mapping) against `KERN_INVALID_ADDRESS` (platform-reserved `__PAGEZERO` low VA).
 4. **High-address 4 GiB window & same-origin shared section read-only views (`high_window_shared`, `shared_ro_write_fault_s`, `shared_ro_write_fault_bk`)**: Reserves a 4 GiB-aligned high-address contiguous window `[B, B + 2^32)` with zero physical RAM inflation, validates on-demand commit at `B + 0x00400000`, maps a single backing section to writable `W` plus two distinct read-only views (`S` outside window and `B + K` inside window with `PROT_NONE` guard neighbors), verifies zero-copy lockstep coherence and concurrent monotonic time advancement, confirms `mprotect(RW)` returns `EACCES`, and verifies hardware `SIGBUS` write faulting in isolated child processes without signal handlers.

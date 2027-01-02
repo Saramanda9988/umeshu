@@ -23,7 +23,6 @@
 #include <mach/vm_page_size.h>
 #include <pthread.h>
 #include <sched.h>
-#include <spawn.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -34,16 +33,14 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/sysctl.h>
-#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
-
-extern char **environ;
 
 static const uint64_t KUSER_SHARED_DATA_GUEST_ADDR = 0x000000007FFE0000ULL;
 static const uint64_t WINDOW_4GIB_SIZE = 0x0000000100000000ULL;
 static const uint64_t WINDOW_4GIB_MASK = 0x00000000FFFFFFFFULL;
 static const uint64_t GUEST_IMAGE_PROBE_OFFSET = 0x0000000000400000ULL;
+static const uint64_t APPLE_ARM64_PAGE_SIZE = 16384ULL;
 static const uint64_t WINDOWS_PAGE_SIZE = 4096ULL;
 static const uint64_t WINDOWS_ALLOC_GRANULARITY = 65536ULL;
 
@@ -51,7 +48,6 @@ static const uint64_t WINDOWS_ALLOC_GRANULARITY = 65536ULL;
 typedef void (*x18_set_fn)(bool);
 typedef bool (*x18_get_fn)(void);
 typedef bool (*cross_arch_supported_fn)(uint32_t);
-typedef int (*spawn_4k_fn)(posix_spawnattr_t *);
 
 struct x18_preempt_ctx {
     x18_set_fn set_custom_x18;
@@ -309,7 +305,7 @@ static size_t get_host_page_size(void) {
 }
 
 /* -------------------------------------------------------------------------- */
-/* Subcommand 1 & 1b: page & spawn-4k                                         */
+/* Subcommand 1: native page geometry                                         */
 /* -------------------------------------------------------------------------- */
 
 static int cmd_page(void) {
@@ -350,8 +346,7 @@ static int cmd_page(void) {
                       ((uint64_t)sc_pagesize == mach_vm_page_size) &&
                       ((uint64_t)sc_pagesize == mach_kernel_page_size) &&
                       (!hw_pagesize_ok || (uint64_t)sc_pagesize == hw_pagesize) &&
-                      (((uint64_t)sc_pagesize & ((uint64_t)sc_pagesize - 1)) == 0) &&
-                      ((uint64_t)sc_pagesize >= WINDOWS_PAGE_SIZE) &&
+                      ((uint64_t)sc_pagesize == APPLE_ARM64_PAGE_SIZE) &&
                       (p != MAP_FAILED) &&
                       (region.kr == KERN_SUCCESS) &&
                       (region.region_size >= (uint64_t)sc_pagesize);
@@ -392,114 +387,6 @@ static int cmd_page(void) {
     printf("}\n");
 
     return consistent ? 0 : 1;
-}
-
-static int cmd_print_pagesize_only(void) {
-    printf("%ld\n", sysconf(_SC_PAGESIZE));
-    return 0;
-}
-
-static int cmd_spawn_4k(const char *self_path) {
-    spawn_4k_fn set_4k = (spawn_4k_fn)dlsym(RTLD_DEFAULT, "posix_spawnattr_set_4k_page_size_np");
-    if (!set_4k) {
-        printf("{\"check\":\"page_4k_spawn\",\"status\":\"blocked\",\"classification\":\"missing_capability\","
-               "\"symbol_present\":false,\"reason\":\"posix_spawnattr_set_4k_page_size_np_absent\"}\n");
-        return 2;
-    }
-
-    int pipefd[2] = {-1, -1};
-    if (pipe(pipefd) != 0) {
-        printf("{\"check\":\"page_4k_spawn\",\"status\":\"failed\",\"classification\":\"assertion_failed\","
-               "\"reason\":\"pipe_failed\",\"errno\":%d}\n", errno);
-        return 1;
-    }
-
-    posix_spawnattr_t attr;
-    posix_spawn_file_actions_t fa;
-    posix_spawnattr_init(&attr);
-    posix_spawn_file_actions_init(&fa);
-    posix_spawn_file_actions_addclose(&fa, pipefd[0]);
-    posix_spawn_file_actions_adddup2(&fa, pipefd[1], STDOUT_FILENO);
-    posix_spawn_file_actions_addclose(&fa, pipefd[1]);
-
-    int set_rc = set_4k(&attr);
-    int spawn_rc = -1;
-    pid_t pid = -1;
-    int wait_status = 0;
-    bool waited = false;
-    char child_out[128] = {0};
-
-    if (set_rc == 0) {
-        char *child_argv[3] = {(char *)self_path, (char *)"print-pagesize", NULL};
-        spawn_rc = posix_spawn(&pid, self_path, &fa, &attr, child_argv, environ);
-        close(pipefd[1]);
-        pipefd[1] = -1;
-        if (spawn_rc == 0 && pid > 0) {
-            ssize_t n = read(pipefd[0], child_out, sizeof(child_out) - 1);
-            if (n > 0) {
-                child_out[n] = '\0';
-                while (n > 0 && (child_out[n - 1] == '\n' || child_out[n - 1] == '\r')) {
-                    child_out[--n] = '\0';
-                }
-            }
-            if (waitpid(pid, &wait_status, 0) == pid) {
-                waited = true;
-            }
-        }
-    } else {
-        close(pipefd[1]);
-    }
-    close(pipefd[0]);
-    posix_spawn_file_actions_destroy(&fa);
-    posix_spawnattr_destroy(&attr);
-
-    long child_ps = (child_out[0] != '\0') ? strtol(child_out, NULL, 10) : 0;
-    bool child_exited = waited && WIFEXITED(wait_status);
-    int child_exit_code = child_exited ? WEXITSTATUS(wait_status) : -1;
-    bool child_signaled = waited && WIFSIGNALED(wait_status);
-    int child_term_sig = child_signaled ? WTERMSIG(wait_status) : 0;
-
-    const char *status = "blocked";
-    const char *classification = "missing_capability";
-    const char *diagnosis = "4k_page_mode_unavailable_under_adhoc";
-
-    if (set_rc == 0 && spawn_rc == 0 && child_exited && child_exit_code == 0 && child_ps == 4096) {
-        status = "passed";
-        classification = "supported";
-        diagnosis = "4k_page_mode_active";
-    } else if (set_rc != 0) {
-        diagnosis = "set_4k_page_size_attr_rejected";
-    } else if (spawn_rc != 0) {
-        diagnosis = "posix_spawn_4k_rejected_by_kernel";
-    } else if (child_signaled) {
-        diagnosis = "posix_spawn_4k_child_killed_by_kernel";
-    } else if (child_exited && child_exit_code == 0 && child_ps != 4096) {
-        diagnosis = "posix_spawn_4k_ignored_remained_host_pagesize";
-    } else {
-        status = "failed";
-        classification = "assertion_failed";
-        diagnosis = "unexpected_4k_spawn_state";
-    }
-
-    printf("{");
-    printf("\"check\":\"page_4k_spawn\",");
-    printf("\"status\":\"%s\",", status);
-    printf("\"classification\":\"%s\",", classification);
-    printf("\"diagnosis\":\"%s\",", diagnosis);
-    printf("\"symbol_present\":true,");
-    printf("\"set_attr_rc\":%d,", set_rc);
-    printf("\"posix_spawn_rc\":%d,", spawn_rc);
-    printf("\"posix_spawn_err_name\":"); print_json_string(spawn_rc > 0 ? strerror(spawn_rc) : ""); printf(",");
-    printf("\"child_exited\":%s,", child_exited ? "true" : "false");
-    printf("\"child_exit_code\":%d,", child_exit_code);
-    printf("\"child_signaled\":%s,", child_signaled ? "true" : "false");
-    printf("\"child_term_signal\":%d,", child_term_sig);
-    printf("\"child_reported_pagesize\":%ld", child_ps);
-    printf("}\n");
-
-    if (strcmp(status, "passed") == 0) return 0;
-    if (strcmp(status, "blocked") == 0) return 2;
-    return 1;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -2218,7 +2105,7 @@ static int cmd_thread_tsd(void) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "Usage: %s <page|print-pagesize|spawn-4k SELF|low-k|conflict|"
+        fprintf(stderr, "Usage: %s <page|low-k|conflict|"
                         "high-window-shared DIR|shared-ro-write DIR s|bk|"
                         "jit-map-jit|jit-wx-mprotect|jit-rwx-anon|"
                         "x18-api|x18-toggle|x18-preempt|x18-abi|thread-tsd>\n", argv[0]);
@@ -2227,14 +2114,6 @@ int main(int argc, char **argv) {
 
     const char *cmd = argv[1];
     if (strcmp(cmd, "page") == 0) return cmd_page();
-    if (strcmp(cmd, "print-pagesize") == 0) return cmd_print_pagesize_only();
-    if (strcmp(cmd, "spawn-4k") == 0) {
-        if (argc < 3) {
-            fprintf(stderr, "spawn-4k requires <self_path>\n");
-            return 64;
-        }
-        return cmd_spawn_4k(argv[2]);
-    }
     if (strcmp(cmd, "low-k") == 0) return cmd_low_k();
     if (strcmp(cmd, "conflict") == 0) return cmd_conflict();
     if (strcmp(cmd, "high-window-shared") == 0) {
