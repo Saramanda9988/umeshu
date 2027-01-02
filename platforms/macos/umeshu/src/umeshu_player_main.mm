@@ -1588,6 +1588,7 @@ static int selfTest() {
 
 @implementation Player {
     PlayerSession _session;
+    id<NSObject> _activity;
     NSWindow *_window;
     UmeshuMetalView *_gameView;
     NSMenu *_upscalers, *_scaling, *_styles, *_fastMode;
@@ -1897,6 +1898,9 @@ static int selfTest() {
         // Traditional Wine window mode: Wine owns its own windows; keep only the menu bar.
         [self controls];
     }
+    _activity = [NSProcessInfo.processInfo
+        beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
+                          reason:@"Running Windows game session"];
     _running = YES;
     _session.launch(^(int status) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -1929,6 +1933,7 @@ static int selfTest() {
 }
 - (void)windowDidResignKey:(NSNotification *)notification {
     [self fast:NO];
+    if (_session.host) umeshu_macos_host_release_held_inputs(_session.host);
 }
 - (BOOL)windowShouldClose:(NSWindow *)sender {
     [NSApp terminate:self];
@@ -1952,6 +1957,10 @@ static int selfTest() {
     return NSTerminateLater;
 }
 - (void)applicationWillTerminate:(NSNotification *)notification {
+    if (_activity) {
+        [NSProcessInfo.processInfo endActivity:_activity];
+        _activity = nil;
+    }
     _session.cleanup();
     if (_status) exit(_status);
 }

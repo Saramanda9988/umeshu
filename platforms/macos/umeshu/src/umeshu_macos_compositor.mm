@@ -1709,6 +1709,7 @@ int presentPopup(UmeshuMacHost *host, uint32_t pid, uint64_t window, const uint8
         _host->key(e.keyCode, vk[e.keyCode], down, e.type == NSEventTypeKeyDown && e.isARepeat, toggle);
 }
 - (void)keyDown:(NSEvent *)e {
+    if (e.modifierFlags & NSEventModifierFlagCommand) return;
     [self key:e down:YES toggle:NO];
 }
 - (void)keyUp:(NSEvent *)e {
