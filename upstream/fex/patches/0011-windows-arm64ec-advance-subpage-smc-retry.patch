@@ -1,0 +1,49 @@
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index c060a54..78ae117 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -871,6 +871,23 @@ public:
+   }
+ };
+ 
++static bool IsSubpageFaultGate(const ARM64_NT_CONTEXT& NativeContext) {
++  if (!CTX->GuestSubpages || (NativeContext.Pc & 3)) {
++    return false;
++  }
++  const uint32_t Insn = *reinterpret_cast<const uint32_t*>(NativeContext.Pc);
++  if ((Insn & 0xffc0001fU) != 0xf940001fU) {
++    return false;
++  }
++  const uint32_t BaseReg = (Insn >> 5) & 31U;
++  if (BaseReg >= 31U) {
++    return false;
++  }
++  const uint64_t GateBase = CTX->GuestLayout.shared_data + CTX->GuestLayout.host_page_size;
++  const uint64_t GateAddr = NativeContext.X[BaseReg] + (((Insn >> 10) & 0xfffU) * 8ULL);
++  return GateAddr - GateBase < 2ULL * UMESHU_GUEST_SUBPAGE64_TAIL;
++}
++
+ // Returns true if exception dispatch should be halted and the execution context restored to NativeContext
+ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* Exception, CONTEXT* GuestContext, ARM64_NT_CONTEXT* NativeContext) {
+   auto Thread = CPUArea.ThreadState();
+@@ -901,7 +918,8 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
+     std::scoped_lock Lock(ThreadCreationMutex);
+     if (InvalidationTracker && InvalidationTracker->HandleRWXAccessViolation(Thread, NativeContext->Pc, FaultAddress)) {
+       FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCCount, 1);
+-      if (CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc) && !CTX->IsCurrentBlockSingleInst(CPUArea.ThreadState()) &&
++      const bool IsJIT = CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc);
++      if (IsJIT && !CTX->IsCurrentBlockSingleInst(CPUArea.ThreadState()) &&
+           CTX->IsAddressInCurrentBlock(Thread, FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE)) {
+         // If we are not patching ourself (single inst block case) and potentially patching the current block, this is inline SMC. Reconstruct the current context (before the SMC write) then single step the write to reduce it to regular SMC.
+         Exception::ReconstructThreadState(Thread, *NativeContext);
+@@ -912,6 +930,10 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
+         NativeContext->X11 = 1;                                        // Set ENTRY_FILL_SRA_SINGLE_INST_REG to force a single step
+         NativeContext->X17 = reinterpret_cast<uint64_t>(CPUArea.Area); // Set EC_ENTRY_CPUAREA_REG
+       } else {
++        if (IsJIT && IsSubpageFaultGate(*NativeContext)) {
++          // Advance past the subpage fault gate load onto its retry branch.
++          NativeContext->Pc += 4;
++        }
+         LogMan::Msg::DFmt("Handled self-modifying code: pc: {:X} fault: {:X}", NativeContext->Pc, FaultAddress);
+       }
+ 
