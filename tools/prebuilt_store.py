@@ -47,7 +47,8 @@ CONFIG_MEDIA_TYPE = "application/vnd.umeshu.prebuilt.config.v1+json"
 LAYER_GZIP_MEDIA_TYPE = "application/vnd.umeshu.prebuilt.archive.v1+tar+gzip"
 LAYER_ZSTD_MEDIA_TYPE = "application/vnd.umeshu.prebuilt.archive.v1+tar+zstd"
 
-UPLOAD_CHUNK_BYTES = 32 * 1024 * 1024  # 32 MiB chunked PATCH for large blobs
+# GHCR enforces a 4.00 MiB maximum body size per chunked PATCH upload.
+UPLOAD_CHUNK_BYTES = 3 * 1024 * 1024  # 3 MiB chunked PATCH for large blobs
 HTTP_TIMEOUT_SECONDS = 120
 MAX_RETRIES = 4
 

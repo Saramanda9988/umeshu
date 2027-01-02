@@ -185,6 +185,8 @@ class PrebuiltStoreFileBackendTests(unittest.TestCase):
 
 class PrebuiltStoreMockOciServerTests(unittest.TestCase):
     def test_oci_push_chunked_and_pull_cross_host_redirect_strips_auth(self):
+        # GHCR rejects chunked PATCH bodies larger than 4.00 MiB with HTTP 416.
+        self.assertLessEqual(prebuilt_store.UPLOAD_CHUNK_BYTES, 4 * 1024 * 1024)
         blobs: dict[str, bytes] = {}
         manifests: dict[str, tuple[bytes, str]] = {}
         uploads: dict[str, bytearray] = {}
