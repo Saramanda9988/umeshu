@@ -1,0 +1,111 @@
+diff --git a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+index fa6a389..711cb78 100644
+--- a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
+@@ -19,7 +19,7 @@ $end_info$
+ namespace FEXCore::CPU {
+
+ void Arm64JITCore::EmitGuestAddress(ARMEmitter::Register Dst, ARMEmitter::Register Src, ARMEmitter::Register Scratch, unsigned Bytes, bool Write) {
+-  EmitUmeshuAddress(*this, CTX->GuestLayout, Dst, Src, Scratch, Bytes, CTX->GuestSubpages, Write);
++  EmitUmeshuAddress(*this, CTX->GuestLayout, Dst, Src, Scratch, Bytes, CTX->GuestSubpages, Write, CTX->HostFeatures.SupportsRCPC);
+ }
+
+ DEF_OP(UmeshuAddress) {
+diff --git a/FEXCore/Source/Interface/Core/JIT/UmeshuAddress.h b/FEXCore/Source/Interface/Core/JIT/UmeshuAddress.h
+index 08a9550..b6a1b43 100644
+--- a/FEXCore/Source/Interface/Core/JIT/UmeshuAddress.h
++++ b/FEXCore/Source/Interface/Core/JIT/UmeshuAddress.h
+@@ -11,11 +11,16 @@ namespace FEXCore::CPU {
+ // The owner protects the guest zero page and the private guard in relocated mode.
+ inline void EmitUmeshuAddress(ARMEmitter::Emitter& E, const umeshu_guest_layout_v1& Layout, ARMEmitter::Register Dst,
+                               ARMEmitter::Register Src, ARMEmitter::Register Scratch, unsigned Bytes,
+-                              const uint8_t* Subpages = nullptr, bool Write = false) {
++                              const uint8_t* Subpages = nullptr, bool Write = false, bool SupportsRCPC = false) {
+   constexpr auto X = ARMEmitter::Size::i64Bit;
+   constexpr auto W = ARMEmitter::Size::i32Bit;
+   constexpr auto K = UMESHU_GUEST_SHARED_ADDRESS;
+   const auto Load = [&](ARMEmitter::Register Reg, uint64_t Value) {
++    // Directory limits often consist of a contiguous run of set bits.
++    if (Value && std::has_single_bit((Value >> std::countr_zero(Value)) + 1)) {
++      E.orr(X, Reg, ARMEmitter::Reg::zr, Value);
++      return;
++    }
+     // Only nonzero halfwords of the context-specific address are needed.
+     auto Shift = Value ? std::countr_zero(Value) & ~15U : 0U;
+     E.movz(X, Reg, (Value >> Shift) & 0xffff, Shift);
+@@ -99,31 +104,29 @@ inline void EmitUmeshuAddress(ARMEmitter::Emitter& E, const umeshu_guest_layout_
+   if (Dst != Src) {
+     E.mov(X, Dst, Src);
+   }
+-  ARMEmitter::ForwardLabel Invalid {}, Ordinary {}, Done {};
++  ARMEmitter::ForwardLabel Invalid {}, Other {}, Done {};
+   (void)E.tbnz(Dst, 63, &Invalid);
+-  Load(Scratch, Layout.guest_end - Bytes + 1);
++  Load(Scratch, Layout.guest_end);
+   E.sub(X, Scratch, Dst, Scratch);
++  if (Bytes > 1) E.add(X, Scratch, Scratch, Bytes - 1);
+   (void)E.tbz(Scratch, 63, &Invalid);
+
+   // Hide the private native mapping, including the unused host subpages.
+-  Load(Scratch, Layout.shared_data - Bytes + 1);
++  // Above this reservation the operand cannot alias either S or K.
++  // Compute the end first so these addresses jump straight to the lookup.
++  Load(Scratch, Layout.shared_data + UMESHU_GUEST_SHARED_RESERVATION_SIZE);
+   E.sub(X, Scratch, Dst, Scratch);
+-  (void)E.tbnz(Scratch, 63, &Ordinary);
+-  E.sub(X, Scratch, Scratch, UMESHU_GUEST_SHARED_RESERVATION_SIZE >> 12, true);
+-  if (Bytes > 1) {
+-    E.sub(X, Scratch, Scratch, Bytes - 1);
+-  }
+-  (void)E.tbz(Scratch, 63, Subpages ? &Ordinary : &Done);
+-  (void)E.Bind(&Invalid);
+-  E.mov(W, Dst, 0);
+-  (void)E.b(&Done);
++  (void)E.tbz(Scratch, 63, Subpages ? &Other : &Done);
++  E.add(X, Scratch, Scratch, UMESHU_GUEST_SHARED_RESERVATION_SIZE >> 12, true);
++  if (Bytes > 1) E.add(X, Scratch, Scratch, Bytes - 1);
++  (void)E.tbz(Scratch, 63, &Invalid);
++
+
+-  (void)E.Bind(&Ordinary);
+   // Do not assume K or its neighbors are unmapped host addresses. Only
+   // access the private view when the complete operand lies on the page.
+   // A guard mirrors the guest offset, so the exception path can distinguish
+   // a crossing read, a protected write and an access past K.
+-  ARMEmitter::ForwardLabel Guard {}, Other {};
++  ARMEmitter::ForwardLabel Guard {};
+   E.eor(X, Scratch, Dst, K);
+   E.lsr(X, Scratch, Scratch, 16);
+   (void)E.cbnz(X, Scratch, &Other);
+@@ -137,6 +140,10 @@ inline void EmitUmeshuAddress(ARMEmitter::Emitter& E, const umeshu_guest_layout_
+   E.add(X, Dst, Dst, Scratch);
+   (void)E.b(&Done);
+
++  (void)E.Bind(&Invalid);
++  E.mov(W, Dst, 0);
++  (void)E.b(&Done);
++
+   (void)E.Bind(&Other);
+   if (Subpages) {
+     // Wine owns a two-level table: a pointer for every 4 GiB interval,
+@@ -149,14 +156,18 @@ inline void EmitUmeshuAddress(ARMEmitter::Emitter& E, const umeshu_guest_layout_
+       Load(Scratch, reinterpret_cast<uintptr_t>(Subpages));
+       E.add(X, Scratch, Scratch, Dst, ARMEmitter::ShiftType::LSR, 29);
+       E.and_(X, Scratch, Scratch, ~uint64_t{7});
+-      E.ldar(Scratch.X(), Scratch);
++      // Wine metadata publication only needs acquire ordering. Do not
++      // serialize with unrelated earlier guest release stores on RCpc.
++      if (SupportsRCPC) E.ldapr(Scratch.X(), Scratch);
++      else E.ldar(Scratch.X(), Scratch);
+       (void)E.cbz(X, Scratch, &Missing);
+       // Rotate the source back before any fault or branch. Neither the
+       // guest effective address nor NZCV is clobbered by this lookup.
+       E.ror(X, Dst, Dst, 32);
+       E.add(X, Scratch, Scratch, Dst, ARMEmitter::ShiftType::LSR, 44);
+       E.ror(X, Dst, Dst, 32);
+-      E.ldarb(Scratch, Scratch);
++      if (SupportsRCPC) E.ldaprb(Scratch.W(), Scratch);
++      else E.ldarb(Scratch, Scratch);
+       (void)E.Bind(&Missing);
+       if (Tail) E.sub(X, Dst, Dst, Bytes - 1);
+       (void)E.tbz(Scratch, std::countr_zero(UMESHU_GUEST_V_COMMIT), &Fault);
